@@ -1,0 +1,284 @@
+namespace engine
+
+const META_MAX_RETRY_S: u64 = 3600
+
+@derive(Copy, Eq, Show)
+pub struct ContentRange {
+    pub start: u64
+    /// Exclusive, unlike the header.
+    pub end: u64
+    pub size: Option<u64>
+}
+
+pub fn parse_content_range(value: str) -> Option<ContentRange> {
+    let text = value.trim()
+    if text.len() < 6 || !std.text.is_ascii_space(text.byte(5)) { return .None }
+    if !std.text.eq_ignore_ascii_case(text[..5], "bytes") { return .None }
+    let rest = text[6..].trim()
+    let dash = meta_index(rest, '-', 0)
+    let slash = meta_index(rest, '/', 0)
+    if dash >= slash || slash == rest.len() { return .None }
+    let .Some(start) = meta_number(rest[..dash]) else { return .None }
+    let .Some(last) = meta_number(rest[dash + 1..slash]) else { return .None }
+    if last < start || last == std.u64.MAX { return .None }
+    let total: str = rest[slash + 1..]
+    if total == "*" { return .Some(ContentRange { start, end: last + 1, size: .None }) }
+    let .Some(size) = meta_number(total) else { return .None }
+    if last >= size { return .None }
+    .Some(ContentRange { start, end: last + 1, size: .Some(size) })
+}
+
+/// Reads delta-seconds or an IMF-fixdate. The wait is at most one hour.
+pub fn parse_retry_after_ms(value: str, now_unix_s: i64) -> Option<u64> {
+    let text = value.trim()
+    if text.is_empty() { return .None }
+    if meta_all_digits(text) {
+        let seconds = meta_number(text) ?? META_MAX_RETRY_S
+        return .Some(std.num.min(seconds, META_MAX_RETRY_S) * 1000)
+    }
+    let .Some(when) = meta_fixdate(text) else { return .None }
+    if when <= now_unix_s { return .Some(0) }
+    if now_unix_s < when - META_MAX_RETRY_S.to_i64() { return .Some(META_MAX_RETRY_S * 1000) }
+    .Some((when - now_unix_s).to_u64() * 1000)
+}
+
+/// What identifies one version of a remote file.
+@derive(Eq, Show)
+pub struct Validator {
+    pub etag: Option<str>
+    pub last_modified: Option<str>
+}
+
+/// The `If-Range` value to send, or `.None` when the server gave nothing usable.
+pub fn Validator.if_range(v: Validator) -> Option<str> {
+    let etag = meta_strong_etag(v.etag)
+    if etag.is_some() { etag } else { meta_field(v.last_modified) }
+}
+
+/// Whether both can describe the same version. With nothing to compare, the answer is `true`.
+pub fn Validator.matches(v: Validator, other: Validator) -> bool {
+    if meta_strong_etag(v.etag) is .Some(a) {
+        if meta_strong_etag(other.etag) is .Some(b) { return a == b }
+    }
+    if meta_field(v.last_modified) is .Some(a) {
+        if meta_field(other.last_modified) is .Some(b) { return a == b }
+    }
+    true
+}
+
+@derive(Eq, Show)
+pub struct Origin {
+    pub scheme: str
+    /// Lower case. An IPv6 address keeps its brackets.
+    pub host: str
+    pub port: u16
+}
+
+pub fn parse_origin(url: str) -> Option<Origin> {
+    if meta_has_control(url) { return .None }
+    let colon = meta_index(url, ':', 0)
+    let scheme = std.text.ascii_lower_str(url[..colon].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    if !std.text.matches_at(url, colon, "://") { return .None }
+    let authority: str = url[colon + 3..meta_authority_end(url)]
+    let host_end = meta_index(authority, ':', 0)
+    if authority.starts_with("[") {
+        let close = meta_index(authority, ']', 0)
+        if close == authority.len() { return .None }
+        let address = try std.sys.Ipv6Addr.parse(authority[1..close])
+        if address.is_err() { return .None }
+        host_end = close + 1
+    } else {
+        for i in 0..host_end {
+            if !meta_is_host_byte(authority.byte(i)) { return .None }
+        }
+    }
+    if host_end == 0 { return .None }
+    let port: u16 = if scheme == "https" { 443 } else { 80 }
+    if host_end < authority.len() {
+        if authority.byte(host_end) != ':' { return .None }
+        let digits: str = authority[host_end + 1..]
+        if !digits.is_empty() {
+            let .Some(given) = meta_number(digits) else { return .None }
+            if given == 0 || given > 65535 { return .None }
+            port = given.to_u16()
+        }
+    }
+    .Some(Origin { scheme, host: std.text.ascii_lower_str(authority[..host_end].clone()), port })
+}
+
+/// Resolves a `Location` value against the URL that sent it (RFC 3986, section 5).
+pub fn resolve_redirect(base: str, location: str) -> Option<str> {
+    let .Some(from) = parse_origin(base) else { return .None }
+    let text = location.trim()
+    if meta_has_control(text) { return .None }
+    let target: str = text[..meta_index(text, '#', 0)].clone()
+    let source: str = base[..meta_index(base, '#', 0)]
+
+    if target.starts_with("//") { target = "${from.scheme}:$target" }
+    if meta_has_scheme(target) {
+        let .Some(to) = parse_origin(target) else { return .None }
+        if from.scheme == "https" && to.scheme == "http" { return .None }
+        return .Some(meta_build_url(to, target[meta_authority_end(target)..]))
+    }
+
+    let tail: str = source[meta_authority_end(source)..]
+    if target.is_empty() { return .Some(meta_build_url(from, tail)) }
+    if target.starts_with("/") { return .Some(meta_build_url(from, target)) }
+    let path: str = tail[..meta_index(tail, '?', 0)]
+    if target.starts_with("?") { return .Some(meta_build_url(from, "$path$target")) }
+    let dir = path.len()
+    while dir > 0 && path.byte(dir - 1) != '/' { dir -= 1 }
+    let folder: str = path[..dir]
+    .Some(meta_build_url(from, if folder.is_empty() { "/$target" } else { "$folder$target" }))
+}
+
+/// Whether a header can carry a secret that another origin must not see.
+pub fn is_credential_header(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name.trim())
+    lower == "cookie" || lower.contains("auth") || lower.contains("token")
+        || lower.contains("secret") || lower.contains("api-key") || lower.contains("apikey")
+}
+
+/// The headers that may follow a redirect from `from` to `to`.
+pub fn redirect_headers(headers: Vec<Header>, from: str, to: str) -> Vec<Header> {
+    let same = false
+    if parse_origin(from) is .Some(a) {
+        if parse_origin(to) is .Some(b) { same = a == b }
+    }
+    let kept: Vec<Header> = []
+    for h in headers {
+        if same || !is_credential_header(h.name) { kept.push(h.clone()) }
+    }
+    kept
+}
+
+pub fn failure_for_status(status: u16, retry_after_ms: Option<u64>) -> Option<Failure> {
+    match status {
+        200 | 206 => .None,
+        429 | 503 => .Some(Failure.Busy { retry_after_ms }),
+        403 | 410 => .Some(Failure.Expired),
+        412 | 416 => .Some(Failure.Changed),
+        _ => .Some(Failure.Rejected { status }),
+    }
+}
+
+/// The first `b` at or after `from`, or the length. `b` must be ASCII so the result can split `s`.
+priv fn meta_index(s: str, b: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != b { i += 1 }
+    i
+}
+
+priv fn meta_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn meta_number(s: str) -> Option<u64> {
+    if !meta_all_digits(s) { return .None }
+    (try std.text.parse_u64(s)).ok()
+}
+
+priv fn meta_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 0x20 || s.byte(i) == 0x7F { return true }
+    }
+    false
+}
+
+/// Unix seconds of `Sun, 06 Nov 1994 08:49:37 GMT`.
+priv fn meta_fixdate(s: str) -> Option<i64> {
+    if s.len() != 29 || !std.text.is_ascii(s) { return .None }
+    let weekday = meta_name_index("MonTueWedThuFriSatSun", s[..3])
+    let month_index = meta_name_index("JanFebMarAprMayJunJulAugSepOctNovDec", s[8..11])
+    if weekday.is_none() || s[3..5] != ", " || s.byte(7) != ' ' || s.byte(11) != ' ' { return .None }
+    if s.byte(16) != ' ' || s.byte(19) != ':' || s.byte(22) != ':' || s[25..] != " GMT" {
+        return .None
+    }
+    let .Some(month0) = month_index else { return .None }
+    let .Some(day) = meta_number(s[5..7]) else { return .None }
+    let .Some(year) = meta_number(s[12..16]) else { return .None }
+    let .Some(hour) = meta_number(s[17..19]) else { return .None }
+    let .Some(minute) = meta_number(s[20..22]) else { return .None }
+    let .Some(second) = meta_number(s[23..25]) else { return .None }
+    // Second 60 is a leap second.
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let .Some(m) = std.time.Month.check((month0 + 1).to_u8()) else { return .None }
+    let .Some(d) = std.time.Day.check(day.to_u8()) else { return .None }
+    let .Ok(date) = try std.time.date(year.to_i32(), m, d) else { return .None }
+    .Some(std.time.days_from_civil(date) * 86400 + (hour * 3600 + minute * 60 + second).to_i64())
+}
+
+priv fn meta_name_index(names: str, name: str) -> Option<u64> {
+    for i in 0..names.len() / 3 {
+        if std.text.matches_at(names, i * 3, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn meta_field(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let text = raw.trim()
+    if text.is_empty() || meta_has_control(text) { .None } else { .Some(text) }
+}
+
+priv fn meta_strong_etag(value: Option<str>) -> Option<str> {
+    let .Some(tag) = meta_field(value) else { return .None }
+    if tag.len() < 2 || tag.byte(0) != '"' { return .None }
+    if meta_index(tag, '"', 1) + 1 == tag.len() { .Some(tag) } else { .None }
+}
+
+/// Non-ASCII bytes stay allowed for host names that are not in Punycode yet.
+priv fn meta_is_host_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b >= 0x80
+}
+
+/// Where the path, query or fragment starts in a URL that contains `://`.
+priv fn meta_authority_end(url: str) -> u64 {
+    let i = meta_index(url, ':', 0) + 3
+    while i < url.len() && url.byte(i) != '/' && url.byte(i) != '?' && url.byte(i) != '#' { i += 1 }
+    i
+}
+
+priv fn meta_has_scheme(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ':' { return true }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    false
+}
+
+priv fn meta_build_url(origin: Origin, tail: str) -> str {
+    let url = "${origin.scheme}://${origin.host}"
+    let default_port: u16 = if origin.scheme == "https" { 443 } else { 80 }
+    if origin.port != default_port { url.push(":${origin.port}") }
+    let query = meta_index(tail, '?', 0)
+    url.push(meta_remove_dots(tail[..query]))
+    url.push(tail[query..])
+    // Servers send raw spaces in `Location`, but a request line cannot carry them.
+    url.replace(" ", "%20")
+}
+
+priv fn meta_remove_dots(path: str) -> str {
+    let kept: Vec<str> = []
+    let at: u64 = if path.starts_with("/") { 1 } else { 0 }
+    while at <= path.len() {
+        let end = meta_index(path, '/', at)
+        let segment: str = path[at..end]
+        let up = segment == ".."
+        if up && !kept.is_empty() { kept.truncate(kept.len() - 1) }
+        if up || segment == "." {
+            // A final dot segment names a folder, so the slash before it stays.
+            if end == path.len() { kept.push("") }
+        } else {
+            kept.push(segment.clone())
+        }
+        at = end + 1
+    }
+    "/${std.text.join(kept, "/")}"
+}

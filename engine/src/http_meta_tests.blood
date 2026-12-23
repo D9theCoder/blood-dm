@@ -1,0 +1,235 @@
+namespace engine
+
+test "meta content range accepts only valid byte ranges" {
+    let good: Vec<(str, ContentRange)> = [
+        ("bytes 0-99/1000", ContentRange { start: 0, end: 100, size: .Some(1000) }),
+        ("bytes 0-99/*", ContentRange { start: 0, end: 100, size: .None }),
+        (" Bytes  5-5/6 ", ContentRange { start: 5, end: 6, size: .Some(6) }),
+        (
+            "bytes 0-18446744073709551614/18446744073709551615",
+            ContentRange { start: 0, end: std.u64.MAX, size: .Some(std.u64.MAX) },
+        ),
+    ]
+    for c in good { std.test.assert_eq(c.0, parse_content_range(c.0), .Some(c.1)) }
+    let bad: Vec<str> = [
+        "", "bytes", "bytes ", "bytes */1000", "bytes 0-99", "bytes 0-99/", "bytes -99/100",
+        "bytes 0-/100", "bytes 10-9/100", "bytes 0-100/100", "bytes 0-0/0", "items 0-99/1000",
+        "bytes=0-99/1000", "bytes 0-18446744073709551615/*", "bytes 0-99999999999999999999/*",
+        "bytes 0-9/99999999999999999999", "bytes +1-9/10", "bytes 0-9/10/11", "bytes 0/9-10",
+        "bytes 0-9\u{0}/10", "byteséé", "byteé 0-9/10", "bytée 0-9/10", "bytes 0 - 9/10",
+    ]
+    for s in bad { std.test.assert_eq(s, parse_content_range(s), Option<ContentRange>.None) }
+}
+
+test "meta retry-after reads seconds and dates" {
+    let date = "Sun, 06 Nov 1994 08:49:37 GMT"
+    let at: i64 = 784111777
+    let cases: Vec<(str, i64, Option<u64>)> = [
+        ("0", 0, .Some(0)),
+        (" 120 ", 0, .Some(120_000)),
+        ("3600", 0, .Some(3_600_000)),
+        ("3601", 0, .Some(3_600_000)),
+        ("99999999999999999999999999", 0, .Some(3_600_000)),
+        (date.clone(), at - 30, .Some(30_000)),
+        (date.clone(), at, .Some(0)),
+        (date.clone(), at + 1, .Some(0)),
+        (date.clone(), at - 3601, .Some(3_600_000)),
+        (date.clone(), std.i64.MIN, .Some(3_600_000)),
+        (date.clone(), std.i64.MAX, .Some(0)),
+        ("Thu, 01 Jan 1970 00:00:09 GMT", 0, .Some(9_000)),
+        ("Thu, 29 Feb 2024 00:00:00 GMT", 1709164790, .Some(10_000)),
+        ("Wed, 29 Feb 2023 00:00:00 GMT", 0, .None),
+        ("Sun, 00 Nov 1994 08:49:37 GMT", 0, .None),
+        ("Sun, 06 Nov 1994 24:49:37 GMT", 0, .None),
+        ("Sun, 06 Nov 1994 08:49:37 UTC", 0, .None),
+        ("Sun, 06 Foo 1994 08:49:37 GMT", 0, .None),
+        ("Xxx, 06 Nov 1994 08:49:37 GMT", 0, .None),
+        ("Sun, 06 Nov 1994 08:49:37", 0, .None),
+        ("Sunday, 06-Nov-94 08:49:37 GMT", 0, .None),
+        ("éé, 06 Nov 1994 08:49:37 GMT", 0, .None),
+        ("-1", 0, .None),
+        ("1.5", 0, .None),
+        ("", 0, .None),
+        ("\u{0}", 0, .None),
+    ]
+    for c in cases { std.test.assert_eq(c.0, parse_retry_after_ms(c.0, c.1), c.2) }
+}
+
+priv fn meta_validator(etag: str, modified: str) -> Validator {
+    Validator {
+        etag: if etag.is_empty() { .None } else { .Some(etag.clone()) }
+        last_modified: if modified.is_empty() { .None } else { .Some(modified.clone()) }
+    }
+}
+
+test "meta validators send only strong values" {
+    assert meta_validator("\"a\"", "date").if_range() == .Some("\"a\"")
+    assert meta_validator("W/\"a\"", "date").if_range() == .Some("date")
+    assert meta_validator("w/\"a\"", "").if_range() is .None
+    assert meta_validator("\"", "date").if_range() == .Some("date")
+    assert meta_validator("\"a\r\nX: y\"", "").if_range() is .None
+    assert meta_validator("", "date\r\nX: y").if_range() is .None
+    assert meta_validator("", "date").if_range() == .Some("date")
+    assert meta_validator("", "").if_range() is .None
+}
+
+test "meta validators compare strong tags, then dates" {
+    let cases: Vec<(str, str, str, str, bool)> = [
+        ("\"a\"", "d1", "\"a\"", "d2", true),
+        ("\"a\"", "d1", "\"b\"", "d1", false),
+        ("W/\"a\"", "d1", "W/\"b\"", "d1", true),
+        ("W/\"a\"", "d1", "W/\"a\"", "d2", false),
+        ("\"a\"", "d1", "", "d2", false),
+        ("\"a\"", "", "", "d2", true),
+        ("W/\"a\"", "", "W/\"b\"", "", true),
+        ("", "", "", "", true),
+    ]
+    for c in cases {
+        let same = meta_validator(c.0, c.1).matches(meta_validator(c.2, c.3))
+        std.test.assert_eq("${c.0} ${c.1} / ${c.2} ${c.3}", same, c.4)
+    }
+}
+
+test "meta origins are normalized or refused" {
+    let good: Vec<(str, str, str, u16)> = [
+        ("https://Example.COM/x", "https", "example.com", 443),
+        ("HTTP://h", "http", "h", 80),
+        ("http://h:8080?q", "http", "h", 8080),
+        ("https://h:/x", "https", "h", 443),
+        ("https://h#f@g", "https", "h", 443),
+        ("https://h/a@b:c", "https", "h", 443),
+        ("https://[2001:DB8::1]:444/", "https", "[2001:db8::1]", 444),
+        ("http://[::1]", "http", "[::1]", 80),
+    ]
+    for c in good {
+        let want = Origin { scheme: c.1.clone(), host: c.2.clone(), port: c.3 }
+        std.test.assert_eq(c.0, parse_origin(c.0), .Some(want))
+    }
+    let bad: Vec<str> = [
+        "", ":", "http", "http:", "http:/", "http:/h", "http://", "http:///x", "https://:443",
+        "ftp://h/", "file:///c:/x", "javascript:alert(1)", "//h/x", "https://u@h/", "https://u:p@h/",
+        "https://h:0/", "https://h:65536/", "https://h:99999999999999999999/", "https://h:x/",
+        "https://h:1:2/", "https://[::1", "https://[]/", "https://[zz]/", "https://[::1]x/",
+        "https://a b/", "https://a\\b/", "https://h\u{0}/", "https://h/\r\n", "https://h%41/",
+    ]
+    for s in bad { std.test.assert_eq(s, parse_origin(s), Option<Origin>.None) }
+}
+
+test "meta redirects resolve like RFC 3986" {
+    let base = "http://a/b/c/d;p?q#f"
+    let cases: Vec<(str, str)> = [
+        ("g", "http://a/b/c/g"),
+        ("./g", "http://a/b/c/g"),
+        ("g/", "http://a/b/c/g/"),
+        ("/g", "http://a/g"),
+        ("//G", "http://g/"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("g?y", "http://a/b/c/g?y"),
+        ("#s", "http://a/b/c/d;p?q"),
+        ("g#s", "http://a/b/c/g"),
+        ("g?y/../x", "http://a/b/c/g?y/../x"),
+        ("", "http://a/b/c/d;p?q"),
+        (".", "http://a/b/c/"),
+        ("..", "http://a/b/"),
+        ("../g", "http://a/b/g"),
+        ("../../../g", "http://a/g"),
+        ("/./g/../h", "http://a/h"),
+        ("g;x=1/../y", "http://a/b/c/y"),
+        ("..g", "http://a/b/c/..g"),
+        ("/a//b", "http://a/a//b"),
+        ("/x?u=http://z/", "http://a/x?u=http://z/"),
+        ("a b", "http://a/b/c/a%20b"),
+        ("https://CDN.example:443/x/../y?z#f", "https://cdn.example/y?z"),
+        ("https://h:444", "https://h:444/"),
+        ("//[::1]:81/x", "http://[::1]:81/x"),
+    ]
+    for c in cases { std.test.assert_eq(c.0, resolve_redirect(base, c.0), .Some(c.1.clone())) }
+    assert resolve_redirect("https://h", "x") == .Some("https://h/x")
+    assert resolve_redirect("https://h?q", "?r") == .Some("https://h/?r")
+}
+
+test "meta redirects refuse unsafe targets" {
+    let base = "https://h/x"
+    let bad: Vec<str> = [
+        "http://h/x", "HTTP://h/x", "ftp://h/x", "file:///c:/x", "javascript:alert(1)", "data:,x",
+        "https:x", "https://", "//", "//u@h/x", "https://h:99999/", "/a\r\nb", "/a\u{0}b",
+    ]
+    for s in bad { std.test.assert_eq(s, resolve_redirect(base, s), Option<str>.None) }
+    assert resolve_redirect("ftp://h/", "https://h/") is .None
+    assert resolve_redirect("", "/x") is .None
+}
+
+test "meta credential headers stay on their origin" {
+    let secret: Vec<str> = [
+        "Cookie", "AUTHORIZATION", "Proxy-Authorization", "X-API-Key", "X-Auth-Token",
+        "X-Access-Token", "X-CSRF-Token", "X-Amz-Security-Token", "api-key", "My-Secret", "XApiKey",
+    ]
+    for s in secret { std.test.assert_eq(s, is_credential_header(s), true) }
+    let open: Vec<str> = ["Accept", "User-Agent", "Referer", "Range", "X-Key", ""]
+    for s in open { std.test.assert_eq(s, is_credential_header(s), false) }
+
+    let headers: Vec<Header> = [
+        Header { name: "Accept", value: "*/*" },
+        Header { name: "cookie", value: "a=b" },
+        Header { name: "X-Session-Token", value: "t" },
+    ]
+    assert redirect_headers(headers, "https://h/a", "https://H:443/b") == headers
+    let others: Vec<str> = ["https://g/", "http://h/", "https://h:444/", "https://u@h/", ""]
+    for to in others {
+        let kept = redirect_headers(headers, "https://h/a", to)
+        assert kept.len() == 1 && kept[0].name == "Accept"
+    }
+    assert redirect_headers(headers, "", "").len() == 1
+}
+
+test "meta statuses map to failures" {
+    let wait: Option<u64> = .Some(5)
+    let cases: Vec<(u16, Option<Failure>)> = [
+        (200, .None),
+        (206, .None),
+        (429, .Some(Failure.Busy { retry_after_ms: wait })),
+        (503, .Some(Failure.Busy { retry_after_ms: wait })),
+        (403, .Some(Failure.Expired)),
+        (410, .Some(Failure.Expired)),
+        (412, .Some(Failure.Changed)),
+        (416, .Some(Failure.Changed)),
+        (0, .Some(Failure.Rejected { status: 0 })),
+        (204, .Some(Failure.Rejected { status: 204 })),
+        (404, .Some(Failure.Rejected { status: 404 })),
+        (500, .Some(Failure.Rejected { status: 500 })),
+    ]
+    for c in cases { std.test.assert_eq("${c.0}", failure_for_status(c.0, wait), c.1) }
+}
+
+priv fn meta_random(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "http://", "https://", "h", "[", "]", "::1", ":", "/", "//", "..", ".", "?", "#", "@", "%",
+        "bytes ", "0", "-", "99999999999999999999", "*", "é", "😀", "\u{0}", " ", "\\",
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+    ]
+    let s = ""
+    for _ in 0..t.pick(10) { s.push(pieces[t.pick(pieces.len())]) }
+    s.push(if t.pick(2) == 0 { t.utf8(30) } else { t.ascii(30) })
+    s
+}
+
+test "meta parsers survive random text" {
+    verify.property(seed: 23, trials: 800) { mut t =>
+        let a = meta_random(mut t)
+        let b = meta_random(mut t)
+        let _ = parse_retry_after_ms(a, t.draw<i64>())
+        let v = meta_validator(a, b)
+        let _ = v.if_range()
+        let _ = redirect_headers([Header { name: a.clone(), value: b.clone() }], a, b)
+        let ok = v.matches(v)
+        if parse_content_range("bytes $a") is .Some(r) { ok = ok && r.start < r.end }
+        if parse_content_range(a) is .Some(r) { ok = ok && r.start < r.end }
+        let _ = parse_origin(a)
+        let _ = resolve_redirect(a, b)
+        if resolve_redirect("https://h/a/b?c", b) is .Some(url) {
+            ok = ok && url.starts_with("https://") && !url.contains("#")
+            ok = ok && parse_origin(url).is_some() && resolve_redirect(url, "") == .Some(url.clone())
+        }
+        ok
+    }
+}

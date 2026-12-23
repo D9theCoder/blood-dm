@@ -1,0 +1,232 @@
+namespace engine
+
+const FNAME_MAX_UNITS: u64 = 240
+const FNAME_MAX_EXTENSION_UNITS: u64 = 16
+const FNAME_FALLBACK: str = "download"
+
+/// Turns any server-supplied text into one safe Windows path component. Idempotent.
+pub fn sanitize_filename(raw: str) -> str {
+    let clean = std.text.Builder.with_capacity(raw.len())
+    for c in raw.chars() {
+        if fname_is_bidi(c) { continue }
+        if fname_is_illegal(c) { clean.push_byte('_') } else { clean.push_char(c) }
+    }
+    let text = clean.finish()
+    let name = fname_fit(fname_trim(text).clone())
+    if fname_is_reserved(name) { name = fname_fit("_$name") }
+    if name.is_empty() { FNAME_FALLBACK.clone() } else { name }
+}
+
+/// The raw file name in a `Content-Disposition` value (RFC 6266). It is not sanitized.
+pub fn filename_from_disposition(header: str) -> Option<str> {
+    let plain: Option<str> = .None
+    let extended: Option<str> = .None
+    let n = header.len()
+    let at: u64 = 0
+    while at < n {
+        let name_end = at
+        while name_end < n && header.byte(name_end) != '=' && header.byte(name_end) != ';' {
+            name_end += 1
+        }
+        let name = std.text.ascii_lower_str(header[at..name_end].trim())
+        if name_end == n || header.byte(name_end) == ';' {
+            at = name_end + 1
+            continue
+        }
+        let start = name_end + 1
+        while start < n && std.text.is_ascii_space(header.byte(start)) { start += 1 }
+        let value = ""
+        if start < n && header.byte(start) == '"' {
+            let run = start + 1
+            let i = run
+            while i < n && header.byte(i) != '"' {
+                if header.byte(i) == '\\' && i + 1 < n {
+                    value.push(header[run..i])
+                    run = i + 1
+                    // The escaped byte can start a longer character; the next run copies all of it.
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            value.push(header[run..i])
+            at = i
+            while at < n && header.byte(at) != ';' { at += 1 }
+        } else {
+            at = start
+            while at < n && header.byte(at) != ';' { at += 1 }
+            value = header[start..at].trim()
+        }
+        at += 1
+        if value.is_empty() { continue }
+        if name == "filename" && plain.is_none() { plain = .Some(value) } else {
+            if name == "filename*" && extended.is_none() { extended = fname_extended_value(value) }
+        }
+    }
+    if extended.is_some() { extended } else { plain }
+}
+
+/// The percent-decoded last path segment. It is not sanitized.
+pub fn filename_from_url(url: str) -> Option<str> {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let from: u64 = 0
+    while from < end && url.byte(from) != '/' { from += 1 }
+    let has_authority = from + 1 < end && url.byte(from + 1) == '/'
+        && (from == 0 || url.byte(from - 1) == ':')
+    if has_authority {
+        from += 2
+        while from < end && url.byte(from) != '/' { from += 1 }
+        if from == end { return .None }
+    } else {
+        from = 0
+    }
+    let start = end
+    while start > from && url.byte(start - 1) != '/' { start -= 1 }
+    if start == end { return .None }
+    let decoded = fname_percent_decode(url[start..end], false) ?? Vec.new<u8>()
+    .Some(std.text.from_utf8_lossy(decoded))
+}
+
+/// Picks the name to save under: the disposition, then the URL, then `download`.
+pub fn choose_filename(disposition: Option<str>, url: str) -> str {
+    if disposition is .Some(header) {
+        if filename_from_disposition(header) is .Some(full) {
+            let start = full.len()
+            while start > 0 && full.byte(start - 1) != '/' && full.byte(start - 1) != '\\' {
+                start -= 1
+            }
+            if start < full.len() { return sanitize_filename(full[start..]) }
+        }
+    }
+    if filename_from_url(url) is .Some(name) { return sanitize_filename(name) }
+    FNAME_FALLBACK.clone()
+}
+
+/// The `n`th alternative for a sanitized name that already exists: `a.zip` gives `a (1).zip`.
+pub fn numbered_filename(name: str, n: u64) -> str {
+    if n == 0 { return name.clone() }
+    let split = fname_extension_at(name)
+    if split < name.len() {
+        let stem = std.text.ascii_lower_str(name[..split].clone())
+        if stem.len() > 4 && stem.ends_with(".tar") { split -= 4 }
+    }
+    let mark = " ($n)"
+    let tail: str = name[split..]
+    let room = FNAME_MAX_UNITS - mark.len() - fname_units(tail)
+    let stem = fname_cut(name[..split], room)
+    "$stem$mark$tail"
+}
+
+priv fn fname_is_illegal(c: u32) -> bool {
+    c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\'
+        || c == '|' || c == '?' || c == '*'
+}
+
+priv fn fname_is_bidi(c: u32) -> bool {
+    c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn fname_trim(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '.' || s.byte(end - 1) == ' ') { end -= 1 }
+    let start: u64 = 0
+    while start < end && s.byte(start) == ' ' { start += 1 }
+    s[start..end]
+}
+
+priv fn fname_units(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    units
+}
+
+/// The longest prefix of whole characters within `max` UTF-16 code units.
+priv fn fname_cut(s: str, max: u64) -> str {
+    let units: u64 = 0
+    let end: u64 = 0
+    while end < s.len() {
+        let d = std.text.decode_char(s, end)
+        units += if d.c >= 0x10000 { 2 } else { 1 }
+        if units > max { break }
+        end += d.len
+    }
+    s[..end]
+}
+
+/// Where the extension starts, or the length when there is none short enough to keep.
+priv fn fname_extension_at(s: str) -> u64 {
+    let dot = s.len()
+    while dot > 0 && s.byte(dot - 1) != '.' { dot -= 1 }
+    if dot <= 1 || dot == s.len() { return s.len() }
+    if fname_units(s[dot - 1..]) > FNAME_MAX_EXTENSION_UNITS { s.len() } else { dot - 1 }
+}
+
+priv fn fname_fit(s: str) -> str {
+    if fname_units(s) <= FNAME_MAX_UNITS { return s.clone() }
+    let split = fname_extension_at(s)
+    let tail: str = s[split..]
+    let stem = fname_cut(s[..split], FNAME_MAX_UNITS - fname_units(tail))
+    fname_trim("$stem$tail")
+}
+
+priv fn fname_is_reserved(name: str) -> bool {
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    while end > 0 && name.byte(end - 1) == ' ' { end -= 1 }
+    if end < 3 || end > 7 { return false }
+    let base = std.text.ascii_lower_str(name[..end].clone())
+    if base == "conin$$" || base == "conout$$" { return true }
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return true }
+    if !base.starts_with("com") && !base.starts_with("lpt") { return false }
+    let digit: str = base[3..]
+    (digit.len() == 1 && digit.byte(0) >= '1' && digit.byte(0) <= '9')
+        || digit == "¹" || digit == "²" || digit == "³"
+}
+
+priv fn fname_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+/// A broken escape refuses the text when `strict`, and otherwise stays as written.
+priv fn fname_percent_decode(s: str, strict: bool) -> Option<Vec<u8>> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if s.len() - i > 2 {
+                if fname_hex(s.byte(i + 1)) is .Some(hi) {
+                    if fname_hex(s.byte(i + 2)) is .Some(lo) {
+                        out.push(hi * 16 + lo)
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            if strict { return .None }
+        }
+        out.push(b)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// RFC 5987 `charset'language'value`. `.None` when malformed, so `filename` can take over.
+priv fn fname_extended_value(value: str) -> Option<str> {
+    let first: u64 = 0
+    while first < value.len() && value.byte(first) != '\'' { first += 1 }
+    let second = first + 1
+    while second < value.len() && value.byte(second) != '\'' { second += 1 }
+    if second >= value.len() { return .None }
+    let charset = std.text.ascii_lower_str(value[..first].clone())
+    let .Some(bytes) = fname_percent_decode(value[second + 1..], true) else { return .None }
+    if bytes.is_empty() { return .None }
+    if charset == "utf-8" { return (try std.text.from_utf8_slice(bytes)).ok() }
+    if charset != "iso-8859-1" { return .None }
+    let out = ""
+    for b in bytes { out.push_scalar(b.to_u32()) }
+    .Some(out)
+}
