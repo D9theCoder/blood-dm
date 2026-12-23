@@ -1,0 +1,71 @@
+namespace engine
+
+/// Half-open byte range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.len(s: Span) -> u64 { if s.end > s.start { s.end - s.start } else { 0 } }
+
+pub fn Span.is_empty(s: Span) -> bool { s.end <= s.start }
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// Connection refused, reset or cut short. The unfinished part can be requested again.
+    Reset
+    /// `429`, `503` or `GOAWAY`: the host wants fewer or later requests.
+    Busy { retry_after_ms: Option<u64> }
+    /// `403` or `410`: the signed URL needs a refresh.
+    Expired
+    /// The validator no longer matches, so earlier bytes belong to another version of the file.
+    Changed
+    /// Any other final HTTP answer.
+    Rejected { status: u16 }
+}
+
+/// What happened to a worker's current request. Workers are small stable slot numbers.
+///
+/// The driver promises: `Opened` comes before `Received`; `Received` bytes are contiguous from
+/// the span's start and never pass its (possibly shrunk) end; every `Start` ends in exactly one
+/// `Finished` or `Failed` unless the policy cancels it; and nothing arrives for a worker after
+/// `Cancel` until its next `Start`.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The first event. The policy answers with worker 0's `Start`.
+    Begin
+    /// Response headers arrived. `size` is the whole file's size when the server says it.
+    Opened { worker: u32, size: Option<u64>, ranges: bool }
+    Received { worker: u32, len: u64 }
+    /// The request delivered its whole span. For an unknown size, the body ended.
+    Finished { worker: u32 }
+    Failed { worker: u32, cause: Failure }
+    Tick
+}
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    /// Request `span`. With `open_ended`, ask for `bytes=start-` and stop at `span.end`.
+    Start { worker: u32, span: Span, open_ended: bool }
+    /// Move the end of the worker's current span back to `end`, at or after its position.
+    Shrink { worker: u32, end: u64 }
+    Cancel { worker: u32 }
+    /// Discard every byte written so far. New `Start`s follow.
+    Restart
+    /// Ask for a fresh URL. The policy starts nothing until it gets `Begin` again.
+    Refresh
+    Complete
+    Abort { cause: Failure }
+}
+
+/// The end of a span whose file size is not known yet.
+pub const UNKNOWN_END: u64 = std.u64.MAX
+
+/// Decides which worker downloads which bytes. Implementations are pure state machines: the
+/// driver supplies time and events, and carries out the commands pushed to `out` in order.
+pub trait Policy {
+    fn on(mut p: Self, now_ns: u64, ev: Event, mut out: Vec<Command>) -> ();
+    /// When the policy next needs a `Tick`, if at all.
+    fn deadline_ns(p: Self) -> Option<u64>;
+}

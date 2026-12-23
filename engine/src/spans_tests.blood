@@ -1,0 +1,67 @@
+namespace engine
+
+test "adding spans merges neighbours and counts new bytes once" {
+    let s = SpanSet.new()
+    assert s.add(Span { start: 10, end: 20 }) == 10
+    assert s.add(Span { start: 30, end: 40 }) == 10
+    assert s.add(Span { start: 15, end: 18 }) == 0
+    assert s.add(Span { start: 20, end: 30 }) == 10
+    assert s.spans().len() == 1 && s.spans()[0] == Span { start: 10, end: 40 }
+    assert s.total() == 30
+    assert s.add(Span { start: 5, end: 5 }) == 0
+}
+
+test "gaps are found from both ends" {
+    let s = SpanSet.new()
+    assert s.first_gap(100) == .Some(Span { start: 0, end: 100 })
+    assert s.last_gap(100) == .Some(Span { start: 0, end: 100 })
+    let _ = s.add(Span { start: 0, end: 10 })
+    let _ = s.add(Span { start: 50, end: 60 })
+    let _ = s.add(Span { start: 90, end: 100 })
+    assert s.first_gap(100) == .Some(Span { start: 10, end: 50 })
+    assert s.last_gap(100) == .Some(Span { start: 60, end: 90 })
+    let _ = s.add(Span { start: 10, end: 90 })
+    assert s.first_gap(100) is .None
+    assert s.last_gap(100) is .None
+}
+
+test "a span set matches a byte-by-byte model" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let s = SpanSet.new()
+        let model: Vec<bool> = [false for _ in 0u64..64]
+        let ok = true
+        for _ in 0..t.uint_span(1, 24) {
+            let start = t.pick(64)
+            let end = t.uint_span(start, 64)
+            let fresh: u64 = 0
+            for i in start..end {
+                if !model[i] {
+                    model[i] = true
+                    fresh += 1
+                }
+            }
+            ok = ok && s.add(Span { start, end }) == fresh
+            ok = ok && s.contains(Span { start, end })
+        }
+        let total: u64 = 0
+        let first: u64 = 64
+        let last: u64 = 64
+        for i in 0u64..64 {
+            if model[i] { total += 1 } else {
+                if first == 64 { first = i }
+                last = i
+            }
+            ok = ok && s.contains(Span { start: i, end: i + 1 }) == model[i]
+        }
+        let spans = s.spans()
+        for i in 1..spans.len() { ok = ok && spans[i - 1].end < spans[i].start }
+        if total < 64 {
+            let head = s.first_gap(64) ?? Span { start: 64, end: 64 }
+            let tail = s.last_gap(64) ?? Span { start: 0, end: 0 }
+            ok = ok && head.start == first && tail.end == last + 1
+        } else {
+            ok = ok && s.first_gap(64) is .None && s.last_gap(64) is .None
+        }
+        ok && s.total() == total
+    }
+}

@@ -1,0 +1,88 @@
+namespace engine
+
+/// A set of bytes kept as sorted spans that never touch each other.
+pub struct SpanSet {
+    priv items: Vec<Span> = []
+    priv total: u64 = 0
+}
+
+pub fn SpanSet.new() -> SpanSet { SpanSet {} }
+
+pub fn SpanSet.total(s: SpanSet) -> u64 { s.total }
+
+pub fn SpanSet.spans(s: SpanSet) -> [Span] { s.items.view_of() }
+
+pub fn SpanSet.clear(mut s: SpanSet) {
+    s.items.clear()
+    s.total = 0
+}
+
+/// Index of the first span that ends at or after `at`.
+priv fn first_reaching(items: [Span], at: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = items.len()) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if items[mid].end < at { continue(mid + 1, hi) }
+        continue(lo, mid)
+    }
+}
+
+/// Adds `span` and returns how many of its bytes were new.
+pub fn SpanSet.add(mut s: SpanSet, span: Span) -> u64 {
+    if span.is_empty() { return 0 }
+    let first = first_reaching(s.items, span.start)
+    let merged = span
+    let absorbed: u64 = 0
+    let last = first
+    while last < s.items.len() && s.items[last].start <= span.end {
+        let old = s.items[last]
+        merged = Span { start: std.num.min(merged.start, old.start), end: std.num.max(merged.end, old.end) }
+        absorbed += old.len()
+        last += 1
+    }
+    if last == first {
+        s.items.push(merged)
+        let at = s.items.len() - 1
+        while at > first {
+            s.items[at] = s.items[at - 1]
+            at -= 1
+        }
+        s.items[first] = merged
+    } else {
+        s.items[first] = merged
+        let gone = last - first - 1
+        for i in last..s.items.len() { s.items[i - gone] = s.items[i] }
+        s.items.truncate(s.items.len() - gone)
+    }
+    let added = merged.len() - absorbed
+    s.total += added
+    added
+}
+
+pub fn SpanSet.contains(s: SpanSet, span: Span) -> bool {
+    if span.is_empty() { return true }
+    let i = first_reaching(s.items, span.start + 1)
+    i < s.items.len() && s.items[i].start <= span.start && s.items[i].end >= span.end
+}
+
+/// The first missing span within `[0, size)`.
+pub fn SpanSet.first_gap(s: SpanSet, size: u64) -> Option<Span> {
+    let start: u64 = if s.items.len() > 0 && s.items[0].start == 0 { s.items[0].end } else { 0 }
+    if start >= size { return .None }
+    for span in s.items {
+        if span.start > start { return .Some(Span { start, end: std.num.min(span.start, size) }) }
+    }
+    .Some(Span { start, end: size })
+}
+
+/// The last missing span within `[0, size)`.
+pub fn SpanSet.last_gap(s: SpanSet, size: u64) -> Option<Span> {
+    let end = size
+    for back in 0..s.items.len() {
+        let span = s.items[s.items.len() - 1 - back]
+        if span.start >= end { continue }
+        if span.end < end { return .Some(Span { start: span.end, end }) }
+        end = span.start
+    }
+    if end > 0 { .Some(Span { start: 0, end }) } else { .None }
+}

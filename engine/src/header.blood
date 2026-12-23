@@ -1,0 +1,8 @@
+namespace engine
+
+/// One HTTP header line. Names compare without letter case.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}

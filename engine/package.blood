@@ -1,0 +1,6 @@
+/// Pure download scheduling: no I/O, no clock, no platform code.
+Package {
+    name: "engine"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
