@@ -1,0 +1,146 @@
+# Product Specification: `blood-dm`
+
+## 1. Vision & Goals
+
+Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download manager in Anomaly's **Blood** programming language designed to **surpass Internet Download Manager (IDM)** in real-world completion speed while matching its broad website and media capture support.
+
+### Ownership Boundary
+- **Windows-first, Blood owns the application:** Build the entire native desktop app—D3D12 GPU-accelerated UI (`pkg/ui` + `pkg/motion` + `pkg/ui/inbox`), download scheduler, work-stealing engine, disk I/O orchestration, HLS/DASH orchestration, and `bsqlite` persistence—directly in Blood. No Electron, no Tauri, and no local web dashboard.
+- **Mature HTTPS transport via FFI:** Do **not** use Blood's unaudited pre-alpha `pkg/tls` for external HTTPS traffic. Abstract external HTTP/TLS transfers behind a typed Blood service/effect interface (`needs` / `provide`) and back the live implementation with a mature C networking library over Blood FFI—preferring `libcurl` (`curl_multi` with HTTP/2, HTTP/3, and Schannel or BoringSSL) to retain fine-grained control over connection reuse, IP pinning, and TLS compatibility.
+- **Localhost-only `pkg/http`:** Use Blood's built-in `pkg/http` strictly for the local `127.0.0.1` IPC endpoint (browser extension handoff) and local deterministic benchmark mocks.
+
+---
+
+## 2. Core Components
+
+### 2.1 Native Windows Desktop App (`pkg/ui` on D3D12 + `bsqlite`) & Headless Core
+- **Decoupled headless core:** Keep `engine`, `transport`, `disk`, `store`, `ipc`, and `media` strictly independent of `pkg/ui`, with a lightweight CLI (and optional `pkg/tui`) harness so engine work, benchmarks, and real downloads remain unblocked even if Windows `pkg/ui` hits a pre-alpha compiler issue.
+- Built with Blood's first-party `pkg/ui` (D3D12 + DirectWrite), `pkg/motion`, `pkg/ui/desktop` (native Windows file dialogs/links), and `pkg/ui/inbox` (non-blocking background-to-UI state updates).
+- UI surfaces:
+  - Active downloads list with per-worker chunk/segment progress map.
+  - Live speed telemetry and aggregate/per-worker throughput graphs.
+  - Queue controls: pause, resume, priority, global and per-download bandwidth caps (leveraging `pkg/ratelimit` where appropriate).
+  - Download history, search/filter, optional post-download SHA-256 verification (via Windows CNG `BCrypt` or OpenSSL, checking HTTP `Repr-Digest` or user-supplied hash), and settings (default target directory, concurrency bounds, proxy/headers, external tool paths).
+- Windows desktop ergonomics:
+  - **Prevent sleep cleanly (Modern Standby safe):** Use a handle-based Win32 power request (`PowerCreateRequest` + `PowerSetRequest(PowerRequestSystemRequired)` / `PowerClearRequest` with a descriptive reason string visible in `powercfg /requests`) instead of thread-affine `SetThreadExecutionState`. Handle `WM_POWERBROADCAST` (`PBT_APMSUSPEND`) by flushing dirty write buffers and committing `bsqlite` checkpoints within Windows' 2-second suspend grace window, and provide an optional battery-power setting (allow sleep / pause on battery for Modern Standby laptops).
+  - **Single-instance handoff:** Guard the desktop app with a Windows named mutex (`Local\blood-dm-instance`) so Native Messaging launches or duplicate invocations focus and forward requests to the running instance rather than spawning duplicate windows.
+- Persistence:
+  - Store download metadata, ETag/Last-Modified validators, completed byte ranges, and crash-safe resume state in `bsqlite` (`pkg/sql` + `pkg/bsqlite`) under `%LOCALAPPDATA%\blood-dm\`.
+  - Default download destination: the user's Windows Downloads folder (resolved via Win32 Known Folder API, with fallback to `%USERPROFILE%\Downloads`).
+
+### 2.2 Thin Browser Integration (Manifest V3 Extension)
+- **Passive Media & Playlist Sniffing:** Passively sniffs non-DRM embedded media and playlists (`.m3u8`, `.mpd`, active video/audio streams) from live browser traffic using read-only `webRequest`, and provides a minimal toolbar popup and badge count to send detected streams to the Blood desktop app over `127.0.0.1`.
+- **Download Interception (`downloads` API):** Intercepts standard browser file downloads via the Chrome/Edge `downloads` API behind a toggleable enable/disable switch, cancelling the browser's native transfer and forwarding the URL plus live `Cookie`, `Referer`, and `User-Agent` headers to the Blood desktop app.
+  - Skip non-network schemes (`blob:`, `data:`, `filesystem:`), support optional domain/size bypasses, and handle single-use or `POST`-triggered downloads gracefully (falling back to native browser download when a URL cannot be re-fetched via `GET`).
+- **Silent Token Refresh:** Re-reads active stream URLs/headers from the originating tab when signed URLs expire mid-transfer.
+
+### 2.3 Stream & Media Pipeline
+- Supports segmented streaming formats: HLS (`.m3u8`), DASH (`.mpd`), and split audio/video streams using concurrent segment downloads orchestrated by Blood.
+  - Handle modern HLS/DASH features: fMP4 initialization segments (`#EXT-X-MAP`), byte-range segments (`#EXT-X-BYTERANGE`), and master/manifest variant selection (resolution, bitrate, codec, and separate audio/subtitle tracks surfaced in the UI before download).
+  - Clearly separate non-DRM transport encryption (unencrypted streams and standard HLS `AES-128` when the key URI is openly served to the browser) from out-of-scope DRM (`Widevine`, `PlayReady`, `FairPlay`, `SAMPLE-AES` DRM).
+- Lossless remuxing into final containers via external `ffmpeg.exe`.
+- Supports `yt-dlp.exe` strictly as an optional fallback for URLs pasted manually into the desktop app without an open browser tab.
+
+---
+
+## 3. Core Download Engine Algorithm (Beyond IDM)
+
+All scheduling, math, and state transitions live in pure, deterministically testable Blood code. The FFI transport layer is invoked only for byte-range I/O.
+
+### 3.1 Zero-Extra-RTT Start, Manual Redirect Resolution & Integrity Validation
+Avoid wasting a round trip on a separate `HEAD` request before transferring, and avoid letting Workers `1..N` hammer the origin server or break one-time redirect tokens:
+- **Manual redirect resolution on Worker 0:** Disable automatic redirect following (`CURLOPT_FOLLOWLOCATION = 0`) and resolve redirects manually on Worker 0 (inspecting `CURLINFO_REDIRECT_URL`, bounded to a max hop cap such as 10). On any origin change (scheme/host/port), strip `Cookie`, `Authorization`, and custom auth headers (`X-API-Key`, `X-Auth-Token`, etc.). Pin Workers `1..N` directly to the resolved final CDN URL (with destination-scoped headers only), while preserving the original URL and originating tab in `bsqlite` so mid-transfer `403`/`410` expiry can re-resolve or trigger silent token refresh.
+- **Open-ended start on Worker 0:** Start Worker 0 immediately with `GET` + `Range: bytes=0-` and `Accept-Encoding: identity` (always disable transparent HTTP compression on range/binary downloads so compressed transfer lengths never corrupt byte offsets; allow compression only on text manifests like `.m3u8`/`.mpd`).
+- Inspect Worker 0's response headers for `Content-Length`, `Content-Range`, `Accept-Ranges: bytes`, `Content-Disposition` filename, and strong validators (`ETag`, `Last-Modified`).
+- **Small-file fast path:** If the file is below the multi-connection threshold (e.g., `< 2 MiB`) or Worker 0 is projected to finish faster than spinning up additional handshakes, let Worker 0 complete the entire transfer in a single RTT.
+- **No-range / chunked fallback:** If the server returns `200 OK` without range support or omits `Content-Length`, continue on Worker 0 cleanly as a single-stream sequential download without work-stealing.
+- **Validator enforcement:** Attach `If-Range` (or verify `ETag`/`Last-Modified`) on every work-steal, resume, and token refresh. If the server returns `200 OK` (resource changed) instead of `206 Partial Content`, abort existing ranges and restart cleanly rather than corrupting the output file.
+
+### 3.2 Adaptive EWMA Leases & Speed-Weighted Work-Stealing (Upgrading IDM's 50/50 Split)
+- Avoid static chunking and blind 50/50 halving.
+- **Uninterrupted Worker 0 frontier + backward/ahead leasing:** Because Worker 0 starts with an open-ended `Range: bytes=0-`, let Worker 0 stream forward continuously from byte `0` while Workers `1..N` claim bounded adaptive leases working **backward from EOF** (or well ahead of Worker 0's projected frontier). Worker 0 then runs uninterrupted at full congestion window and terminates only once when it meets the first already-claimed byte offset.
+- **Dual-timescale EWMA & slow-start protection:** Track each worker (and each CDN edge IP) with both a fast EWMA (stall/degradation detection) and a slow EWMA (stable split ratios). Warm-start new workers from their edge IP's EWMA (or active median) and exempt workers during TCP/TLS slow-start (e.g., first 256 KiB or 500 ms) so healthy ramping connections are never misclassified as slow.
+- **Adaptive chunk leases (preserving HTTP/1.1 keep-alive):** Issue Workers `1..N` bounded chunk leases sized to ~2–4 seconds of each worker's current EWMA throughput (clamped to e.g. `1 MiB–32 MiB`, aligned to `64 KiB`). Fast workers naturally pull large leases and reuse warm keep-alive sockets with zero teardown; slow workers hold small leases naturally.
+- **Mid-lease speed-weighted stealing:** When the unleased region is exhausted (or a worker stalls badly mid-lease), select the active worker with the longest projected remaining time and split its remaining range proportionally to both workers' slow-EWMA speeds so both finish together, subject to a minimum split size threshold (e.g., `256 KiB–1 MiB`) and `64 KiB` alignment. On HTTP/2 and HTTP/3, cancel only the truncated stream (`RST_STREAM` / `STOP_SENDING`); on HTTP/1.1, close only when the slow worker hits the stolen boundary or stalls out.
+
+### 3.3 Adaptive Concurrency Control (Replacing Static Thread Caps)
+- Run a closed-loop concurrency controller instead of fixed 8/16/32 connection limits.
+- Start conservatively (e.g., 4 workers for large files) and periodically probe `+1` / `-1` worker counts over short measurement windows.
+- Scale up only when aggregate throughput improves beyond a minimum hysteresis threshold.
+- Back off immediately on HTTP `429` / `503` (respecting `Retry-After`), `GOAWAY`, connection resets, or rising tail latency (leveraging `pkg/schedule` jittered backoff patterns).
+
+### 3.4 Zero-Rebuild Windows NTFS Disk I/O & Write Coalescing (Eliminating IDM's Merge Stall)
+- Write each worker's chunks directly to their exact byte offsets in a single target file—no temporary per-chunk files and no 100% "Rebuilding file..." stall.
+- **Coalesced write buffers & RAM backpressure:** Buffer `512 KiB–2 MiB` per worker (`64 KiB`-aligned) before flushing contiguous runs in large `WriteFile` (`OVERLAPPED`) calls, avoiding thousands of tiny 16 KiB random disk writes across HDDs/SSDs. Enforce a global in-flight RAM cap (e.g., `32–64 MiB`): when a worker's buffer or global RAM crosses the high-watermark, pause receiving by returning `CURL_WRITEFUNC_PAUSE` directly from the C write callback without partially consuming that chunk (avoiding direct `curl_easy_pause(CURLPAUSE_RECV)` writer-flag bugs), and unpause via `curl_easy_pause(easy, CURLPAUSE_CONT)` below the low-watermark. Prefer dedicated sockets for bulk transfers so pausing halts reads at the TCP window rather than accumulating hidden per-stream heap buffers inside `libcurl`'s multiplexed H2/H3 layers.
+- On Windows NTFS:
+  - Create the active file with a temporary extension (e.g., `.bloodpart`) to avoid Windows Defender scanning half-written executables mid-transfer.
+  - Mark the file sparse (`FSCTL_SET_SPARSE` via `DeviceIoControl`, requiring no admin privileges) before setting its logical size (`SetFilePointerEx` + `SetEndOfFile`), avoiding NTFS synchronous zero-fill freezes on high-offset writes.
+  - Perform positioned offset writes using `OVERLAPPED` (no shared file-pointer contention).
+  - Pre-check available volume space via `GetDiskFreeSpaceExW` before starting (sparse files do not reserve clusters upfront) and handle `ERROR_DISK_FULL` by cleanly pausing the download.
+  - **Non-NTFS volume fallback:** On exFAT/FAT32 volumes where `FSCTL_SET_SPARSE` returns `ERROR_INVALID_FUNCTION`, fall back cleanly without failing (bounded sequential/buffered offset writing or staged write mode).
+- Completion & Safety:
+  - Sanitize final filenames against Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), illegal characters (`<>:"/\|?*`, trailing dots/spaces), and long paths (`\\?\` prefix).
+  - Resolve filename collisions atomically (`file (1).ext`).
+  - Flush data (`FlushFileBuffers`) before final rename and periodically ahead of `bsqlite` range checkpoints so power loss cannot leave `bsqlite` claiming un-flushed ranges are valid.
+  - Support optional Windows Mark-of-the-Web (`Zone.Identifier` ADS) preservation for downloaded files as a user-configurable security setting.
+
+### 3.5 Connection Reuse, Two-Pool Isolation Policy & Multi-IP CDN Fan-Out
+- Reuse warm persistent connections across leases and work-steals to avoid repeated TCP/TLS handshakes.
+- **Dual-`CURLM` connection-isolation vs. multiplexing policy:** Because `libcurl` configures `CURLMOPT_PIPELINING` per `CURLM` multi handle (and defaults to `CURLPIPE_MULTIPLEX`, collapsing parallel workers onto one TCP socket), the C shim maintains **two `CURLM` handles**:
+  1. **Primary dedicated-socket pool (`CURLPIPE_NOTHING`, `CURLMOPT_MAXCONNECTS` sized to active workers):** Gives each worker slot its own TCP/QUIC congestion window across distinct CDN edge IPs while still reusing warm keep-alive connections across leases and pushing backpressure cleanly to the TCP receive window.
+  2. **Fallback multiplexed pool (`CURLPIPE_MULTIPLEX` + `CURLOPT_PIPEWAIT`):** Used automatically when a host enforces strict per-IP connection caps (`429`/`503`/`GOAWAY`) or when minimizing socket count is preferred, keeping H2/H3 stream flow-control windows tight to cap internal `libcurl` buffering on pause.
+- Distribute workers across distinct resolved DNS `A`/`AAAA` records (via `CURLOPT_RESOLVE`) when CDNs expose multiple edge IPs, tracking per-IP EWMA throughput and error rates to steer away from degraded edge nodes.
+
+### 3.6 Endgame Mode (Adaptive Hedged Tail Requests)
+- In the final 1–2% of a transfer where remaining ranges fall below the split threshold, prevent 99% stalls by racing a duplicate `Range` request on an idle warm connection whenever a straggler exceeds a dynamic latency threshold (e.g., p95 chunk latency).
+- Bound speculative traffic with a small token-bucket budget (e.g., 5–10% of transfer bytes).
+- Cancel the slower stream immediately once the faster stream delivers the remaining bytes.
+
+---
+
+## 4. Website & Media Capture Mechanics
+
+### 4.1 Browser-Side Sniffing & Download Interception (Non-DRM)
+- **Read-only `webRequest` sniffing:** Passively observe already-resolved browser network requests to detect playlists (`.m3u8`/`.mpd`) and active non-DRM media streams (e.g., `googlevideo.com/videoplayback`, stripping ephemeral playback `range` query parameters). Surface detected streams via a minimal toolbar badge and popup so the user can send them to the Blood app over `127.0.0.1`.
+- **`downloads` API interception:** When enabled via the extension's toggle switch, listen to `chrome.downloads.onCreated`, cancel eligible `http://`/`https://` native downloads (`downloads.cancel` + `downloads.erase`), gather live `Cookie`, `Referer`, and `User-Agent` headers, and hand them off to the Blood desktop app. Never intercept `blob:`/`data:`/`filesystem:` URLs, and let `POST`-only/one-time-token downloads fall back cleanly to the browser.
+- **Strictly non-DRM:** Do not attempt to circumvent Widevine, PlayReady, FairPlay, or encrypted media protection.
+
+### 4.2 Local IPC Security & App Auto-Launch
+- Because `127.0.0.1` HTTP endpoints are reachable by local processes and vulnerable to browser DNS rebinding / CSRF if unauthenticated, the loopback IPC server must enforce:
+  1. Strict `Host` header validation (`127.0.0.1:<port>` / `localhost:<port>`).
+  2. Strict `Origin` validation (allowed extension IDs only, or absent for native host).
+  3. Per-install random bearer token stored with user-only ACLs under `%LOCALAPPDATA%\blood-dm\`.
+- Pair with a minimal **Chrome/Edge Native Messaging** bridge (or bootstrap command) so the extension can securely discover the active port/token and auto-launch `blood-dm.exe` when the desktop app is closed.
+
+### 4.3 Silent Token Refresh
+- When a signed URL expires mid-transfer (`403` / `410`), the Blood app requests a fresh URL/header tuple from the extension for the originating tab and hot-swaps credentials into the existing byte-range state without losing completed bytes.
+- Because Manifest V3 service workers sleep after ~30 seconds of idle and users may close the originating tab, gracefully degrade to an actionable UI prompt ("Re-open source page or paste refreshed link to resume") whenever the originating tab is no longer available.
+
+---
+
+## 5. Key Engineering Constraints & Mitigations
+
+| Risk / Constraint | Mitigation |
+|---|---|
+| Blood `pkg/ui` D3D12 on Windows `0.0.21+` is experimental (not re-verified in Blood CI since the store rewrite). | **Phase 0 gate + headless core:** Validate a minimal `pkg/ui` D3D12 window and C FFI call first, and keep core packages (`engine`, `transport`, `disk`, `store`, `ipc`, `media`) decoupled from `pkg/ui` with a CLI/TUI harness so engine phases stay unblocked. |
+| HTTP/2 multiplexing collapses parallel workers onto one TCP socket by default in `libcurl` (`CURLMOPT_PIPELINING` is per `CURLM` handle). | Run two `CURLM` handles in the C shim: primary `CURLPIPE_NOTHING` (dedicated sockets, `CURLMOPT_MAXCONNECTS` sized to workers) and fallback `CURLPIPE_MULTIPLEX` + `CURLOPT_PIPEWAIT` for connection-capped hosts. |
+| Tiny 16 KiB `OVERLAPPED` writes thrash disks; `curl_easy_pause(CURLPAUSE_RECV)` can miss the writer-pause flag; paused H2/H3 streams buffer up to the stream window in `libcurl`'s heap. | Coalesce `512 KiB–2 MiB` aligned write buffers per worker, pause via `CURL_WRITEFUNC_PAUSE` (without partial consumption) + unpause with `CURLPAUSE_CONT`, and prefer dedicated sockets for bulk transfers. |
+| Cross-origin redirects can leak `Cookie`/`Authorization`/custom auth headers, hammer origin servers `N` times, or break one-time redirect tokens. | Resolve redirects manually on Worker 0 (`CURLOPT_FOLLOWLOCATION = 0`), strip all auth/cookie headers on origin change, pin Workers `1..N` to the final CDN URL (keeping original URL in `bsqlite` for refresh), and send `Accept-Encoding: identity` on range/binary downloads. |
+| `SetThreadExecutionState` is thread-affine and can leak sleep locks across worker threads or drain Modern Standby laptops. | Use handle-based `PowerCreateRequest` / `PowerSetRequest` (`PowerRequestSystemRequired`), flush checkpoints on `PBT_APMSUSPEND` within 2s, and offer an optional battery/Modern Standby pause setting. |
+| Windows does not ship `libcurl` development headers/libs, and Schannel does not support HTTP/3 (QUIC). | Start Phase 2 with a thin C shim around `libcurl` (`curl_multi`) avoiding re-entrant Blood `@c_fn` callbacks; use Schannel + HTTP/2 first if needed, and bundle/build BoringSSL + `nghttp3`/`ngtcp2` for full HTTP/3. |
+| `libcurl` callbacks cannot call Blood services (`needs`) or closures directly. | Keep a tiny C polling shim inside the isolated `transport_curl` package that buffers `curl_multi` output and returns slices to Blood on poll. |
+| `bsqlite` checkpoints ahead of OS page-cache flush could misreport completed ranges on power loss. | Flush file buffers before checkpointing completed ranges and record a clean-shutdown marker. |
+| Non-NTFS volumes (exFAT/FAT32) reject `FSCTL_SET_SPARSE`. | Detect `ERROR_INVALID_FUNCTION` and fall back to non-sparse writes automatically. |
+
+---
+
+## 6. Phased Delivery Plan
+
+Each phase must compile, pass tests, and be verified on Windows x86-64 before starting the next phase.
+
+- **Phase 0 — Windows Toolchain Smoke Test:** Compile and run a minimal `pkg/ui` D3D12 window and a minimal C FFI call on Windows x86-64.
+- **Phase 1 — Core Blood Scheduler & Simulation:** Implement the scheduler, EWMA work-stealing, adaptive concurrency, and endgame hedging in pure Blood. Verify via `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, and `pkg/verify` property/model tests. Build a local `pkg/http` mock server simulating throttled workers, stragglers, and `429` limits to benchmark against static chunking and naive 50/50 splitting.
+- **Phase 2 — FFI Transport, NTFS Sparse I/O & `bsqlite`:** Wire up the isolated `libcurl` (`curl_multi`) transport package, the isolated Win32 NTFS sparse/offset disk I/O package (with non-NTFS fallback), and crash-safe `bsqlite` persistence.
+- **Phase 3 — Native `pkg/ui` Desktop App & Loopback IPC:** Build the D3D12 desktop interface (live chunk map, speed graphs, queue controls, settings) using `ui.inbox` for worker-to-UI telemetry, plus the authenticated `127.0.0.1` extension listener.
+- **Phase 4 — HLS/DASH & Remuxing Pipeline:** Add concurrent `.m3u8`/`.mpd` segment downloading orchestrated by Blood, lossless remuxing via `ffmpeg.exe`, and optional `yt-dlp.exe` fallback for manually pasted URLs.
+- **Phase 5 — Manifest V3 Browser Extension:** Implement read-only `webRequest` non-DRM media sniffing with minimal toolbar popup/badge, toggleable `downloads` API file interception, Native Messaging / authenticated `127.0.0.1` handoff, and silent token refresh.

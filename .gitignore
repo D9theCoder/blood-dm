@@ -1,0 +1,44 @@
+# Blood store, caches, and build outputs
+.blood/
+target/
+dist/
+std-store/
+
+# Compiled binaries, objects, and debug symbols (Windows)
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.a
+*.so
+*.dylib
+*.wasm
+
+# Partial downloads and local test databases
+*.bloodpart
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Browser extension / JS tooling (Phase 5)
+node_modules/
+extension/dist/
+
+# Vendored third-party native builds (keep scripts/manifests, ignore raw binaries)
+third_party/build/
+vcpkg_installed/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.tmp
