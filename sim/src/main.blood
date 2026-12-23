@@ -1,0 +1,45 @@
+namespace sim
+
+const LIMIT_MS: u64 = 7_200_000
+
+priv fn left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn right(s: str, width: u64) -> str {
+    let out = ""
+    while out.len() + s.len() < width { out.push(" ") }
+    out.push(s)
+    out
+}
+
+/// The cells are scenario, policy, seconds, overhead and requests.
+priv fn table_row(cells: Vec<str>) -> str {
+    "${left(cells[0], 21)}${left(cells[1], 20)}${right(cells[2], 9)}${right(cells[3], 12)}${right(cells[4], 10)}\n"
+}
+
+priv fn measure<P: engine.Policy>(s: Scenario, label: str, move policy: P) -> str {
+    let o = run(s.net, mut policy, LIMIT_MS)
+    if !o.ok { return table_row([s.name.clone(), label.clone(), "FAILED", "-", "${o.requests}"]) }
+    let extra = (o.fetched - s.net.size).to_f64() * 100.0 / s.net.size.to_f64()
+    table_row([
+        s.name.clone(),
+        label.clone(),
+        std.text.fmt_f64_fixed(o.finish_ms.to_f64() / 1000.0, 2),
+        std.text.fmt_f64_fixed(extra, 2),
+        "${o.requests}",
+    ])
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(table_row(["scenario", "policy", "seconds", "overhead %", "requests"]))?
+    for s in scenarios() {
+        std.sys.Stdio.write_out(measure(s, "StaticChunks(8)", StaticChunks.new(8)))?
+        std.sys.Stdio.write_out(measure(s, "HalfSplit(8, 1 MiB)", HalfSplit.new(8, MIB)))?
+        std.sys.Stdio.write_out(measure(s, "HalfSplit(16, 1 MiB)", HalfSplit.new(16, MIB)))?
+        std.sys.Stdio.write_out(measure(s, "blood-dm", engine.Scheduler.new(engine.SchedulerOptions {})))?
+    }
+    0
+}

@@ -1,0 +1,176 @@
+namespace sim
+
+const DEFAULT_RETRY_MS: u64 = 1000
+
+@derive(Copy, Eq)
+priv enum SlotState {
+    Idle
+    /// Has a segment that the next `flush` requests.
+    Assigned
+    Running
+    Waiting { until_ns: u64 }
+}
+
+@derive(Copy)
+priv struct Slot {
+    state: SlotState = .Idle
+    pos: u64 = 0
+    end: u64 = 0
+    /// The end the driver knows for the running request.
+    sent_end: u64 = 0
+}
+
+/// The bookkeeping both baselines share: segments, retries and the head start of worker 0. The
+/// baselines differ only in how they hand out segments.
+priv struct Board {
+    slots: Vec<Slot>
+    opened: bool = false
+    ranges: bool = true
+    /// The size is known and ranges work, so more than one worker can help.
+    parallel: bool = false
+}
+
+priv fn new_board(n: u32) -> Board {
+    let slots: Vec<Slot> = []
+    for _ in 0..std.num.max(n, 1) { slots.push(Slot {}) }
+    Board { slots }
+}
+
+/// Takes in one event. Commands other than `Start` and `Shrink`, which `flush` derives, go to `out`.
+priv fn note(mut b: Board, now_ns: u64, ev: engine.Event, mut out: Vec<engine.Command>) {
+    match ev {
+        .Begin => { b.slots[0] = Slot { state: .Assigned, end: engine.UNKNOWN_END } }
+        .Opened { size, ranges, .. } => {
+            if b.opened { return }
+            b.opened = true
+            b.ranges = ranges
+            if size is .Some(n) {
+                b.parallel = ranges
+                b.slots[0].end = n
+                b.slots[0].sent_end = n
+            }
+        }
+        .Received { worker, len } => { b.slots[worker.to_u64()].pos += len }
+        .Finished(worker) => { b.slots[worker.to_u64()] = Slot {} }
+        .Failed { worker, cause } => {
+            let w = worker.to_u64()
+            match cause {
+                .Reset => { b.slots[w].state = .Assigned }
+                .Busy(after) => {
+                    let wait_ms = after ?? DEFAULT_RETRY_MS
+                    b.slots[w].state = .Waiting(now_ns + wait_ms * 1_000_000)
+                }
+                _ => out.push(.Abort(cause))
+            }
+            if !b.ranges && b.slots[w].pos > 0 {
+                b.slots[w].pos = 0
+                out.push(.Restart)
+            }
+        }
+        .Tick => {
+            for s in mut b.slots {
+                if s.state is .Waiting(until) && until <= now_ns { s.state = .Assigned }
+            }
+        }
+    }
+}
+
+/// Tells the driver about every segment that changed since the last call.
+priv fn flush(mut b: Board, mut out: Vec<engine.Command>) {
+    let busy = false
+    for i in 0..b.slots.len() {
+        let s = b.slots[i]
+        if s.state != .Idle { busy = true }
+        if s.state == .Running && s.end != s.sent_end {
+            out.push(.Shrink { worker: i.to_u32(), end: s.end })
+            b.slots[i].sent_end = s.end
+        }
+    }
+    for i in 0..b.slots.len() {
+        let s = b.slots[i]
+        if s.state == .Assigned {
+            let span = engine.Span { start: s.pos, end: s.end }
+            out.push(.Start { worker: i.to_u32(), span, open_ended: s.end == engine.UNKNOWN_END })
+            b.slots[i].state = .Running
+            b.slots[i].sent_end = s.end
+        }
+    }
+    if !busy { out.push(.Complete) }
+}
+
+priv fn next_retry(b: Board) -> Option<u64> {
+    let next: Option<u64> = .None
+    for s in b.slots {
+        if s.state is .Waiting(until) { next = .Some(std.num.min(next ?? until, until)) }
+    }
+    next
+}
+
+/// `n` equal chunks, one per worker, and no stealing.
+pub struct StaticChunks {
+    priv board: Board
+}
+
+pub fn StaticChunks.new(n: u32) -> StaticChunks { StaticChunks { board: new_board(n) } }
+
+priv fn deal_chunks(mut b: Board) {
+    let n = b.slots.len()
+    let size = b.slots[0].end
+    let chunk = size / n
+    if chunk == 0 { return }
+    b.slots[0].end = if n == 1 { size } else { chunk }
+    for i in 1..n {
+        b.slots[i] = Slot { state: .Assigned, pos: i * chunk, end: if i + 1 == n { size } else { (i + 1) * chunk } }
+    }
+}
+
+impl engine.Policy for StaticChunks {
+    fn on(mut p: StaticChunks, now_ns: u64, ev: engine.Event, mut out: Vec<engine.Command>) -> () {
+        let was_parallel = p.board.parallel
+        note(mut p.board, now_ns, ev, mut out)
+        if p.board.parallel && !was_parallel { deal_chunks(mut p.board) }
+        flush(mut p.board, mut out)
+    }
+
+    fn deadline_ns(p: StaticChunks) -> Option<u64> { next_retry(p.board) }
+}
+
+/// The classic IDM scheme: a free worker takes the second half of the segment with the most
+/// bytes left, unless a half would be smaller than `min_split`.
+pub struct HalfSplit {
+    priv board: Board
+    priv min_split: u64
+}
+
+pub fn HalfSplit.new(n: u32, min_split: u64) -> HalfSplit {
+    HalfSplit { board: new_board(n), min_split: std.num.max(min_split, 1) }
+}
+
+priv fn split_largest(mut b: Board, min_split: u64) {
+    for i in 0..b.slots.len() {
+        if b.slots[i].state != .Idle { continue }
+        let largest: u64 = 0
+        let most: u64 = 0
+        for j in 0..b.slots.len() {
+            let s = b.slots[j]
+            if s.state != .Idle && s.end - s.pos > most {
+                largest = j
+                most = s.end - s.pos
+            }
+        }
+        if most / 2 < min_split { return }
+        let mid = b.slots[largest].pos + most / 2
+        b.slots[i] = Slot { state: .Assigned, pos: mid, end: b.slots[largest].end }
+        b.slots[largest].end = mid
+    }
+}
+
+impl engine.Policy for HalfSplit {
+    fn on(mut p: HalfSplit, now_ns: u64, ev: engine.Event, mut out: Vec<engine.Command>) -> () {
+        note(mut p.board, now_ns, ev, mut out)
+        if p.board.parallel { split_largest(mut p.board, p.min_split) }
+        flush(mut p.board, mut out)
+    }
+
+    fn deadline_ns(p: HalfSplit) -> Option<u64> { next_retry(p.board) }
+}

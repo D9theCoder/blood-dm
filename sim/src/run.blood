@@ -1,0 +1,330 @@
+namespace sim
+
+const TICK_MS: u64 = 5
+const NS_PER_MS: u64 = 1_000_000
+/// Bytes a new connection may send in its first RTT (ten segments of 1460 bytes).
+const INITIAL_WINDOW: u64 = 14_600
+const MAX_WORKERS: u32 = 1024
+
+@derive(Copy)
+pub struct Outcome {
+    pub ok: bool
+    pub finish_ms: u64
+    /// All bytes received, duplicates included.
+    pub fetched: u64
+    /// Distinct bytes.
+    pub covered: u64
+    pub requests: u64
+    pub handshakes: u64
+    /// Most requests in flight at once, not counting those the server refused as `Busy`.
+    pub peak_workers: u32
+    pub busy: u64
+}
+
+/// One worker slot's connection and its current request. Transfer amounts are in thousandths of
+/// a byte, so `bytes per second * ms` needs no rounding.
+priv struct Conn {
+    active: bool = false
+    /// The answer the server gives in place of a body.
+    refusal: Option<engine.Failure> = .None
+    opened: bool = false
+    pos: u64 = 0
+    end: u64 = 0
+    /// Where the server's response ends. Stopping before it costs the connection.
+    natural_end: u64 = 0
+    reset_at: u64 = std.u64.MAX
+    first_byte_ms: u64 = 0
+    warm: bool = false
+    /// How long the connection has been transferring; sets its slow-start window.
+    ramp_ms: u64 = 0
+    demand: u64 = 0
+    grant: u64 = 0
+    carry: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Status {
+    Running
+    Complete
+    Bug
+}
+
+priv struct Sim {
+    now_ms: u64 = 0
+    status: Status = .Running
+    conns: Vec<Conn> = []
+    /// Sorted, with a gap between neighbours.
+    covered: Vec<engine.Span> = []
+    begin_at_ms: Option<u64> = .Some(0)
+    fetched: u64 = 0
+    requests: u64 = 0
+    handshakes: u64 = 0
+    peak: u32 = 0
+    busy: u64 = 0
+}
+
+/// Adds a non-empty span to a sorted set of disjoint spans.
+priv fn cover(mut set: Vec<engine.Span>, span: engine.Span) {
+    let at: u64 = 0
+    while at < set.len() && set[at].end < span.start { at += 1 }
+    let last = at
+    let merged = span
+    while last < set.len() && set[last].start <= span.end {
+        merged.start = std.num.min(merged.start, set[last].start)
+        merged.end = std.num.max(merged.end, set[last].end)
+        last += 1
+    }
+    if last == at {
+        set.push(span)
+        for i in at..set.len() {
+            let next = set[i]
+            set[i] = merged
+            merged = next
+        }
+        return
+    }
+    set[at] = merged
+    let gap = last - at - 1
+    if gap == 0 { return }
+    for i in last..set.len() { set[i - gap] = set[i] }
+    set.truncate(set.len() - gap)
+}
+
+priv fn covered_bytes(set: Vec<engine.Span>) -> u64 {
+    let total: u64 = 0
+    for s in set { total += s.len() }
+    total
+}
+
+priv fn in_flight(sim: Sim) -> u32 {
+    let n: u32 = 0
+    for c in sim.conns {
+        if c.active && c.refusal.is_none() { n += 1 }
+    }
+    n
+}
+
+priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended: bool) {
+    let unknown = span.end == engine.UNKNOWN_END
+    if worker >= MAX_WORKERS || span.is_empty() || (!unknown && span.end > net.size) || span.start > net.size {
+        sim.status = .Bug
+        return
+    }
+    let w = worker.to_u64()
+    if sim.conns.len() <= w {
+        sim.conns.reserve(w + 1 - sim.conns.len())
+        while sim.conns.len() <= w { sim.conns.push(Conn {}) }
+    }
+    let warm = sim.conns[w].warm
+    let ramp_ms: u64 = if warm { sim.conns[w].ramp_ms } else { 0 }
+    if sim.conns[w].active {
+        sim.status = .Bug
+        return
+    }
+    let end = if unknown { net.size } else { span.end }
+    let refusal: Option<engine.Failure> = .None
+    if net.max_conns > 0 && in_flight(sim) >= net.max_conns {
+        refusal = .Some(.Busy(net.retry_after_ms))
+    } else if !net.ranges && span.start > 0 {
+        refusal = .Some(.Changed)
+    }
+    sim.requests += 1
+    if !warm { sim.handshakes += 1 }
+    let resets = net.fail_every > 0 && sim.requests % net.fail_every == 0
+    let rtts: u64 = if warm { 1 } else { net.setup_rtts + 1 }
+    sim.conns[w] = Conn {
+        active: true
+        refusal
+        pos: span.start
+        end
+        natural_end: if open_ended || !net.ranges { net.size } else { end }
+        // Rounded up, so that a retry loop always makes progress.
+        reset_at: if resets { span.start + (end - span.start + 1) / 2 } else { std.u64.MAX }
+        first_byte_ms: sim.now_ms + rtts * net.rtt_ms
+        ramp_ms
+    }
+    sim.peak = std.num.max(sim.peak, in_flight(sim))
+}
+
+priv fn shrink(mut sim: Sim, worker: u32, end: u64) {
+    let w = worker.to_u64()
+    if w >= sim.conns.len() || !sim.conns[w].active || end < sim.conns[w].pos || end > sim.conns[w].end {
+        sim.status = .Bug
+        return
+    }
+    sim.conns[w].end = end
+}
+
+priv fn execute(mut sim: Sim, net: Net, cmd: engine.Command) {
+    match cmd {
+        .Start { worker, span, open_ended } => start(mut sim, net, worker, span, open_ended)
+        .Shrink { worker, end } => shrink(mut sim, worker, end)
+        .Cancel(worker) => {
+            if worker.to_u64() < sim.conns.len() { sim.conns[worker.to_u64()] = Conn {} }
+        }
+        .Restart => { sim.covered = [] }
+        .Refresh => { sim.begin_at_ms = .Some(sim.now_ms + net.rtt_ms) }
+        .Complete => {
+            sim.status = if covered_bytes(sim.covered) == net.size { .Complete } else { .Bug }
+        }
+        .Abort(_) => { sim.status = .Bug }
+    }
+}
+
+priv fn send<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, ev: engine.Event) {
+    let out: Vec<engine.Command> = []
+    policy.on(sim.now_ms * NS_PER_MS, ev, mut out)
+    for cmd in out {
+        if sim.status != .Running { return }
+        execute(mut sim, net, cmd)
+    }
+}
+
+/// What the connection could move in the tick that ends now, with the whole link to itself.
+priv fn demand(c: Conn, path: Path, net: Net, now_ms: u64) -> u64 {
+    if !c.active || c.refusal.is_some() || c.first_byte_ms >= now_ms { return 0 }
+    let dt = std.num.min(TICK_MS, now_ms - c.first_byte_ms)
+    let line = path.speed_at(now_ms - dt).saturating_mul(dt)
+    let window = if net.rtt_ms == 0 { line } else {
+        let doublings = std.num.min(c.ramp_ms / net.rtt_ms, 30)
+        (INITIAL_WINDOW << doublings) * 1000 * dt / net.rtt_ms
+    }
+    let left = (std.num.min(c.end, c.reset_at) - c.pos) * 1000
+    std.num.min(std.num.min(line, window), left.saturating_sub(c.carry))
+}
+
+/// Shares the link max-min fairly: whoever wants less than an equal share gets all it wants, and
+/// the rest is split equally among the others.
+priv fn share_link(mut conns: Vec<Conn>, link: u64) {
+    let left = link
+    let waiting: u64 = 0
+    for c in mut conns {
+        c.grant = 0
+        if c.demand > 0 { waiting += 1 }
+    }
+    while waiting > 0 {
+        let share = left / waiting
+        let satisfied: u64 = 0
+        for c in mut conns {
+            if c.demand > 0 && c.grant == 0 && c.demand <= share {
+                c.grant = c.demand
+                left -= c.demand
+                satisfied += 1
+            }
+        }
+        waiting -= satisfied
+        if satisfied > 0 { continue }
+        for c in mut conns {
+            if c.demand > 0 && c.grant == 0 {
+                c.grant = left / waiting
+                left -= c.grant
+                waiting -= 1
+                if waiting == 0 { break }
+            }
+        }
+        return
+    }
+}
+
+priv fn transfer(mut sim: Sim, net: Net) {
+    for i in 0..sim.conns.len() {
+        let want = demand(sim.conns[i], net.paths[i % net.paths.len()], net, sim.now_ms)
+        sim.conns[i].demand = want
+    }
+    share_link(mut sim.conns, net.link_bps.saturating_mul(TICK_MS))
+    for c in mut sim.conns {
+        if c.active && c.refusal.is_none() && c.first_byte_ms < sim.now_ms {
+            c.ramp_ms += std.num.min(TICK_MS, sim.now_ms - c.first_byte_ms)
+        }
+    }
+}
+
+/// Reports worker `w`'s news of this tick. Every `send` can change any connection, so each step
+/// reads the connection again.
+priv fn deliver<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, w: u64) {
+    let worker = w.to_u32()
+    if !sim.conns[w].active || sim.now_ms < sim.conns[w].first_byte_ms { return }
+    if sim.conns[w].refusal is .Some(cause) {
+        if cause is .Busy(_) { sim.busy += 1 }
+        sim.conns[w] = Conn {}
+        send(mut sim, net, mut policy, .Failed { worker, cause })
+        return
+    }
+    if !sim.conns[w].opened {
+        sim.conns[w].opened = true
+        let size: Option<u64> = if net.knows_size { .Some(net.size) } else { .None }
+        send(mut sim, net, mut policy, .Opened { worker, size, ranges: net.ranges })
+        if interrupted(sim, w) { return }
+    }
+
+    let budget = sim.conns[w].carry + sim.conns[w].grant
+    let limit = std.num.min(sim.conns[w].end, sim.conns[w].reset_at)
+    let len = std.num.min(budget / 1000, limit - sim.conns[w].pos)
+    sim.conns[w].grant = 0
+    sim.conns[w].carry = budget % 1000
+    if len > 0 {
+        let from = sim.conns[w].pos
+        sim.conns[w].pos = from + len
+        sim.fetched += len
+        cover(mut sim.covered, engine.Span { start: from, end: from + len })
+        send(mut sim, net, mut policy, .Received { worker, len })
+        if interrupted(sim, w) { return }
+    }
+
+    let pos = sim.conns[w].pos
+    if pos >= sim.conns[w].end {
+        let warm = pos == sim.conns[w].natural_end
+        let ramp_ms = sim.conns[w].ramp_ms
+        sim.conns[w] = Conn { warm, ramp_ms }
+        send(mut sim, net, mut policy, .Finished(worker))
+    } else if pos >= sim.conns[w].reset_at {
+        sim.conns[w] = Conn {}
+        send(mut sim, net, mut policy, .Failed { worker, cause: .Reset })
+    }
+}
+
+/// Whether the policy ended the run, or dropped or replaced worker `w`'s request, in its last answer.
+priv fn interrupted(sim: Sim, w: u64) -> bool {
+    sim.status != .Running || !sim.conns[w].active || !sim.conns[w].opened
+}
+
+priv fn any_active(sim: Sim) -> bool {
+    for c in sim.conns {
+        if c.active { return true }
+    }
+    false
+}
+
+/// Downloads `net`'s file with `policy` in virtual time. Not `ok` when the policy breaks a rule of
+/// `engine.Policy`, aborts, waits for nothing, or needs more than `limit_ms`.
+pub fn run<P: engine.Policy>(net: Net, mut policy: P, limit_ms: u64) -> Outcome {
+    let sim = Sim {}
+    while sim.status == .Running {
+        if sim.begin_at_ms is .Some(at) && sim.now_ms >= at {
+            sim.begin_at_ms = .None
+            send(mut sim, net, mut policy, .Begin)
+        }
+        if sim.status != .Running { break }
+        if !any_active(sim) && sim.begin_at_ms.is_none() && policy.deadline_ns().is_none() { break }
+        if sim.now_ms + TICK_MS > limit_ms { break }
+
+        sim.now_ms += TICK_MS
+        transfer(mut sim, net)
+        for w in 0..sim.conns.len() {
+            if sim.status == .Running { deliver(mut sim, net, mut policy, w) }
+        }
+        if sim.status == .Running && policy.deadline_ns() is .Some(due) && sim.now_ms * NS_PER_MS >= due {
+            send(mut sim, net, mut policy, .Tick)
+        }
+    }
+    Outcome {
+        ok: sim.status == .Complete
+        finish_ms: sim.now_ms
+        fetched: sim.fetched
+        covered: covered_bytes(sim.covered)
+        requests: sim.requests
+        handshakes: sim.handshakes
+        peak_workers: sim.peak
+        busy: sim.busy
+    }
+}

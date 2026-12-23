@@ -1,0 +1,105 @@
+namespace sim
+
+pub const MB: u64 = 1_000_000
+pub const MIB: u64 = 1_048_576
+
+/// Speed profile of the connection a worker slot gets (slot `i` uses `paths[i % paths.len()]`).
+/// The times count from the start of the run; a `*_at_ms` of 0 means "never".
+@derive(Copy)
+pub struct Path {
+    pub bps: u64
+    pub change_at_ms: u64 = 0
+    pub change_bps: u64 = 0
+    pub stall_at_ms: u64 = 0
+    pub stall_ms: u64 = 0
+}
+
+/// Speeds are bytes per second.
+pub struct Net {
+    pub size: u64
+    pub paths: Vec<Path>
+    pub link_bps: u64
+    pub rtt_ms: u64 = 40
+    pub setup_rtts: u64 = 2
+    /// 0 means no cap. Above it a new request fails `Busy`.
+    pub max_conns: u32 = 0
+    pub retry_after_ms: Option<u64> = .None
+    pub knows_size: bool = true
+    pub ranges: bool = true
+    /// Every n-th request resets halfway through its span. 0 means never.
+    pub fail_every: u64 = 0
+}
+
+pub struct Scenario {
+    pub name: str
+    pub net: Net
+}
+
+pub fn Path.speed_at(p: Path, now_ms: u64) -> u64 {
+    if p.stall_at_ms > 0 && now_ms >= p.stall_at_ms && now_ms - p.stall_at_ms < p.stall_ms { return 0 }
+    if p.change_at_ms > 0 && now_ms >= p.change_at_ms { p.change_bps } else { p.bps }
+}
+
+/// 16 slots of equal speed, except that slot `odd` gets its own profile.
+priv fn all_but_one(bps: u64, odd: u64, profile: Path) -> Vec<Path> {
+    let paths: Vec<Path> = []
+    for i in 0u64..16 {
+        paths.push(if i == odd { profile } else { Path { bps } })
+    }
+    paths
+}
+
+pub fn scenarios() -> Vec<Scenario> {
+    let edges: Vec<Path> = []
+    for tenths in [120u64, 120, 30, 80, 15, 100, 50, 20] {
+        edges.push(Path { bps: tenths * MB / 10 })
+    }
+    let list: Vec<Scenario> = []
+    list.push(Scenario {
+        name: "uniform fast"
+        net: Net { size: 1024 * MIB, paths: [Path { bps: 25 * MB }], link_bps: 110 * MB }
+    })
+    list.push(Scenario {
+        name: "throttled 2 MB/s"
+        net: Net { size: 256 * MIB, paths: [Path { bps: 2 * MB }], link_bps: 100 * MB }
+    })
+    list.push(Scenario {
+        name: "mixed edges"
+        net: Net { size: 512 * MIB, paths: edges, link_bps: 100 * MB }
+    })
+    list.push(Scenario {
+        name: "straggler 2% at 3 s"
+        net: Net {
+            size: 256 * MIB
+            paths: all_but_one(5 * MB, 3, Path { bps: 5 * MB, change_at_ms: 3000, change_bps: MB / 10 })
+            link_bps: 100 * MB
+        }
+    })
+    list.push(Scenario {
+        name: "stall 20 s"
+        net: Net {
+            size: 256 * MIB
+            paths: all_but_one(5 * MB, 2, Path { bps: 5 * MB, stall_at_ms: 2000, stall_ms: 20_000 })
+            link_bps: 100 * MB
+        }
+    })
+    list.push(Scenario {
+        name: "cap 6 with 429"
+        net: Net {
+            size: 512 * MIB
+            paths: [Path { bps: 4 * MB }]
+            link_bps: 100 * MB
+            max_conns: 6
+            retry_after_ms: .Some(2000)
+        }
+    })
+    list.push(Scenario {
+        name: "rtt 200 ms"
+        net: Net { size: 256 * MIB, paths: [Path { bps: 8 * MB }], link_bps: 100 * MB, rtt_ms: 200 }
+    })
+    list.push(Scenario {
+        name: "link 5 MB/s"
+        net: Net { size: 64 * MIB, paths: [Path { bps: 20 * MB }], link_bps: 5 * MB }
+    })
+    list
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["engine", "smoke/ffi", "smoke/ui"]
+    members: ["engine", "sim", "smoke/ffi", "smoke/ui"]
     toolchain: "0.0.21"
 }

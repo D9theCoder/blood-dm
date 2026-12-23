@@ -1,0 +1,87 @@
+namespace sim
+
+const HOUR_MS: u64 = 3_600_000
+
+priv fn random_path(mut t: std.Tape) -> Path {
+    let path = Path { bps: t.uint_span(50_000, 20 * MB) }
+    if t.pick(4) == 1 {
+        path.change_at_ms = t.uint_span(1, 3000)
+        path.change_bps = t.uint_span(50_000, 20 * MB)
+    }
+    if t.pick(4) == 1 {
+        path.stall_at_ms = t.uint_span(1, 3000)
+        path.stall_ms = t.uint_span(1, 5000)
+    }
+    path
+}
+
+priv fn random_net(mut t: std.Tape) -> Net {
+    let paths: Vec<Path> = [random_path(mut t)]
+    for _ in 0..t.pick(8) { paths.push(random_path(mut t)) }
+    Net {
+        size: if t.pick(8) == 1 { t.pick(64) } else { t.uint_span(1, 12 * MIB) }
+        paths
+        link_bps: t.uint_span(200_000, 50 * MB)
+        rtt_ms: t.uint_span(0, 250)
+        setup_rtts: t.pick(4)
+        max_conns: t.pick(8).to_u32()
+        retry_after_ms: if t.pick(2) == 1 { .Some(t.pick(3000)) } else { .None }
+        knows_size: t.pick(6) != 1
+        ranges: t.pick(6) != 1
+        // A server that resets every request never delivers a file without range support.
+        fail_every: if t.pick(2) == 1 { t.uint_span(2, 12) } else { 0 }
+    }
+}
+
+priv fn delivers<P: engine.Policy>(net: Net, move policy: P) -> bool {
+    let o = run(net, mut policy, HOUR_MS)
+    o.ok && o.covered == net.size && o.fetched >= net.size
+}
+
+test "StaticChunks always finishes" {
+    verify.property(seed: 11, trials: 150) { mut t =>
+        let net = random_net(mut t)
+        delivers(net, StaticChunks.new(t.uint_span(1, 16).to_u32()))
+    }
+}
+
+test "HalfSplit always finishes" {
+    verify.property(seed: 12, trials: 150) { mut t =>
+        let net = random_net(mut t)
+        let n = t.uint_span(1, 16).to_u32()
+        delivers(net, HalfSplit.new(n, t.uint_span(1, 2 * MIB)))
+    }
+}
+
+test "StaticChunks makes one request per worker on a clean network" {
+    let net = Net { size: 80 * MB, paths: [Path { bps: 5 * MB }], link_bps: 100 * MB }
+    let p = StaticChunks.new(8)
+    let o = run(net, mut p, HOUR_MS)
+    assert o.ok
+    assert o.requests == 8
+    assert o.handshakes == 8
+    assert o.fetched == net.size
+    // 10 MB per worker at 5 MB/s, after two handshakes in a row and slow start.
+    assert o.finish_ms > 2000
+    assert o.finish_ms < 2600
+}
+
+test "HalfSplit relieves a slow worker" {
+    let paths: Vec<Path> = [Path { bps: 10 * MB }, Path { bps: MB }]
+    let net = Net { size: 44 * MB, paths, link_bps: 100 * MB }
+    let fixed = StaticChunks.new(2)
+    let split = HalfSplit.new(2, MIB)
+    let slow = run(net, mut fixed, HOUR_MS)
+    let fast = run(net, mut split, HOUR_MS)
+    assert slow.ok
+    assert fast.ok
+    assert fast.requests > 2
+    assert fast.finish_ms * 3 < slow.finish_ms
+}
+
+test "every scenario completes with both baselines" {
+    for s in scenarios() {
+        assert delivers(s.net, StaticChunks.new(8))
+        assert delivers(s.net, HalfSplit.new(8, MIB))
+    }
+}
