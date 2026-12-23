@@ -1,0 +1,12 @@
+Package {
+    name: "smoke.ffi"
+    entry: "smoke.ffi.main"
+    ffi: Ffi {
+        symbols: ["bdm_smoke_*", "GetTickCount64"]
+        windows: Link {
+            c_sources: ["c/smoke.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["kernel32", "advapi32"]
+        }
+    }
+}

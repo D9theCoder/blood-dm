@@ -19,9 +19,24 @@ See [PRODUCT.md](PRODUCT.md) for the full specification, design tradeoffs, and p
 - **OS:** 64-bit Windows 10 or 11 (x86-64 with AVX2)
 - **Blood Compiler:** `0.0.21+` (`blood.exe` on `PATH`)
 - **LLVM:** Clang 16+ and `lld-link.exe` (`winget install LLVM.LLVM`)
-- **Visual Studio Build Tools:** C++ desktop workload + Windows 10/11 SDK
+- **Visual Studio Build Tools:** C++ desktop workload
+- **Windows SDK:** `10.0.26100` or newer. `pkg/ui` in Blood `0.0.21` does not compile against `10.0.19041` (its `d3d12.h` has the old C signature of `ID3D12DescriptorHeap_Get*HandleForHeapStart`). `tools/setup-winsdk.ps1` installs a pinned, hash-checked copy inside the repository without admin rights.
 - **Runtime Media Tools (for Phase 4+):** `ffmpeg.exe` (required for HLS/DASH remuxing), `yt-dlp.exe` (optional fallback)
 - **Transport Library (for Phase 2+):** `libcurl` (x64 Windows build + headers; BoringSSL/OpenSSL + `nghttp3`/`ngtcp2` for HTTP/3)
+
+## Build & Test
+
+```powershell
+pwsh -File tools/setup-winsdk.ps1   # once; skip if SDK 10.0.26100+ is your default
+. .\tools\env.ps1                   # each session: puts Blood, LLVM and that SDK in the environment
+
+blood check
+blood lint
+blood test
+blood build smoke.ffi.main -o target\smoke-ffi.exe
+blood build smoke.ui.main -o target\smoke-ui.exe
+.\target\smoke-ui.exe --auto-close 30
+```
 
 ## Roadmap
 
@@ -41,7 +56,8 @@ See [PRODUCT.md](PRODUCT.md) for the full specification, design tradeoffs, and p
 .claude/skills/
   blood/                # Claude Code entrypoint (-> .agents/skills/blood)
   update-blood-lang/    # Claude Code entrypoint (-> .agents/skills/update-blood-lang)
-tools/                  # Maintainer scripts (e.g. sync-blood-skill.ps1)
+smoke/                  # Phase 0 toolchain checks: C FFI (`smoke.ffi`) and a D3D12 window (`smoke.ui`)
+tools/                  # Session environment, Windows SDK setup and maintainer scripts
 AGENTS.md               # Universal coding-agent guidelines
 CLAUDE.md               # Claude Code entrypoint (@AGENTS.md)
 PRODUCT.md              # Product specification, architecture & risk mitigations

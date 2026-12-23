@@ -1,0 +1,69 @@
+namespace smoke.ui
+
+const TICK_MS: i64 = 100
+const FULL_TICKS: u64 = 20
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    Pause
+}
+
+@derive(Copy)
+pub struct State {
+    pub ticks: u64 = 0
+    pub paused: bool = false
+    /// Quit after this many ticks; `0` keeps the window open.
+    pub auto_close: u64 = 0
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(24.0) })
+    let track = v.style(ui.Style { bg: .Some(theme.border), radius: 4.0 })
+    let fill = v.style(ui.Style { bg: .Some(theme.accent), radius: 4.0 })
+    let done = std.num.min(s.ticks, FULL_TICKS)
+    let width = 320.0 * done.to_f64().to_f32() / FULL_TICKS.to_f64().to_f32()
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("title", "blood-dm D3D12 smoke test", ui.StyleId.none())
+        v.text("ticks", "Tick ${s.ticks}", ui.StyleId.none())
+        v.stack("track", ui.Box { w: .Fixed(320.0), h: .Fixed(8.0), style: track }) { mut v =>
+            v.rect("fill", ui.Box { w: .Fixed(width), h: .Fixed(8.0), style: fill })
+        }
+        v.button("pause", if s.paused { "Resume" } else { "Pause" }, .Pause)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Tick => {
+            s.ticks += 1
+            if s.auto_close > 0 && s.ticks >= s.auto_close { cmds.quit() }
+        }
+        .Pause => s.paused = !s.paused
+    }
+}
+
+priv fn auto_close_arg(args: Vec<str>) -> u64 {
+    if args.len() == 2 && args[0] == "--auto-close" { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+}
+
+/// Returns the runner's status: `0` after a clean close, `2` when no window opened.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let state = State { auto_close: auto_close_arg(std.os.args()) }
+    let status: u8 = 0
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        while r.next(mut state, { s, mut sh =>
+            sh.window(ui.app.MAIN, "blood-dm smoke", 420.0, 220.0)
+            if !s.paused { sh.every("tick", std.time.millis(TICK_MS), .Tick) }
+        }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) }) {
+            if r.is_open(ui.app.MAIN) { opened = true }
+        }
+        if !opened || r.open_error_count() > 0 { status = 2 }
+    }
+    std.sys.Stdio.eprintln("ui: ticks=${state.ticks} status=$status")
+    status
+}

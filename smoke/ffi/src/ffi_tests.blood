@@ -1,0 +1,33 @@
+namespace smoke.ffi
+
+test "C reads a borrowed Blood slice" {
+    provide { Native } {
+        assert Native.sum(b"blood") == 528
+        assert Native.sum(b"") == 0
+    }
+}
+
+test "C writes through a mut slice" {
+    provide { Native } {
+        let data: [u8; 5] = b"\x00\x00\x00\x00\x00"
+        Native.fill(mut data, 7)
+        assert data[0] == 7 && data[4] == 7
+        assert Native.sum(data) == 35
+    }
+}
+
+test "C fills a repr(C) struct from Win32" {
+    provide { Native } {
+        let info = host_info()
+        assert info.page_size == 4096
+        assert info.allocation_granularity == 65536
+        assert info.processors > 0
+    }
+}
+
+test "Win32 imports link and answer" {
+    provide { Native } {
+        assert Native.tick_count_ms() > 0
+        assert Native.user_name_len() > 0
+    }
+}

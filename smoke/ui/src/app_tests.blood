@@ -1,0 +1,29 @@
+namespace smoke.ui
+
+test "the smoke screen paints headlessly" {
+    let scene = ui.Scene.open<Msg>(64, 420.0, 220.0)
+    let shell = ui.FakeShell {}
+    let frame = scene.step_with(State { ticks: 3 }, mut shell, ui.OutlineText {}, draw)
+    assert frame is ui.engine.FrameKind.Rebuild { .. }
+    assert shell.presented == 1
+    assert shell.runs > 0
+    assert scene.a11y.speak(ui.key("root").child("pause")) == "Pause, button"
+}
+
+test "ticks count up and auto-close quits once" {
+    let s = State { auto_close: 2 }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Tick, mut cmds)
+    assert s.ticks == 1 && cmds.is_empty()
+    on(mut s, .Tick, mut cmds)
+    assert s.ticks == 2 && cmds.len() == 1
+}
+
+test "pause toggles" {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Pause, mut cmds)
+    assert s.paused
+    on(mut s, .Pause, mut cmds)
+    assert !s.paused && cmds.is_empty()
+}

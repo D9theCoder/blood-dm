@@ -1,0 +1,33 @@
+namespace smoke.ffi
+
+@repr(C)
+@derive(Copy)
+pub struct HostInfo {
+    pub page_size: u32 = 0
+    pub allocation_granularity: u32 = 0
+    pub processors: u64 = 0
+}
+
+pub extern service Native {
+    fn sum(data: [u8]) -> u64 = "bdm_smoke_sum";
+    fn fill(mut data: [u8], value: u8) -> () = "bdm_smoke_fill";
+    fn host_info(mut out: HostInfo) -> () = "bdm_smoke_host_info";
+    fn user_name_len() -> i32 = "bdm_smoke_user_name_len";
+    fn tick_count_ms() -> u64 = "GetTickCount64";
+}
+
+pub fn host_info() -> HostInfo needs { Native } {
+    let info = HostInfo {}
+    Native.host_info(mut info)
+    info
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Native } {
+        let info = host_info()
+        let sum = Native.sum(b"blood")
+        let ok = sum == 528 && info.page_size > 0 && Native.user_name_len() > 0
+        std.sys.Stdio.eprintln("ffi: sum=$sum page=${info.page_size} granularity=${info.allocation_granularity} cpus=${info.processors} uptime_ms=${Native.tick_count_ms()} ok=$ok")
+        if ok { 0 } else { 1 }
+    }
+}
