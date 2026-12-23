@@ -1,0 +1,257 @@
+namespace engine
+
+priv const SCHED_MIB: u64 = 1_048_576
+
+priv fn send(mut s: Scheduler, now_ms: u64, ev: Event) -> Vec<Command> {
+    let out: Vec<Command> = []
+    s.on(now_ms * NS_PER_MS, ev, mut out)
+    out
+}
+
+priv fn opened(worker: u32, size: u64) -> Event { .Opened { worker, size: .Some(size), ranges: true } }
+
+test "the first request is open-ended from byte 0, with no probe before it" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let out = send(mut s, 0, .Begin)
+    assert out.len() == 1
+    assert out[0] == .Start { worker: 0, span: Span { start: 0, end: UNKNOWN_END }, open_ended: true }
+}
+
+test "a large file adds leases backward from its end while worker 0 keeps streaming" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let out = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    let edge = 100 * SCHED_MIB
+    let starts: u64 = 0
+    for c in out {
+        assert !(c is .Cancel { .. })
+        if c is .Shrink { worker, end } {
+            assert worker == 0 && end < edge && end % ALIGN == 0
+        }
+        if c is .Start { worker, span, open_ended } {
+            assert worker > 0 && !open_ended
+            assert span.end == edge && span.start % ALIGN == 0 && span.len() >= SCHED_MIB
+            edge = span.start
+            starts += 1
+        }
+    }
+    assert starts == 3
+    assert s.worker_span(0) == .Some(Span { start: 0, end: edge })
+}
+
+test "a small file finishes on worker 0 alone" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    assert send(mut s, 50, opened(0, SCHED_MIB)).is_empty()
+    assert send(mut s, 60, .Received { worker: 0, len: SCHED_MIB }).is_empty()
+    let out = send(mut s, 60, .Finished { worker: 0 })
+    assert out.len() == 1 && out[0] == .Complete
+}
+
+test "a server without ranges or without a size gets one sequential request" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    assert send(mut s, 50, .Opened { worker: 0, size: .Some(100 * SCHED_MIB), ranges: false }).is_empty()
+    assert send(mut s, 500, .Received { worker: 0, len: 4 * SCHED_MIB }).is_empty()
+    assert send(mut s, 600, .Tick).is_empty()
+
+    let u = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut u, 0, .Begin)
+    assert send(mut u, 50, .Opened { worker: 0, size: .None, ranges: true }).is_empty()
+    assert send(mut u, 60, .Received { worker: 0, len: 12_345 }).is_empty()
+    let out = send(mut u, 61, .Finished { worker: 0 })
+    assert out.len() == 1 && out[0] == .Complete
+    assert u.size() == .Some(12_345)
+}
+
+test "a reset without range support starts the file over" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 50, .Opened { worker: 0, size: .Some(100 * SCHED_MIB), ranges: false })
+    let _ = send(mut s, 500, .Received { worker: 0, len: 4 * SCHED_MIB })
+    let out = send(mut s, 600, .Failed { worker: 0, cause: .Reset })
+    assert out.len() == 2 && out[0] == .Restart
+    assert out[1] == .Start { worker: 0, span: Span { start: 0, end: UNKNOWN_END }, open_ended: true }
+}
+
+test "a changed validator discards every byte and restarts" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    let _ = send(mut s, 200, .Received { worker: 0, len: SCHED_MIB })
+    let out = send(mut s, 210, .Failed { worker: 2, cause: .Changed })
+    let last = out.len() - 1
+    assert out[last - 1] == .Restart
+    assert out[last] == .Start { worker: 0, span: Span { start: 0, end: UNKNOWN_END }, open_ended: true }
+    assert s.done().total() == 0
+    assert s.active_workers() == 1
+}
+
+test "a different file size from another worker counts as a change" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    let out = send(mut s, 200, opened(1, 90 * SCHED_MIB))
+    assert out[out.len() - 2] == .Restart
+}
+
+test "an expired URL keeps the finished bytes and resumes after a refresh" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    let _ = send(mut s, 200, .Received { worker: 0, len: 3 * SCHED_MIB })
+    let out = send(mut s, 300, .Failed { worker: 1, cause: .Expired })
+    assert out[out.len() - 1] == .Refresh
+    assert s.active_workers() == 0 && s.deadline_ns() is .None
+    let again = send(mut s, 9000, .Begin)
+    assert again.len() == 1
+    assert again[0] == .Start { worker: 0, span: Span { start: 3 * SCHED_MIB, end: 100 * SCHED_MIB }, open_ended: true }
+}
+
+test "a permanent refusal aborts" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let out = send(mut s, 40, .Failed { worker: 0, cause: .Rejected { status: 404 } })
+    assert out.len() == 1 && out[0] == .Abort { cause: .Rejected { status: 404 } }
+}
+
+test "a failure after the last byte still completes the download" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 50, opened(0, SCHED_MIB))
+    let _ = send(mut s, 60, .Received { worker: 0, len: SCHED_MIB })
+    let out = send(mut s, 61, .Failed { worker: 0, cause: .Reset })
+    assert out.len() == 1 && out[0] == .Complete
+}
+
+test "resuming with holes requests only missing bytes" {
+    let done = SpanSet.new()
+    let _ = done.add(Span { start: 0, end: 10 * SCHED_MIB })
+    let _ = done.add(Span { start: 20 * SCHED_MIB, end: 100 * SCHED_MIB })
+    let s = Scheduler.resume(SchedulerOptions {}, .Some(100 * SCHED_MIB), move done)
+    let out = send(mut s, 0, .Begin)
+    assert out.len() == 1
+    assert out[0] == .Start { worker: 0, span: Span { start: 10 * SCHED_MIB, end: 20 * SCHED_MIB }, open_ended: false }
+}
+
+test "resuming a finished download completes at once" {
+    let done = SpanSet.new()
+    let _ = done.add(Span { start: 0, end: 5 * SCHED_MIB })
+    let s = Scheduler.resume(SchedulerOptions {}, .Some(5 * SCHED_MIB), move done)
+    let out = send(mut s, 0, .Begin)
+    assert out.len() == 1 && out[0] == .Complete
+}
+
+test "429 lowers the worker count and waits for Retry-After" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    assert send(mut s, 200, .Failed { worker: 3, cause: .Busy { retry_after_ms: .Some(2000) } }).is_empty()
+    let _ = send(mut s, 250, opened(1, 100 * SCHED_MIB))
+    let _ = send(mut s, 250, opened(2, 100 * SCHED_MIB))
+    assert send(mut s, 1000, .Tick).is_empty()
+    assert s.active_workers() == 3
+}
+
+test "fair shares let both workers finish together" {
+    // 9 MiB left, 1 and 2 MiB/s: the thief takes 6 MiB and both need 3 s.
+    let share = fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 0.0)
+    assert share >= 6 * SCHED_MIB - 1 && share <= 6 * SCHED_MIB
+    // A 9 s wait for the first byte leaves nothing worth taking.
+    assert fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 9.0e9) == 0
+}
+
+priv struct LabWorker { active: bool = false, opened: bool = false, pos: u64 = 0, end: u64 = 0 }
+
+/// A random driver that keeps the promises of `Event` and checks every command.
+priv struct Lab {
+    size: u64
+    workers: Vec<LabWorker> = []
+    covered: SpanSet
+    fetched: u64 = 0
+    complete: bool = false
+    broken: str = ""
+}
+
+priv fn lab_apply(mut lab: Lab, cmds: Vec<Command>) {
+    for c in cmds {
+        match c {
+            .Start { worker, span, .. } => {
+                while lab.workers.len() <= worker.to_u64() { lab.workers.push(LabWorker {}) }
+                let end = std.num.min(span.end, lab.size)
+                if lab.workers[worker].active { lab.broken = "start on a busy worker" }
+                if span.start >= end { lab.broken = "empty span" }
+                lab.workers[worker] = LabWorker { active: true, pos: span.start, end }
+            }
+            .Shrink { worker, end } => {
+                if !lab.workers[worker].active || end < lab.workers[worker].pos || end > lab.workers[worker].end { lab.broken = "bad shrink" }
+                lab.workers[worker].end = end
+            }
+            .Cancel { worker } => lab.workers[worker].active = false
+            .Complete => {
+                lab.complete = true
+                for w in lab.workers {
+                    if w.active { lab.broken = "complete with a busy worker" }
+                }
+            }
+            .Restart | .Refresh | .Abort { .. } => lab.broken = "unexpected $c"
+        }
+    }
+}
+
+priv fn lab_pick(lab: Lab, mut r: std.rand.Rng) -> Option<u32> {
+    let ready: Vec<u32> = []
+    for i in 0..lab.workers.len() {
+        if lab.workers[i].active { ready.push(i.to_u32()) }
+    }
+    if ready.is_empty() { .None } else { .Some(ready[r.below(ready.len())]) }
+}
+
+priv fn lab_event(mut lab: Lab, worker: u32, mut r: std.rand.Rng) -> Event {
+    let roll = r.below(100)
+    if roll < 3 {
+        lab.workers[worker].active = false
+        return .Failed { worker, cause: if roll == 0 { .Busy { retry_after_ms: .None } } else { .Reset } }
+    }
+    if !lab.workers[worker].opened {
+        lab.workers[worker].opened = true
+        return .Opened { worker, size: .Some(lab.size), ranges: true }
+    }
+    let rest = lab.workers[worker].end - lab.workers[worker].pos
+    if rest == 0 {
+        lab.workers[worker].active = false
+        return .Finished { worker }
+    }
+    let len = if roll < 50 { rest } else { 1 + r.below(rest) }
+    let from = lab.workers[worker].pos
+    lab.workers[worker].pos = from + len
+    lab.fetched += len
+    let _ = lab.covered.add(Span { start: from, end: from + len })
+    .Received { worker, len }
+}
+
+priv fn lab_run(size: u64, seed: u64) -> Lab {
+    let lab = Lab { size, covered: SpanSet.new() }
+    let s = Scheduler.new(SchedulerOptions { max_failures: 1000 })
+    let rng = std.rand.seeded(seed)
+    let now: u64 = 0
+    lab_apply(mut lab, send(mut s, now, .Begin))
+    for _ in 0u64..20_000 {
+        if lab.complete || lab.broken != "" { return lab }
+        now += rng.below(120)
+        let ev = if lab_pick(lab, mut rng) is .Some(worker) { lab_event(mut lab, worker, mut rng) } else { now += 100; Event.Tick }
+        lab_apply(mut lab, send(mut s, now, ev))
+        if (s.deadline_ns() ?? UNKNOWN_END) <= now * NS_PER_MS { lab_apply(mut lab, send(mut s, now, .Tick)) }
+    }
+    lab.broken = "no end after 20000 events"
+    lab
+}
+
+test "every random run fetches the whole file and obeys the driver contract" {
+    verify.property(seed: 7, trials: 150) { mut t =>
+        // The events come from their own generator: a run needs more choices than one tape holds.
+        let lab = lab_run(t.uint_span(1, 64 * SCHED_MIB), t.draw<u64>())
+        t.show("broken", lab.broken)
+        lab.broken == "" && lab.complete && lab.covered.total() == lab.size
+    }
+}

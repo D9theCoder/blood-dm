@@ -1,0 +1,530 @@
+namespace engine
+
+/// Cut points inside the file stay on this boundary, which is also a sparse-file unit on NTFS.
+pub const ALIGN: u64 = 65_536
+
+const NS_PER_MS: u64 = 1_000_000
+const TICK_MS: u64 = 100
+const MIN_BPS: f64 = 1024.0
+
+@derive(Copy)
+pub struct SchedulerOptions {
+    pub concurrency: ConcurrencyOptions = ConcurrencyOptions {}
+    /// Smaller files stay on worker 0.
+    pub small_file: u64 = 2_097_152
+    pub min_lease: u64 = 1_048_576
+    pub max_lease: u64 = 33_554_432
+    pub lease_ms: u64 = 3000
+    /// A steal that would give the thief less than this is not worth a request.
+    pub min_split: u64 = 262_144
+    /// Assumed speed of a connection before anything has been measured.
+    pub guess_bps: u64 = 4_194_304
+    pub open_timeout_ms: u64 = 15_000
+    pub stall_ms: u64 = 5000
+    pub hedge_percent: u64 = 5
+    pub hedge_floor: u64 = 1_048_576
+    /// Failures in a row, with no byte received in between, before giving up.
+    pub max_failures: u32 = 8
+}
+
+@derive(Copy, Eq)
+priv enum Role {
+    Idle
+    /// Owns its span alone.
+    Owner
+    /// Races `of` for the rest of its span.
+    Hedge { of: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Fresh
+    /// Worker 0 is running and the file's size or range support is not confirmed.
+    Probing
+    Running
+    Refreshing
+    Done
+}
+
+priv struct Worker {
+    role: Role = .Idle
+    opened: bool = false
+    pos: u64 = 0
+    end: u64 = 0
+    /// Where the request itself ends; stopping before it closes the connection.
+    requested_end: u64 = 0
+    open_ended: bool = false
+    warm: bool = false
+    started_ns: u64 = 0
+    /// Speed of earlier requests on this slot; `0` until measured.
+    prior_bps: f64 = 0.0
+    meter: Meter
+}
+
+/// The download scheduler: worker 0 streams forward from the first missing byte while the other
+/// workers take leases from the end of the file, then idle workers split the slowest remaining
+/// spans by speed, and finally race the last stragglers.
+pub struct Scheduler {
+    priv options: SchedulerOptions
+    priv stage: Stage = .Fresh
+    priv workers: Vec<Worker> = []
+    priv done: SpanSet
+    priv size: Option<u64> = .None
+    /// Only worker 0 may run: the file is small, or the server cannot serve ranges.
+    priv solo: bool = false
+    priv ranges: bool = true
+    priv concurrency: Concurrency
+    priv budget: HedgeBudget
+    priv lease_times: LatencyWindow
+    priv received: u64 = 0
+    priv cold_open_ns: f64 = 0.0
+    priv warm_open_ns: f64 = 0.0
+    priv failures: u32 = 0
+    priv restarts: u32 = 0
+    priv retry_at_ns: u64 = 0
+    priv next_tick_ns: u64 = 0
+}
+
+pub fn Scheduler.new(options: SchedulerOptions) -> Scheduler {
+    Scheduler.resume(options, .None, SpanSet.new())
+}
+
+/// Continues a download whose `done` bytes are already on disk.
+pub fn Scheduler.resume(options: SchedulerOptions, size: Option<u64>, move done: SpanSet) -> Scheduler {
+    Scheduler {
+        options
+        size
+        done: move done
+        concurrency: Concurrency.new(options.concurrency)
+        budget: HedgeBudget.new(options.hedge_percent, options.hedge_floor)
+        lease_times: LatencyWindow.new()
+    }
+}
+
+pub fn Scheduler.done(s: Scheduler) -> view SpanSet { s.done }
+
+pub fn Scheduler.size(s: Scheduler) -> Option<u64> { s.size }
+
+pub fn Scheduler.active_workers(s: Scheduler) -> u32 {
+    let n: u32 = 0
+    for w in s.workers {
+        if w.role != .Idle { n += 1 }
+    }
+    n
+}
+
+/// The span a worker is still fetching, for progress displays.
+pub fn Scheduler.worker_span(s: Scheduler, worker: u32) -> Option<Span> {
+    if worker.to_u64() >= s.workers.len() || s.workers[worker].role == .Idle { return .None }
+    .Some(Span { start: s.workers[worker].pos, end: s.workers[worker].end })
+}
+
+pub fn Scheduler.worker_bps(s: Scheduler, worker: u32, now_ns: u64) -> f64 {
+    if worker.to_u64() >= s.workers.len() || !s.workers[worker].opened { return 0.0 }
+    s.workers[worker].meter.fast_bps(now_ns)
+}
+
+priv fn align_up(at: u64) -> u64 { (at + ALIGN - 1) / ALIGN * ALIGN }
+
+priv fn remaining(w: Worker) -> u64 { if w.end > w.pos { w.end - w.pos } else { 0 } }
+
+/// Bytes per second to plan with: the stable average, or the recent one once it has collapsed.
+priv fn plan_bps(s: Scheduler, i: u64, now_ns: u64) -> f64 {
+    let w = s.workers[i]
+    let bps = if !w.opened || w.meter.is_warming(now_ns) {
+        if w.prior_bps > 0.0 { w.prior_bps } else { typical_bps(s, now_ns) }
+    } else if w.meter.is_degraded(now_ns) {
+        w.meter.fast_bps(now_ns)
+    } else {
+        w.meter.slow_bps(now_ns)
+    }
+    std.num.max(bps, MIN_BPS)
+}
+
+/// Median measured speed of the running workers, or the configured guess.
+priv fn typical_bps(s: Scheduler, now_ns: u64) -> f64 {
+    let speeds: Vec<f64> = []
+    for w in s.workers {
+        if w.role != .Idle && w.opened && !w.meter.is_warming(now_ns) { speeds.push(w.meter.slow_bps(now_ns)) }
+    }
+    if speeds.is_empty() { return s.options.guess_bps.to_f64() }
+    speeds.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    std.num.max(speeds[speeds.len() / 2], MIN_BPS)
+}
+
+/// Expected time from sending a request to its first byte.
+priv fn open_ns(s: Scheduler, warm: bool) -> f64 {
+    if warm && s.warm_open_ns > 0.0 { s.warm_open_ns } else { s.cold_open_ns }
+}
+
+/// Expected time until the worker finishes its span at its current speed.
+priv fn eta_ns(s: Scheduler, i: u64, now_ns: u64) -> f64 {
+    let w = s.workers[i]
+    let body = remaining(w).to_f64() / plan_bps(s, i, now_ns) * 1.0e9
+    if w.opened { return body }
+    let waited = (now_ns - w.started_ns).to_f64()
+    let expected = open_ns(s, w.warm)
+    // Every moment past the expected opening makes a further wait as long as the one so far likely.
+    body + if waited < expected { expected - waited } else { waited }
+}
+
+/// How many of the victim's last bytes a thief should take so that both finish together.
+priv fn fair_share(rest: u64, victim_bps: f64, thief_bps: f64, delay_ns: f64) -> u64 {
+    let ahead = rest.to_f64() - delay_ns / 1.0e9 * victim_bps
+    if ahead <= 0.0 { 0 } else { (ahead * thief_bps / (victim_bps + thief_bps)).to_u64() }
+}
+
+/// About `lease_ms` of work, and enough that the round trip between leases stays below 4%.
+priv fn lease_len(s: Scheduler, thief_bps: f64) -> u64 {
+    let wanted = (thief_bps * s.options.lease_ms.to_f64() / 1000.0).to_u64()
+    let worth_a_trip = (thief_bps * open_ns(s, true) / 1.0e9 * 25.0).to_u64()
+    std.num.clamp(wanted, s.options.min_lease, std.num.max(s.options.max_lease, worth_a_trip))
+}
+
+priv fn start(mut s: Scheduler, i: u64, now_ns: u64, span: Span, role: Role, open_ended: bool, mut out: Vec<Command>) {
+    let requested_end = if open_ended { s.size ?? UNKNOWN_END } else { span.end }
+    s.workers[i].role = role
+    s.workers[i].opened = false
+    s.workers[i].pos = span.start
+    s.workers[i].end = span.end
+    s.workers[i].requested_end = requested_end
+    s.workers[i].open_ended = open_ended
+    s.workers[i].started_ns = now_ns
+    out.push(.Start { worker: i.to_u32(), span, open_ended })
+}
+
+/// Frees the slot. The connection stays warm only when its request ran to its own end.
+priv fn release(mut s: Scheduler, i: u64, now_ns: u64) {
+    let opened = s.workers[i].opened
+    if opened && !s.workers[i].meter.is_warming(now_ns) {
+        s.workers[i].prior_bps = s.workers[i].meter.slow_bps(now_ns)
+    }
+    s.workers[i].warm = opened && s.workers[i].pos >= s.workers[i].requested_end
+    s.workers[i].role = .Idle
+    s.workers[i].opened = false
+}
+
+priv fn cancel(mut s: Scheduler, i: u64, now_ns: u64, mut out: Vec<Command>) {
+    release(mut s, i, now_ns)
+    s.workers[i].warm = false
+    out.push(.Cancel { worker: i.to_u32() })
+}
+
+priv fn cancel_all(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
+    for i in 0..s.workers.len() {
+        if s.workers[i].role != .Idle { cancel(mut s, i, now_ns, mut out) }
+    }
+}
+
+priv fn abort(mut s: Scheduler, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
+    cancel_all(mut s, now_ns, mut out)
+    s.stage = .Done
+    out.push(.Abort { cause })
+}
+
+/// Starts worker 0 at the first missing byte, ahead of everything else.
+priv fn probe(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
+    if s.workers.is_empty() { s.workers.push(Worker { meter: Meter.new(now_ns) }) }
+    let size = s.size ?? UNKNOWN_END
+    let .Some(gap) = s.done.first_gap(size) else {
+        s.stage = .Done
+        out.push(.Complete)
+        return
+    }
+    s.stage = .Probing
+    start(mut s, 0, now_ns, gap, .Owner, gap.end == size, mut out)
+}
+
+/// Drops everything and begins again, on one connection once restarts repeat.
+priv fn restart(mut s: Scheduler, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
+    if s.solo && s.restarts > 2 {
+        abort(mut s, now_ns, cause, mut out)
+        return
+    }
+    cancel_all(mut s, now_ns, mut out)
+    s.restarts += 1
+    s.solo = s.restarts > 2
+    s.done.clear()
+    s.size = .None
+    out.push(.Restart)
+    probe(mut s, now_ns, mut out)
+}
+
+/// A missing span that no worker is fetching, preferring the end of the file.
+priv fn unclaimed(s: Scheduler, size: u64) -> Option<Span> {
+    let claimed = s.done.clone()
+    for w in s.workers {
+        if w.role != .Idle { let _ = claimed.add(Span { start: w.pos, end: w.end }) }
+    }
+    claimed.last_gap(size)
+}
+
+priv fn is_hedged(s: Scheduler, i: u64) -> bool {
+    for w in s.workers {
+        if w.role is .Hedge { of } && of.to_u64() == i { return true }
+    }
+    false
+}
+
+/// The owner whose span would finish last, among those no other worker is racing.
+priv fn slowest(s: Scheduler, now_ns: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let worst: f64 = 0.0
+    for i in 0..s.workers.len() {
+        if s.workers[i].role != .Owner || remaining(s.workers[i]) == 0 || is_hedged(s, i) { continue }
+        let eta = eta_ns(s, i, now_ns)
+        if found is .None || eta > worst {
+            found = .Some(i)
+            worst = eta
+        }
+    }
+    found
+}
+
+/// Gives the idle worker `thief` something useful to do. Returns whether it started a request.
+priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Vec<Command>) -> bool {
+    let thief_bps = plan_bps(s, thief, now_ns)
+    let delay = open_ns(s, s.workers[thief].warm)
+
+    if unclaimed(s, size) is .Some(gap) {
+        let len = lease_len(s, thief_bps)
+        // A leftover smaller than half a lease would cost another request for little work.
+        let cut = if s.solo || gap.len() <= len + len / 2 { gap.start } else { align_up(gap.end - len) }
+        start(mut s, thief, now_ns, Span { start: cut, end: gap.end }, .Owner, cut == gap.start && gap.end == size && s.solo, mut out)
+        return true
+    }
+    if s.solo { return false }
+
+    let .Some(victim) = slowest(s, now_ns) else { return false }
+    let v_pos = s.workers[victim].pos
+    let v_end = s.workers[victim].end
+    let v_rest = v_end - v_pos
+    let victim_bps = v_rest.to_f64() / std.num.max(eta_ns(s, victim, now_ns), 1.0) * 1.0e9
+    let share = fair_share(v_rest, victim_bps, thief_bps, delay)
+    // An open-ended request loses nothing when its end moves, so it gives out lease-sized pieces.
+    let len = if s.workers[victim].open_ended { std.num.min(share, lease_len(s, thief_bps)) } else { share }
+    let cut = align_up(v_end - len)
+    if len >= s.options.min_split && cut > v_pos && cut < v_end {
+        s.workers[victim].end = cut
+        out.push(.Shrink { worker: victim.to_u32(), end: cut })
+        start(mut s, thief, now_ns, Span { start: cut, end: v_end }, .Owner, false, mut out)
+        return true
+    }
+
+    let race = delay + v_rest.to_f64() / thief_bps * 1.0e9
+    let eta = eta_ns(s, victim, now_ns)
+    let late = (now_ns - s.workers[victim].started_ns) > (s.lease_times.quantile(95) ?? UNKNOWN_END)
+    if eta > race * (if late { 1.25 } else { 2.0 }) && s.budget.try_spend(v_rest) {
+        start(mut s, thief, now_ns, Span { start: v_pos, end: v_end }, .Hedge { of: victim.to_u32() }, false, mut out)
+        return true
+    }
+    false
+}
+
+/// The idle slot to use next: a warm connection first, then the faster one.
+priv fn pick_idle(s: Scheduler) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.workers.len() {
+        if s.workers[i].role != .Idle { continue }
+        let .Some(best) = found else {
+            found = .Some(i)
+            continue
+        }
+        let (a, b) = (s.workers[i].warm, s.workers[best].warm)
+        if (a && !b) || (a == b && s.workers[i].prior_bps > s.workers[best].prior_bps) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
+    let .Some(size) = s.size else { return }
+    if s.stage != .Running { return }
+    if now_ns < s.retry_at_ns || now_ns < s.concurrency.blocked_until_ns() { return }
+    let target: u32 = if s.solo { 1 } else { s.concurrency.target() }
+    while s.active_workers() < target {
+        let slot = pick_idle(s) ?? s.workers.len()
+        if slot == s.workers.len() { s.workers.push(Worker { meter: Meter.new(now_ns) }) }
+        if !assign(mut s, slot, size, now_ns, mut out) { return }
+    }
+}
+
+/// Ends the download once every byte has arrived. Returns whether it did.
+priv fn complete(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) -> bool {
+    let .Some(size) = s.size else { return false }
+    if s.done.total() < size { return false }
+    cancel_all(mut s, now_ns, mut out)
+    s.stage = .Done
+    out.push(.Complete)
+    true
+}
+
+priv fn note_open(mut avg: f64, sample: f64) {
+    avg = if avg == 0.0 { sample } else { avg * 0.7 + sample * 0.3 }
+}
+
+priv fn on_opened(mut s: Scheduler, i: u64, now_ns: u64, size: Option<u64>, ranges: bool, mut out: Vec<Command>) {
+    let known = s.size
+    if known is .Some(old) && size is .Some(new) && old != new {
+        restart(mut s, now_ns, .Changed, mut out)
+        return
+    }
+    let waited = (now_ns - s.workers[i].started_ns).to_f64()
+    if s.workers[i].warm { note_open(mut s.warm_open_ns, waited) } else { note_open(mut s.cold_open_ns, waited) }
+    let prior = s.workers[i].prior_bps
+    s.workers[i].meter = if prior > 0.0 { Meter.warm(now_ns, prior) } else { Meter.new(now_ns) }
+    s.workers[i].opened = true
+    if s.stage != .Probing { return }
+
+    s.stage = .Running
+    s.ranges = ranges
+    if size is .Some(total) {
+        s.size = size
+        s.workers[i].end = std.num.min(s.workers[i].end, total)
+        s.workers[i].requested_end = std.num.min(s.workers[i].requested_end, total)
+        if !ranges || total < s.options.small_file { s.solo = true }
+    } else {
+        s.solo = true
+    }
+    fill(mut s, now_ns, mut out)
+}
+
+priv fn on_received(mut s: Scheduler, i: u64, now_ns: u64, len: u64, mut out: Vec<Command>) {
+    let from = s.workers[i].pos
+    s.workers[i].pos = from + len
+    s.workers[i].meter.record(now_ns, len)
+    s.received += len
+    s.failures = 0
+    s.budget.earn(len)
+    let _ = s.done.add(Span { start: from, end: from + len })
+    s.concurrency.sample(now_ns, s.active_workers(), s.received)
+
+    let rival: Option<u64> = if s.workers[i].role is .Hedge { of } { .Some(of.to_u64()) } else { hedge_of(s, i) }
+    if rival is .Some(r) && s.workers[r].role != .Idle {
+        if s.done.contains(Span { start: s.workers[r].pos, end: s.workers[r].end }) {
+            cancel(mut s, r, now_ns, mut out)
+        }
+    }
+}
+
+priv fn hedge_of(s: Scheduler, i: u64) -> Option<u64> {
+    for h in 0..s.workers.len() {
+        if s.workers[h].role is .Hedge { of } && of.to_u64() == i { return .Some(h) }
+    }
+    .None
+}
+
+/// A racer whose rival is gone becomes the only owner of the span.
+priv fn promote_hedges(mut s: Scheduler) {
+    for h in 0..s.workers.len() {
+        if s.workers[h].role is .Hedge { of } && s.workers[of].role != .Owner { s.workers[h].role = .Owner }
+    }
+}
+
+priv fn on_finished(mut s: Scheduler, i: u64, now_ns: u64, mut out: Vec<Command>) {
+    if s.size is .None { s.size = .Some(s.workers[i].pos) }
+    s.lease_times.push(now_ns - s.workers[i].started_ns)
+    release(mut s, i, now_ns)
+    promote_hedges(mut s)
+    if !complete(mut s, now_ns, mut out) { fill(mut s, now_ns, mut out) }
+}
+
+/// Decides when to ask again for the bytes of a request that failed and was released.
+priv fn retry(mut s: Scheduler, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
+    let probing = s.stage == .Probing
+    promote_hedges(mut s)
+    s.failures += 1
+    if s.failures >= s.options.max_failures {
+        abort(mut s, now_ns, cause, mut out)
+        return
+    }
+    if !(cause is .Busy { .. }) {
+        let wait_ms = 100u64 << std.num.min(s.failures - 1, 6).to_u64()
+        s.retry_at_ns = now_ns + if s.failures == 1 { 0 } else { wait_ms * NS_PER_MS }
+    }
+    if !s.ranges && !probing {
+        restart(mut s, now_ns, cause, mut out)
+        return
+    }
+    if probing { s.stage = .Fresh }
+    resume_work(mut s, now_ns, mut out)
+}
+
+/// Starts whatever may start now: the probe after an early failure, or free workers.
+priv fn resume_work(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
+    if s.stage == .Fresh {
+        if now_ns >= s.retry_at_ns && now_ns >= s.concurrency.blocked_until_ns() { probe(mut s, now_ns, mut out) }
+        return
+    }
+    fill(mut s, now_ns, mut out)
+}
+
+priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
+    let active = s.active_workers()
+    release(mut s, i, now_ns)
+    s.workers[i].warm = false
+    // A connection can fail after its last byte, when nothing is left to ask for again.
+    if complete(mut s, now_ns, mut out) { return }
+    match cause {
+        .Reset => {
+            s.concurrency.on_reset(now_ns, active)
+            retry(mut s, now_ns, cause, mut out)
+        }
+        .Busy { retry_after_ms } => {
+            s.concurrency.on_busy(now_ns, active, retry_after_ms)
+            retry(mut s, now_ns, cause, mut out)
+        }
+        .Expired => {
+            cancel_all(mut s, now_ns, mut out)
+            s.stage = .Refreshing
+            out.push(.Refresh)
+        }
+        .Changed => restart(mut s, now_ns, cause, mut out)
+        .Rejected { status } => {
+            if status >= 500 {
+                s.concurrency.on_reset(now_ns, active)
+                retry(mut s, now_ns, cause, mut out)
+            } else {
+                abort(mut s, now_ns, cause, mut out)
+            }
+        }
+    }
+}
+
+priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
+    for i in 0..s.workers.len() {
+        if s.workers[i].role == .Idle { continue }
+        let stuck = if s.workers[i].opened {
+            s.workers[i].meter.is_stalled(now_ns, s.options.stall_ms * NS_PER_MS)
+        } else {
+            now_ns - s.workers[i].started_ns > s.options.open_timeout_ms * NS_PER_MS
+        }
+        if stuck {
+            cancel(mut s, i, now_ns, mut out)
+            // The next lease on this slot starts small, whatever the connection did before.
+            s.workers[i].prior_bps = MIN_BPS
+            retry(mut s, now_ns, .Reset, mut out)
+            if s.stage == .Done { return }
+        }
+    }
+    s.concurrency.sample(now_ns, s.active_workers(), s.received)
+    resume_work(mut s, now_ns, mut out)
+}
+
+impl Policy for Scheduler {
+    fn on(mut p: Scheduler, now_ns: u64, ev: Event, mut out: Vec<Command>) -> () {
+        if p.stage == .Done { return }
+        match ev {
+            .Begin => probe(mut p, now_ns, mut out)
+            .Opened { worker, size, ranges } => on_opened(mut p, worker.to_u64(), now_ns, size, ranges, mut out)
+            .Received { worker, len } => on_received(mut p, worker.to_u64(), now_ns, len, mut out)
+            .Finished { worker } => on_finished(mut p, worker.to_u64(), now_ns, mut out)
+            .Failed { worker, cause } => on_failed(mut p, worker.to_u64(), now_ns, cause, mut out)
+            .Tick => on_tick(mut p, now_ns, mut out)
+        }
+        if ev is .Begin | .Tick { p.next_tick_ns = now_ns + TICK_MS * NS_PER_MS }
+    }
+
+    fn deadline_ns(p: Scheduler) -> Option<u64> {
+        if p.stage == .Done || p.stage == .Refreshing { .None } else { .Some(p.next_tick_ns) }
+    }
+}
