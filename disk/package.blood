@@ -1,0 +1,6 @@
+/// Positioned file writes for downloads: the service, write coalescing and a portable layer.
+Package {
+    name: "disk"
+    deps: [Dep { name: "engine" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

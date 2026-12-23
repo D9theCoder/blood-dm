@@ -1,0 +1,31 @@
+namespace disk
+
+pub enum Error {
+    /// The volume is full. The download can pause and go on later.
+    Full
+    /// The volume cannot hold a file this large, such as 4 GiB or more on FAT32.
+    TooLarge
+    NotFound { path: str }
+    Denied { path: str }
+    Io { detail: str }
+}
+
+/// Files are numbers so that a layer can keep native handles to itself.
+pub service Disk {
+    /// Opens `path` for positioned reads and writes, creating it empty when it is missing.
+    fn open(path: str) -> u64 fails { Error };
+    /// Sets the logical size without writing zeros where the volume allows it. Existing bytes stay.
+    fn reserve(file: u64, size: u64) -> () fails { Error };
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { Error };
+    /// Appends up to `len` bytes from `at` to `into` and returns how many there were.
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error };
+    /// Returns once written bytes would survive a power loss.
+    fn flush(file: u64) -> () fails { Error };
+    fn close(file: u64) -> ();
+    /// Renames a closed file to `dir/name`, or to `name (1).ext` and so on when that is taken.
+    /// Never replaces a file. Returns the final path.
+    fn commit(path: str, dir: str, name: str) -> str fails { Error };
+    fn remove(path: str) -> () fails { Error };
+    /// Free bytes for this user on the volume of `dir`, or `.None` when the volume does not say.
+    fn free_space(dir: str) -> Option<u64>;
+}

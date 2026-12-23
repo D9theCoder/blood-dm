@@ -1,0 +1,139 @@
+namespace disk
+
+@derive(Copy)
+priv struct CoalRefused { at: u64 }
+
+priv const COAL_BLOCK: u64 = 65536
+
+priv fn coal_bytes(from: u64, to: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(to - from)
+    for i in from..to { out.push(((i * 31 + i / 251) % 256).to_u8()) }
+    out
+}
+
+test "an unaligned run is cut at block boundaries" {
+    let c = Coalescer.new(COAL_BLOCK)
+    let src = coal_bytes(0, 200000)
+    let spans: Vec<engine.Span> = []
+    let at: u64 = 1000
+    while at < 200000 {
+        let end = std.num.min(at + 16384, 200000)
+        c.push(at, src.view_of()[at..end]) { at, data => spans.push(engine.Span { start: at, end: at + data.len() }) }
+        assert c.pending() <= COAL_BLOCK
+        at = end
+    }
+    assert c.pending_span() == engine.Span { start: 196608, end: 200000 }
+    c.flush() { at, data => spans.push(engine.Span { start: at, end: at + data.len() }) }
+    assert c.pending() == 0
+    assert spans.len() == 4
+    assert spans[0] == engine.Span { start: 1000, end: 65536 }
+    assert spans[1] == engine.Span { start: 65536, end: 131072 }
+    assert spans[2] == engine.Span { start: 131072, end: 196608 }
+    assert spans[3] == engine.Span { start: 196608, end: 200000 }
+}
+
+test "whole blocks are never held" {
+    let c = Coalescer.new(COAL_BLOCK)
+    let src = coal_bytes(0, COAL_BLOCK * 2 + 10)
+    let writes: u64 = 0
+    c.push(0, src) { _, data =>
+        assert data.len() == COAL_BLOCK
+        writes += 1
+    }
+    assert writes == 2 && c.pending() == 10
+}
+
+test "a push elsewhere writes the held bytes first" {
+    let c = Coalescer.new(COAL_BLOCK)
+    let src = coal_bytes(0, 100)
+    let seen: Vec<u64> = []
+    c.push(500, src) { at, _ => seen.push(at) }
+    c.push(300, src) { at, _ => seen.push(at) }
+    assert seen.len() == 1 && seen[0] == 500
+    assert c.pending_span() == engine.Span { start: 300, end: 400 }
+}
+
+test "a refused write keeps its bytes for the next flush" {
+    let c = Coalescer.new(COAL_BLOCK)
+    let src = coal_bytes(0, COAL_BLOCK)
+    let refused = false
+    try { c.push(0, src) { at, _ => fail CoalRefused { at } }? } catch { CoalRefused { at } => { refused = at == 0 } }
+    assert refused && c.pending() == COAL_BLOCK
+    let out: Vec<u8> = []
+    c.flush() { _, data => out = data.to_vec() }
+    assert out == src
+    assert c.pending() == 0
+}
+
+test "random pushes and refused writes lose nothing" {
+    let half = COAL_BLOCK * 3 + 777
+    let total = half * 2
+    let src = coal_bytes(0, total)
+    verify.property(seed: 7, trials: 60) { mut t =>
+        let c = Coalescer.new(COAL_BLOCK)
+        let model: Vec<u8> = [0u8 for _ in 0u64..total]
+        let hits: Vec<u8> = [0u8 for _ in 0u64..total]
+        let want: Vec<u8> = [0u8 for _ in 0u64..total]
+        // Places where a run may start or stop, so where a write need not be aligned.
+        let cuts: Vec<u64> = []
+        let ok = true
+        let refuse = t.bool()
+        // The write closures cannot borrow the tape, so they roll their own dice.
+        let dice: u64 = t.pick(1000003)
+        // Two regions that each grow forwards; a switch between them is a push elsewhere.
+        let next: Vec<u64> = [0u64, half]
+        let stop: Vec<u64> = [half, total]
+        for _ in 0..t.uint_span(1, 30) {
+            let r = t.pick(2)
+            let skip: u64 = if t.pick(4) == 3 { t.pick(5000) } else { 0 }
+            let at = std.num.min(next[r] + skip, stop[r])
+            let longest: u64 = if t.pick(3) == 2 { COAL_BLOCK * 3 } else { 20000 }
+            let end = std.num.min(at + t.uint_span(0, longest), stop[r])
+            next[r] = end
+            if end == at { continue }
+            for i in at..end { want[i] = 1 }
+            if at != c.pending_span().end {
+                cuts.push(c.pending_span().end)
+                cuts.push(at)
+            }
+            let from = at
+            while from < end {
+                let done = try {
+                    c.push(from, src.view_of()[from..end]) { w, data =>
+                        dice = (dice * 48271 + 11) % 2147483647
+                        if refuse && dice % 4 == 3 { fail CoalRefused { at: w } }
+                        let to = w + data.len()
+                        ok = ok && data.len() > 0 && data.len() <= COAL_BLOCK
+                        ok = ok && (w % COAL_BLOCK == 0 || cuts.contains(w)) && (to % COAL_BLOCK == 0 || cuts.contains(to))
+                        for i in 0..data.len() {
+                            model[w + i] = data[i]
+                            hits[w + i] += 1
+                        }
+                    }?
+                    true
+                } catch { CoalRefused { .. } => false }
+                ok = ok && c.pending() <= COAL_BLOCK
+                if done { from = end } else {
+                    let reached = c.pending_span().end
+                    if reached > from && reached <= end { from = reached }
+                }
+            }
+        }
+        while c.pending() > 0 {
+            try {
+                c.flush() { w, data =>
+                    dice = (dice * 48271 + 11) % 2147483647
+                    if refuse && dice % 4 == 3 { fail CoalRefused { at: w } }
+                    for i in 0..data.len() {
+                        model[w + i] = data[i]
+                        hits[w + i] += 1
+                    }
+                }?
+            } catch { CoalRefused { at } => { ok = ok && at == c.pending_span().start } }
+        }
+        for i in 0..total {
+            ok = ok && hits[i] == want[i] && (want[i] == 0 || model[i] == src[i])
+        }
+        ok
+    }
+}

@@ -1,0 +1,159 @@
+namespace disk
+
+priv linear struct PortFile {
+    id: u64
+    path: str
+    fd: std.os.Fd
+}
+
+priv linear struct PortTable {
+    next: u64
+    files: Vec<PortFile>
+}
+
+/// `Disk` over `std.sys.Fs`, for tests and for volumes without native support.
+pub layer Disk.Portable: Disk needs { std.sys.Fs } {
+    let table: std.sync.Shared<std.sync.Mutex<PortTable>> = std.sync.Shared.new_mutex<PortTable>(port_table())
+    defer port_release(move table)
+
+    fn open(path: str) -> u64 fails { Error } { port_open(table, path)? }
+    fn reserve(file: u64, size: u64) -> () fails { Error } { port_reserve(table, file, size)? }
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { Error } { port_write(table, file, at, data)? }
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        port_read(table, file, at, len, mut into)?
+    }
+    fn flush(file: u64) -> () fails { Error } { port_flush(table, file)? }
+    fn close(file: u64) -> () { port_close(table, file) }
+    fn commit(path: str, dir: str, name: str) -> str fails { Error } { port_commit(path, dir, name)? }
+    fn remove(path: str) -> () fails { Error } {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => fail port_error(kind, at) }
+    }
+    fn free_space(_dir: str) -> Option<u64> { .None }
+}
+
+priv fn port_table() -> PortTable { PortTable { next: 1, files: Vec.new_linear<PortFile>() } }
+
+priv fn port_release(move table: std.sync.Shared<std.sync.Mutex<PortTable>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move table) { move t => port_close_all(move t) }
+}
+
+priv fn port_close_all(move t: PortTable) needs { std.sys.Fs } {
+    let PortTable { files, .. } = move t
+    Vec.drain_with(move files) { move f => port_close_file(move f) }
+}
+
+priv fn port_close_file(move f: PortFile) needs { std.sys.Fs } {
+    let PortFile { fd, .. } = move f
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn port_error(kind: std.sys.IoKind, path: str) -> Error {
+    match kind {
+        .NotFound => Error.NotFound { path: path.clone() }
+        .Denied => Error.Denied { path: path.clone() }
+        .Other { code } if code == std.os.ENOSPC => Error.Full
+        .Other { code } if code == std.os.EFBIG => Error.TooLarge
+        _ => Error.Io { detail: "$path: ${kind.message()}" }
+    }
+}
+
+priv fn port_find(t: PortTable, file: u64) -> Option<u64> {
+    for i in 0..t.files.len() {
+        if t.files[i].id == file { return .Some(i) }
+    }
+    .None
+}
+
+priv fn port_index(t: PortTable, file: u64) -> u64 fails { Error } {
+    let .Some(i) = port_find(t, file) else { fail Error.Io { detail: "file $file is not open" } }
+    i
+}
+
+priv fn port_open(table: view std.sync.Shared<std.sync.Mutex<PortTable>>, path: str) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    table.with_mutex() { mut t =>
+        let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch {
+            std.sys.IoError { kind, .. } => fail port_error(kind, path)
+        }
+        let id = t.next
+        t.next += 1
+        t.files.push_linear(move PortFile { id, path: path.clone(), fd: move fd })
+        id
+    }
+}
+
+priv fn port_reserve(table: view std.sync.Shared<std.sync.Mutex<PortTable>>, file: u64, size: u64)
+    needs { std.sys.Fs } fails { Error } {
+    table.with_mutex() { mut t =>
+        let i = port_index(t, file)?
+        try { std.sys.Fs.truncate(t.files[i].fd, size)? } catch {
+            std.sys.IoError { kind, .. } => fail port_error(kind, t.files[i].path)
+        }
+    }
+}
+
+priv fn port_write(table: view std.sync.Shared<std.sync.Mutex<PortTable>>, file: u64, at: u64, data: [u8])
+    needs { std.sys.Fs } fails { Error } {
+    table.with_mutex() { mut t =>
+        let i = port_index(t, file)?
+        let done: u64 = 0
+        while done < data.len() {
+            let n = try { std.sys.Fs.write_at(t.files[i].fd, at + done, data[done..])? } catch {
+                std.sys.IoError { kind, .. } => fail port_error(kind, t.files[i].path)
+            }
+            if n == 0 { fail Error.Io { detail: "${t.files[i].path}: the volume took no bytes" } }
+            done += n
+        }
+    }
+}
+
+priv fn port_read(
+    table: view std.sync.Shared<std.sync.Mutex<PortTable>>,
+    file: u64,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    table.with_mutex() { mut t =>
+        let i = port_index(t, file)?
+        try { std.sys.Fs.read_at(t.files[i].fd, at, len, mut into)? } catch {
+            std.sys.IoError { kind, .. } => fail port_error(kind, t.files[i].path)
+        }
+    }
+}
+
+priv fn port_flush(table: view std.sync.Shared<std.sync.Mutex<PortTable>>, file: u64)
+    needs { std.sys.Fs } fails { Error } {
+    table.with_mutex() { mut t =>
+        let i = port_index(t, file)?
+        try { std.sys.Fs.sync(t.files[i].fd, .Stable)? } catch {
+            std.sys.IoError { kind, .. } => fail port_error(kind, t.files[i].path)
+        }
+    }
+}
+
+priv fn port_close(table: view std.sync.Shared<std.sync.Mutex<PortTable>>, file: u64) needs { std.sys.Fs } {
+    let _ = table.with_mutex() { mut t => port_drop(mut t, file) }
+}
+
+/// Whether `file` was open.
+priv fn port_drop(mut t: PortTable, file: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = port_find(t, file) else { return false }
+    try {
+        port_close_file(t.files.swap_remove(i)?)
+        true
+    } catch { std.NotFound { .. } => false }
+}
+
+priv fn port_commit(path: str, dir: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        loop (n: u64 = 0) {
+            let target = std.path.join(dir, engine.numbered_filename(name, n))
+            if std.sys.Fs.exists(target)? { continue(n + 1) }
+            std.sys.Fs.rename(path, target)?
+            break target
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail port_error(kind, at)
+    }
+}

@@ -1,0 +1,64 @@
+namespace disk
+
+/// Joins small contiguous chunks into block-aligned writes. Keep one per worker.
+pub struct Coalescer {
+    priv block: u64
+    priv at: u64 = 0
+    priv held: std.bytes.Bytes
+}
+
+/// `block` is the size and alignment of the writes, such as 1 MiB.
+pub fn Coalescer.new(block: u64) -> Coalescer requires block > 0 && block % 65536 == 0 {
+    Coalescer { block, held: std.bytes.Bytes.with_capacity(block) }
+}
+
+/// Bytes held in memory.
+pub fn Coalescer.pending(c: Coalescer) -> u64 { c.held.len() }
+
+/// The file range of the held bytes. When nothing is held it is empty and sits after the last write.
+pub fn Coalescer.pending_span(c: Coalescer) -> engine.Span {
+    engine.Span { start: c.at, end: c.at + c.held.len() }
+}
+
+/// Takes `data` for file offset `at` and passes each finished block to `write`.
+///
+/// When `write` fails, taken bytes stay held for the next `push` or `flush`. At most one block is
+/// held, so the end of a larger `data` may not be taken: push again from `pending_span().end` if
+/// that lies inside `data`, else push all of `data` again.
+pub fn Coalescer.push(mut c: Coalescer, at: u64, data: [u8], write: (u64, [u8]) -> () fails E) fails E {
+    if data.len() == 0 { return }
+    if at != c.at + c.held.len() {
+        c.flush(write)?
+        c.at = at
+    }
+    let taken: u64 = 0
+    while taken < data.len() {
+        // A failed write can leave a finished block behind, which must go before new bytes.
+        if c.held.len() > 0 && (c.at + c.held.len()) % c.block == 0 { c.flush(write)? }
+        let end = c.at + c.held.len()
+        let room = c.block - end % c.block
+        let take = std.num.min(room, data.len() - taken)
+        let part = data[taken..taken + take]
+        if c.held.len() == 0 && take == room {
+            coal_write_through(mut c, part, write)?
+        } else {
+            c.held.push_bytes(part)
+            if take == room { c.flush(write)? }
+        }
+        taken += take
+    }
+}
+
+/// Writes the held bytes. They stay held when `write` fails.
+pub fn Coalescer.flush(mut c: Coalescer, write: (u64, [u8]) -> () fails E) fails E {
+    if c.held.len() == 0 { return }
+    write(c.at, c.held.view_of())?
+    c.at += c.held.len()
+    c.held.clear()
+}
+
+priv fn coal_write_through(mut c: Coalescer, part: [u8], write: (u64, [u8]) -> () fails E) fails E {
+    errdefer c.held.push_bytes(part)
+    write(c.at, part)?
+    c.at += part.len()
+}

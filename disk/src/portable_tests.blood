@@ -1,0 +1,128 @@
+namespace disk
+
+priv fn port_text(file: u64, at: u64, len: u64) -> str needs { Disk } fails { Error, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    let _ = Disk.read(file, at, len, mut b)?
+    b.to_str()?
+}
+
+priv fn port_is_closed(file: u64) -> bool needs { Disk } fails { Error } {
+    try { Disk.write(file, 0, "x")?; false } catch {
+        Error.Io { .. } => true
+        _ => ?
+    }
+}
+
+test "blocks written out of order read back in order" {
+    provide { std.sys.MemFs, Disk.Portable } {
+        let f = Disk.open("a.part")?
+        Disk.reserve(f, 10)?
+        Disk.write(f, 5, "world")?
+        Disk.write(f, 0, "hello")?
+        Disk.flush(f)?
+        assert port_text(f, 0, 100)? == "helloworld"
+        assert port_text(f, 3, 4)? == "lowo"
+        Disk.reserve(f, 12)?
+        assert port_text(f, 0, 10)? == "helloworld"
+        let tail = std.bytes.Bytes.new()
+        assert Disk.read(f, 8, 100, mut tail)? == 4
+        Disk.close(f)
+        let again = Disk.open("a.part")?
+        assert again != f
+        assert port_text(again, 0, 5)? == "hello"
+        assert Disk.free_space("") is .None
+    }
+}
+
+test "commit numbers the name when it is taken and replaces nothing" {
+    provide { std.sys.MemFs, Disk.Portable } {
+        std.sys.Fs.make_dir_all("out")?
+        let paths: Vec<str> = []
+        for i in 0u64..3 {
+            let f = Disk.open("a.part")?
+            Disk.write(f, 0, "file $i")?
+            Disk.close(f)
+            paths.push(Disk.commit("a.part", "out", "a.zip")?)
+        }
+        assert paths[0] == std.path.join("out", "a.zip")
+        assert paths[1] == std.path.join("out", "a (1).zip")
+        assert paths[2] == std.path.join("out", "a (2).zip")
+        for i in 0u64..3 { assert std.sys.Fs.read_text(paths[i])? == "file $i" }
+        assert !std.sys.Fs.exists("a.part")?
+    }
+}
+
+test "removed and missing files are reported as not found" {
+    provide { std.sys.MemFs, Disk.Portable } {
+        let f = Disk.open("a.part")?
+        Disk.close(f)
+        Disk.remove("a.part")?
+        assert !std.sys.Fs.exists("a.part")?
+        let missing: u64 = 0
+        try { Disk.remove("a.part")? } catch {
+            Error.NotFound { path } => { if path == "a.part" { missing += 1 } }
+            _ => ?
+        }
+        try { let _ = Disk.commit("a.part", "", "b")? } catch {
+            Error.NotFound { .. } => { missing += 1 }
+            _ => ?
+        }
+        assert missing == 2
+    }
+}
+
+test "closed and unknown files fail without a trap" {
+    provide { std.sys.MemFs, Disk.Portable } {
+        let f = Disk.open("a.part")?
+        let g = Disk.open("b.part")?
+        Disk.close(f)
+        Disk.close(f)
+        assert port_is_closed(f)?
+        assert port_is_closed(999)?
+        assert !port_is_closed(g)?
+        let failed: u64 = 0
+        let b = std.bytes.Bytes.new()
+        try { Disk.reserve(f, 1)? } catch { Error.Io { .. } => { failed += 1 }, _ => ? }
+        try { Disk.flush(f)? } catch { Error.Io { .. } => { failed += 1 }, _ => ? }
+        try { let _ = Disk.read(f, 0, 1, mut b)? } catch { Error.Io { .. } => { failed += 1 }, _ => ? }
+        assert failed == 3
+    }
+}
+
+test "error kinds map to the contract" {
+    assert port_error(.Other { code: std.os.ENOSPC }, "x") is .Full
+    assert port_error(.Other { code: std.os.EFBIG }, "x") is .TooLarge
+    assert port_error(.Denied, "x") is .Denied { .. }
+    let .Io { detail } = port_error(.IsDir, "x") else { fail std.NotFound {} }
+    assert detail.starts_with("x: ")
+}
+
+test "an 8 MiB file survives the real disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-disk")?
+        defer dir.close_quiet()
+        let part = dir.join("big.part")?
+        let mib: u64 = 1048576
+        let src = Vec.with_capacity<u8>(8 * mib)
+        for i in 0..8 * mib { src.push(((i * 31 + i / 251) % 256).to_u8()) }
+        std.sys.write_text(dir.join("big.bin")?, "taken")?
+        provide { Disk.Portable } {
+            let f = Disk.open(part)?
+            Disk.reserve(f, 8 * mib)?
+            for k in 0u64..8 {
+                let at = (k * 5 + 3) % 8 * mib
+                Disk.write(f, at, src.view_of()[at..at + mib])?
+            }
+            Disk.flush(f)?
+            let back = std.bytes.Bytes.with_capacity(8 * mib)
+            assert Disk.read(f, 0, 9 * mib, mut back)? == 8 * mib
+            assert back.view_of() == src.view_of()
+            Disk.close(f)
+            let done = Disk.commit(part, dir.path(), "big.bin")?
+            assert done == std.path.join(dir.path(), "big (1).bin")
+            assert std.sys.Fs.read(done)? == src
+            assert std.sys.Fs.read_text(dir.join("big.bin")?)? == "taken"
+            assert !std.sys.Fs.exists(part)?
+        }
+    }
+}
