@@ -1,0 +1,131 @@
+namespace engine
+
+priv const MS: u64 = 1_000_000
+
+priv fn is_near(got: f64, want: f64, tolerance: f64) -> bool {
+    std.f64.abs(got - want) <= want * tolerance
+}
+
+// Delivers `len` bytes every `step_ms` and returns the time of the last record.
+priv fn feed(mut m: Meter, from_ns: u64, count: u64, step_ms: u64, len: u64) -> u64 {
+    let now = from_ns
+    for _ in 0..count {
+        now += step_ms * MS
+        m.record(now, len)
+    }
+    now
+}
+
+test "meter: a cold meter reads right after the first quantum" {
+    let m = Meter.new(7 * MS)
+    assert m.fast_bps(7 * MS) == 0.0
+    let now = feed(mut m, 7 * MS, 5, 10, 10_000)
+    assert is_near(m.fast_bps(now), 1.0e6, 0.001)
+    assert is_near(m.slow_bps(now), 1.0e6, 0.001)
+    assert m.total() == 50_000
+}
+
+test "meter: records at one instant are batched" {
+    let m = Meter.new(0)
+    m.record(0, 1000)
+    m.record(0, 1000)
+    assert m.fast_bps(0) == 0.0
+    m.record(50 * MS, 1000)
+    m.record(50 * MS, 0)
+    assert is_near(m.fast_bps(50 * MS), 60_000.0, 0.001)
+    assert m.total() == 3000
+}
+
+test "meter: time that goes backwards counts as the latest known instant" {
+    let m = Meter.new(1000 * MS)
+    let now = feed(mut m, 1000 * MS, 10, 50, 1000)
+    let before = m.fast_bps(now)
+    m.record(10 * MS, 500)
+    // The late 500 bytes join the open quantum, which then holds 1500 bytes instead of 1000.
+    let after = m.fast_bps(10 * MS)
+    assert after > before && after < 1.5 * before
+    assert m.fast_bps(now) == after
+    assert !m.is_stalled(10 * MS, 1)
+    assert m.total() == 10_500
+}
+
+test "meter: silence decays each average at its own rate" {
+    let m = Meter.new(0)
+    let now = feed(mut m, 0, 1200, 50, 50_000)
+    let later = now + 500 * MS
+    assert is_near(m.fast_bps(later), 1.0e6 * std.f64.exp(-1.0), 0.01)
+    assert is_near(m.slow_bps(later), 1.0e6 * std.f64.exp(-0.125), 0.01)
+    assert m.fast_bps(later + 5000 * MS) < 100.0
+}
+
+test "meter: degraded when the fast average falls below a quarter of the slow one" {
+    let m = Meter.new(0)
+    let now = feed(mut m, 0, 1200, 50, 50_000)
+    assert !m.is_degraded(now)
+    assert !m.is_degraded(now + 500 * MS)
+    assert m.is_degraded(now + 1000 * MS)
+}
+
+test "meter: warming ends by bytes or by time" {
+    let m = Meter.new(0)
+    m.record(MS, 262_143)
+    assert m.is_warming(499 * MS)
+    assert !m.is_warming(500 * MS)
+    m.record(2 * MS, 1)
+    assert !m.is_warming(2 * MS)
+}
+
+test "meter: a warming connection is not degraded" {
+    let m = Meter.warm(0, 1.0e8)
+    m.record(400 * MS, 10)
+    let raw_low = m.fast_bps(499 * MS) < 0.25 * m.slow_bps(499 * MS)
+    assert raw_low
+    assert !m.is_degraded(499 * MS)
+    assert m.is_degraded(500 * MS)
+}
+
+test "meter: stalled counts from the last byte, not from the last record" {
+    let m = Meter.new(0)
+    assert !m.is_stalled(99 * MS, 100 * MS)
+    assert m.is_stalled(100 * MS, 100 * MS)
+    m.record(100 * MS, 1)
+    m.record(190 * MS, 0)
+    assert !m.is_stalled(199 * MS, 100 * MS)
+    assert m.is_stalled(200 * MS, 100 * MS)
+}
+
+test "meter: a seeded speed yields to real data within a second" {
+    let m = Meter.warm(0, 1.0e7)
+    assert is_near(m.fast_bps(0), 1.0e7, 0.001)
+    assert is_near(m.slow_bps(0), 1.0e7, 0.001)
+    let now = feed(mut m, 0, 20, 50, 50_000)
+    assert is_near(m.fast_bps(now), 1.0e6, 0.1)
+    // The seed is 9e6 too high; less than a fifth of that error may remain.
+    assert m.slow_bps(now) < 1.0e6 + 0.2 * 9.0e6
+}
+
+test "meter: a useless seed is ignored" {
+    let m = Meter.warm(0, -5.0)
+    assert m.fast_bps(0) == 0.0
+    let n = Meter.warm(0, 0.0 / 0.0)
+    assert n.slow_bps(0) == 0.0
+}
+
+test "meter: constant speed is read within 5 percent" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let bps = t.uint_span(10_000, 1_000_000_000)
+        let m = Meter.new(0)
+        let sent: u64 = 0
+        let now: u64 = 0
+        while now < 3000 * MS {
+            now += t.uint_span(1, 120) * MS
+            let due = bps * (now / MS) / 1000
+            // Split each delivery in two, at the same instant.
+            let first = t.uint_span(0, due - sent)
+            m.record(now, first)
+            m.record(now, due - sent - first)
+            sent = due
+        }
+        is_near(m.fast_bps(now), bps.to_f64(), 0.05) && is_near(m.slow_bps(now), bps.to_f64(), 0.05)
+    }
+}

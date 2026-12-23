@@ -1,0 +1,57 @@
+namespace engine
+
+/// Limits duplicate (hedged) bytes to a share of the bytes that were delivered.
+@derive(Copy)
+pub struct HedgeBudget {
+    priv percent: u64
+    priv tokens: u64
+    /// Hundredths of a byte earned but not yet a whole token. Always below 100.
+    priv hundredths: u64
+}
+
+pub fn HedgeBudget.new(percent: u64, floor: u64) -> HedgeBudget {
+    HedgeBudget { percent, tokens: floor, hundredths: 0 }
+}
+
+pub fn HedgeBudget.earn(mut b: HedgeBudget, delivered: u64) {
+    // Splitting off whole hundreds keeps `delivered * percent` from overflowing.
+    let part = (delivered % 100).saturating_mul(b.percent).saturating_add(b.hundredths)
+    let whole = (delivered / 100).saturating_mul(b.percent)
+    b.tokens = b.tokens.saturating_add(whole).saturating_add(part / 100)
+    b.hundredths = part % 100
+}
+
+pub fn HedgeBudget.try_spend(mut b: HedgeBudget, len: u64) -> bool {
+    if len > b.tokens { return false }
+    b.tokens -= len
+    true
+}
+
+priv const LATENCY_SAMPLES: u64 = 64
+
+/// The last 64 latency samples.
+pub struct LatencyWindow {
+    priv samples: Vec<u64>
+    priv next: u64
+}
+
+pub fn LatencyWindow.new() -> LatencyWindow { LatencyWindow { samples: [], next: 0 } }
+
+pub fn LatencyWindow.push(mut w: LatencyWindow, ns: u64) {
+    if w.samples.len() < LATENCY_SAMPLES {
+        w.samples.push(ns)
+    } else {
+        w.samples[w.next] = ns
+        w.next = (w.next + 1) % LATENCY_SAMPLES
+    }
+}
+
+/// The nearest-rank quantile. `percent` above 100 counts as 100.
+pub fn LatencyWindow.quantile(w: LatencyWindow, percent: u64) -> Option<u64> {
+    let count = w.samples.len()
+    if count == 0 { return .None }
+    let sorted = w.samples.clone()
+    sorted.sort()
+    let rank = (std.num.min(percent, 100) * count + 99) / 100
+    .Some(sorted[rank.saturating_sub(1)])
+}

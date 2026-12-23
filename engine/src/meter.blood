@@ -1,0 +1,120 @@
+namespace engine
+
+priv const METER_QUANTUM_NS: u64 = 50_000_000
+priv const METER_FAST_TAU_S: f64 = 0.5
+priv const METER_SLOW_TAU_S: f64 = 4.0
+/// How much a seeded speed counts, against 1.0 for a fully settled average. At 0.05, real data
+/// already holds about 85% of the slow average after one second.
+priv const METER_PRIOR_WEIGHT: f64 = 0.05
+priv const METER_WARMUP_NS: u64 = 500_000_000
+priv const METER_WARMUP_BYTES: u64 = 262_144
+
+/// `weight` is the part of the average that data has filled so far. `sum / weight` removes the
+/// bias towards the zero start value.
+@derive(Copy)
+priv struct Ewma {
+    priv sum: f64
+    priv weight: f64
+}
+
+/// Tracks one connection's speed in bytes per second, with a fast and a slow moving average.
+@derive(Copy)
+pub struct Meter {
+    priv opened_ns: u64
+    priv last_byte_ns: u64
+    priv quantum_ns: u64
+    priv pending: u64
+    priv total: u64
+    priv fast: Ewma
+    priv slow: Ewma
+}
+
+pub fn Meter.new(now_ns: u64) -> Meter {
+    Meter {
+        opened_ns: now_ns,
+        last_byte_ns: now_ns,
+        quantum_ns: now_ns,
+        pending: 0,
+        total: 0,
+        fast: Ewma { sum: 0.0, weight: 0.0 },
+        slow: Ewma { sum: 0.0, weight: 0.0 },
+    }
+}
+
+/// Starts from an expected speed, which real data soon outweighs.
+pub fn Meter.warm(now_ns: u64, bps: f64) -> Meter {
+    let m = Meter.new(now_ns)
+    if std.f64.is_finite(bps) && bps > 0.0 {
+        let prior = Ewma { sum: bps * METER_PRIOR_WEIGHT, weight: METER_PRIOR_WEIGHT }
+        m.fast = prior
+        m.slow = prior
+    }
+    m
+}
+
+pub fn Meter.record(mut m: Meter, now_ns: u64, len: u64) {
+    if len == 0 { return }
+    // A quantum closes only once time moves past it, so records at one instant stay together.
+    if now_ns > m.last_byte_ns {
+        let elapsed = m.last_byte_ns - m.quantum_ns
+        if elapsed >= METER_QUANTUM_NS {
+            m.fast = ewma_fold(m.fast, m.pending, elapsed, METER_FAST_TAU_S)
+            m.slow = ewma_fold(m.slow, m.pending, elapsed, METER_SLOW_TAU_S)
+            m.pending = 0
+            m.quantum_ns = m.last_byte_ns
+        }
+        m.last_byte_ns = now_ns
+    }
+    m.pending += len
+    m.total += len
+}
+
+/// Reads 0 until a cold meter has seen its first quantum.
+pub fn Meter.fast_bps(m: Meter, now_ns: u64) -> f64 {
+    ewma_read(m, m.fast, now_ns, METER_FAST_TAU_S)
+}
+
+pub fn Meter.slow_bps(m: Meter, now_ns: u64) -> f64 {
+    ewma_read(m, m.slow, now_ns, METER_SLOW_TAU_S)
+}
+
+/// The connection is still in TCP slow start, so its speed says little yet.
+pub fn Meter.is_warming(m: Meter, now_ns: u64) -> bool {
+    m.total < METER_WARMUP_BYTES && now_ns.saturating_sub(m.opened_ns) < METER_WARMUP_NS
+}
+
+pub fn Meter.is_degraded(m: Meter, now_ns: u64) -> bool {
+    !m.is_warming(now_ns) && m.fast_bps(now_ns) < 0.25 * m.slow_bps(now_ns)
+}
+
+pub fn Meter.is_stalled(m: Meter, now_ns: u64, idle_ns: u64) -> bool {
+    now_ns.saturating_sub(m.last_byte_ns) >= idle_ns
+}
+
+pub fn Meter.total(m: Meter) -> u64 { m.total }
+
+priv fn ewma_fold(e: Ewma, bytes: u64, elapsed_ns: u64, tau_s: f64) -> Ewma {
+    let dt = elapsed_ns.to_f64() / 1.0e9
+    let keep = std.f64.exp(-dt / tau_s)
+    let alpha = 1.0 - keep
+    Ewma {
+        sum: e.sum * keep + bytes.to_f64() / dt * alpha,
+        weight: e.weight * keep + alpha,
+    }
+}
+
+// Silence brings no `record` call, so a read folds in the open quantum and the silence after it.
+priv fn ewma_read(m: Meter, settled: Ewma, now_ns: u64, tau_s: f64) -> f64 {
+    let e = settled
+    let pending = m.pending
+    let from = m.quantum_ns
+    let filled = m.last_byte_ns - from
+    if filled >= METER_QUANTUM_NS {
+        e = ewma_fold(e, pending, filled, tau_s)
+        pending = 0
+        from = m.last_byte_ns
+    }
+    let rest = now_ns.saturating_sub(from)
+    if rest >= METER_QUANTUM_NS { e = ewma_fold(e, pending, rest, tau_s) }
+    if e.weight > 0.0 { e.sum / e.weight } else { 0.0 }
+}

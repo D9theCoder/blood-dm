@@ -1,0 +1,75 @@
+namespace engine
+
+test "hedge: the floor can be spent at once, all or nothing" {
+    let b = HedgeBudget.new(5, 100)
+    assert !b.try_spend(101)
+    assert b.try_spend(60)
+    assert !b.try_spend(41)
+    assert b.try_spend(40)
+    assert !b.try_spend(1)
+    assert b.try_spend(0)
+}
+
+test "hedge: small deliveries lose nothing to rounding" {
+    let b = HedgeBudget.new(3, 0)
+    for _ in 0..1000 { b.earn(1) }
+    assert !b.try_spend(31)
+    assert b.try_spend(30)
+}
+
+test "hedge: huge amounts saturate" {
+    let b = HedgeBudget.new(200, 1)
+    b.earn(std.u64.MAX)
+    assert b.try_spend(std.u64.MAX)
+}
+
+test "hedge: spending never passes floor plus the earned share" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let percent = t.uint_span(0, 100)
+        let floor = t.uint_span(0, 5000)
+        let b = HedgeBudget.new(percent, floor)
+        let earned: u64 = 0
+        let spent: u64 = 0
+        let ok = true
+        for _ in 0..t.uint_span(1, 80) {
+            if t.bool() {
+                let delivered = t.uint_span(0, 9999)
+                b.earn(delivered)
+                earned += delivered
+            } else {
+                let len = t.uint_span(0, 3000)
+                let fits = spent + len <= floor + earned * percent / 100
+                let granted = b.try_spend(len)
+                if granted { spent += len }
+                if granted != fits { ok = false }
+            }
+        }
+        ok && spent <= floor + earned * percent / 100
+    }
+}
+
+test "latency: an empty window has no quantile" {
+    assert LatencyWindow.new().quantile(50) == .None
+}
+
+test "latency: nearest rank" {
+    let w = LatencyWindow.new()
+    for ns in [50u64, 15, 40, 20, 35] { w.push(ns) }
+    assert w.quantile(0) == .Some(15)
+    assert w.quantile(5) == .Some(15)
+    assert w.quantile(30) == .Some(20)
+    assert w.quantile(40) == .Some(20)
+    assert w.quantile(50) == .Some(35)
+    assert w.quantile(100) == .Some(50)
+    assert w.quantile(900) == .Some(50)
+}
+
+test "latency: only the last 64 samples count" {
+    let w = LatencyWindow.new()
+    for ns in 1000u64..1010 { w.push(ns) }
+    for ns in 0u64..63 { w.push(ns) }
+    assert w.quantile(100) == .Some(1009)
+    w.push(63)
+    assert w.quantile(100) == .Some(63)
+    assert w.quantile(0) == .Some(0)
+}

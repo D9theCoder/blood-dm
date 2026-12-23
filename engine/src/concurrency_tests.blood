@@ -1,0 +1,217 @@
+namespace engine
+
+priv const TICK_NS: u64 = 100_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// A link where each connection gets 1 MB/s until `capacity` connections share it.
+@derive(Copy)
+priv struct Link {
+    priv capacity: u32
+    priv now: u64
+    priv total: u64
+}
+
+priv fn Link.new(capacity: u32) -> Link { Link { capacity, now: 0, total: 0 } }
+
+priv fn run(mut link: Link, mut c: Concurrency, ticks: u64) {
+    for _ in 0..ticks {
+        let active = c.target()
+        link.now += TICK_NS
+        link.total += std.num.min(active, link.capacity).to_u64() * 100_000
+        c.sample(link.now, active, link.total)
+    }
+}
+
+// Runs until the target changes and returns how many ticks that took.
+priv fn ticks_to_change(mut link: Link, mut c: Concurrency) -> u64 {
+    let before = c.target()
+    let ticks: u64 = 0
+    while c.target() == before && ticks < 1000 {
+        run(mut link, mut c, 1)
+        ticks += 1
+    }
+    ticks
+}
+
+test "concurrency: options are made consistent" {
+    let c = Concurrency.new(ConcurrencyOptions { min: 0, start: 0, max: 0, window_ms: 0 })
+    assert c.target() == 1
+    assert Concurrency.new(ConcurrencyOptions { start: 99 }).target() == 32
+    assert c.blocked_until_ns() == 0
+}
+
+test "concurrency: probes up in doubling steps while throughput grows" {
+    let link = Link.new(1000)
+    let c = Concurrency.new(ConcurrencyOptions {})
+    for want in [5u32, 7, 11, 15, 19, 23, 27, 31, 32] {
+        // One tick opens the window, five settle and ten measure.
+        assert ticks_to_change(mut link, mut c) == 16
+        assert c.target() == want
+    }
+}
+
+test "concurrency: a useless probe goes back, holds eight windows, then alternates" {
+    let link = Link.new(4)
+    let c = Concurrency.new(ConcurrencyOptions {})
+    let _ = ticks_to_change(mut link, mut c)
+    assert c.target() == 5
+    let _ = ticks_to_change(mut link, mut c)
+    assert c.target() == 4
+    assert ticks_to_change(mut link, mut c) == 86
+    assert c.target() == 3
+    let _ = ticks_to_change(mut link, mut c)
+    assert c.target() == 4
+    assert ticks_to_change(mut link, mut c) == 86
+    assert c.target() == 5
+}
+
+test "concurrency: a down probe that costs nothing is kept" {
+    let link = Link.new(2)
+    let c = Concurrency.new(ConcurrencyOptions {})
+    run(mut link, mut c, 200)
+    assert c.target() == 2
+}
+
+test "concurrency: ramp-up right after a change is not measured" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    c.sample(0, 4, 0)
+    // A burst inside the settling half window must not raise the baseline.
+    c.sample(500_000_000, 4, 900_000_000)
+    c.sample(1_500_000_000, 4, 904_000_000)
+    assert c.target() == 5
+    c.sample(1_600_000_000, 5, 904_000_000)
+    c.sample(2_100_000_000, 5, 904_000_000)
+    c.sample(3_100_000_000, 5, 909_000_000)
+    assert c.target() == 7
+}
+
+test "concurrency: a window without enough active workers is not judged" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    for i in 0u64..100 { c.sample(i * TICK_NS, 3, i * 1000) }
+    assert c.target() == 4
+    for i in 100u64..116 { c.sample(i * TICK_NS, if i == 110 { 3 } else { 4 }, i * 1000) }
+    assert c.target() == 4
+}
+
+test "concurrency: no bytes is no reason to add or remove workers" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    for i in 0u64..2000 {
+        c.sample(i * TICK_NS, c.target(), 0)
+        assert c.target() >= 3 && c.target() <= 5
+    }
+}
+
+test "concurrency: busy lowers the target and sets a ceiling for 30 s" {
+    let link = Link.new(1000)
+    let c = Concurrency.new(ConcurrencyOptions { start: 10 })
+    run(mut link, mut c, 3)
+    c.on_busy(link.now, 7, .Some(2000))
+    let busy_at = link.now
+    assert c.target() == 6
+    assert c.blocked_until_ns() == busy_at + 2 * SECOND_NS
+    while link.now < busy_at + 29 * SECOND_NS {
+        run(mut link, mut c, 1)
+        assert c.target() <= 6
+    }
+    run(mut link, mut c, 300)
+    assert c.target() > 6
+}
+
+test "concurrency: busy never raises the target or passes the minimum" {
+    let c = Concurrency.new(ConcurrencyOptions { min: 2, start: 3 })
+    c.on_busy(0, 20, .Some(1))
+    assert c.target() == 3
+    c.on_busy(0, 1, .Some(1))
+    assert c.target() == 2
+    c.on_busy(0, 0, .Some(std.u64.MAX))
+    assert c.target() == 2
+}
+
+test "concurrency: backoff doubles up to 30 s and resets after a good window" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    let now: u64 = 5
+    for want_ms in [500u64, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        c.on_busy(now, 4, .None)
+        assert c.blocked_until_ns() == now + want_ms * 1_000_000
+        now = c.blocked_until_ns()
+    }
+    let link = Link { capacity: 1000, now, total: 0 }
+    run(mut link, mut c, 16)
+    assert c.blocked_until_ns() == 0
+    c.on_busy(link.now, 4, .None)
+    assert c.blocked_until_ns() == link.now + 500_000_000
+}
+
+test "concurrency: one burst of refusals backs off once" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    c.on_busy(0, 4, .None)
+    c.on_busy(1000, 3, .None)
+    assert c.blocked_until_ns() == 500_000_000
+    assert c.target() == 2
+    c.on_busy(2000, 2, .Some(3000))
+    assert c.blocked_until_ns() == 3_000_002_000
+}
+
+test "concurrency: good traffic during a block does not reset the backoff" {
+    let link = Link.new(1000)
+    let c = Concurrency.new(ConcurrencyOptions {})
+    for want_ms in [500u64, 1000, 2000, 4000] {
+        c.on_busy(link.now, c.target(), .None)
+        assert c.blocked_until_ns() == link.now + want_ms * 1_000_000
+        run(mut link, mut c, want_ms / 100)
+    }
+}
+
+test "concurrency: two resets within a window lower the target by one" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    c.on_reset(0, 4)
+    assert c.target() == 4
+    c.on_reset(2 * SECOND_NS, 4)
+    assert c.target() == 4
+    c.on_reset(3 * SECOND_NS, 4)
+    assert c.target() == 3
+    c.on_reset(3 * SECOND_NS, 3)
+    assert c.target() == 3
+}
+
+test "concurrency: the target stays within its limits" {
+    verify.property(seed: 13, trials: 200) { mut t =>
+        let low = t.uint_span(1, 5).to_u32()
+        let high = low + t.uint_span(0, 12).to_u32()
+        let start = t.uint_span(0, 20).to_u32()
+        let c = Concurrency.new(ConcurrencyOptions { min: low, start, max: high })
+        let now: u64 = 0
+        let total: u64 = 0
+        let ok = true
+        for _ in 0..t.uint_span(1, 150) {
+            now += t.uint_span(0, 1500) * 1_000_000
+            total += t.uint_span(0, 5_000_000)
+            let active = if t.pick(4) == 0 { t.uint_span(0, 24).to_u32() } else { c.target() }
+            match t.pick(12) {
+                0 => c.on_busy(now, active, .None)
+                1 => c.on_busy(now, active, .Some(t.uint_span(0, 3000)))
+                2 => c.on_reset(now, active)
+                _ => c.sample(now, active, total)
+            }
+            if c.target() < low || c.target() > high { ok = false }
+        }
+        ok
+    }
+}
+
+test "concurrency: settles near the link's best count" {
+    verify.property(seed: 14, trials: 60) { mut t =>
+        let capacity = t.uint_span(1, 32).to_u32()
+        let start = t.uint_span(1, 32).to_u32()
+        let link = Link.new(capacity)
+        let c = Concurrency.new(ConcurrencyOptions { start })
+        run(mut link, mut c, 2500)
+        let ok = true
+        for _ in 0..1000 {
+            run(mut link, mut c, 1)
+            let target = c.target()
+            if target + 2 < capacity || target > capacity + 2 { ok = false }
+        }
+        ok
+    }
+}

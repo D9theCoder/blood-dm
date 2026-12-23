@@ -1,0 +1,213 @@
+namespace engine
+
+priv const HOLD_WINDOWS: u32 = 8
+priv const MAX_PROBE_STEP: u32 = 4
+priv const CEILING_NS: u64 = 30_000_000_000
+priv const FIRST_BACKOFF_MS: u64 = 500
+priv const MAX_BACKOFF_MS: u64 = 30_000
+
+@derive(Copy)
+pub struct ConcurrencyOptions {
+    pub min: u32 = 1
+    pub start: u32 = 4
+    pub max: u32 = 32
+    pub window_ms: u64 = 1000
+    pub gain: f64 = 0.05
+}
+
+@derive(Copy)
+priv enum Phase {
+    /// Measure for `left` more windows. The last one is the next probe's baseline.
+    Hold { left: u32 }
+    /// `target` was raised by `step` from `from`.
+    Up { from: u32, step: u32 }
+    /// `target` is below `from`, the count that the baseline belongs to.
+    Down { from: u32 }
+}
+
+/// Finds the worker count that gives the best total throughput: it changes the count, measures,
+/// and keeps the change only when it helps.
+@derive(Copy)
+pub struct Concurrency {
+    priv options: ConcurrencyOptions
+    priv target: u32
+    priv phase: Phase
+    priv next_up: bool
+    priv baseline_bps: f64
+    /// The first half window after a change is ramp-up and is not measured.
+    priv settling: bool
+    priv timing: bool
+    priv window_start_ns: u64
+    priv window_start_bytes: u64
+    priv ceiling: u32
+    priv ceiling_until_ns: u64
+    priv blocked_until_ns: u64
+    priv backoff_ms: u64
+    priv reset_ns: Option<u64>
+}
+
+pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
+    let low = std.num.max(options.min, 1)
+    let high = std.num.max(options.max, low)
+    let start = std.num.clamp(options.start, low, high)
+    let window_ms = std.num.max(options.window_ms, 1)
+    Concurrency {
+        options: ConcurrencyOptions { min: low, start, max: high, window_ms, gain: options.gain },
+        target: start,
+        phase: .Hold { left: 1 },
+        next_up: true,
+        baseline_bps: 0.0,
+        settling: true,
+        timing: false,
+        window_start_ns: 0,
+        window_start_bytes: 0,
+        ceiling: high,
+        ceiling_until_ns: 0,
+        blocked_until_ns: 0,
+        backoff_ms: FIRST_BACKOFF_MS,
+        reset_ns: .None,
+    }
+}
+
+pub fn Concurrency.target(c: Concurrency) -> u32 { c.target }
+
+/// Takes the running count of delivered bytes. Call it often: it acts once per window.
+pub fn Concurrency.sample(mut c: Concurrency, now_ns: u64, active: u32, total_bytes: u64) {
+    if now_ns < c.blocked_until_ns {
+        c.timing = false
+        return
+    }
+    c.blocked_until_ns = 0
+    // Any other worker count would credit its throughput to `target`. A smaller total means the
+    // download restarted.
+    if active != c.target || total_bytes < c.window_start_bytes {
+        c.timing = false
+        c.window_start_bytes = 0
+        return
+    }
+    if !c.timing {
+        c.timing = true
+        c.window_start_ns = now_ns
+        c.window_start_bytes = total_bytes
+        return
+    }
+    let elapsed = now_ns.saturating_sub(c.window_start_ns)
+    let window_ns = c.options.window_ms.saturating_mul(1_000_000)
+    let needed = if c.settling { window_ns / 2 } else { window_ns }
+    if elapsed < needed { return }
+    let bytes = total_bytes - c.window_start_bytes
+    c.window_start_ns = now_ns
+    c.window_start_bytes = total_bytes
+    if c.settling {
+        c.settling = false
+        return
+    }
+    if bytes > 0 { c.backoff_ms = FIRST_BACKOFF_MS }
+    concurrency_judge(mut c, now_ns, bytes.to_f64() * 1.0e9 / elapsed.to_f64())
+}
+
+/// The host refused a request with `429` or `503`. `active` includes that request.
+pub fn Concurrency.on_busy(mut c: Concurrency, now_ns: u64, active: u32, retry_after_ms: Option<u64>) {
+    let allowed = std.num.max(c.options.min, active.saturating_sub(1))
+    let lowered = std.num.min(c.target, allowed)
+    c.ceiling = lowered
+    c.ceiling_until_ns = now_ns.saturating_add(CEILING_NS)
+    let asked = retry_after_ms ?? 0
+    if asked > 0 {
+        let until = now_ns.saturating_add(asked.saturating_mul(1_000_000))
+        c.blocked_until_ns = std.num.max(c.blocked_until_ns, until)
+    } else if now_ns >= c.blocked_until_ns {
+        // Refusals that arrive during a block answer requests sent before it, so one burst
+        // backs off once.
+        c.blocked_until_ns = now_ns.saturating_add(c.backoff_ms * 1_000_000)
+        c.backoff_ms = std.num.min(c.backoff_ms * 2, MAX_BACKOFF_MS)
+    }
+    concurrency_hold(mut c, lowered, true)
+}
+
+/// A connection was reset. One alone is normal; two within a window mean too many connections.
+pub fn Concurrency.on_reset(mut c: Concurrency, now_ns: u64, active: u32) {
+    let window_ns = c.options.window_ms.saturating_mul(1_000_000)
+    if c.reset_ns is .Some(first) && now_ns.saturating_sub(first) <= window_ns {
+        c.reset_ns = .None
+        concurrency_hold(mut c, std.num.max(c.options.min, c.target - 1), true)
+    } else {
+        c.reset_ns = .Some(now_ns)
+    }
+}
+
+/// When new requests are allowed again, or 0 when they are allowed now. `sample` clears it.
+pub fn Concurrency.blocked_until_ns(c: Concurrency) -> u64 { c.blocked_until_ns }
+
+priv fn concurrency_judge(mut c: Concurrency, now_ns: u64, bps: f64) {
+    match c.phase {
+        .Hold { left } => {
+            c.baseline_bps = bps
+            if left > 1 {
+                c.phase = .Hold { left: left - 1 }
+            } else {
+                concurrency_probe(mut c, now_ns)
+            }
+        }
+        .Up { from, step } => {
+            let margin = probe_margin(c.options.gain, from, c.target - from)
+            if bps > 0.0 && bps >= c.baseline_bps * (1.0 + margin) {
+                c.baseline_bps = bps
+                if !concurrency_raise(mut c, now_ns, std.num.min(step * 2, MAX_PROBE_STEP)) {
+                    concurrency_hold(mut c, c.target, false)
+                }
+            } else {
+                concurrency_hold(mut c, from, false)
+            }
+        }
+        .Down { from } => {
+            let margin = probe_margin(c.options.gain, from, from - c.target)
+            // The baseline stays that of `from`, so a chain of small losses cannot add up.
+            if c.baseline_bps > 0.0 && bps >= c.baseline_bps * (1.0 - margin) {
+                if c.target > c.options.min {
+                    concurrency_change(mut c, c.target - 1, .Down { from })
+                } else {
+                    concurrency_hold(mut c, c.target, true)
+                }
+            } else {
+                concurrency_hold(mut c, c.target + 1, true)
+            }
+        }
+    }
+}
+
+// One more connection on top of `n` can add at most 1/n. Above 10 connections, half of that is
+// less than the default gain, and a fixed threshold would reject probes that scale perfectly.
+priv fn probe_margin(gain: f64, from: u32, delta: u32) -> f64 {
+    let half_share = delta.to_f64() / (2.0 * from.to_f64())
+    if gain < half_share { gain } else { half_share }
+}
+
+priv fn concurrency_probe(mut c: Concurrency, now_ns: u64) {
+    if c.next_up && concurrency_raise(mut c, now_ns, 1) { return }
+    if c.target > c.options.min {
+        concurrency_change(mut c, c.target - 1, .Down { from: c.target })
+    } else if !concurrency_raise(mut c, now_ns, 1) {
+        c.phase = .Hold { left: HOLD_WINDOWS }
+    }
+}
+
+priv fn concurrency_raise(mut c: Concurrency, now_ns: u64, step: u32) -> bool {
+    let limit = if now_ns < c.ceiling_until_ns { c.ceiling } else { c.options.max }
+    let raised = std.num.min(c.target.saturating_add(step), limit)
+    if raised <= c.target { return false }
+    concurrency_change(mut c, raised, .Up { from: c.target, step })
+    true
+}
+
+priv fn concurrency_hold(mut c: Concurrency, target: u32, next_up: bool) {
+    c.next_up = next_up
+    concurrency_change(mut c, target, .Hold { left: HOLD_WINDOWS })
+}
+
+priv fn concurrency_change(mut c: Concurrency, target: u32, phase: Phase) {
+    c.target = target
+    c.phase = phase
+    c.settling = true
+    c.timing = false
+}
