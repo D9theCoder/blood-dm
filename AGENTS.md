@@ -37,14 +37,21 @@ These guidelines apply to every coding agent working in this repository.
 
 ## 3. Blood Development Workflow
 
-- **Inner loop:** Edit code, then run `blood test --skip-tag slow` (or `blood test --engine vm` when running pure tests without linking).
+- **Inner loop (CPU- & SSD-light):**
+  - Prefer `blood test --engine vm` for pure packages (`engine`, `webpage`, `queue`, `ipc`, `film`, headless logic) to skip LLVM codegen and native linking during iteration.
+  - Scope native tests to the changed package (`blood test <pkg> --skip-tag slow` or `--failed`) and rely on Blood's verdict cache.
+  - Use `--dev` (default `-O0`) for quick local/UI iteration; reserve `--release` (`-O3`) and full-workspace `blood test` for the single finish gate.
+  - Avoid running two heavy native LLVM builds simultaneously across parallel worktrees/agents (pair pure/VM or JS/extension work against one native build).
+- **Build & cache trimming (SSD hygiene):**
+  - Keep `.blood/store-*` trimmed by running `blood cache prune --max-gb 1` after heavy builds/sprints.
+  - Do not leave stray `.exe` build outputs in the repo root (build into `target/` with `-o target/...` or remove temporary binaries after local tests), and prune `.blood/` inside retired worktrees.
 - **Finish gate (run once at the end of every task):**
   ```powershell
   blood check
   blood lint
   blood test
   ```
-  Plus `blood build` for binary targets.
+  Plus `blood build` for binary targets (relying on GitHub CI when avoiding duplicate local heavy builds if agreed with the user).
 - **Deterministic testing first:**
   - Abstract transport, clock, disk I/O, and external processes behind Blood `service` / `layer` definitions (`needs` / `provide`).
   - Test all scheduler algorithms (EWMA work-stealing, adaptive concurrency backoff, `If-Range` / `ETag` mismatch recovery, endgame tail hedging, crash recovery) deterministically using `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, and `pkg/verify` before testing against live networks.
