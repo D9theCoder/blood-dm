@@ -229,7 +229,7 @@ test "an expired download that the browser starts again goes on, and the browser
         std.sys.Fs.make_dir_all("/dl")?
         std.sys.Fs.make_dir_all("/data")?
         let old = page("a.bin?sig=1", 1, 24 * MIB)
-        old.uses = 4
+        old.uses = 8
         old.cut_after = 2 * MIB
         transport.scripted.Script.page(old)
         for sig in 1..3 {

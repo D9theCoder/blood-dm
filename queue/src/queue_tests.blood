@@ -304,7 +304,7 @@ test "a refused address waits for a fresh one, and cookies never reach the datab
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
         std.sys.Fs.make_dir_all(DIR)?
         let old = test_page("a?sig=1", 1, 24 * MIB)
-        old.uses = 4
+        old.uses = 8
         old.cut_after = 2 * MIB
         transport.scripted.Script.page(old)
         let gone = test_page("a?sig=1", 1, 0)
@@ -385,7 +385,7 @@ test "a file that changes starts over, and the store forgets the old bytes at on
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
         std.sys.Fs.make_dir_all(DIR)?
         let old = test_page("a", 1, 24 * MIB)
-        old.uses = 4
+        old.uses = 8
         old.cut_after = 5 * MIB
         transport.scripted.Script.page(old)
         let new = test_page("a", 2, 9 * MIB + 5)

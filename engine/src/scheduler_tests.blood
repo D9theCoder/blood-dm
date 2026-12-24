@@ -8,17 +8,20 @@ priv fn send(mut s: Scheduler, now_ms: u64, ev: Event) -> Vec<Command> {
     out
 }
 
+/// A small start keeps the expected commands short.
+priv fn four_workers() -> SchedulerOptions { SchedulerOptions { concurrency: ConcurrencyOptions { start: 4 } } }
+
 priv fn opened(worker: u32, size: u64) -> Event { .Opened { worker, size: .Some(size), ranges: true } }
 
 test "the first request is open-ended from byte 0, with no probe before it" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let out = send(mut s, 0, .Begin)
     assert out.len() == 1
     assert out[0] == .Start { worker: 0, span: Span { start: 0, end: UNKNOWN_END }, open_ended: true }
 }
 
 test "a large file adds leases backward from its end while worker 0 keeps streaming" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let out = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     let edge = 100 * SCHED_MIB
@@ -51,25 +54,29 @@ test "the first leases leave room for later workers, so nobody has to cut a runn
         }
         if c is .Shrink { worker, .. } { assert worker == 0 }
     }
-    assert starts == 3
+    assert starts == 7
+    // Only worker 0 can give away bytes for free, so it keeps enough for as many workers again.
     let first = s.worker_span(0) ?? Span { start: 0, end: 0 }
-    assert first.len() >= 20 * SCHED_MIB
+    assert first.len() >= 12 * SCHED_MIB
 }
 
-test "a lease lasts for several round trips, also when the rest of the file is short" {
-    let s = Scheduler.new(SchedulerOptions {})
+test "a lease grows with the round trip, from half of an equal share up to a whole one" {
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 32 * SCHED_MIB))
     let bps = (10 * SCHED_MIB).to_f64()
-    s.warm_open_ns = 0.1e9
-    assert lease_len(s, 8 * SCHED_MIB, bps) == 8 * SCHED_MIB
     s.warm_open_ns = 0.01e9
-    assert lease_len(s, 8 * SCHED_MIB, bps) == SCHED_MIB
+    assert lease_len(s, 80 * SCHED_MIB, bps) == 10 * SCHED_MIB
+    s.warm_open_ns = 0.06e9
+    assert lease_len(s, 80 * SCHED_MIB, bps) == 15 * SCHED_MIB
+    s.warm_open_ns = 0.1e9
+    assert lease_len(s, 80 * SCHED_MIB, bps) == 20 * SCHED_MIB
     assert lease_len(s, 800 * SCHED_MIB, bps) == 30 * SCHED_MIB
+    assert lease_len(s, SCHED_MIB, bps) == SCHED_MIB
 }
 
 test "a small file finishes on worker 0 alone" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     assert send(mut s, 50, opened(0, SCHED_MIB)).is_empty()
     assert send(mut s, 60, .Received { worker: 0, len: SCHED_MIB }).is_empty()
@@ -78,13 +85,13 @@ test "a small file finishes on worker 0 alone" {
 }
 
 test "a server without ranges or without a size gets one sequential request" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     assert send(mut s, 50, .Opened { worker: 0, size: .Some(100 * SCHED_MIB), ranges: false }).is_empty()
     assert send(mut s, 500, .Received { worker: 0, len: 4 * SCHED_MIB }).is_empty()
     assert send(mut s, 600, .Tick).is_empty()
 
-    let u = Scheduler.new(SchedulerOptions {})
+    let u = Scheduler.new(four_workers())
     let _ = send(mut u, 0, .Begin)
     assert send(mut u, 50, .Opened { worker: 0, size: .None, ranges: true }).is_empty()
     assert send(mut u, 60, .Received { worker: 0, len: 12_345 }).is_empty()
@@ -94,7 +101,7 @@ test "a server without ranges or without a size gets one sequential request" {
 }
 
 test "a reset without range support starts the file over" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 50, .Opened { worker: 0, size: .Some(100 * SCHED_MIB), ranges: false })
     let _ = send(mut s, 500, .Received { worker: 0, len: 4 * SCHED_MIB })
@@ -104,7 +111,7 @@ test "a reset without range support starts the file over" {
 }
 
 test "a changed validator discards every byte and restarts" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     let _ = send(mut s, 200, .Received { worker: 0, len: SCHED_MIB })
@@ -117,7 +124,7 @@ test "a changed validator discards every byte and restarts" {
 }
 
 test "a different file size from another worker counts as a change" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     let out = send(mut s, 200, opened(1, 90 * SCHED_MIB))
@@ -125,7 +132,7 @@ test "a different file size from another worker counts as a change" {
 }
 
 test "an expired URL keeps the finished bytes and resumes after a refresh" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     let _ = send(mut s, 200, .Received { worker: 0, len: 3 * SCHED_MIB })
@@ -138,14 +145,14 @@ test "an expired URL keeps the finished bytes and resumes after a refresh" {
 }
 
 test "a permanent refusal aborts" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let out = send(mut s, 40, .Failed { worker: 0, cause: .Rejected { status: 404 } })
     assert out.len() == 1 && out[0] == .Abort { cause: .Rejected { status: 404 } }
 }
 
 test "a failure after the last byte still completes the download" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 50, opened(0, SCHED_MIB))
     let _ = send(mut s, 60, .Received { worker: 0, len: SCHED_MIB })
@@ -172,7 +179,7 @@ test "resuming a finished download completes at once" {
 }
 
 test "429 lowers the worker count and waits for Retry-After" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     assert send(mut s, 200, .Failed { worker: 3, cause: .Busy { retry_after_ms: .Some(2000) } }).is_empty()
@@ -183,7 +190,7 @@ test "429 lowers the worker count and waits for Retry-After" {
 }
 
 test "requests that fail together count as one failure" {
-    let s = Scheduler.new(SchedulerOptions { max_failures: 3 })
+    let s = Scheduler.new(SchedulerOptions { concurrency: ConcurrencyOptions { start: 4 }, max_failures: 3 })
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     assert s.active_workers() == 4
@@ -204,7 +211,7 @@ test "requests that fail together count as one failure" {
 }
 
 test "new connections spread over the addresses and leave a broken one" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     assert s.edge(0) is .None
     s.use_edges(3)
@@ -224,7 +231,7 @@ test "new connections spread over the addresses and leave a broken one" {
 }
 
 test "a warm connection that DNS placed is used again after the addresses are known" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 400 * SCHED_MIB))
     let _ = send(mut s, 200, opened(1, 400 * SCHED_MIB))
@@ -235,7 +242,7 @@ test "a warm connection that DNS placed is used again after the addresses are kn
 }
 
 test "a lower maximum stops surplus workers at once and loses no byte range" {
-    let s = Scheduler.new(SchedulerOptions {})
+    let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 400 * SCHED_MIB))
     assert s.active_workers() == 4

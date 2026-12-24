@@ -302,7 +302,7 @@ test "the add dialog waits for a web link" {
 
 test "each setting gives one order with its key" {
     let keys = ["dir", "workers.min", "workers.start", "workers.max", "proxy", "headers", "ffmpeg", "ytdlp"]
-    let values = ["E:\\x", "2", "8", "16", "http://p:1", "A: b", "C:\\f.exe", "C:\\y.exe"]
+    let values = ["E:\\x", "2", "6", "16", "http://p:1", "A: b", "C:\\f.exe", "C:\\y.exe"]
     let m = Model {}
     for i in 0..keys.len() {
         assert send(mut m, .ApplySetting(i)).is_empty()
@@ -341,7 +341,7 @@ test "a header that carries a login is refused in words and never shown as saved
 
 test "connection numbers stay in order" {
     let m = Model {}
-    for (row, text) in [(1u64, "0"), (1, "5"), (2, "33"), (3, "33"), (2, "x"), (3, "3"), (3, "")] {
+    for (row, text) in [(1u64, "0"), (1, "9"), (2, "33"), (3, "33"), (2, "x"), (3, "3"), (3, "")] {
         let _ = send(mut m, .SettingText { row, text: text.clone() })
         assert !can_save(m, row)
     }

@@ -66,7 +66,7 @@ Avoid wasting a round trip on a separate `HEAD` request before transferring, and
 
 ### 3.3 Adaptive Concurrency Control (Replacing Static Thread Caps)
 - Run a closed-loop concurrency controller instead of fixed 8/16/32 connection limits.
-- Start conservatively (e.g., 4 workers for large files) and periodically probe `+1` / `-1` worker counts over short measurement windows.
+- Start conservatively (8 workers for large files) and periodically probe `+1` / `-1` worker counts over short measurement windows.
 - Scale up only when aggregate throughput improves beyond a minimum hysteresis threshold.
 - Back off immediately on HTTP `429` / `503` (respecting `Retry-After`), `GOAWAY`, connection resets, or rising tail latency (leveraging `pkg/schedule` jittered backoff patterns).
 

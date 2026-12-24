@@ -37,12 +37,13 @@ test "concurrency: options are made consistent" {
     let c = Concurrency.new(ConcurrencyOptions { min: 0, start: 0, max: 0, window_ms: 0 })
     assert c.target() == 1
     assert Concurrency.new(ConcurrencyOptions { start: 99 }).target() == 32
+    assert Concurrency.new(ConcurrencyOptions {}).target() == 8
     assert c.blocked_until_ns() == 0
 }
 
 test "concurrency: startup doubles the count while throughput keeps up" {
     let link = Link.new(1000)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     for want in [8u32, 16, 32] {
         // One tick opens the short window and two fill it.
         assert ticks_to_change(mut link, mut c) == 3
@@ -53,21 +54,21 @@ test "concurrency: startup doubles the count while throughput keeps up" {
 test "concurrency: startup ends at the count the link needs" {
     for capacity in [4u32, 5] {
         let link = Link.new(capacity)
-        let c = Concurrency.new(ConcurrencyOptions {})
+        let c = Concurrency.new(ConcurrencyOptions { start: 4 })
         let _ = ticks_to_change(mut link, mut c)
         assert c.target() == 8
         run(mut link, mut c, 13)
         assert c.target() == capacity
     }
     let link = Link.new(9)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     run(mut link, mut c, 6)
     assert c.target() == 16
     run(mut link, mut c, 13)
     assert c.target() == 9
     // 4 to 8 workers still paid well for 7, so startup lands one too high and a probe corrects it.
     let seven = Link.new(7)
-    let d = Concurrency.new(ConcurrencyOptions {})
+    let d = Concurrency.new(ConcurrencyOptions { start: 4 })
     run(mut seven, mut d, 19)
     assert d.target() == 8
     run(mut seven, mut d, 120)
@@ -76,7 +77,7 @@ test "concurrency: startup ends at the count the link needs" {
 
 test "concurrency: after startup, probes move by doubling steps" {
     let link = Link.new(1000)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     c.on_busy(0, 5, .Some(1))
     assert c.target() == 4
     link.now = 31 * SECOND_NS
@@ -88,7 +89,7 @@ test "concurrency: after startup, probes move by doubling steps" {
 
 test "concurrency: a useless probe goes back, holds eight windows, then alternates" {
     let link = Link.new(4)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     run(mut link, mut c, 16)
     assert c.target() == 4
     for want in [3u32, 4, 5, 4, 3] {
@@ -101,13 +102,13 @@ test "concurrency: a useless probe goes back, holds eight windows, then alternat
 
 test "concurrency: a down probe that costs nothing is kept" {
     let link = Link.new(2)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     run(mut link, mut c, 200)
     assert c.target() == 2
 }
 
 test "concurrency: ramp-up right after a change is not measured" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     c.on_busy(0, 5, .Some(1))
     let now = SECOND_NS
     let total: u64 = 0
@@ -125,7 +126,7 @@ test "concurrency: ramp-up right after a change is not measured" {
 }
 
 test "concurrency: startup trusts growth at once but no growth only from settled workers" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     let quarter = SECOND_NS / 4
     c.sample(0, 4, 0, 0)
     c.sample(quarter, 4, 0, 1_000_000)
@@ -149,7 +150,7 @@ test "concurrency: startup trusts growth at once but no growth only from settled
 }
 
 test "concurrency: a window without enough active workers is not judged" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     for i in 0u64..100 { c.sample(i * TICK_NS, 3, 3, i * 1000) }
     assert c.target() == 4
     for i in 100u64..111 { 
@@ -160,7 +161,7 @@ test "concurrency: a window without enough active workers is not judged" {
 }
 
 test "concurrency: no bytes is no reason to add or remove workers" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     for i in 0u64..2000 {
         c.sample(i * TICK_NS, c.target(), c.target(), 0)
         assert c.target() >= 3 && c.target() <= 5
@@ -194,7 +195,7 @@ test "concurrency: busy never raises the target or passes the minimum" {
 }
 
 test "concurrency: backoff doubles up to 30 s and resets after a good window" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     let now: u64 = 5
     for want_ms in [500u64, 1000, 2000, 4000, 8000, 16000, 30000, 30000] {
         c.on_busy(now, 4, .None)
@@ -209,7 +210,7 @@ test "concurrency: backoff doubles up to 30 s and resets after a good window" {
 }
 
 test "concurrency: a lower maximum acts at once and a higher one starts a new climb" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     let link = Link.new(100)
     run(mut link, mut c, 100)
     // It can be one lower during a probe.
@@ -230,7 +231,7 @@ test "concurrency: a lower maximum acts at once and a higher one starts a new cl
 }
 
 test "concurrency: one burst of refusals backs off once" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     c.on_busy(0, 4, .None)
     c.on_busy(1000, 3, .None)
     assert c.blocked_until_ns() == 500_000_000
@@ -241,7 +242,7 @@ test "concurrency: one burst of refusals backs off once" {
 
 test "concurrency: good traffic during a block does not reset the backoff" {
     let link = Link.new(1000)
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     for want_ms in [500u64, 1000, 2000, 4000] {
         c.on_busy(link.now, c.target(), .None)
         assert c.blocked_until_ns() == link.now + want_ms * 1_000_000
@@ -250,7 +251,7 @@ test "concurrency: good traffic during a block does not reset the backoff" {
 }
 
 test "concurrency: two resets within a window lower the target by one" {
-    let c = Concurrency.new(ConcurrencyOptions {})
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     c.on_reset(0, 4)
     assert c.target() == 4
     c.on_reset(2 * SECOND_NS, 4)

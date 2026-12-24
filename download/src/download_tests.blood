@@ -6,7 +6,10 @@ priv const DIR: str = "/dl"
 
 priv fn job(url: str) -> Job { Job { url: url.clone(), dir: DIR } }
 
-priv fn fast() -> engine.Scheduler { engine.Scheduler.new(engine.SchedulerOptions {}) }
+/// The scripted hosts count requests, so the size of the first wave is fixed here.
+priv fn fast() -> engine.Scheduler {
+    engine.Scheduler.new(engine.SchedulerOptions { concurrency: engine.ConcurrencyOptions { start: 4 } })
+}
 
 priv fn page(url: str, size: u64) -> transport.scripted.Page {
     transport.scripted.Page { url: url.clone(), size, bps: 4 * MIB, first_byte_ms: 20 }

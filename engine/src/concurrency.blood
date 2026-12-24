@@ -13,7 +13,7 @@ priv const MAX_BACKOFF_MS: u64 = 30_000
 @derive(Copy)
 pub struct ConcurrencyOptions {
     pub min: u32 = 1
-    pub start: u32 = 4
+    pub start: u32 = 8
     pub max: u32 = 32
     pub window_ms: u64 = 1000
     pub gain: f64 = 0.05
