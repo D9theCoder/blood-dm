@@ -1,0 +1,908 @@
+namespace media
+
+priv const DASH_MAX_SEGMENTS: u64 = 200_000
+priv const DASH_MAX_NODES: u64 = 500_000
+/// Streams in one period. Real manifests have fewer than a hundred.
+priv const DASH_MAX_STREAMS: u64 = 1_000
+priv const DASH_MAX_URL: u64 = 8_192
+/// Bytes that all segments together may take. Without it, a small file with many streams of many segments
+/// fills the memory.
+priv const DASH_BUDGET: u64 = 268_435_456
+priv const DASH_SEGMENT_COST: u64 = 256
+priv const DASH_SECOND: u64 = 1_000_000_000
+priv const DASH_MAX_SECONDS: u64 = 1_000_000
+
+priv struct DashAttr {
+    name: str
+    value: str
+}
+
+/// An XML element. Names have no namespace prefix.
+priv struct DashNode {
+    name: str
+    line: u64
+    attrs: Vec<DashAttr> = []
+    /// Only for elements whose text counts.
+    text: str = ""
+    children: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct DashPeriod {
+    node: u64
+    start_ns: u64
+    length_ns: Option<u64>
+    is_last: bool
+}
+
+/// One Representation of one Period.
+priv struct DashStream {
+    track: Track
+    /// `Representation@id`
+    id: str
+    family: str
+}
+
+/// The systems that protect the streams of a kind that has no open stream so far.
+priv struct DashLocks {
+    video: str = ""
+    audio: str = ""
+    subtitle: str = ""
+}
+
+/// Everything that is the same for all segments of one Representation.
+priv struct DashSource {
+    /// `SegmentTemplate`, `SegmentList` or `SegmentBase` of the Representation, then of its parents.
+    chain: Vec<u64>
+    base: str
+    id: str
+    bandwidth: u64
+    line: u64
+}
+
+@derive(Copy)
+priv struct DashTime {
+    number: u64
+    time: u64
+    duration_ms: u64
+}
+
+/// A part of a URL template whose fixed values are already in place.
+priv enum DashPiece {
+    Text { text: str }
+    Number { width: u64 }
+    Time { width: u64 }
+}
+
+/// Reads a DASH manifest from `url`. The tracks are complete, with all segments of all periods.
+pub fn parse_dash(text: str, url: str) -> Manifest fails { Error } {
+    let nodes = dash_tree(text)?
+    if dash_get(nodes, 0, "type") == "dynamic" { fail Error.Live }
+    let base = dash_base(nodes, 0, url)?
+    let total = dash_duration(nodes, 0, "mediaPresentationDuration")?
+    let budget = DASH_BUDGET
+    let parts: Vec<Vec<DashStream>> = []
+    let longest: u64 = 0
+    let longest_ns: u64 = 0
+    let longest_has_video = false
+    let sum_ns: u64 = 0
+    for p in dash_periods(nodes, total)? {
+        let streams = dash_period(nodes, p, base, url, mut budget)?
+        sum_ns = sum_ns.saturating_add(p.length_ns ?? 0)
+        // An empty period is a placeholder without media.
+        if streams.is_empty() { continue }
+        let length_ns = p.length_ns ?? 0
+        let has_video = streams.any({ s => s.track.kind == .Video })
+        if (has_video && !longest_has_video) || (has_video == longest_has_video && length_ns > longest_ns) {
+            longest = parts.len()
+            longest_ns = length_ns
+            longest_has_video = has_video
+        }
+        parts.push(streams)
+    }
+    if parts.is_empty() { fail dash_bad(0, "a manifest without streams") }
+    let m = Manifest { tracks: dash_join(move parts, longest, mut budget)?, duration_ms: (total ?? sum_ns) / 1_000_000 }
+    dash_finish(mut m)?
+    m
+}
+
+priv fn dash_bad(line: u64, what: str) -> Error { .Malformed { line, what: what.clone() } }
+
+priv fn dash_line(nodes: Vec<DashNode>, at: u64) -> u64 { nodes[at].line }
+
+// --- XML ---
+
+/// The elements of the document. The first one is `MPD`.
+priv fn dash_tree(text: str) -> Vec<DashNode> fails { Error } {
+    let bom = "\u{feff}"
+    let source: view str = if text.starts_with(bom) { text[bom.len()..] } else { text[..] }
+    let scan = xml.Scanner.new()
+    scan.push(source)
+    scan.finish()
+    let nodes: Vec<DashNode> = []
+    let open: Vec<u64> = []
+    let line: u64 = 1
+    let counted: u64 = 0
+    while true {
+        let step = try {
+            scan.next()?
+        } catch {
+            e => {
+                // Before the root element, this is just not a manifest.
+                if nodes.is_empty() { fail Error.NotAManifest }
+                fail dash_bad(line + dash_lines(source, counted, scan.offset()), "broken XML")
+            }
+        }
+        let .Token { token } = step else { break }
+        line += dash_lines(source, counted, token.start)
+        counted = token.start
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if nodes.is_empty() {
+                    if !token.named(scan.buffer(), "MPD") { fail Error.NotAManifest }
+                } else if open.is_empty() {
+                    fail dash_bad(line, "a second root element")
+                }
+                if nodes.len() == DASH_MAX_NODES { fail Error.Unsupported { what: "more than $DASH_MAX_NODES elements" } }
+                let at = nodes.len()
+                if !open.is_empty() { nodes[open[open.len() - 1]].children.push(at) }
+                nodes.push(dash_node(token, scan.buffer(), line))
+                if token.kind is .StartTag { open.push(at) }
+            }
+            .EndTag => {
+                if open.is_empty() { fail dash_bad(line, "an end tag without a start") }
+                let last = open.len() - 1
+                if !token.named(scan.buffer(), nodes[open[last]].name) { fail dash_bad(line, "an end tag that does not fit") }
+                open.truncate(last)
+            }
+            .Text | .Cdata => {
+                let content = std.text.from_utf8_lossy(token.content(scan.buffer()))
+                if open.is_empty() {
+                    if content.trim().is_empty() { continue }
+                    if nodes.is_empty() { fail Error.NotAManifest }
+                    fail dash_bad(line, "text after the end")
+                }
+                let at = open[open.len() - 1]
+                if nodes[at].name == "BaseURL" || nodes[at].name == "Label" {
+                    nodes[at].text.push(if token.kind is .Text { xml.decode(content) } else { content })
+                }
+            }
+            _ => {}
+        }
+    }
+    if nodes.is_empty() { fail Error.NotAManifest }
+    if !open.is_empty() { fail dash_bad(dash_line(nodes, open[open.len() - 1]), "an element that does not end") }
+    nodes
+}
+
+priv fn dash_lines(source: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..std.num.min(to, source.len()) {
+        if source.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn dash_node(token: xml.Token, source: [u8], line: u64) -> DashNode {
+    let node = DashNode { name: std.text.from_utf8_lossy(token.local(source)), line }
+    let list = token.attrs(source)
+    while list.next(source) is .Some(a) {
+        let local = std.text.from_utf8_lossy(a.local(source))
+        // The only attribute with a prefix that counts is `xlink:href`.
+        let name: str = if a.prefix(source).len() == 0 { local } else { "ns:$local" }
+        node.attrs.push(DashAttr { name, value: a.value(source).trim() })
+    }
+    node
+}
+
+priv fn dash_find(nodes: Vec<DashNode>, at: u64, name: str) -> Option<str> {
+    for a in nodes[at].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+priv fn dash_get(nodes: Vec<DashNode>, at: u64, name: str) -> str { dash_find(nodes, at, name) ?? "" }
+
+/// The attribute of the first element in `chain` that has it.
+priv fn dash_inherit(nodes: Vec<DashNode>, chain: Vec<u64>, name: str) -> Option<str> {
+    for at in chain {
+        if dash_find(nodes, at, name) is .Some(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// The children called `name`, without those that a remote document would replace by nothing.
+priv fn dash_children(nodes: Vec<DashNode>, at: u64, name: str) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for c in nodes[at].children {
+        if nodes[c].name != name { continue }
+        if dash_find(nodes, c, "ns:href") is .Some(link) {
+            if link == "urn:mpeg:dash:resolve-to-zero:2013" { continue }
+            fail Error.Unsupported { what: "a part of the manifest in another file, in line ${nodes[c].line}" }
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn dash_child(nodes: Vec<DashNode>, at: u64, name: str) -> Option<u64> {
+    for c in nodes[at].children {
+        if nodes[c].name == name { return .Some(c) }
+    }
+    .None
+}
+
+priv fn dash_inherit_child(nodes: Vec<DashNode>, chain: Vec<u64>, name: str) -> Option<u64> {
+    for at in chain {
+        if dash_child(nodes, at, name) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+// --- Numbers ---
+
+priv fn dash_parse(text: str, line: u64) -> u64 fails { Error } {
+    (try std.num.parse_u64(text)).ok() ?? fail dash_bad(line, "a number is expected")
+}
+
+priv fn dash_number(nodes: Vec<DashNode>, chain: Vec<u64>, name: str) -> Option<u64> fails { Error } {
+    let .Some(text) = dash_inherit(nodes, chain, name) else { return .None }
+    .Some(dash_parse(text, dash_line(nodes, chain[0]))?)
+}
+
+priv fn dash_add(a: u64, b: u64, line: u64) -> u64 fails { Error } {
+    a.checked_add(b) ?? fail dash_bad(line, "a number that is too large")
+}
+
+priv fn dash_mul(a: u64, b: u64, line: u64) -> u64 fails { Error } {
+    a.checked_mul(b) ?? fail dash_bad(line, "a number that is too large")
+}
+
+/// `a * b / c` with an exact product. `c` is not 0.
+priv fn dash_scale(a: u64, b: u64, c: u64, round_up: bool, line: u64) -> u64 fails { Error } {
+    let (whole, rest) = std.u64.div_rem_wide(std.u64.mul_wide(a, b), c) ?? fail dash_bad(line, "a number that is too large")
+    if round_up && rest > 0 { dash_add(whole, 1, line)? } else { whole }
+}
+
+priv fn dash_ceil(a: u64, b: u64) -> u64 { a / b + (if a % b > 0 { 1 } else { 0 }) }
+
+/// An ISO 8601 duration such as `P1DT2H3M4.5S`, in nanoseconds.
+priv fn dash_duration(nodes: Vec<DashNode>, at: u64, name: str) -> Option<u64> fails { Error } {
+    let .Some(text) = dash_find(nodes, at, name) else { return .None }
+    let ns = dash_iso(text) ?? fail dash_bad(dash_line(nodes, at), "a wrong duration in $name")
+    .Some(ns)
+}
+
+priv fn dash_iso(text: str) -> Option<u64> {
+    if !text.starts_with("P") { return .None }
+    // `M` means months before the `T` and minutes after it.
+    let units: [(u8, u64, bool); 7] = [
+        ('Y', 31_536_000, false), ('M', 2_592_000, false), ('W', 604_800, false), ('D', 86_400, false),
+        ('H', 3_600, true), ('M', 60, true), ('S', 1, true),
+    ]
+    let at: u64 = 1
+    let next: u64 = 0
+    let in_time = false
+    let seen = false
+    let total: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 'T' && !in_time {
+            in_time = true
+            seen = false
+            at += 1
+            continue
+        }
+        let from = at
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        let whole = (try std.num.parse_u64(text[from..at])).ok()?
+        if whole > DASH_MAX_SECONDS { return .None }
+        let fraction: u64 = 0
+        let has_fraction = at < text.len() && text.byte(at) == '.'
+        if has_fraction {
+            at += 1
+            let digits: u64 = 0
+            let unit = DASH_SECOND
+            while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+                unit = unit / 10
+                fraction += (text.byte(at) - '0').to_u64() * unit
+                digits += 1
+                at += 1
+            }
+            if digits == 0 { return .None }
+        }
+        if at == text.len() { return .None }
+        let letter = text.byte(at)
+        at += 1
+        let seconds: Option<u64> = .None
+        for i in next..units.len() {
+            let (name, size, timed) = units[i]
+            if name == letter && timed == in_time {
+                seconds = .Some(whole * size)
+                next = i + 1
+                break
+            }
+        }
+        if has_fraction && letter != 'S' { return .None }
+        let more = seconds?
+        if more > DASH_MAX_SECONDS { return .None }
+        total += more * DASH_SECOND + fraction
+        if total > DASH_MAX_SECONDS * DASH_SECOND { return .None }
+        seen = true
+    }
+    if seen { .Some(total) } else { .None }
+}
+
+/// `first-last`, both included.
+priv fn dash_range(text: str, line: u64) -> engine.Span fails { Error } {
+    let at = std.text.find_byte_in(text, 0, text.len(), '-')
+    if at == text.len() { fail dash_bad(line, "a wrong byte range") }
+    let first = dash_parse(text[..at], line)?
+    let last = dash_parse(text[at + 1..], line)?
+    if last < first { fail dash_bad(line, "a wrong byte range") }
+    hls_span(first, dash_add(last - first, 1, line)?, line)?
+}
+
+/// `25` or `30000/1001`. 0 when it is neither.
+priv fn dash_rate(text: str) -> f64 {
+    let at = std.text.find_byte_in(text, 0, text.len(), '/')
+    let above = (try std.num.parse_f64(text[..at])).ok() ?? 0.0
+    let below = if at < text.len() { (try std.num.parse_f64(text[at + 1..])).ok() ?? 0.0 } else { 1.0 }
+    let rate = above / below
+    if above > 0.0 && below > 0.0 && rate <= 1000.0 { rate } else { 0.0 }
+}
+
+// --- Addresses ---
+
+priv fn dash_url(base: str, text: str, line: u64) -> str fails { Error } {
+    let url = engine.resolve_redirect(base, text) ?? fail Error.Unsupported { what: "an address that is not HTTP, in line $line" }
+    if url.len() > DASH_MAX_URL { fail Error.Unsupported { what: "an address that is too long, in line $line" } }
+    url
+}
+
+/// The first `BaseURL` of the element that can be used. The others are copies of the same files.
+priv fn dash_base(nodes: Vec<DashNode>, at: u64, base: str) -> str fails { Error } {
+    let refused: u64 = 0
+    for c in nodes[at].children {
+        if nodes[c].name != "BaseURL" { continue }
+        let url = engine.resolve_redirect(base, nodes[c].text)
+        if url is .Some(good) && good.len() <= DASH_MAX_URL { return good.clone() }
+        if refused == 0 { refused = nodes[c].line }
+    }
+    if refused > 0 { fail Error.Unsupported { what: "an address that is not HTTP or is too long, in line $refused" } }
+    base.clone()
+}
+
+/// Splits a template such as `$RepresentationID$/$Number%05d$.m4s`.
+priv fn dash_template(text: str, s: DashSource) -> Vec<DashPiece> fails { Error } {
+    let out: Vec<DashPiece> = []
+    let fixed = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_byte_in(text, at, text.len(), '$')
+        fixed.push(text[at..open])
+        if open == text.len() { break }
+        let close = std.text.find_byte_in(text, open + 1, text.len(), '$')
+        if close == text.len() { fail dash_bad(s.line, "a wrong address template") }
+        let inside: str = text[open + 1..close]
+        at = close + 1
+        if inside.is_empty() {
+            fixed.push("$$")
+            continue
+        }
+        if inside == "RepresentationID" {
+            fixed.push(s.id)
+            continue
+        }
+        let percent = std.text.find_byte_in(inside, 0, inside.len(), '%')
+        let width = dash_width(inside[percent..]) ?? fail dash_bad(s.line, "a wrong address template")
+        match inside[..percent] {
+            "Bandwidth" => fixed.push(dash_padded(s.bandwidth, width))
+            "Number" => {
+                out.push(.Text(std.mem.take(mut fixed)))
+                out.push(.Number(width))
+            }
+            "Time" => {
+                out.push(.Text(std.mem.take(mut fixed)))
+                out.push(.Time(width))
+            }
+            "SubNumber" => fail Error.Unsupported { what: "segment sequences, in line ${s.line}" }
+            _ => fail dash_bad(s.line, "a wrong address template")
+        }
+    }
+    out.push(.Text(fixed))
+    out
+}
+
+/// The width in a format such as `%05d`. No format means 1.
+priv fn dash_width(format: str) -> Option<u64> {
+    if format.is_empty() { return .Some(1) }
+    let n = format.len()
+    if n < 4 || n > 5 || !format.starts_with("%0") || format.byte(n - 1) != 'd' { return .None }
+    (try std.num.parse_u64(format[2..n - 1])).ok()
+}
+
+priv fn dash_padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= width { digits } else { "${"0".repeat(width - digits.len())}$digits" }
+}
+
+priv fn dash_fill(pieces: Vec<DashPiece>, number: u64, time: u64) -> str {
+    let out = ""
+    for p in pieces {
+        match p {
+            .Text(text) => out.push(text)
+            .Number(width) => out.push(dash_padded(number, width))
+            .Time(width) => out.push(dash_padded(time, width))
+        }
+    }
+    out
+}
+
+// --- Periods and streams ---
+
+priv fn dash_periods(nodes: Vec<DashNode>, total_ns: Option<u64>) -> Vec<DashPeriod> fails { Error } {
+    let list = dash_children(nodes, 0, "Period")?
+    let out: Vec<DashPeriod> = []
+    // Unknown after a period without a length.
+    let clock: Option<u64> = .Some(0)
+    for i in 0..list.len() {
+        let line = dash_line(nodes, list[i])
+        let start = dash_duration(nodes, list[i], "start")? ?? clock ?? fail dash_bad(line, "a period without a start")
+        let is_last = i + 1 == list.len()
+        let length = dash_duration(nodes, list[i], "duration")?
+        if length.is_none() {
+            let end = if is_last { total_ns } else { dash_duration(nodes, list[i + 1], "start")? }
+            if end is .Some(e) {
+                if e < start { fail dash_bad(line, "a period that ends before it starts") }
+                length = .Some(e - start)
+            }
+        }
+        clock = if length is .Some(l) { .Some(start + l) } else { .None }
+        out.push(DashPeriod { node: list[i], start_ns: start, length_ns: length, is_last })
+    }
+    out
+}
+
+/// The open streams of a period. Fails when a kind that the film needs is there only with DRM.
+priv fn dash_period(nodes: Vec<DashNode>, p: DashPeriod, base: str, url: str, mut budget: u64) -> Vec<DashStream>
+    fails { Error } {
+    let out: Vec<DashStream> = []
+    let locks = DashLocks {}
+    let period_base = dash_base(nodes, p.node, base)?
+    for set in dash_children(nodes, p.node, "AdaptationSet")? {
+        if dash_is_trick(nodes, set) { continue }
+        let set_base = dash_base(nodes, set, period_base)?
+        for rep in dash_children(nodes, set, "Representation")? {
+            // A stream that depends on another one cannot be played alone.
+            if dash_is_trick(nodes, rep) || dash_find(nodes, rep, "dependencyId").is_some() { continue }
+            let .Some(kind) = dash_kind(nodes, rep, set) else { continue }
+            if dash_protection(nodes, rep, set) is .Some(system) {
+                match kind {
+                    .Video => if locks.video.is_empty() { locks.video = system.clone() }
+                    .Audio => if locks.audio.is_empty() { locks.audio = system.clone() }
+                    .Subtitle => if locks.subtitle.is_empty() { locks.subtitle = system.clone() }
+                }
+                continue
+            }
+            if out.len() == DASH_MAX_STREAMS { fail Error.Unsupported { what: "more than $DASH_MAX_STREAMS streams" } }
+            out.push(dash_stream(nodes, p, set, rep, kind, dash_base(nodes, rep, set_base)?, url, mut budget)?)
+        }
+    }
+    let has_video = out.any({ s => s.track.kind == .Video })
+    let has_sound = out.any({ s => s.track.kind == .Audio || dash_has_audio(s.track.codecs) })
+    if !locks.video.is_empty() && !has_video { fail Error.Drm { system: locks.video.clone() } }
+    if !locks.audio.is_empty() && !has_sound { fail Error.Drm { system: locks.audio.clone() } }
+    if !locks.subtitle.is_empty() && out.is_empty() { fail Error.Drm { system: locks.subtitle.clone() } }
+    out
+}
+
+priv fn dash_is_trick(nodes: Vec<DashNode>, at: u64) -> bool {
+    for c in nodes[at].children {
+        if nodes[c].name == "EssentialProperty" && dash_get(nodes, c, "schemeIdUri").contains("trickmode") { return true }
+    }
+    false
+}
+
+/// `.None` for images and for types that nobody knows.
+priv fn dash_kind(nodes: Vec<DashNode>, rep: u64, set: u64) -> Option<Kind> {
+    let chain: Vec<u64> = [rep, set]
+    let codecs = std.text.ascii_lower_str(dash_inherit(nodes, chain, "codecs") ?? "")
+    let content = dash_inherit(nodes, chain, "contentType") ?? ""
+    if content.is_empty() && dash_child(nodes, set, "ContentComponent") is .Some(c) { content = dash_get(nodes, c, "contentType") }
+    let mime = std.text.ascii_lower_str(dash_inherit(nodes, chain, "mimeType") ?? "")
+    for name in [std.text.ascii_lower_str(content), mime] {
+        if name.starts_with("video") { return .Some(.Video) }
+        if name.starts_with("audio") { return .Some(.Audio) }
+        if name.starts_with("text") || name.starts_with("application/ttml+xml") { return .Some(.Subtitle) }
+        if name.starts_with("image") { return .None }
+    }
+    if codecs.starts_with("stpp") || codecs.starts_with("wvtt") { return .Some(.Subtitle) }
+    if hls_has_video(codecs) { return .Some(.Video) }
+    if dash_has_audio(codecs) { return .Some(.Audio) }
+    .None
+}
+
+priv fn dash_has_audio(codecs: str) -> bool {
+    for codec in codecs.split(",") {
+        let name = std.text.ascii_lower_str(codec.trim())
+        for start in ["mp4a", "ac-3", "ec-3", "ac-4", "opus", "vorbis", "flac", "dts", "mp3", "mha1", "mhm1"] {
+            if name.starts_with(start) { return true }
+        }
+    }
+    false
+}
+
+/// The name of the system that protects a stream.
+priv fn dash_protection(nodes: Vec<DashNode>, rep: u64, set: u64) -> Option<str> {
+    let common: Option<str> = .None
+    let other: Option<str> = .None
+    for at in [rep, set] {
+        for c in nodes[at].children {
+            if nodes[c].name != "ContentProtection" { continue }
+            let scheme = std.text.ascii_lower_str(dash_get(nodes, c, "schemeIdUri"))
+            if scheme.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") { return .Some("Widevine") }
+            if scheme.contains("9a04f079-9840-4286-ab92-e65be0885f95") { return .Some("PlayReady") }
+            if scheme.contains("94ce86fb-07ff-4f43-adb8-93d2fa968ca2") { return .Some("FairPlay") }
+            if scheme.contains("e2719d58-a985-b3c9-781a-b030af78d30e") || scheme.contains("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b") {
+                return .Some("ClearKey")
+            }
+            if scheme == "urn:mpeg:dash:mp4protection:2011" {
+                common = .Some(dash_get(nodes, c, "value"))
+            } else {
+                other = .Some(scheme)
+            }
+        }
+    }
+    let .Some(name) = (if other.is_some() { other } else { common }) else { return .None }
+    .Some(if name.is_empty() { "unknown DRM" } else { name })
+}
+
+/// Codecs that can go on after each other in one track, such as `avc1.64001f` and `avc3.640028`.
+priv fn dash_family(codecs: str) -> str {
+    let first = std.text.ascii_lower_str(codecs.split(",")[0].split(".")[0].trim())
+    match first {
+        "avc3" => "avc1"
+        "hev1" => "hvc1"
+        "dvhe" => "dvh1"
+        "vp9" => "vp09"
+        _ => first
+    }
+}
+
+priv fn dash_stream(
+    nodes: Vec<DashNode>,
+    p: DashPeriod,
+    set: u64,
+    rep: u64,
+    kind: Kind,
+    base: str,
+    url: str,
+    mut budget: u64,
+) -> DashStream fails { Error } {
+    let chain: Vec<u64> = [rep, set]
+    let id = dash_get(nodes, rep, "id")
+    let t = Track {
+        kind
+        id: ""
+        name: if dash_child(nodes, set, "Label") is .Some(l) { nodes[l].text.trim() } else { "" }
+        language: dash_inherit(nodes, chain, "lang") ?? ""
+        bandwidth: dash_number(nodes, chain, "bandwidth")? ?? 0
+        frame_rate: dash_rate(dash_inherit(nodes, chain, "frameRate") ?? "")
+        codecs: dash_inherit(nodes, chain, "codecs") ?? ""
+    }
+    t.width = (try std.num.parse_u32(dash_inherit(nodes, chain, "width") ?? "")).ok() ?? 0
+    t.height = (try std.num.parse_u32(dash_inherit(nodes, chain, "height") ?? "")).ok() ?? 0
+    for at in chain {
+        for c in nodes[at].children {
+            if nodes[c].name == "Role" && dash_get(nodes, c, "value") == "main" { t.is_default = true }
+        }
+    }
+    dash_segments(nodes, p, set, DashSource { chain: [], base: base.clone(), id: id.clone(), bandwidth: t.bandwidth, line: dash_line(nodes, rep) }, rep, url, mut t, mut budget)?
+    let family = dash_family(t.codecs)
+    DashStream { track: t, id, family }
+}
+
+// --- Segments ---
+
+priv fn dash_segments(
+    nodes: Vec<DashNode>,
+    p: DashPeriod,
+    set: u64,
+    move s: DashSource,
+    rep: u64,
+    url: str,
+    mut t: Track,
+    mut budget: u64,
+) fails { Error } {
+    let levels = [rep, set, p.node]
+    // The innermost element decides how the segments are named. It takes the rest from its parents.
+    for level in levels {
+        for how in ["SegmentTemplate", "SegmentList", "SegmentBase"] {
+            if dash_child(nodes, level, how).is_none() { continue }
+            for l in levels {
+                if dash_child(nodes, l, how) is .Some(c) { s.chain.push(c) }
+            }
+            s.line = dash_line(nodes, s.chain[0])
+            return match how {
+                "SegmentTemplate" => dash_from_template(nodes, p, s, mut t, mut budget)?
+                "SegmentList" => dash_from_list(nodes, p, s, mut t, mut budget)?
+                _ => dash_from_file(nodes, p, s, url, mut t, mut budget)?
+            }
+        }
+    }
+    dash_from_file(nodes, p, s, url, mut t, mut budget)?
+}
+
+priv fn dash_push(mut t: Track, move segment: Segment, mut budget: u64) fails { Error } {
+    if t.segments.len() == DASH_MAX_SEGMENTS { fail Error.Unsupported { what: "more than $DASH_MAX_SEGMENTS segments" } }
+    dash_spend(DASH_SEGMENT_COST + segment.data.url.len(), mut budget)?
+    t.segments.push(segment)
+}
+
+priv fn dash_spend(cost: u64, mut budget: u64) fails { Error } {
+    budget = budget.checked_sub(cost) ?? fail Error.Unsupported { what: "a manifest with too many segments" }
+}
+
+/// The header that an `Initialization` element names.
+priv fn dash_init(nodes: Vec<DashNode>, s: DashSource) -> Option<Init> fails { Error } {
+    let .Some(at) = dash_inherit_child(nodes, s.chain, "Initialization") else { return .None }
+    let line = dash_line(nodes, at)
+    let data = Resource { url: dash_url(s.base, dash_get(nodes, at, "sourceURL"), line)? }
+    if dash_find(nodes, at, "range") is .Some(range) { data.range = .Some(dash_range(range, line)?) }
+    .Some(Init { data })
+}
+
+/// The whole file. Its header is inside.
+priv fn dash_from_file(nodes: Vec<DashNode>, p: DashPeriod, s: DashSource, url: str, mut t: Track, mut budget: u64)
+    fails { Error } {
+    if s.base == url { fail dash_bad(s.line, "a stream without an address") }
+    let init: Option<u32> = .None
+    if dash_init(nodes, s)? is .Some(header) && header.data.url != s.base {
+        t.inits.push(header.clone())
+        init = .Some(0)
+    }
+    let duration_ms = (p.length_ns ?? 0) / 1_000_000
+    dash_push(mut t, Segment { data: Resource { url: s.base.clone() }, init, duration_ms }, mut budget)?
+}
+
+priv fn dash_from_template(nodes: Vec<DashNode>, p: DashPeriod, s: DashSource, mut t: Track, mut budget: u64)
+    fails { Error } {
+    let media = dash_inherit(nodes, s.chain, "media") ?? fail dash_bad(s.line, "a template without an address")
+    let pieces = dash_template(media, s)?
+    let init: Option<u32> = .None
+    let header: Option<Init> = if dash_inherit(nodes, s.chain, "initialization") is .Some(name) {
+        let filled = dash_template(name, s)?
+        // A header belongs to no segment, so it can have neither number nor time.
+        if filled.len() != 1 { fail dash_bad(s.line, "a wrong address template") }
+        .Some(Init { data: Resource { url: dash_url(s.base, dash_fill(filled, 0, 0), s.line)? } })
+    } else {
+        dash_init(nodes, s)?
+    }
+    if header is .Some(h) {
+        t.inits.push(h.clone())
+        init = .Some(0)
+    }
+    let times = dash_times(nodes, p, s, .None, mut budget)?
+    if times.len() > 1 && pieces.len() == 1 { fail dash_bad(s.line, "the same address for all segments") }
+    for time in times {
+        let address = dash_url(s.base, dash_fill(pieces, time.number, time.time), s.line)?
+        dash_push(mut t, Segment { data: Resource { url: address }, init, duration_ms: time.duration_ms }, mut budget)?
+    }
+}
+
+priv fn dash_from_list(nodes: Vec<DashNode>, p: DashPeriod, s: DashSource, mut t: Track, mut budget: u64)
+    fails { Error } {
+    let init: Option<u32> = .None
+    if dash_init(nodes, s)? is .Some(header) {
+        t.inits.push(header.clone())
+        init = .Some(0)
+    }
+    let urls: Vec<u64> = []
+    for at in s.chain {
+        if urls.is_empty() { urls = dash_children(nodes, at, "SegmentURL")? }
+    }
+    let times = dash_times(nodes, p, s, .Some(urls.len()), mut budget)?
+    for i in 0..urls.len() {
+        let line = dash_line(nodes, urls[i])
+        let data = Resource { url: dash_url(s.base, dash_get(nodes, urls[i], "media"), line)? }
+        if dash_find(nodes, urls[i], "mediaRange") is .Some(range) { data.range = .Some(dash_range(range, line)?) }
+        let duration_ms: u64 = if i < times.len() { times[i].duration_ms } else { 0 }
+        dash_push(mut t, Segment { data, init, duration_ms }, mut budget)?
+    }
+}
+
+/// Number, time and length of each segment. `listed` is how many a `SegmentList` names.
+priv fn dash_times(nodes: Vec<DashNode>, p: DashPeriod, s: DashSource, listed: Option<u64>, mut budget: u64) -> Vec<DashTime>
+    fails { Error } {
+    let line = s.line
+    let scale = dash_number(nodes, s.chain, "timescale")? ?? 1
+    if scale == 0 { fail dash_bad(line, "a timescale of 0") }
+    let first = dash_number(nodes, s.chain, "startNumber")? ?? 1
+    let last = dash_number(nodes, s.chain, "endNumber")? ?? std.u64.MAX
+    // The period starts at this time of the media.
+    let offset = dash_number(nodes, s.chain, "presentationTimeOffset")? ?? 0
+    let length: Option<u64> = if p.length_ns is .Some(ns) { .Some(dash_scale(ns, scale, DASH_SECOND, true, line)?) } else { .None }
+    if dash_inherit_child(nodes, s.chain, "SegmentTimeline") is .Some(timeline) {
+        return dash_timeline(nodes, p, timeline, scale, first, last, offset, length, listed.is_some(), mut budget)?
+    }
+    let out: Vec<DashTime> = []
+    let .Some(step) = dash_number(nodes, s.chain, "duration")? else {
+        // Without any times, the only segment is as long as the period.
+        if (listed ?? 1) == 1 { out.push(DashTime { number: first, time: offset, duration_ms: (p.length_ns ?? 0) / 1_000_000 }) }
+        return out
+    }
+    if step == 0 { fail dash_bad(line, "a segment length of 0") }
+    let count: Option<u64> = listed
+    if count.is_none() {
+        if length is .Some(l) { count = .Some(dash_ceil(l, step)) }
+        if last != std.u64.MAX {
+            if last < first { fail dash_bad(line, "an end number before the start number") }
+            count = .Some(std.num.min(count ?? std.u64.MAX, dash_add(last - first, 1, line)?))
+        }
+    }
+    let n = count ?? fail dash_bad(line, "segments without an end")
+    if n > DASH_MAX_SEGMENTS { fail Error.Unsupported { what: "more than $DASH_MAX_SEGMENTS segments" } }
+    for i in 0..n {
+        let from = dash_mul(i, step, line)?
+        // The last segment ends with the period.
+        let left = (length ?? std.u64.MAX).saturating_sub(from)
+        let ticks = if left == 0 { step } else { std.num.min(step, left) }
+        out.push(DashTime {
+            number: dash_add(first, i, line)?
+            time: dash_add(offset, from, line)?
+            duration_ms: dash_scale(ticks, 1000, scale, false, line)?
+        })
+    }
+    out
+}
+
+priv fn dash_timeline(
+    nodes: Vec<DashNode>,
+    p: DashPeriod,
+    timeline: u64,
+    scale: u64,
+    first: u64,
+    last: u64,
+    offset: u64,
+    length: Option<u64>,
+    keep_all: bool,
+    mut budget: u64,
+) -> Vec<DashTime> fails { Error } {
+    let out: Vec<DashTime> = []
+    let entries = dash_children(nodes, timeline, "S")?
+    let end: Option<u64> = if length is .Some(l) { .Some(dash_add(offset, l, dash_line(nodes, timeline))?) } else { .None }
+    let time: u64 = 0
+    let number = first
+    let seen: u64 = 0
+    for i in 0..entries.len() {
+        let at = entries[i]
+        let line = dash_line(nodes, at)
+        if (dash_find(nodes, at, "k") ?? "1") != "1" { fail Error.Unsupported { what: "segment sequences, in line $line" } }
+        time = dash_number(nodes, [at], "t")? ?? time
+        number = dash_number(nodes, [at], "n")? ?? number
+        let step = dash_number(nodes, [at], "d")? ?? 0
+        if step == 0 { fail dash_bad(line, "a segment without a length") }
+        let repeat = dash_find(nodes, at, "r") ?? "0"
+        let count: u64 = 0
+        if repeat.starts_with("-") {
+            // It repeats until the next entry or the end of the period.
+            let next: Option<u64> = if i + 1 < entries.len() { dash_number(nodes, [entries[i + 1]], "t")? } else { end }
+            let until = next ?? fail dash_bad(line, "segments without an end")
+            count = dash_ceil(until.saturating_sub(time), step)
+        } else {
+            count = dash_add(dash_parse(repeat, line)?, 1, line)?
+        }
+        seen = seen.saturating_add(count)
+        if seen > DASH_MAX_SEGMENTS { fail Error.Unsupported { what: "more than $DASH_MAX_SEGMENTS segments" } }
+        dash_spend(count, mut budget)?
+        let duration_ms = dash_scale(step, 1000, scale, false, line)?
+        for _ in 0..count {
+            let after = dash_add(time, step, line)?
+            // Periods that share a timeline each show their own part of it. The end of the last period is often
+            // rounded, so there the timeline counts.
+            let hidden = after <= offset || (!p.is_last && time >= (end ?? std.u64.MAX))
+            if keep_all || (!hidden && number <= last) { out.push(DashTime { number, time, duration_ms }) }
+            time = after
+            number = dash_add(number, 1, line)?
+        }
+    }
+    out
+}
+
+// --- Several periods ---
+
+/// Joins the streams of all periods into tracks. The longest period, with video if any has it, says which tracks
+/// there are, because a short one is often an advertisement with fewer qualities.
+priv fn dash_join(move parts: Vec<Vec<DashStream>>, longest: u64, mut budget: u64) -> Vec<Track> fails { Error } {
+    let out: Vec<Track> = []
+    if parts.len() == 1 {
+        for s in parts[0] { out.push(s.track.clone()) }
+        return out
+    }
+    for main in parts[longest] {
+        let t = main.track.clone()
+        t.segments.clear()
+        t.inits.clear()
+        let complete = for i in 0..parts.len() {
+            let .Some(k) = dash_match(parts[i], main) else { break false }
+            dash_append(mut t, parts[i][k].track, mut budget)?
+        } else { true }
+        if complete { out.push(t) }
+    }
+    if out.is_empty() { fail Error.Unsupported { what: "periods whose streams do not fit together" } }
+    for kind in [Kind.Video, Kind.Audio] {
+        if parts[longest].any({ s => s.track.kind == kind }) && !out.any({ t => t.kind == kind }) {
+            fail Error.Unsupported { what: "periods whose streams do not fit together" }
+        }
+    }
+    out
+}
+
+/// The stream of another period that continues `main`: the same id, or else the nearest bandwidth.
+priv fn dash_match(streams: Vec<DashStream>, main: DashStream) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_language = false
+    let best_distance: u64 = 0
+    for i in 0..streams.len() {
+        let s = streams[i]
+        if s.track.kind != main.track.kind || s.family != main.family { continue }
+        if !main.id.is_empty() && s.id == main.id { return .Some(i) }
+        let language = s.track.language == main.track.language
+        let a = s.track.bandwidth
+        let b = main.track.bandwidth
+        let distance = if a > b { a - b } else { b - a }
+        if best.is_none() || (language && !best_language) || (language == best_language && distance < best_distance) {
+            best = .Some(i)
+            best_language = language
+            best_distance = distance
+        }
+    }
+    best
+}
+
+priv fn dash_append(mut t: Track, part: Track, mut budget: u64) fails { Error } {
+    let is_later = !t.segments.is_empty()
+    let places: Vec<u32> = []
+    for init in part.inits {
+        let at = t.inits.find_index({ known => known == init })
+        if at.is_none() { t.inits.push(init.clone()) }
+        places.push((at ?? t.inits.len() - 1).to_u32())
+    }
+    for i in 0..part.segments.len() {
+        let segment = part.segments[i].clone()
+        if segment.init is .Some(k) { segment.init = .Some(places[k]) }
+        segment.discontinuity = is_later && i == 0
+        dash_push(mut t, move segment, mut budget)?
+    }
+}
+
+/// Gives the tracks their ids and groups.
+priv fn dash_finish(mut m: Manifest) fails { Error } {
+    let has_audio = m.tracks.any({ t => t.kind == .Audio })
+    let has_text = m.tracks.any({ t => t.kind == .Subtitle })
+    let videos: u64 = 0
+    let audios: u64 = 0
+    let texts: u64 = 0
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].segments.is_empty() { fail dash_bad(0, "a stream without segments") }
+        match m.tracks[i].kind {
+            .Video => {
+                m.tracks[i].id = "v$videos"
+                videos += 1
+                if has_audio && !dash_has_audio(m.tracks[i].codecs) { m.tracks[i].audio_group = "audio" }
+                if has_text { m.tracks[i].subtitle_group = "text" }
+            }
+            .Audio => {
+                m.tracks[i].id = "a$audios"
+                audios += 1
+                m.tracks[i].audio_group = "audio"
+            }
+            .Subtitle => {
+                m.tracks[i].id = "s$texts"
+                texts += 1
+                m.tracks[i].subtitle_group = "text"
+            }
+        }
+    }
+}

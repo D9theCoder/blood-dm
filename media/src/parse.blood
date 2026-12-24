@@ -1,0 +1,9 @@
+namespace media
+
+/// Reads an HLS playlist or a DASH manifest from `url`, whichever `text` is.
+pub fn parse(text: str, url: str) -> Manifest fails { Error } {
+    let start = std.text.trim_start(if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() })
+    if start.starts_with("#EXTM3U") { return parse_hls(text, url)? }
+    if start.starts_with("<") { return parse_dash(text, url)? }
+    fail Error.NotAManifest
+}

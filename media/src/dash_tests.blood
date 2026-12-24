@@ -1,0 +1,469 @@
+namespace media
+
+const DASH_URL: str = "https://cdn.example/films/one/film.mpd?t=1"
+
+/// An MPD around `inside`, 60 s long unless `attrs` says something else.
+priv fn dash_mpd(inside: str) -> str {
+    "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT1M\">\n$inside\n</MPD>"
+}
+
+/// One video stream whose AdaptationSet contains `inside`.
+priv fn dash_video(inside: str) -> str {
+    dash_mpd("<Period><AdaptationSet mimeType=\"video/mp4\">$inside<Representation id=\"v\" bandwidth=\"900\"/></AdaptationSet></Period>")
+}
+
+priv fn dash_urls(t: Track) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in t.segments { out.push(s.data.url.replace("https://cdn.example/films/one/", "")) }
+    out
+}
+
+priv fn dash_error(text: str) -> str {
+    let r = try parse_dash(text, DASH_URL)
+    if r is .Err(e) { "$e" } else { "" }
+}
+
+/// For a manifest that must fail as broken.
+priv fn dash_is_broken(text: str) -> bool { (try parse_dash(text, DASH_URL)) is .Err(.Malformed { .. }) }
+
+priv fn dash_drm(text: str) -> str {
+    let r = try parse_dash(text, DASH_URL)
+    if r is .Err(.Drm { system }) { system.clone() } else { "not refused" }
+}
+
+test "a template with numbers gives every segment, header and property" {
+    let m = parse_dash(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- from a packager -->
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT0H0M10.5S" minBufferTime="PT2S">
+  <Period id="0">
+    <AdaptationSet contentType="video" maxWidth="1920" frameRate="30000/1001" segmentAlignment="true">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+      <SegmentTemplate timescale="1000" duration="4000" startNumber="5" initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/$Bandwidth%08d$-$Number%05d$.m4s?a=1&amp;b=$$"/>
+      <Representation id="hd" bandwidth="5000000" width="1920" height="1080" codecs="avc1.640028" mimeType="video/mp4"/>
+      <Representation id="sd" bandwidth="900000" width="640" height="360" codecs="avc1.4d401e" mimeType="video/mp4" frameRate="25"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" lang="de" codecs="mp4a.40.2">
+      <Label>Deutsch &amp; mehr</Label>
+      <SegmentTemplate duration="5" initialization="a/i.mp4" media="a/$Number$.m4s"/>
+      <Representation id="a" bandwidth="128000"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="text" mimeType="text/vtt" lang="en">
+      <Representation id="t" bandwidth="0"><BaseURL>subs/en.vtt</BaseURL></Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="image" mimeType="image/jpeg">
+      <SegmentTemplate duration="5" media="thumb/$Number$.jpg"/>
+      <Representation id="th" bandwidth="100"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4">
+      <EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>
+      <SegmentTemplate duration="5" media="trick/$Number$.m4s"/>
+      <Representation id="tr" bandwidth="100"/>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#, DASH_URL)?
+    assert m.duration_ms == 10_500 && m.tracks.len() == 4
+    let hd = m.tracks[0]
+    assert hd.kind == .Video && hd.id == "v0" && hd.width == 1920 && hd.height == 1080 && hd.bandwidth == 5_000_000
+    assert hd.codecs == "avc1.640028" && hd.is_default && hd.frame_rate > 29.96 && hd.frame_rate < 29.98
+    assert hd.audio_group == "audio" && hd.subtitle_group == "text" && hd.playlist.is_none()
+    assert hd.inits == [Init { data: Resource { url: "https://cdn.example/films/one/hd/init.mp4" } }]
+    assert dash_urls(hd) == ["hd/05000000-00005.m4s?a=1&b=$$", "hd/05000000-00006.m4s?a=1&b=$$", "hd/05000000-00007.m4s?a=1&b=$$"]
+    let lengths: Vec<u64> = []
+    for s in hd.segments {
+        assert s.init == .Some(0) && s.key.is_none() && !s.discontinuity && s.data.range.is_none()
+        lengths.push(s.duration_ms)
+    }
+    assert lengths == [4000, 4000, 2500]
+    assert m.tracks[1].id == "v1" && m.tracks[1].frame_rate == 25.0 && m.tracks[1].segments.len() == 3
+    let sound = m.tracks[2]
+    assert sound.kind == .Audio && sound.id == "a0" && sound.language == "de" && sound.name == "Deutsch & mehr"
+    assert sound.audio_group == "audio" && !sound.is_default && dash_urls(sound) == ["a/1.m4s", "a/2.m4s", "a/3.m4s"]
+    let text = m.tracks[3]
+    assert text.kind == .Subtitle && text.id == "s0" && text.subtitle_group == "text" && text.language == "en"
+    assert dash_urls(text) == ["subs/en.vtt"] && text.inits.is_empty() && text.segments[0].init.is_none()
+}
+
+test "a timeline gives times, repeats and gaps" {
+    let m = parse_dash(dash_video(r#"<SegmentTemplate timescale="10" startNumber="7" media="$Time$-$Number$.m4s">
+        <SegmentTimeline><S t="0" d="20" r="2"/><S d="15"/><S t="100" d="50" r="-1"/><S t="200" d="100" r="-1"/></SegmentTimeline>
+    </SegmentTemplate>"#), DASH_URL)?
+    assert dash_urls(m.tracks[0]) == [
+        "0-7.m4s", "20-8.m4s", "40-9.m4s", "60-10.m4s", "100-11.m4s", "150-12.m4s",
+        "200-13.m4s", "300-14.m4s", "400-15.m4s", "500-16.m4s",
+    ]
+    assert m.tracks[0].segments[3].duration_ms == 1500 && m.tracks[0].inits.is_empty()
+    // Segments that end before the period starts belong to an earlier one.
+    let later = parse_dash(dash_video("<SegmentTemplate media=\"$$Time%04d$$\" presentationTimeOffset=\"30\" endNumber=\"5\"><SegmentTimeline><S t=\"0\" d=\"10\" r=\"9\"/></SegmentTimeline></SegmentTemplate>"), DASH_URL)?
+    assert dash_urls(later.tracks[0]) == ["0030", "0040"]
+}
+
+test "a segment list gives files and byte ranges" {
+    let m = parse_dash(dash_video(r#"<SegmentList timescale="1000" duration="25000">
+        <Initialization sourceURL="all.mp4" range="0-799"/>
+        <SegmentURL media="all.mp4" mediaRange="800-1799"/>
+        <SegmentURL media="other.mp4"/>
+        <SegmentURL mediaRange="5-5"/>
+    </SegmentList><BaseURL>base/file.mp4</BaseURL>"#), DASH_URL)?
+    let t = m.tracks[0]
+    assert t.inits == [Init { data: Resource {
+        url: "https://cdn.example/films/one/base/all.mp4"
+        range: .Some(engine.Span { start: 0, end: 800 })
+    } }]
+    assert dash_urls(t) == ["base/all.mp4", "base/other.mp4", "base/file.mp4"]
+    assert t.segments[0].data.range == .Some(engine.Span { start: 800, end: 1800 })
+    assert t.segments[1].data.range.is_none()
+    assert t.segments[2].data.range == .Some(engine.Span { start: 5, end: 6 })
+    assert t.segments[0].duration_ms == 25_000 && t.segments[2].duration_ms == 10_000 && t.segments[2].init == .Some(0)
+}
+
+test "a file with its own index is one segment without a header" {
+    let m = parse_dash(dash_mpd(r#"<BaseURL>https://media.example/x/</BaseURL><Period>
+        <AdaptationSet mimeType="video/mp4"><Representation id="1" codecs="avc1.64001f,mp4a.40.2" bandwidth="1">
+            <BaseURL>v.mp4?sig=a&amp;b</BaseURL><SegmentBase indexRange="800-1000"><Initialization range="0-799"/></SegmentBase>
+        </Representation></AdaptationSet>
+        <AdaptationSet mimeType="audio/webm"><Representation id="2" bandwidth="1"><BaseURL><![CDATA[a.webm?a&b]]></BaseURL></Representation></AdaptationSet>
+    </Period>"#), DASH_URL)?
+    let video = m.tracks[0]
+    assert video.segments == [Segment { data: Resource { url: "https://media.example/x/v.mp4?sig=a&b" }, duration_ms: 60_000 }]
+    assert video.inits.is_empty()
+    // The video has its own sound.
+    assert video.audio_group == "" && m.tracks[1].audio_group == "audio"
+    assert m.tracks[1].segments[0].data.url == "https://media.example/x/a.webm?a&b"
+}
+
+test "addresses and templates are inherited from every level" {
+    let m = parse_dash(dash_mpd(r#"<BaseURL>ftp://unusable/</BaseURL><BaseURL>a/</BaseURL><Period>
+        <BaseURL>b/</BaseURL><SegmentTemplate timescale="10" duration="300" startNumber="4" media="period-$Number$"/>
+        <AdaptationSet contentType="video"><BaseURL>../c/</BaseURL><SegmentTemplate initialization="set-$RepresentationID$"/>
+            <Representation id="1" bandwidth="1"><SegmentTemplate startNumber="8"/><BaseURL>d/</BaseURL></Representation>
+            <Representation id="2" bandwidth="2"><BaseURL>/root/</BaseURL></Representation>
+            <Representation id="3" bandwidth="3"><BaseURL>//other.example/</BaseURL><SegmentList><SegmentURL media="own"/></SegmentList></Representation>
+        </AdaptationSet>
+    </Period>"#), DASH_URL)?
+    assert dash_urls(m.tracks[0]) == ["a/c/d/period-8", "a/c/d/period-9"]
+    assert m.tracks[0].inits[0].data.url == "https://cdn.example/films/one/a/c/d/set-1"
+    assert dash_urls(m.tracks[1]) == ["https://cdn.example/root/period-4", "https://cdn.example/root/period-5"]
+    assert dash_urls(m.tracks[2]) == ["https://other.example/own"] && m.tracks[2].inits.is_empty()
+}
+
+/// A period of `seconds` with one 10 s template. `streams` are Representations.
+priv fn dash_part(seconds: u64, folder: str, streams: str) -> str {
+    "<Period duration=\"PT${seconds}S\"><BaseURL>$folder/</BaseURL><AdaptationSet mimeType=\"video/mp4\"><SegmentTemplate duration=\"10\" initialization=\"$$RepresentationID$$-i\" media=\"$$RepresentationID$$-$$Number$$\"/>$streams</AdaptationSet></Period>"
+}
+
+test "several periods become one track with a break at each border" {
+    let ad = "<Representation id=\"ad\" bandwidth=\"100\" codecs=\"avc1.42\"/><Representation id=\"hevc\" bandwidth=\"800\" codecs=\"hvc1.1\"/>"
+    let film = "<Representation id=\"lo\" bandwidth=\"90\" codecs=\"avc1.42\"/><Representation id=\"hi\" bandwidth=\"900\" codecs=\"avc3.64\"/>"
+    let last = "<Representation id=\"x\" bandwidth=\"100\" codecs=\"avc1.42\"/><Representation id=\"y\" bandwidth=\"800\" codecs=\"avc1.64\"/><Representation id=\"lo\" bandwidth=\"5\" codecs=\"avc1.42\"/>"
+    let text = "<MPD>${dash_part(10, "p1", ad)}${dash_part(20, "p2", film)}<Period duration=\"PT0S\"/>${dash_part(15, "p3", last)}</MPD>"
+    let m = parse_dash(text, DASH_URL)?
+    assert m.duration_ms == 45_000 && m.tracks.len() == 2
+    // By id in the last period, by bandwidth in the advertisement.
+    assert dash_urls(m.tracks[0]) == ["p1/ad-1", "p2/lo-1", "p2/lo-2", "p3/lo-1", "p3/lo-2"]
+    assert dash_urls(m.tracks[1]) == ["p1/ad-1", "p2/hi-1", "p2/hi-2", "p3/y-1", "p3/y-2"]
+    let breaks: Vec<bool> = []
+    let inits: Vec<u32> = []
+    for s in m.tracks[1].segments {
+        breaks.push(s.discontinuity)
+        inits.push(s.init ?? 99)
+    }
+    assert breaks == [false, true, false, true, false]
+    assert inits == [0, 1, 1, 2, 2] && m.tracks[1].inits.len() == 3
+    assert m.tracks[1].inits[2].data.url == "https://cdn.example/films/one/p3/y-i"
+
+    let foreign = "<MPD>${dash_part(10, "p1", "<Representation id=\"1\" codecs=\"vp09.0\"/>")}${dash_part(20, "p2", film)}</MPD>"
+    assert (try parse_dash(foreign, DASH_URL)) is .Err(.Unsupported { .. })
+}
+
+test "a stream that a period does not have is left out, but never the film" {
+    let video = dash_set("video", "")
+    let sound = dash_set("audio", "")
+    let text = dash_set("text", "")
+    let m = parse_dash("<MPD><Period duration=\"PT5S\">$video$sound</Period><Period duration=\"PT50S\">$video$sound$text</Period></MPD>", DASH_URL)?
+    assert m.tracks.len() == 2 && m.tracks[0].subtitle_group == "" && m.tracks[1].segments.len() == 2
+    let refused: Vec<str> = [
+        "<MPD><Period duration=\"PT5S\">$video</Period><Period duration=\"PT50S\">$text</Period></MPD>",
+        "<MPD><Period duration=\"PT5S\">$video</Period><Period duration=\"PT50S\">$video$sound</Period></MPD>",
+        "<MPD><Period duration=\"PT5S\">$sound</Period><Period duration=\"PT50S\">$text</Period></MPD>",
+    ]
+    for t in refused { assert (try parse_dash(t, DASH_URL)) is .Err(.Unsupported { .. }) }
+}
+
+test "a timeline that two periods share is cut at the border" {
+    let timeline = "<SegmentTimeline><S t=\"0\" d=\"10\" r=\"5\"/></SegmentTimeline>"
+    let set = "<AdaptationSet contentType=\"video\"><Representation id=\"1\"/></AdaptationSet>"
+    let text = "<MPD mediaPresentationDuration=\"PT59.9S\"><Period><SegmentTemplate media=\"$$Number$$\">$timeline</SegmentTemplate>$set</Period><Period start=\"PT20S\"><SegmentTemplate media=\"$$Number$$\" presentationTimeOffset=\"20\">$timeline</SegmentTemplate>$set</Period></MPD>"
+    let m = parse_dash(text, DASH_URL)?
+    assert dash_urls(m.tracks[0]) == ["1", "2", "3", "4", "5", "6"]
+    assert m.tracks[0].segments[2].discontinuity && m.duration_ms == 59_900
+}
+
+priv fn dash_guard(scheme: str, value: str) -> str { "<ContentProtection schemeIdUri=\"$scheme\" value=\"$value\"/>" }
+
+/// A set of `kind` with one file, and `guard` in the set.
+priv fn dash_set(kind: str, guard: str) -> str {
+    "<AdaptationSet contentType=\"$kind\">$guard<Representation id=\"$kind\"><BaseURL>$kind.mp4</BaseURL></Representation></AdaptationSet>"
+}
+
+test "DRM is refused by name" {
+    let common = dash_guard("urn:mpeg:dash:mp4protection:2011", "cenc")
+    let cases = [
+        ("urn:uuid:EDEF8BA9-79D6-4ACE-A3C8-27DCD51D21ED", "Widevine"),
+        ("urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95", "PlayReady"),
+        ("urn:uuid:94ce86fb-07ff-4f43-adb8-93d2fa968ca2", "FairPlay"),
+        ("urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e", "ClearKey"),
+        ("urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b", "ClearKey"),
+        ("urn:mpeg:dash:mp4protection:2011", "cenc"),
+        ("urn:example:lock", "urn:example:lock"),
+    ]
+    for (scheme, name) in cases {
+        let guard = "$common${dash_guard(scheme, "cenc")}"
+        assert dash_drm(dash_mpd("<Period>${dash_set("video", guard)}${dash_set("audio", "")}</Period>")) == name
+    }
+    assert dash_drm(dash_mpd("<Period>${dash_set("video", "<ContentProtection/>")}</Period>")) == "unknown DRM"
+    let inside = "<AdaptationSet contentType=\"video\"><Representation id=\"1\">$common<BaseURL>a.mp4</BaseURL></Representation></AdaptationSet>"
+    assert dash_drm(dash_mpd("<Period>$inside</Period>")) == "cenc"
+}
+
+test "open streams stay when others are protected" {
+    let guard = dash_guard("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", "")
+    let video = dash_set("video", "")
+    let sound = dash_set("audio", "")
+    let locked_video = dash_set("video", guard)
+    let locked_sound = dash_set("audio", guard)
+    let locked_text = dash_set("text", guard)
+    let m = parse_dash(dash_mpd("<Period>$locked_video$video$locked_sound$sound$locked_text</Period>"), DASH_URL)?
+    assert m.tracks.len() == 2 && m.tracks[0].kind == .Video && m.tracks[1].kind == .Audio
+    assert m.tracks[0].subtitle_group == ""
+    // A film without its sound is not what the user wants.
+    assert dash_drm(dash_mpd("<Period>$video$locked_sound</Period>")) == "Widevine"
+    assert dash_drm(dash_mpd("<Period>$locked_video$sound</Period>")) == "Widevine"
+    assert dash_drm(dash_mpd("<Period>$locked_text</Period>")) == "Widevine"
+    // The same when only one period is protected.
+    assert dash_drm("<MPD><Period duration=\"PT5S\">$video</Period><Period duration=\"PT50S\">$locked_video</Period></MPD>") == "Widevine"
+    let muxed = "<AdaptationSet mimeType=\"video/mp4\" codecs=\"avc1.4d,mp4a.40.2\"><Representation id=\"1\"><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet>"
+    assert parse_dash(dash_mpd("<Period>$muxed$locked_sound</Period>"), DASH_URL)?.tracks.len() == 1
+}
+
+test "kinds come from the type, the component or the codecs" {
+    let cases = [
+        ("mimeType=\"application/ttml+xml\"", "", Option<Kind>.Some(Kind.Subtitle)),
+        ("mimeType=\"application/mp4\" codecs=\"stpp.ttml.im1t\"", "", Option<Kind>.Some(Kind.Subtitle)),
+        ("mimeType=\"application/mp4\" codecs=\"hvc1.1.6\"", "", Option<Kind>.Some(Kind.Video)),
+        ("codecs=\"opus\"", "", Option<Kind>.Some(Kind.Audio)),
+        ("", "<ContentComponent contentType=\"audio\"/>", Option<Kind>.Some(Kind.Audio)),
+        ("mimeType=\"application/x-unknown\"", "", Option<Kind>.None),
+    ]
+    for (attrs, inside, kind) in cases {
+        let m = parse_dash(dash_mpd("<Period>${dash_set("video", "")}<AdaptationSet $attrs>$inside<Representation id=\"1\"><BaseURL>x</BaseURL></Representation></AdaptationSet></Period>"), DASH_URL)?
+        assert m.tracks.len() == (if kind.is_some() { 2 } else { 1 })
+        if kind is .Some(k) { assert m.tracks[1].kind == k }
+    }
+}
+
+test "ISO 8601 durations" {
+    let good: Vec<(str, u64)> = [
+        ("PT1H2M3.5S", 3_723_500_000_000), ("P1DT1S", 86_401_000_000_000), ("P1W", 604_800_000_000_000),
+        ("P0Y0M0DT0H3M30.000S", 210_000_000_000), ("PT0S", 0), ("PT0.1234567891S", 123_456_789), ("PT90M", 5_400_000_000_000),
+    ]
+    for (text, ns) in good { assert dash_iso(text) == .Some(ns) }
+    let bad = [
+        "", "P", "PT", "P1DT", "1S", "-PT1S", "PT-1S", "PT1", "PT.5S", "PT1.S", "PT1.5M", "PT1S1M", "PT1S2S", "P1S", "PT1D",
+        "PT1H ", "P1Y", "PT99999999999999999999S", "PT1000001S", "PT999999HT", "PTT1S", "PTü",
+    ]
+    for text in bad { assert dash_iso(text) is .None }
+}
+
+test "live, foreign and broken manifests are refused with a reason" {
+    assert (try parse_dash("<MPD type=\"dynamic\"><Period/></MPD>", DASH_URL)) is .Err(.Live)
+    for text in ["", "  ", "#EXTM3U", "<html><body/></html>", "<!DOCTYPE html><p>", "<", "text<MPD/>"] {
+        assert (try parse_dash(text, DASH_URL)) is .Err(.NotAManifest)
+    }
+    let whole = dash_mpd("<Period>${dash_set("video", "")}</Period>")
+    assert dash_error(whole) == ""
+    let broken: Vec<str> = [
+        whole[..whole.len() - 6].clone(),
+        "$whole<MPD/>",
+        "${whole}x",
+        whole.replace("</Period>", "</Perio>"),
+        "<MPD/>",
+        "<MPD><Period a=\"1\" a=\"2\"/></MPD>",
+        whole.replace("PT1M", "1M"),
+        whole.replace("video.mp4", ""),
+        whole.replace("<Period>", "<Period start=\"PT2M\">"),
+        dash_mpd("<Period/>"),
+        dash_video(""),
+        dash_video("<SegmentTemplate duration=\"1\"/>"),
+        dash_video("<SegmentTemplate duration=\"0\" media=\"$$Number$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"x\" media=\"$$Number$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" timescale=\"0\" media=\"$$Number$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"same\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number%5d$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number%0xd$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Other$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number$$\" initialization=\"$$Number$$\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number$$\" startNumber=\"18446744073709551615\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number$$\" startNumber=\"18446744073709551616\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number$$\" startNumber=\"5\" endNumber=\"4\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Time$$\" presentationTimeOffset=\"18446744073709551615\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" timescale=\"18446744073709551615\" media=\"$$Number$$\"/>"),
+        dash_video("<SegmentTemplate media=\"$$Time$$\"><SegmentTimeline/></SegmentTemplate>"),
+        dash_video("<SegmentTemplate media=\"$$Time$$\"><SegmentTimeline><S t=\"0\"/></SegmentTimeline></SegmentTemplate>"),
+        dash_video("<SegmentTemplate media=\"$$Time$$\"><SegmentTimeline><S t=\"18446744073709551615\" d=\"1\"/></SegmentTimeline></SegmentTemplate>"),
+        dash_video("<SegmentTemplate media=\"$$Time$$\"><SegmentTimeline><S d=\"1\" r=\"18446744073709551615\"/></SegmentTimeline></SegmentTemplate>"),
+        dash_video("<SegmentList/>"),
+        dash_video("<SegmentList><SegmentURL media=\"a\" mediaRange=\"5\"/></SegmentList>"),
+        dash_video("<SegmentList><SegmentURL media=\"a\" mediaRange=\"5-4\"/></SegmentList>"),
+        dash_video("<SegmentList><SegmentURL media=\"a\" mediaRange=\"0-18446744073709551615\"/></SegmentList>"),
+        whole.replace("id=\"video\"", "id=\"video\" bandwidth=\"-1\""),
+        // Without the length of the presentation, nobody knows how often this repeats.
+        "<MPD><Period><AdaptationSet contentType=\"video\"><SegmentTemplate duration=\"1\" media=\"$$Number$$\"/><Representation/></AdaptationSet></Period></MPD>",
+        "<MPD><Period/><Period/></MPD>",
+    ]
+    for text in broken {
+        if !dash_is_broken(text) { std.test.fail_msg("${dash_error(text)} for $text") }
+        assert dash_is_broken(text)
+    }
+    let r = try parse_dash("<MPD>\n<Period>\n\n</Wrong>", DASH_URL)
+    assert r == .Err(.Malformed { line: 4, what: "an end tag that does not fit" })
+    let refused: Vec<str> = [
+        whole.replace("video.mp4", "ftp://x/a"),
+        whole.replace("video.mp4", "http://plain.example/a"),
+        dash_mpd("<Period xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"https://x/period\"/>"),
+        dash_video("<SegmentTemplate duration=\"1\" media=\"$$Number$$-$$SubNumber$$\"/>"),
+        dash_video("<SegmentTemplate media=\"$$Time$$\"><SegmentTimeline><S d=\"8\" k=\"4\"/></SegmentTimeline></SegmentTemplate>"),
+    ]
+    for text in refused { assert (try parse_dash(text, DASH_URL)) is .Err(.Unsupported { .. }) }
+    let zero = dash_mpd("<Period href=\"no prefix, no meaning\">${dash_set("video", "")}</Period><Period x:href=\"urn:mpeg:dash:resolve-to-zero:2013\"/>")
+    assert parse_dash(zero, DASH_URL)?.tracks.len() == 1
+}
+
+test "a small manifest cannot ask for a huge answer" {
+    let many = dash_video("<SegmentTemplate media=\"$$Number$$\"><SegmentTimeline><S d=\"1\" r=\"199999\"/></SegmentTimeline></SegmentTemplate>")
+    assert parse_dash(many, DASH_URL)?.tracks[0].segments.len() == 200_000
+    let refused: Vec<str> = [
+        many.replace("199999", "200000"),
+        dash_video("<SegmentTemplate media=\"$$Number$$\" timescale=\"100000\" duration=\"1\"/>"),
+        dash_video("<SegmentTemplate media=\"$$Number$$${"x".repeat(9000)}\" duration=\"1\"/>"),
+        // 20 streams of 200,000 segments each.
+        many.replace("<Representation id=\"v\" bandwidth=\"900\"/>", "<Representation/>".repeat(20)),
+    ]
+    for text in refused { assert (try parse_dash(text, DASH_URL)) is .Err(.Unsupported { .. }) }
+}
+
+test "entities of a DTD are not expanded" {
+    let text = "<!DOCTYPE MPD [<!ENTITY a \"boom\"><!ENTITY b \"&a;&a;\"><!ENTITY f SYSTEM \"file:///C:/x\">]>${dash_mpd("<Period>${dash_set("video", "")}</Period>")[21..]}"
+    let m = parse_dash(text.replace("video.mp4", "x&b;&f;&#65;&lt;"), DASH_URL)?
+    assert dash_urls(m.tracks[0]) == ["x&b;&f;A<"]
+}
+
+test "parse finds out which kind of manifest it has" {
+    let dash = dash_mpd("<Period>${dash_set("video", "")}</Period>")
+    let hls = "#EXTM3U\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST"
+    for start in ["", "\u{feff}"] {
+        assert parse("$start$dash", DASH_URL)?.duration_ms == 60_000
+        assert parse("$start$hls", DASH_URL)?.duration_ms == 1000
+    }
+    assert (try parse("\n  <MPD type=\"dynamic\"/>", DASH_URL)) is .Err(.Live)
+    for text in ["", "\u{feff}", "hello", "<html/>", "{\"a\": 1}"] { assert (try parse(text, DASH_URL)) is .Err(.NotAManifest) }
+}
+
+test "random XML never breaks the parser" {
+    let parts = [
+        "<Period>", "</Period>", "<AdaptationSet contentType=\"video\">", "</AdaptationSet>", "<Representation id=\"1\"/>", "<Representation>",
+        "</Representation>", "<BaseURL>a/</BaseURL>", "<BaseURL>", "</BaseURL>", "ü", "&lt;", "<!--", "-->", "<", ">", "\"", "=", "\n", "</MPD>",
+    ]
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let r = std.rand.seeded(t.draw<u64>())
+        let text = "<MPD>"
+        for _ in 0..r.below(40) { text.push(parts[r.below(parts.len())]) }
+        let _ = dash_error(text)
+        true
+    }
+}
+
+/// ` name="value"` with a number that is often extreme, or nothing.
+priv fn dash_random_attr(mut r: std.rand.Rng, name: str) -> str {
+    let values = ["0", "1", "2", "3", "7", "30", "90000", "4294967296", "18446744073709551615", "18446744073709551616", "-1", "x"]
+    // Most numbers are ordinary, or almost no manifest would be accepted.
+    let pick = if r.below(40) == 0 { r.below(values.len()) } else { 1 + r.below(5) }
+    if r.below(3) == 0 { "" } else { " $name=\"${values[pick]}\"" }
+}
+
+/// Zero or one element that says how the segments are named.
+priv fn dash_random_source(mut r: std.rand.Rng) -> str {
+    let out = ""
+    if r.below(3) == 0 { out.push("<BaseURL>b${r.below(3)}/</BaseURL>") }
+    let how = ["", "", "SegmentTemplate", "SegmentTemplate", "SegmentList", "SegmentBase"][r.below(6)]
+    if how == "" { return out }
+    let media = ["$$Number$$", "$$Time%020d$$-$$Bandwidth$$", "$$RepresentationID$$$$Number%03d$$", "same"][r.below(16) / 5]
+    out.push("<$how media=\"$media\"")
+    for name in ["duration", "timescale", "startNumber", "endNumber", "presentationTimeOffset"] { out.push(dash_random_attr(mut r, name)) }
+    out.push(">")
+    if r.below(2) == 0 { out.push("<Initialization sourceURL=\"i\" range=\"0-9\"/>") }
+    if r.below(2) == 0 {
+        out.push("<SegmentTimeline>")
+        for _ in 0..1 + r.below(4) {
+            out.push("<S d=\"${1 + r.below(9)}\"")
+            for name in ["t", "r", "n"] { out.push(dash_random_attr(mut r, name)) }
+            out.push(if r.below(6) == 0 { "/><S d=\"2\" r=\"-1\"/>" } else { "/>" })
+        }
+        out.push("</SegmentTimeline>")
+    }
+    if how == "SegmentList" { out.push("<SegmentURL media=\"a\" mediaRange=\"${r.below(9)}-${r.below(90)}\"/><SegmentURL media=\"b\"/>") }
+    "$out</$how>"
+}
+
+priv fn dash_random_mpd(mut r: std.rand.Rng) -> str {
+    let out = "<MPD mediaPresentationDuration=\"PT${60 + r.below(40)}S\"><BaseURL>media/</BaseURL>"
+    for i in 0..1 + r.below(3) {
+        out.push("<Period start=\"PT${i * 20}S\">${dash_random_source(mut r)}")
+        for kind in ["video", "video", "audio", "text"] {
+            if r.below(4) == 0 { continue }
+            out.push("<AdaptationSet contentType=\"$kind\">${dash_random_source(mut r)}")
+            for k in 0..1 + r.below(3) { out.push("<Representation id=\"$k\" bandwidth=\"${r.below(999)}\">${dash_random_source(mut r)}</Representation>") }
+            out.push("</AdaptationSet>")
+        }
+        out.push("</Period>")
+    }
+    "$out</MPD>"
+}
+
+/// What must be true for every manifest that is accepted.
+priv fn dash_is_sound(m: Manifest) -> bool {
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.segments.is_empty() || t.segments[0].discontinuity { return false }
+        for k in 0..i {
+            if m.tracks[k].id == t.id { return false }
+        }
+        for s in t.segments {
+            if (s.init ?? 0).to_u64() >= std.num.max(t.inits.len(), 1) || !s.data.url.starts_with("https://") { return false }
+            if s.data.range is .Some(span) {
+                if span.end <= span.start { return false }
+            }
+        }
+    }
+    !m.tracks.is_empty()
+}
+
+test "random manifests give a sound result or an error" {
+    verify.property(seed: 12, trials: 1500) { mut t =>
+        let r = std.rand.seeded(t.draw<u64>())
+        match try parse_dash(dash_random_mpd(mut r), DASH_URL) {
+            .Ok(m) => dash_is_sound(m)
+            .Err(_) => true
+        }
+    }
+}
+
+test "durations are read, and those that are wrong or too long are refused" {
+    assert dash_iso("PT0H0M10.5S") == .Some(10_500_000_000)
+    assert dash_iso("P1DT1M") == .Some(86_460_000_000_000)
+    assert dash_iso("PT1000000S") == .Some(1_000_000_000_000_000)
+    for bad in ["", "P", "PT", "P1", "PT1", "PT1.S", "PT1.5M", "PT1S1M", "10S", "PT1000001S", "P1000000Y", "PT99999999999999999999S"] {
+        assert dash_iso(bad) is .None
+    }
+}
