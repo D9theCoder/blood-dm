@@ -6,20 +6,18 @@ const WORDS: u8 = ui.FACE_USER
 const STRONG: u8 = ui.FACE_USER + 1
 /// Digits that change stay in Segoe UI, where they all have one width. In Inter the 1 is a third narrower.
 const DIGITS: u8 = ui.FACE_USER + 2
-/// blood-lang.org's OpenMono faces, used only while the Blood Moon theme is active.
+/// blood-lang.org's OpenMono faces, used only while the Blood Moon theme is active. All their digits have one width.
 const MOON_WORDS: u8 = ui.FACE_USER + 3
 const MOON_STRONG: u8 = ui.FACE_USER + 4
-const MOON_DIGITS: u8 = ui.FACE_USER + 5
 
 /// A face slot, its file, the font family of Windows that stands in for the file, and the weight. Light text on
 /// a dark ground looks thinner than it is, so words are medium.
-priv const FACES: [(u8, str, str, u8); 6] = [
+priv const FACES: [(u8, str, str, u8); 5] = [
     (WORDS, "InterVariable.ttf", "Segoe UI Variable Text", ui.FACE_MEDIUM)
     (STRONG, "InterVariable.ttf", "Segoe UI Variable Text", ui.FACE_SEMIBOLD)
     (DIGITS, "", "Segoe UI", ui.FACE_MEDIUM)
-    (MOON_WORDS, "OpenMonoKinky-Regular.ttf", "Consolas", ui.FACE_REGULAR)
+    (MOON_WORDS, "OpenMono-Medium.ttf", "Consolas", ui.FACE_MEDIUM)
     (MOON_STRONG, "OpenMono-Bold.ttf", "Consolas", ui.FACE_BOLD)
-    (MOON_DIGITS, "OpenMono-Medium.ttf", "Consolas", ui.FACE_MEDIUM)
 ]
 
 /// The folder with the files of `FACES`: beside the program, or in the source tree. Empty without them.
@@ -40,13 +38,13 @@ const QUICK: ui.Transition = .Curve(ui.motion.Spring { duration: 0.09, bounce: 0
 
 priv fn face_for(p: Palette, face: u8) -> u8 {
     if !p.inked() { return face }
-    if face == WORDS { return MOON_WORDS }
+    if face == WORDS || face == DIGITS { return MOON_WORDS }
     if face == STRONG { return MOON_STRONG }
-    if face == DIGITS { return MOON_DIGITS }
     face
 }
 
-priv fn size_for(p: Palette, size: f32) -> f32 { if p.inked() && size > 0.0 { std.f32.round(size * 0.92) } else { size } }
+/// OpenMono is wide, so its headings are smaller. Small text keeps its size, because thinner strokes look rough.
+priv fn size_for(p: Palette, size: f32) -> f32 { if p.inked() && size > 14.0 { std.f32.round(size * 0.92) } else { size } }
 
 priv fn font(p: Palette, face: u8, size: f32) -> ui.Font { ui.Font.sized(size_for(p, size), face_for(p, face)) }
 

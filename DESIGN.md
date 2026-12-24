@@ -8,7 +8,7 @@ All visual references live under [`docs/design/`](docs/design/) so every design 
 
 ## 1. Visual & Motion Audit of `https://blood-lang.org/`
 
-> **Typography:** Default Dark keeps `blood-dm`'s clean `InterVariable.ttf` (Medium/Semibold) + tabular `Segoe UI` digits. When **Blood Moon** is active (`p.inked()`), the UI switches exclusively to `blood-lang.org`'s SIL OFL 1.1 `OpenMono` faces (`OpenMonoKinky-Regular.ttf` for body, `OpenMono-Medium.ttf` for digits, `OpenMono-Bold.ttf` for headings/primary actions, scaled `0.92×` to balance monospace metrics) in `app/core/src/look.blood`.
+> **Typography:** Default Dark keeps `blood-dm`'s clean `InterVariable.ttf` (Medium/Semibold) + tabular `Segoe UI` digits. When **Blood Moon** is active (`p.inked()`), the UI switches exclusively to `blood-lang.org`'s SIL OFL 1.1 `OpenMono` faces (`OpenMono-Medium.ttf` for body and digits, `OpenMono-Bold.ttf` for headings/primary actions) in `app/core/src/look.blood`. Text up to 14 pt keeps its size; larger text is scaled `0.92×` to balance the wide monospace metrics. `pkg/ui` draws text with grayscale smoothing and without colour fringes, so thin strokes without hints look rough at 12–14 px. For that reason the thin `OpenMono Kinky` of the website is not used, and both bundled files carry TrueType hints from `tools/hint-fonts.py` (the originals without hints are in commit `7bb4424`).
 
 ### 1.1 Reference Captures
 

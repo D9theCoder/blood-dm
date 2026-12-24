@@ -149,6 +149,8 @@ function Get-FullPath([string]`$path) {
 `$hostExe = Join-Path `$Target "blood-dm-host.exe"
 `$curl = Join-Path `$Target "libcurl-x64.dll"
 `$fonts = Join-Path `$Target "fonts"
+# Versions up to 0.6.0 installed this one.
+`$oldFont = Join-Path `$fonts "OpenMonoKinky-Regular.ttf"
 `$extension = Join-Path `$Target "extension"
 `$chromiumManifest = Join-Path `$Target "`$hostName.json"
 `$firefoxManifest = Join-Path `$Target "`$hostName.firefox.json"
@@ -199,12 +201,11 @@ if (`$Uninstall) {
     `$fontFiles = @(
         "InterVariable.ttf",
         "Inter-LICENSE.txt",
-        "OpenMonoKinky-Regular.ttf",
         "OpenMono-Medium.ttf",
         "OpenMono-Bold.ttf",
         "OpenMono-LICENSE.txt"
     )
-    `$removeFiles = @(`$app, `$cli, `$hostExe, `$curl, `$chromiumManifest, `$firefoxManifest) + (`$fontFiles | ForEach-Object { Join-Path `$fonts `$_ })
+    `$removeFiles = @(`$app, `$cli, `$hostExe, `$curl, `$chromiumManifest, `$firefoxManifest) + (`$fontFiles | ForEach-Object { Join-Path `$fonts `$_ }) + `$oldFont
     foreach (`$file in `$removeFiles) {
         if (Test-Path -LiteralPath `$file) { Remove-Item -Force -LiteralPath `$file }
     }
@@ -222,7 +223,6 @@ if (`$Uninstall) {
     "libcurl-x64.dll",
     "fonts\InterVariable.ttf",
     "fonts\Inter-LICENSE.txt",
-    "fonts\OpenMonoKinky-Regular.ttf",
     "fonts\OpenMono-Medium.ttf",
     "fonts\OpenMono-Bold.ttf",
     "fonts\OpenMono-LICENSE.txt"
@@ -250,6 +250,7 @@ New-Item -ItemType Directory -Force -Path `$Target, `$fonts, `$StartMenu | Out-N
 foreach (`$name in `$required) {
     Copy-Item -Force -LiteralPath (Join-Path `$Source `$name) -Destination (Join-Path `$Target `$name)
 }
+if (Test-Path -LiteralPath `$oldFont) { Remove-Item -Force -LiteralPath `$oldFont }
 
 Remove-Extension
 Copy-Item -Recurse -Force -LiteralPath (Join-Path `$Source "extension") -Destination `$extension

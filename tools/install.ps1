@@ -56,11 +56,12 @@ $fonts = Join-Path $Target "fonts"
 $fontNames = @(
     "InterVariable.ttf",
     "Inter-LICENSE.txt",
-    "OpenMonoKinky-Regular.ttf",
     "OpenMono-Medium.ttf",
     "OpenMono-Bold.ttf",
     "OpenMono-LICENSE.txt"
 )
+# Versions up to 0.6.0 installed this one.
+$oldFont = Join-Path $fonts "OpenMonoKinky-Regular.ttf"
 $extension = Join-Path $Target "extension"
 $chromiumManifest = Join-Path $Target "$hostName.json"
 $firefoxManifest = Join-Path $Target "$hostName.firefox.json"
@@ -110,7 +111,7 @@ if ($Uninstall) {
     }
     if ((Test-Path -LiteralPath $shortcut) -and (Get-ShortcutTarget) -eq $app) { Remove-Item -LiteralPath $shortcut }
     Remove-Extension
-    $removeFiles = @($app, $hostExe, $curl, $chromiumManifest, $firefoxManifest) + ($fontNames | ForEach-Object { Join-Path $fonts $_ })
+    $removeFiles = @($app, $hostExe, $curl, $chromiumManifest, $firefoxManifest) + ($fontNames | ForEach-Object { Join-Path $fonts $_ }) + $oldFont
     foreach ($file in $removeFiles) {
         if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
     }
@@ -190,6 +191,7 @@ function Write-Manifest([string]$path, [string]$callers, [string]$caller) {
 
 New-Item -ItemType Directory -Force -Path $Target, $fonts, $StartMenu | Out-Null
 foreach ($file in $files.Keys) { Copy-Item -Force -LiteralPath $file -Destination $files[$file] }
+if (Test-Path -LiteralPath $oldFont) { Remove-Item -Force -LiteralPath $oldFont }
 Set-WindowsProgram $app
 
 Remove-Extension

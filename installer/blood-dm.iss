@@ -35,6 +35,7 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [InstallDelete]
 ; Chrome loads this folder as it is, so files of an older version must not stay.
 Type: filesandordirs; Name: "{app}\extension"
+Type: files; Name: "{app}\fonts\OpenMonoKinky-Regular.ttf"
 
 [Files]
 Source: "{#Bundle}\*"; Excludes: "install.ps1,README.txt"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion

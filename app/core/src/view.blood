@@ -125,14 +125,15 @@ priv fn panel_height(m: Model, window_h: f32) -> f32 {
 priv fn tabs(m: Model, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(HEADER_H + TABS_H / 2.0)
     let style = bar(mut v, p.panel)
-    v.row("tabs", ui.Box { h: .Fixed { pt: TABS_H }, gap: 24.0, align: .Center, style }) { mut v =>
+    let gap = tab_gap(p, v.width())
+    v.row("tabs", ui.Box { h: .Fixed { pt: TABS_H }, gap, align: .Center, style }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 1.0, v.width(), 1.0), fill: p.line })
         if p.inked() {
-            let x = PAD + CONTROL_H + 24.0
+            let x = PAD + CONTROL_H + gap
             for filter in [Filter.All, .Active, .Completed] {
                 let w = tab_w(p, mut v, tab_text(m, p, filter))
                 if filter == m.filter { tab_marker(m, x, w, mut v) }
-                x += w + 24.0
+                x += w + gap
             }
         }
         side_button(m, p, mut v)
@@ -144,12 +145,15 @@ priv fn tabs(m: Model, mut v: ui.View<Msg>) {
         if running {
             v.row("total", ui.Box { w: .Hug, align: if p.inked() { .Center } else { .Baseline } }) { mut v =>
                 if v.width() < SIDE_ROOM {} else if p.inked() { chip(m, p, mut v, "stamp", "Total speed", 77, STAMP_S) } else { line(mut v, "label", "Total speed", 80.0, font(p, WORDS, 13.0), p.quiet) }
-                number(p, mut v, "rate", speed_text(m.snapshot.bps), 84.0, 14.0, p.text)
+                number(p, mut v, "rate", speed_text(m.snapshot.bps), if p.inked() { 94.0 } else { 84.0 }, 14.0, p.text)
             }
         }
         toolbar(m, p, mut v)
     }
 }
+
+/// The wide letters of the Blood Moon leave less room between the tabs of a narrow window.
+priv fn tab_gap(p: Palette, w: f32) -> f32 { if p.inked() && w < SIDE_ROOM { 16.0 } else { 24.0 } }
 
 priv fn tab_text(m: Model, p: Palette, filter: Filter) -> str {
     let label = match filter {
@@ -397,7 +401,9 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
     let quiet = p.quiet
     // Beside the open sidebar of a narrow window there is room for the percentage only.
     let tight = w < 380.0
-    let done_w: f32 = if tight { 68.0 } else { 160.0 }
+    // Room for the longest numbers, which are wider in the letters of the Blood Moon.
+    let done_w: f32 = if p.inked() { if tight { 70.0 } else { 172.0 } } else if tight { 68.0 } else { 160.0 }
+    let rate_w: f32 = if p.inked() { 86.0 } else { 84.0 }
     let rest = std.num.max(w - done_w, 0.0)
     let fresh = item.status == .Complete && item.finished_ms > 0 && m.now.ms - item.finished_ms < FRESH_MS
     let stamped = p.inked() && sentence(item).is_empty() && (item.status == .Active || (fresh && item.phase != .Checking))
@@ -413,9 +419,9 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
             .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(p, WORDS, 13.0), p.text)
             .Active => {
                 state(m, p, item, status_text(item.status), if stamped { 104.0 } else { 96.0 }, mut v)
-                line(mut v, "rate", speed_text(item.bps), 84.0, small, p.text)
+                line(mut v, "rate", speed_text(item.bps), rate_w, small, p.text)
                 let left = seconds_left(item.done, item.size, item.bps)
-                if !tight { line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - (if stamped { 188.0 } else { 180.0 }), small, quiet) }
+                if !tight { line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - rate_w - (if stamped { 104.0 } else { 96.0 }), small, quiet) }
             }
             .Complete => {
                 let when = when_text(item.finished_ms, m.now)

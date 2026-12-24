@@ -180,6 +180,15 @@ test "the usual theme has exactly its old colors, and the Blood Moon those of th
     }
 }
 
+test "small text keeps its size under the Blood Moon, and no thin face carries it" {
+    let dark = Palette.at(0.0)
+    let moon = Palette.at(1.0)
+    for size in [0.0f32, 12.0, 13.0, 14.0] { assert size_for(moon, size) == size }
+    assert size_for(moon, 16.0) == 15.0 && size_for(moon, 28.0) == 26.0 && size_for(dark, 28.0) == 28.0
+    assert face_for(moon, WORDS) == MOON_WORDS && face_for(moon, DIGITS) == MOON_WORDS && face_for(moon, STRONG) == MOON_STRONG
+    assert FACES.all({ face => face.3 != ui.FACE_REGULAR })
+}
+
 test "the crimson wave changes the window from the top to its end" {
     let m = moonlit()
     on(mut m, .ReplayRitual, mut [])
