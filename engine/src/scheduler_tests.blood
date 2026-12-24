@@ -174,6 +174,37 @@ test "requests that fail together count as one failure" {
     assert s.failures == 2
 }
 
+test "new connections spread over the addresses and leave a broken one" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    assert s.edge(0) is .None
+    s.use_edges(3)
+    let _ = send(mut s, 100, opened(0, 400 * SCHED_MIB))
+    // Worker 0 opened its connection before the addresses were known.
+    assert s.edge(0) is .None
+    for w in 1u32..4 { assert s.edge(w) == .Some(w - 1) }
+
+    let _ = send(mut s, 200, .Failed { worker: 2, cause: .Reset })
+    for w in 1u32..s.workers.len().to_u32() { assert s.edge(w) != .Some(1) }
+    let _ = send(mut s, 200, opened(1, 400 * SCHED_MIB))
+    let _ = send(mut s, 1000, .Received { worker: 1, len: s.workers[1].end - s.workers[1].pos })
+    let kept = s.edge(1)
+    let _ = send(mut s, 1000, .Finished { worker: 1 })
+    // Its next request uses the same connection, so the address stays.
+    assert s.workers[1].role == .Owner && s.edge(1) == kept
+}
+
+test "a warm connection that DNS placed is used again after the addresses are known" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 400 * SCHED_MIB))
+    let _ = send(mut s, 200, opened(1, 400 * SCHED_MIB))
+    let _ = send(mut s, 1000, .Received { worker: 1, len: s.workers[1].end - s.workers[1].pos })
+    s.use_edges(3)
+    let _ = send(mut s, 1000, .Finished { worker: 1 })
+    assert s.workers[1].role == .Owner && s.workers[1].warm && s.edge(1) is .None
+}
+
 test "fair shares let both workers finish together" {
     // 9 MiB left, 1 and 2 MiB/s: the thief takes 6 MiB and both need 3 s.
     let share = fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 0.0)

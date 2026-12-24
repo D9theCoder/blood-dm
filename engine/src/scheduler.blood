@@ -62,7 +62,19 @@ priv struct Worker {
     /// Speed of the last request on this slot; `0` until measured. It says something about the next
     /// one only while the connection stays warm.
     prior_bps: f64 = 0.0
+    /// The address of the connection, while it is chosen here.
+    edge: Option<u32> = .None
     meter: Meter
+}
+
+/// How a request ended, which decides what happens to its connection.
+@derive(Copy, Eq)
+priv enum Parting {
+    /// The whole response arrived, so the connection can serve the next request.
+    Whole
+    Cut
+    /// The connection or its server is at fault.
+    Broken
 }
 
 /// The download scheduler: worker 0 streams forward from the first missing byte while the other
@@ -81,6 +93,8 @@ pub struct Scheduler {
     priv budget: HedgeBudget
     priv lease_times: LatencyWindow
     priv received: u64 = 0
+    /// The host's addresses. With a single one, DNS keeps the choice.
+    priv edges: Edges
     priv cold_open_ns: f64 = 0.0
     priv warm_open_ns: f64 = 0.0
     priv failures: u32 = 0
@@ -103,6 +117,7 @@ pub fn Scheduler.resume(options: SchedulerOptions, size: Option<u64>, move done:
         concurrency: Concurrency.new(options.concurrency)
         budget: HedgeBudget.new(options.hedge_percent, options.hedge_floor)
         lease_times: LatencyWindow.new()
+        edges: Edges.new(1)
     }
 }
 
@@ -137,13 +152,18 @@ priv fn remaining(w: Worker) -> u64 { if w.end > w.pos { w.end - w.pos } else { 
 priv fn plan_bps(s: Scheduler, i: u64, now_ns: u64) -> f64 {
     let w = s.workers[i]
     let bps = if !w.opened || w.meter.is_warming(now_ns) {
-        if w.warm && w.prior_bps > 0.0 { w.prior_bps } else { typical_bps(s, now_ns) }
+        if w.warm && w.prior_bps > 0.0 { w.prior_bps } else { edge_bps(s, w) ?? typical_bps(s, now_ns) }
     } else if w.meter.is_degraded(now_ns) {
         w.meter.fast_bps(now_ns)
     } else {
         w.meter.slow_bps(now_ns)
     }
     std.num.max(bps, MIN_BPS)
+}
+
+priv fn edge_bps(s: Scheduler, w: Worker) -> Option<f64> {
+    let .Some(edge) = w.edge else { return .None }
+    s.edges.bps(edge)
 }
 
 /// Median current speed of the running workers, or the configured guess. The slow average alone
@@ -209,29 +229,45 @@ priv fn start(mut s: Scheduler, i: u64, now_ns: u64, span: Span, role: Role, ope
     s.workers[i].requested_end = requested_end
     s.workers[i].open_ended = open_ended
     s.workers[i].started_ns = now_ns
+    // A warm connection stays where it is, also when DNS chose its address.
+    if !s.workers[i].warm && s.workers[i].edge.is_none() && s.edges.len() > 1 {
+        s.workers[i].edge = .Some(s.edges.acquire(now_ns))
+    }
     out.push(.Start { worker: i.to_u32(), span, open_ended })
 }
 
-/// Frees the slot. The connection stays warm only when its request ran to its own end.
-priv fn release(mut s: Scheduler, i: u64, now_ns: u64) {
+/// Frees the slot and tells the edge table what the connection showed.
+priv fn release(mut s: Scheduler, i: u64, now_ns: u64, parting: Parting) {
     let opened = s.workers[i].opened
+    let measured: Option<f64> = .None
     if opened && !s.workers[i].meter.is_warming(now_ns) {
         s.workers[i].prior_bps = s.workers[i].meter.slow_bps(now_ns)
+        measured = .Some(s.workers[i].prior_bps)
     }
-    s.workers[i].warm = opened && s.workers[i].pos >= s.workers[i].requested_end
+    let warm = parting == .Whole && opened && s.workers[i].pos >= s.workers[i].requested_end
+    s.workers[i].warm = warm
     s.workers[i].role = .Idle
     s.workers[i].opened = false
+    if s.workers[i].edge is .Some(edge) {
+        if parting == .Broken {
+            s.edges.failed(now_ns, edge)
+        } else if !warm {
+            s.edges.release(now_ns, edge, measured)
+        } else if measured is .Some(bps) {
+            s.edges.observe(now_ns, edge, bps)
+        }
+    }
+    if !warm { s.workers[i].edge = .None }
 }
 
-priv fn cancel(mut s: Scheduler, i: u64, now_ns: u64, mut out: Vec<Command>) {
-    release(mut s, i, now_ns)
-    s.workers[i].warm = false
+priv fn cancel(mut s: Scheduler, i: u64, now_ns: u64, parting: Parting, mut out: Vec<Command>) {
+    release(mut s, i, now_ns, parting)
     out.push(.Cancel { worker: i.to_u32() })
 }
 
 priv fn cancel_all(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     for i in 0..s.workers.len() {
-        if s.workers[i].role != .Idle { cancel(mut s, i, now_ns, mut out) }
+        if s.workers[i].role != .Idle { cancel(mut s, i, now_ns, .Cut, mut out) }
     }
 }
 
@@ -446,7 +482,7 @@ priv fn on_received(mut s: Scheduler, i: u64, now_ns: u64, len: u64, mut out: Ve
     let rival: Option<u64> = if s.workers[i].role is .Hedge { of } { .Some(of.to_u64()) } else { hedge_of(s, i) }
     if rival is .Some(r) && s.workers[r].role != .Idle {
         if s.done.contains(Span { start: s.workers[r].pos, end: s.workers[r].end }) {
-            cancel(mut s, r, now_ns, mut out)
+            cancel(mut s, r, now_ns, .Cut, mut out)
         }
     }
 }
@@ -468,7 +504,7 @@ priv fn promote_hedges(mut s: Scheduler) {
 priv fn on_finished(mut s: Scheduler, i: u64, now_ns: u64, mut out: Vec<Command>) {
     if s.size is .None { s.size = .Some(s.workers[i].pos) }
     s.lease_times.push(now_ns - s.workers[i].started_ns)
-    release(mut s, i, now_ns)
+    release(mut s, i, now_ns, .Whole)
     promote_hedges(mut s)
     if !complete(mut s, now_ns, mut out) { fill(mut s, now_ns, mut out) }
 }
@@ -508,8 +544,12 @@ priv fn resume_work(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
 
 priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
     let active = s.active_workers()
-    release(mut s, i, now_ns)
-    s.workers[i].warm = false
+    let parting: Parting = match cause {
+        .Reset | .Busy { .. } => .Broken
+        .Rejected { status } => if status >= 500 { .Broken } else { .Cut }
+        .Expired | .Changed => .Cut
+    }
+    release(mut s, i, now_ns, parting)
     // A connection can fail after its last byte, when nothing is left to ask for again.
     if complete(mut s, now_ns, mut out) { return }
     match cause {
@@ -547,7 +587,7 @@ priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
             now_ns - s.workers[i].started_ns > s.options.open_timeout_ms * NS_PER_MS
         }
         if stuck {
-            cancel(mut s, i, now_ns, mut out)
+            cancel(mut s, i, now_ns, .Broken, mut out)
             retry(mut s, i, now_ns, .Reset, mut out)
             if s.stage == .Done { return }
         }
@@ -572,5 +612,14 @@ impl Policy for Scheduler {
 
     fn deadline_ns(p: Scheduler) -> Option<u64> {
         if p.stage == .Done || p.stage == .Refreshing { .None } else { .Some(p.next_tick_ns) }
+    }
+
+    fn use_edges(mut p: Scheduler, count: u32) -> () {
+        for w in mut p.workers { w.edge = .None }
+        p.edges = Edges.new(count)
+    }
+
+    fn edge(p: Scheduler, worker: u32) -> Option<u32> {
+        if worker.to_u64() < p.workers.len() { p.workers[worker].edge } else { .None }
     }
 }

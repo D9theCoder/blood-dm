@@ -68,4 +68,8 @@ pub trait Policy {
     fn on(mut p: Self, now_ns: u64, ev: Event, mut out: Vec<Command>) -> ();
     /// When the policy next needs a `Tick`, if at all.
     fn deadline_ns(p: Self) -> Option<u64>;
+    /// The host has `count` addresses. Requests that start from now on can choose one.
+    fn use_edges(mut p: Self, count: u32) -> () {}
+    /// The address for a worker's current request, or `.None` to leave the choice to DNS.
+    fn edge(p: Self, worker: u32) -> Option<u32> { .None }
 }
