@@ -9,7 +9,9 @@ LIMIT="${GX_LIMIT:-265}"
 cd "$GX" || exit 0
 
 part() {
-  if timeout $((LIMIT - SECONDS)) bash -c '. scripts/cloud-config.sh; '"$1"; then
+  # `timeout 0` would mean no limit, so a part that comes too late still gets one second.
+  local left=$((LIMIT - SECONDS))
+  if timeout -k 5 $((left > 0 ? left : 1)) bash -c '. scripts/cloud-config.sh; '"$1"; then
     echo "OK $1 at ${SECONDS}s"
   else
     echo "FAILED $1 at ${SECONDS}s"
