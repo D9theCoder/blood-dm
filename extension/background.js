@@ -1,5 +1,6 @@
 import { App } from "./src/app.js";
 import { browser } from "./src/browser.js";
+import { placeInOpenTabs } from "./src/place.js";
 import { ALARM, Refresh } from "./src/refresh.js";
 import { Requests } from "./src/requests.js";
 import { Sniffer } from "./src/sniffer.js";
@@ -39,6 +40,7 @@ browser.runtime.onMessage.addListener((message, sender, answer) => {
 // The listener only wakes this worker when the browser starts. Not every browser keeps alarms.
 browser.runtime.onStartup.addListener(() => {});
 void refresh.schedule();
+void placeInOpenTabs(browser);
 
 browser.action.setBadgeBackgroundColor({ color: "#C81E3A" });
 browser.action.setBadgeTextColor({ color: "#FFFFFF" });

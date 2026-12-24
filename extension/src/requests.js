@@ -49,7 +49,7 @@ export class Requests {
     const tabId = sender.tab.id;
     if (type === "overlay-state") return { show: await this.#showsButton(sender) };
     if (type === "overlay-seen") {
-      await this.#sniffer.reported(sender, sourcesIn(message));
+      await this.#sniffer.reported(sender, sourcesIn(message), typeof message.post === "string" ? message.post : "");
       return {};
     }
     if (type === "overlay-list") {

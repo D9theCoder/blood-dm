@@ -3,6 +3,10 @@
   "use strict";
 
   const api = globalThis.browser ?? globalThis.chrome;
+  // The worker also places this script in pages that can have it already. A copy from before an update is cut off.
+  const NAME = "__bloodDmOverlay";
+  if (globalThis[NAME]?.isAlive()) return;
+  globalThis[NAME]?.stop();
   const SMALLEST = { width: 200, height: 120 };
   const SCAN_EVERY = 500;
   const LOOK_EVERY = 1000;
@@ -98,6 +102,17 @@
       for (const url of addresses) if (url && isWeb(url)) sources.set(url, { url, isAudio });
     }
     return [...sources.values()].slice(0, MOST_SOURCES);
+  }
+
+  /** On a timeline of X the address of the page says nothing about the video, but the post around it has a link. */
+  function postOf(video) {
+    if (!/(^|\.)(x|twitter)\.com$/.test(location.hostname)) return "";
+    for (let around = video?.parentElement; around; around = around.parentElement) {
+      const link = around.querySelector('a[href*="/status/"]');
+      if (link) return link.href;
+      if (around.localName === "article") break;
+    }
+    return "";
   }
 
   function biggest(videos) {
@@ -315,14 +330,14 @@
     if (target && !frame) frame = requestAnimationFrame(place);
   }
 
-  async function report(media) {
+  async function report(media, post) {
     if (media.length === 0) return;
     const sources = sourcesOf(media);
-    const key = JSON.stringify([page(), sources]);
+    const key = JSON.stringify([page(), sources, post]);
     if (key === lastReport) return;
     lastReport = key;
     // Null means that nobody heard it, so the next look says it again.
-    if ((await ask({ type: "overlay-seen", sources })) === null && lastReport === key) lastReport = "";
+    if ((await ask({ type: "overlay-seen", sources, post })) === null && lastReport === key) lastReport = "";
   }
 
   function scan() {
@@ -335,8 +350,8 @@
     lastScan = performance.now();
     const media = findMedia();
     const videos = media.filter(isPlayer);
-    void report([...videos, ...media.filter(isSoundPlayer)]);
     const next = biggest(videos);
+    void report([...videos, ...media.filter(isSoundPlayer)], postOf(next));
     if (next !== target) {
       resized.disconnect();
       if (next) resized.observe(next);
@@ -359,9 +374,10 @@
     if (area === "local" && ("floatingButton" in changes || "hiddenOn" in changes)) void readState();
   }
 
-  /** After an update of the extension this script is cut off, and the new one is in new pages only. */
+  /** After an update of the extension this script is cut off, and the worker places a new one. */
   function stop() {
     clearInterval(looking);
+    clearTimeout(timer);
     changed.disconnect();
     resized.disconnect();
     target = null;
@@ -381,6 +397,7 @@
   window.addEventListener("resize", placeSoon, { passive: true });
   api.storage.onChanged.addListener(settingsChanged);
 
+  globalThis[NAME] = { isAlive: () => Boolean(api.runtime?.id), stop };
   void readState();
   scanSoon();
 })();

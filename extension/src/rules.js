@@ -206,6 +206,8 @@ function facebookPage(url) {
   return byPath(/^\/(?:reel\/(\d+)|[^/]+\/videos\/(?:[^/]+\/)?(\d+))(?=\/|$)/)(url);
 }
 
+const X = ["x.com", "twitter.com"];
+
 /** `sure` is false where many pages have no video. The first rule for a host counts. */
 const VIDEO_SITES = [
   { hosts: YOUTUBE, sure: true, find: youTubePage },
@@ -220,7 +222,7 @@ const VIDEO_SITES = [
   { hosts: ["tiktok.com"], sure: true, find: byPath(/^\/@[\w.-]*\/video\/(\d+)(?=\/|$)/) },
   { hosts: ["bilibili.com"], sure: true, find: byPath(/^\/video\/(\w+)(?=\/|$)/, "p") },
   { hosts: ["dailymotion.com"], sure: true, find: byPath(/^\/(?:embed\/)?video\/(\w+)(?=\/|$)/) },
-  { hosts: ["x.com", "twitter.com"], sure: false, find: byPath(/^\/\w+(?:\/web)?\/status\/(\d+)(?=\/|$)/) },
+  { hosts: X, sure: false, find: byPath(/^\/\w+(?:\/web)?\/status\/(\d+)(?=\/|$)/) },
   { hosts: ["facebook.com"], sure: false, find: facebookPage },
   { hosts: ["instagram.com"], sure: false, find: byPath(/^\/(?:[\w.]+\/)?(?:reels?|p)\/(?!audio\/)([\w-]+)(?=\/|$)/) },
   { hosts: ["reddit.com"], sure: false, find: byPath(/^\/(?:(?:r|user)\/[\w-]+\/)?comments\/(\w+)(?=\/|$)/) },
@@ -244,6 +246,20 @@ export function partFormat(address) {
   if (!url || !isPlayback(url)) return null;
   const format = url.searchParams.get("itag") ?? "";
   return COMPLETE_FORMATS.has(format) ? null : format;
+}
+
+/** The post of a timeline on X that a page says a video belongs to: `{url, author}`, or null. */
+export function postOnX(address, tabUrl) {
+  const [post, tab] = [parse(address), parse(tabUrl)];
+  if (!post || post.origin !== tab?.origin || !isOnSite(tab.hostname, X)) return null;
+  const page = videoPage(address);
+  return page && { url: page.url, author: post.pathname.split("/")[1] };
+}
+
+/** Whether a file is only a part of what the page of its video gives: picture or sound of YouTube, a playlist of X. */
+export function belongsToPage(address, pages) {
+  if (partFormat(address) !== null) return pages.some(isYouTube);
+  return isOnSite(parse(address)?.hostname ?? "", ["video.twimg.com", "pscp.tv"]) && pages.some((page) => isOnSite(parse(page)?.hostname ?? "", X));
 }
 
 export function isYouTube(address) {

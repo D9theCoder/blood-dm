@@ -1,12 +1,13 @@
 import {
+  belongsToPage,
   classify,
   classifySource,
   headersToPass,
   isWeb,
-  isYouTube,
   opensPage,
   parse,
   partFormat,
+  postOnX,
   samePage,
   samePath,
   showsMedia,
@@ -27,6 +28,8 @@ const TAB_KEY = "tab-";
 function source({ initiator, originUrl }) {
   return initiator ?? originUrl ?? "";
 }
+
+const emptyTab = () => ({ page: "", frames: {}, framePages: {}, entries: [] });
 
 function isExtension(details) {
   return /^(chrome|moz)-extension:/.test(source(details));
@@ -53,7 +56,8 @@ export class Sniffer {
     const stored = await this.#browser.storage.session.get(null);
     for (const request of stored.requests ?? []) this.#requests.set(request.url, request);
     for (const [key, tab] of Object.entries(stored)) {
-      if (key.startsWith(TAB_KEY)) this.#tabs.set(Number(key.slice(TAB_KEY.length)), tab);
+      // An older version of this extension can have saved less.
+      if (key.startsWith(TAB_KEY)) this.#tabs.set(Number(key.slice(TAB_KEY.length)), { ...emptyTab(), ...tab });
     }
   }
 
@@ -119,7 +123,7 @@ export class Sniffer {
   }
 
   /** What the player in a page says of itself. The page can say anything, only `sender` is from the browser. */
-  async reported({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, sources) {
+  async reported({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, sources, post) {
     await this.ready;
     if (isWeb(tabUrl)) this.#follow(tabId, tabUrl);
     const tab = this.#tab(tabId);
@@ -129,6 +133,8 @@ export class Sniffer {
       const found = this.#isToApp(url) ? null : classifySource(url, isAudio);
       if (found) this.#add(tab, frameId, found, null);
     }
+    const found = postOnX(post, tabUrl);
+    if (found) this.#addPost(tab, found);
     this.#changed(tabId);
   }
 
@@ -147,7 +153,7 @@ export class Sniffer {
 
   async entries(tabId) {
     await this.ready;
-    await this.#learnPage(tabId);
+    await this.#checkPage(tabId);
     return this.#tabs.get(tabId)?.entries ?? [];
   }
 
@@ -193,7 +199,7 @@ export class Sniffer {
   }
 
   #tab(tabId) {
-    if (!this.#tabs.has(tabId)) this.#tabs.set(tabId, { page: "", frames: {}, framePages: {}, entries: [] });
+    if (!this.#tabs.has(tabId)) this.#tabs.set(tabId, emptyTab());
     return this.#tabs.get(tabId);
   }
 
@@ -238,16 +244,36 @@ export class Sniffer {
     if (isWeb(url) && !this.#tabs.get(tabId)?.page) this.#follow(tabId, url);
   }
 
+  /** Somebody wants to see the list, so it must fit what the tab shows now, whatever this worker heard or missed. */
+  async #checkPage(tabId) {
+    const { url = "", pendingUrl, status } = await this.#browser.tabs.get(tabId).catch(() => ({}));
+    if (!isWeb(url)) return;
+    // While the next page loads, the tab still has the address of the last one.
+    if (this.#tabs.get(tabId)?.page && (pendingUrl || status === "loading")) return;
+    this.#follow(tabId, url);
+    if (this.#addPage(this.#tab(tabId), 0, false)) this.#changed(tabId);
+  }
+
   /** Lists the page of a frame when it is about one video. Says whether that is new. */
   #addPage(tab, frameId, hasMedia) {
     const page = videoPage(frameId === 0 ? tab.page : tab.framePages[frameId]);
     if (!page || !(page.sure || hasMedia) || tab.entries.some(({ url }) => url === page.url)) return false;
+    this.#putPage(tab, frameId === 0 ? 0 : this.#pages(tab), { url: page.url, frame: frameId });
+    return true;
+  }
+
+  /** The post with the video that the person looks at comes first. A timeline has many. */
+  #addPost(tab, { url, author }) {
+    const at = tab.entries.findIndex((entry) => entry.url === url);
+    if (at < 0) this.#putPage(tab, 0, { url, frame: 0, post: author });
+    else tab.entries.unshift(...tab.entries.splice(at, 1));
+  }
+
+  #putPage(tab, at, more) {
     const now = this.#browser.now();
-    const entry = { url: page.url, kind: "page", type: "", size: null, headers: null, first: now, time: now, extra: false, frame: frameId };
-    tab.entries.splice(frameId === 0 ? 0 : this.#pages(tab), 0, entry);
+    tab.entries.splice(at, 0, { kind: "page", type: "", size: null, headers: null, first: now, time: now, extra: false, ...more });
     this.#group(tab);
     this.#limit(tab);
-    return true;
   }
 
   #add(tab, frameId, found, headers) {
@@ -278,15 +304,15 @@ export class Sniffer {
     entries.splice(oldestExtra > 0 ? oldestExtra : -1, 1);
   }
 
-  /** YouTube gives picture and sound as separate files. Next to the page of the video they only stand in the way. */
+  /** Next to the page of a video, the parts that a site loads for it only stand in the way. */
   #group(tab) {
-    const hasPage = tab.entries.some(({ kind, url }) => kind === "page" && isYouTube(url));
+    const pages = tab.entries.filter(({ kind }) => kind === "page").map(({ url }) => url);
     const formats = new Set();
     tab.entries = tab.entries.filter((entry) => {
+      const isPart = belongsToPage(entry.url, pages);
       const format = partFormat(entry.url);
-      if (format === null) return true;
-      entry.extra = hasPage;
-      if (!hasPage || format === "") return true;
+      if (isPart || format !== null) entry.extra = isPart;
+      if (!isPart || !format) return true;
       const isFirst = !formats.has(format);
       formats.add(format);
       return isFirst;

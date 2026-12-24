@@ -58,11 +58,14 @@ function videoTitle(title) {
 }
 
 export function nameWords(entry, title) {
+  if (entry.post) return `Post by @${entry.post}`;
   if (entry.kind === "page") return videoTitle(title) || new URL(entry.url).hostname;
   return ownName(entry) ?? (title || new URL(entry.url).hostname);
 }
 
 export function nameForApp(entry, title) {
+  // The title of a timeline says nothing about one post in it. The app finds a name itself.
+  if (entry.post) return null;
   if (entry.kind === "page") return videoTitle(title) || null;
   const own = ownName(entry);
   if (own || !title) return own;

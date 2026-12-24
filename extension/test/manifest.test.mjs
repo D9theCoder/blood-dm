@@ -17,7 +17,7 @@ test("the manifests differ only where the browsers do", () => {
 
 test("the manifest asks for nothing more than it needs", () => {
   const { permissions, host_permissions, content_scripts } = read("manifest.json");
-  assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies"]);
+  assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"]);
   assert.deepEqual(host_permissions, ["<all_urls>"]);
   assert.deepEqual(content_scripts, [
     { matches: ["<all_urls>"], js: ["src/overlay.js"], all_frames: true, run_at: "document_idle" },

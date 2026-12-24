@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { placeInOpenTabs } from "../src/place.js";
 import { classify, classifySource, videoPage } from "../src/rules.js";
 import { nameForApp, nameWords, reasonWords, kindWords } from "../src/words.js";
 import { connected, fakeApp, fakeBrowser, load, wake } from "./fake.mjs";
@@ -286,4 +287,83 @@ test("words for a page", () => {
   assert.equal(nameForApp(page, undefined), null);
   assert.equal(nameForApp(page, "Film.2024"), "Film.2024");
   assert.equal(reasonWords("too_old"), "Update blood-dm, then try again.");
+});
+
+test("the list of an open video page is never empty, whatever the worker missed before", async () => {
+  const old = { page: WATCH, frames: {}, entries: [] };
+  for (const saved of [old, { ...old, page: "https://www.youtube.com/" }, { page: WATCH }]) {
+    const browser = fakeBrowser();
+    browser.openTabs.set(1, { url: WATCH, status: "complete" });
+    await browser.storage.session.set({ "tab-1": saved });
+    assert.deepEqual(await list(wake(browser).sniffer), [[WATCH, "page", false]]);
+    assert.equal(browser.badges.get(1), "1");
+  }
+});
+
+test("frames work with what an older version saved", async () => {
+  const browser = fakeBrowser();
+  browser.openTabs.set(1, { url: "https://a.test/post" });
+  await browser.storage.session.set({ "tab-1": { page: "https://a.test/post", frames: {}, entries: [] } });
+  const { sniffer } = wake(browser);
+  await load(sniffer, `https://www.youtube.com/embed/${ID}`, { type: "sub_frame", frame: 3, headers: HTML });
+  assert.deepEqual(await list(sniffer), [[WATCH, "page", false]]);
+});
+
+test("a look at the list while the next page loads keeps that page", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  const next = `https://www.youtube.com/watch?v=${NEXT}`;
+  await open(sniffer, next);
+  for (const more of [{ status: "loading" }, { status: "complete", pendingUrl: next }]) {
+    browser.openTabs.set(1, { url: WATCH, ...more });
+    assert.deepEqual(await list(sniffer), [[next, "page", false]]);
+  }
+});
+
+test("the button comes to tabs that were open before the extension, once", async () => {
+  const browser = fakeBrowser();
+  browser.openTabs.set(1, { url: WATCH });
+  browser.openTabs.set(2, { url: "https://store.test/" });
+  browser.openTabs.set(3, { url: "https://a.test/", discarded: true });
+  browser.openTabs.set(4, { url: "https://a.test/" });
+  await placeInOpenTabs(browser);
+  await placeInOpenTabs(browser);
+  const placed = (tabId) => [{ tabId, allFrames: true }, ["src/overlay.js"]];
+  assert.deepEqual(browser.placed, [placed(1), placed(4)]);
+});
+
+test("on a timeline of X the post with the video in view comes first, and its playlists wait behind", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  const home = "https://x.com/home";
+  browser.openTabs.set(1, { url: home, title: "(3) Home / X" });
+  const { sniffer, requests } = wake(browser);
+  const from = { id: "own", frameId: 0, url: home, tab: { id: 1, url: home } };
+  const see = (post) => requests.answer({ type: "overlay-seen", sources: [], post }, from);
+  const master = (id) => `https://video.twimg.com/amplify_video/${id}/pl/a.m3u8?tag=14`;
+  for (const id of [1, 2]) await load(sniffer, master(id), { headers: { "Content-Type": "application/x-mpegURL" } });
+
+  const [first, second] = ["https://x.com/SpaceX/status/11", "https://x.com/NASA/status/22"];
+  await see(first);
+  await see(`${second}/video/1`);
+  const playlists = [2, 1].map((id) => [master(id), "playlist", true]);
+  assert.deepEqual(await list(sniffer), [[second, "page", false], [first, "page", false], ...playlists]);
+  await see(first);
+  const shown = await requests.answer({ type: "overlay-list" }, from);
+  assert.deepEqual(shown.filter(({ extra }) => !extra).map(({ name }) => name), ["Post by @SpaceX", "Post by @NASA"]);
+
+  for (const bad of ["https://evil.test/a/status/1", "javascript:1", "https://x.com/settings", "", undefined, 5]) await see(bad);
+  assert.equal((await list(sniffer)).length, 4);
+  await requests.answer({ type: "overlay-download", url: first }, from);
+  assert.deepEqual([app.pages[0].url, app.pages[0].file_name], [first, null]);
+});
+
+test("a post on X is known by its player alone, although the playlist came from the cache", async () => {
+  const browser = fakeBrowser();
+  const url = "https://x.com/SpaceX/status/1732824684683784516";
+  browser.openTabs.set(1, { url });
+  const { sniffer, requests } = wake(browser);
+  await requests.answer({ type: "overlay-seen", sources: [], post: "" }, { id: "own", frameId: 0, url, tab: { id: 1, url } });
+  assert.deepEqual(await list(sniffer), [[url, "page", false]]);
 });

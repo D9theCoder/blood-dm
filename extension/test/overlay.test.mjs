@@ -115,6 +115,7 @@ async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
     performance: { now: () => page.now },
     setTimeout: (listener, time) => timer(listener, time),
     setInterval: (listener, time) => timer(listener, time, time),
+    clearTimeout: (one) => void (timers.includes(one) && timers.splice(timers.indexOf(one), 1)),
     clearInterval: (one) => void timers.splice(timers.indexOf(one), 1),
     requestAnimationFrame: (listener) => timer(listener, 16),
     MutationObserver: class {
@@ -179,10 +180,28 @@ test("a playing video gets one button at its top right, in a closed root", async
   assert.equal(host.mode, "closed");
   assert.deepEqual([host.styles.position, host.styles["z-index"], host.styles.left, host.styles.top], ["fixed", "2147483647", "728px", "62px"]);
   assert.equal(page.part("pill").textContent, "Download this video");
-  assert.deepEqual(page.leaked, []);
+  assert.deepEqual(page.leaked, ["__bloodDmOverlay"]);
   page.mutate();
   await page.pass(3000);
   assert.equal(page.html.children.filter((node) => node.mode).length, 1);
+});
+
+test("a second copy of the script changes nothing, and one after an update takes over", async () => {
+  const page = await run([player()]);
+  const buttons = () => page.html.children.filter((node) => node.mode);
+  const first = page.host();
+  vm.runInNewContext(CODE, page.sandbox);
+  await page.pass(3000);
+  assert.deepEqual(buttons(), [first]);
+
+  // The update cuts the old copy off, and the new one has its own connection to the extension.
+  const { runtime } = page.sandbox.chrome;
+  page.sandbox.chrome = { ...page.sandbox.chrome, runtime: { ...runtime } };
+  runtime.id = undefined;
+  vm.runInNewContext(CODE, page.sandbox);
+  await page.pass(3000);
+  assert.equal(buttons().length, 1);
+  assert.notEqual(buttons()[0], first);
 });
 
 test("small, empty, hidden, protected and live camera players get no button", async () => {
@@ -233,7 +252,7 @@ test("direct addresses are reported at once and only when they change", async ()
   const page = await run([video]);
   await page.pass(5000);
   assert.deepEqual(page.of("overlay-seen"), [
-    { type: "overlay-seen", sources: [{ url: "https://a.test/a.mp4", isAudio: false }, { url: "https://a.test/b.webm", isAudio: false }] },
+    { type: "overlay-seen", sources: [{ url: "https://a.test/a.mp4", isAudio: false }, { url: "https://a.test/b.webm", isAudio: false }], post: "" },
   ]);
   page.sandbox.location.href = "https://a.test/other";
   await page.pass(2000);
@@ -241,7 +260,7 @@ test("direct addresses are reported at once and only when they change", async ()
 
   for (const address of ["blob:https://a.test/1", "data:video/mp4,x", "mediasource:x", ""]) {
     const other = await run([player({ currentSrc: address })]);
-    assert.deepEqual(other.of("overlay-seen"), [{ type: "overlay-seen", sources: [] }], address);
+    assert.deepEqual(other.of("overlay-seen"), [{ type: "overlay-seen", sources: [], post: "" }], address);
   }
 });
 

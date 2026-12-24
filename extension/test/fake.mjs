@@ -77,6 +77,13 @@ export function fakeBrowser() {
       create: async (name, info) => void alarms.set(name, info),
       clear: async (name) => alarms.delete(name),
     },
+    placed: [],
+    scripting: {
+      async executeScript({ target, files }) {
+        if (browser.openTabs.get(target.tabId).url.startsWith("https://store.test")) throw new Error("Cannot access contents of the page");
+        browser.placed.push([target, files]);
+      },
+    },
     action: { setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text) },
     own: `chrome-extension://${OWN_ID}/`,
     runtime: {
