@@ -101,8 +101,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .blood
-          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h', 'blood-lint.json') }}
           restore-keys: |
+            blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
             blood-store-${{ env.BLOOD_VERSION }}-
 
       - name: Run full verification gate
