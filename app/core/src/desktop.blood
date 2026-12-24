@@ -146,7 +146,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         })
         sh.on_change({ info => .Sized(info.w * info.scale) })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
-        if d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
+        if !d.model.away && d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
@@ -172,7 +172,13 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         let now = std.sys.Clock.now()
         if now >= due {
             due = now + TICK_MS.to_u64() * 1_000_000
-            if tick(mut desktop, mail) { r.invalidate(ui.app.MAIN) }
+            let was_away = desktop.model.away
+            let corner: Option<(f32, f32)> = .None
+            let _ = r.with_window(ui.app.MAIN, { mut w => corner = w.panel_origin() })
+            desktop.model.away = is_minimized(corner)
+            // Drawing is most of what the window costs, and the model stays new without it.
+            let new = tick(mut desktop, mail) && (!desktop.model.away || desktop.refocus)
+            if new || (was_away && !desktop.model.away) { r.invalidate(ui.app.MAIN) }
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
         send_orders(mut desktop, mail, bells)
@@ -180,6 +186,10 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }
+
+/// Windows moves a minimized window to -32000 in both directions. Here that is divided by the scale, 5 at most.
+priv fn is_minimized(corner: Option<(f32, f32)>) -> bool { corner is .Some((x, y)) && x <= -6400.0 && y <= -6400.0 }
+
 /// A folder that Windows does not know stays empty, and its use then fails with a text in the window.
 pub fn places_of(data: str) -> Places needs { system.Folders } {
     let own = if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }

@@ -237,11 +237,13 @@ def measure(exe, options):
         hwnd, window = window_of(process.pid)
         time.sleep(1)
         if options.active:
-            add(data, f"http://127.0.0.1:{options.port}/file", "stream.bin")
+            add(data, options.source or f"http://127.0.0.1:{options.port}/file", "stream.bin")
             time.sleep(2)
         if options.panel:
             scale = user32.GetDpiForWindow(hwnd) / 96
             click(hwnd, int(options.panel[0] * scale), int(options.panel[1] * scale))
+        if options.minimized:
+            user32.ShowWindow(hwnd, 6)
         time.sleep(options.settle)
         before, each_before = cycles(process)
         started = time.perf_counter()
@@ -290,7 +292,9 @@ def main():
     p.add_argument("--items", type=int, default=0, help="finished downloads in the list")
     p.add_argument("--active", action="store_true", help="one download runs, from a server in this script")
     p.add_argument("--speed", type=int, default=20_000, help="bytes per second of each connection to that server")
+    p.add_argument("--source", metavar="URL", help="with --active: take the download from here instead, for example from loopback.main")
     p.add_argument("--panel", type=int, nargs=2, metavar=("X", "Y"), help="click here first, in points, to open the detail panel")
+    p.add_argument("--minimized", action="store_true", help="count the cycles while the window is minimized")
     p.add_argument("--handoffs", type=int, default=0, help="downloads that the browser sends after the count of the cycles")
     p.add_argument("--seconds", type=float, default=8)
     p.add_argument("--settle", type=float, default=3, help="seconds before the count starts")

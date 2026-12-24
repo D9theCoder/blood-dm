@@ -156,6 +156,8 @@ pub struct Model {
     pub glides: Glides = Glides {}
     /// The width of the window in pixels of the screen.
     pub pixels: f32 = 1100.0
+    /// The window is minimized, so nobody sees what moves.
+    pub away: bool = false
     /// Windows runs without animations.
     pub still: bool = false
 }
@@ -420,7 +422,7 @@ priv fn use_news(mut m: Model) {
     if m.drafts[LIMIT_ROW] == old_limit { m.drafts[LIMIT_ROW] = new_limit.clone() }
     m.saved[LIMIT_ROW] = new_limit
     remember_speeds(mut m)
-    m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still { 0.0 } else { m.pixels })
+    m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still || m.away { 0.0 } else { m.pixels })
     take_answer(mut m)
 }
 
