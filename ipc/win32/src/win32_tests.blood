@@ -1,0 +1,79 @@
+namespace ipc.win32
+
+priv fn w32_run(program: str, move args: Vec<str>) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    command.args = args
+    std.sys.Process.run(command)?.stdout
+}
+
+/// Lines: the owner and access rights of `path` as SDDL, then the current user's SID.
+priv fn w32_rights(path: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let script = "[IO.File]::GetAccessControl('$path').GetSecurityDescriptorSddlForm('Owner, Access'); [Security.Principal.WindowsIdentity]::GetCurrent().User.Value"
+    let out = w32_run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])?
+    out.trim().replace("\r", "").split("\n")
+}
+
+priv fn w32_only_mine(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let lines = w32_rights(path)?
+    lines.len() == 2 && lines[0] == "O:${lines[1]}D:P(A;;FA;;;${lines[1]})"
+}
+
+priv fn w32_grant(path: str, who: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = w32_run("icacls.exe", [path.clone(), "/grant", "$who:(R)"])?
+}
+
+test "the token file is for the current user only and survives a reload" {
+    provide { std.sys.Host, Native, Win32 } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let token = ipc.load_token(dir.path())?
+        assert token.len() == 64
+        assert ipc.load_token(dir.path())? == token
+        assert w32_only_mine(dir.join("token")?)?
+        ipc.save_port(dir.path(), 50123)?
+        ipc.save_port(dir.path(), 50124)?
+        assert w32_only_mine(dir.join("port")?)?
+        assert std.bytes.to_str(ipc.Vault.read_private(dir.join("port")?)?)? == "50124"
+        // No temporary file stays behind.
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "a token that Everyone can read is refused and replaced" {
+    provide { std.sys.Host, Native, Win32 } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let path = dir.join("token")?
+        let token = ipc.load_token(dir.path())?
+        w32_grant(path, "*S-1-1-0")?
+        assert (try ipc.Vault.read_private(path)) == .Err(ipc.VaultError.Exposed)
+        let next = ipc.load_token(dir.path())?
+        assert next != token
+        assert w32_only_mine(path)?
+        assert ipc.load_token(dir.path())? == next
+    }
+}
+
+test "SYSTEM and Administrators may have access" {
+    provide { std.sys.Host, Native, Win32 } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let path = dir.join("token")?
+        let token = ipc.load_token(dir.path())?
+        w32_grant(path, "*S-1-5-18")?
+        w32_grant(path, "*S-1-5-32-544")?
+        assert ipc.load_token(dir.path())? == token
+    }
+}
+
+test "a missing file, a missing folder and a NUL in the path are errors" {
+    provide { std.sys.Host, Native, Win32 } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        assert (try ipc.Vault.read_private(dir.join("token")?)) == .Err(ipc.VaultError.Missing)
+        assert (try ipc.Vault.write_private(dir.join("none/token")?, "x")).is_err()
+        assert (try ipc.Vault.write_private("${dir.path()}/a\0b", "x")).is_err()
+        assert std.sys.Fs.list(dir.path())?.len() == 0
+    }
+}

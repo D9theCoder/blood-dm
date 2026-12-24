@@ -1,0 +1,8 @@
+/// The local HTTP listener that takes downloads from the browser extension. It refuses by default.
+Package {
+    name: "ipc"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

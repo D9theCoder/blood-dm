@@ -1,0 +1,14 @@
+/// The `Vault` service over Win32: files with access for the current user only.
+Package {
+    name: "ipc.win32"
+    // The access is what `http` inside `ipc` asks for.
+    deps: [Dep { name: "ipc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["bdm_vault_*"]
+        windows: Link {
+            c_sources: ["c/vault_win32.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["kernel32", "advapi32"]
+        }
+    }
+}

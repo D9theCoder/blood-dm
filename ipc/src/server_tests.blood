@@ -1,0 +1,385 @@
+namespace ipc
+
+priv const TEST_TOKEN: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const TEST_ID: str = "abcdefghijklmnopabcdefghijklmnop"
+priv const TEST_BODY: str = "{\"url\":\"https://a.example/f.zip\",\"page_url\":\"https://a.example/\",\"headers\":[]}"
+priv const TEST_SECOND_NS: u64 = 1_000_000_000
+
+priv struct TestLog {
+    added: Vec<Handoff> = []
+    refreshed: Vec<Handoff> = []
+    calls: u64 = 0
+}
+
+/// What reached the inbox.
+priv service TestProbe {
+    fn change(refresh: Option<u64>, h: Handoff) -> u64;
+    fn look() -> ();
+    fn log() -> TestLog;
+}
+
+priv layer TestMemory: TestProbe {
+    let store: std.sync.Mutex<TestLog> = std.sync.Mutex.new(TestLog {})
+
+    fn change(refresh: Option<u64>, h: Handoff) -> u64 {
+        std.sync.Mutex.with(store, { mut l =>
+            l.calls += 1
+            if refresh is .Some(id) {
+                l.refreshed.push(h.clone())
+                id
+            } else {
+                l.added.push(h.clone())
+                40 + l.added.len()
+            }
+        })
+    }
+    fn look() -> () { std.sync.Mutex.with(store, { mut l => l.calls += 1 }) }
+    fn log() -> TestLog { std.sync.Mutex.with(store, { mut l => l.clone() }) }
+}
+
+priv layer TestInbox: Inbox needs { TestProbe } {
+    fn add(h: Handoff) -> u64 { TestProbe.change(.None, h) }
+    fn refreshes() -> Vec<Refresh> {
+        TestProbe.look()
+        [Refresh { id: 7, page_url: "https://a.example/\"q\"" }]
+    }
+    fn refreshed(id: u64, h: Handoff) -> bool { TestProbe.change(.Some(id), h) == 7 }
+}
+
+priv fn test_options() -> Options { Options { token: TEST_TOKEN, extension_ids: [TEST_ID] } }
+
+priv fn test_auth() -> str { "Authorization: Bearer $TEST_TOKEN\r\n" }
+
+/// `lines` holds complete header lines.
+priv fn test_request(first: str, lines: str, body: str) -> str { "$first HTTP/1.1\r\n$lines\r\n$body" }
+
+priv fn test_post(path: str, port: u16, body: str) -> str {
+    let lines = "Host: 127.0.0.1:$port\r\n${test_auth()}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    test_request("POST $path", lines, body)
+}
+
+/// Sends `request`, the first `single` bytes one by one, and reads until the server closes.
+priv fn test_talk(port: u16, request: str, single: u64) -> str
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    for i in 0..single { std.sys.Net.send(fd, request[i..i + 1])? }
+    std.sys.Net.send(fd, request[single..])?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    got.to_str()?
+}
+
+/// An error on the socket shows up as the status `none`.
+priv fn test_ask(port: u16, request: str) -> str needs { std.sys.Net } { test_talk(port, request, 0) ?? "" }
+
+@derive(Copy)
+priv struct TestWait {
+    connected: u64 = 0
+    spent_ns: u64 = 0
+    still_open: u64 = 0
+    accepted: bool = false
+}
+
+/// Asks once while `count` connections stay silent.
+priv fn test_behind_idle(port: u16, count: u64) -> TestWait needs { std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let idle: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    for _ in 0..count {
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move dialed {
+            .Ok(fd) => idle.push(fd),
+            .Err(_) => (),
+        }
+    }
+    let w = TestWait { connected: idle.len() }
+    w.accepted = test_status(test_ask(port, test_post("/v1/downloads", port, TEST_BODY))) == "201"
+    w.spent_ns = std.sys.Clock.now() - started
+    let rx = std.bytes.Bytes.new()
+    for i in 0..idle.len() {
+        // The server closed it, so the read ends at once with no data or a reset.
+        let got = try std.sys.Net.recv_upto(idle[i], mut rx, 16)
+        if got is .Ok(n) && n > 0 { w.still_open += 1 }
+    }
+    Vec.drain_with(move idle) { move fd => std.sys.Net.close_quiet(move fd) }
+    w
+}
+
+/// Sends one byte every 50 ms and says how many got through.
+priv fn test_trickle(port: u16, request: str) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    for i in 0..request.len() {
+        if (try std.sys.Net.send(fd, request[i..i + 1])).is_err() { return i }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    request.len()
+}
+
+priv fn test_status(answer: str) -> str {
+    if answer.len() < 12 { return "none" }
+    answer[9..12]
+}
+
+priv struct TestCase {
+    name: str
+    want: str
+    request: str
+}
+
+priv fn test_case(name: str, want: str, request: str) -> TestCase {
+    TestCase { name: name.clone(), want: want.clone(), request: request.clone() }
+}
+
+priv fn test_refusals(port: u16) -> Vec<TestCase> {
+    let host = "Host: 127.0.0.1:$port\r\n"
+    let auth = test_auth()
+    let good = "$host$auth"
+    let json = "Content-Type: application/json\r\n"
+    let sized = "Content-Length: ${TEST_BODY.len()}\r\n"
+    let get = "GET /v1/refreshes"
+    let post = "POST /v1/downloads"
+    let bad_headers = "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"headers\":[{\"name\":"
+    let many = "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"headers\":["
+    for i in 0..101 { many.push(if i == 0 { "{\"name\":\"A\",\"value\":\"b\"}" } else { ",{\"name\":\"A\",\"value\":\"b\"}" }) }
+    many.push("]}")
+    [
+        test_case("missing host", "421", test_request(get, auth, "")),
+        test_case("double host", "421", test_request(get, "$host$good", "")),
+        test_case("two hosts", "421", test_request(get, "Host: localhost:$port\r\n$good", "")),
+        test_case("rebound host", "421", test_request(get, "Host: evil.example:$port\r\n$auth", "")),
+        test_case("host without port", "421", test_request(get, "Host: 127.0.0.1\r\n$auth", "")),
+        test_case("host with another port", "421", test_request(get, "Host: 127.0.0.1:1\r\n$auth", "")),
+        test_case("host with a suffix", "421", test_request(get, "Host: localhost.evil.example:$port\r\n$auth", "")),
+        test_case("host before token", "421", test_request("GET /nothing", "Host: evil.example\r\nOrigin: null\r\n", "")),
+        test_case("absolute target", "421", test_request("GET http://evil.example/v1/refreshes", "Host: evil.example\r\n$auth", "")),
+        test_case("web origin", "403", test_request(get, "${good}Origin: https://evil.example\r\n", "")),
+        test_case("null origin", "403", test_request(get, "${good}Origin: null\r\n", "")),
+        test_case("empty origin", "403", test_request(get, "${good}Origin: \r\n", "")),
+        test_case("other extension", "403", test_request(get, "${good}Origin: chrome-extension://zzz\r\n", "")),
+        test_case("longer extension id", "403", test_request(get, "${good}Origin: chrome-extension://${TEST_ID}a\r\n", "")),
+        test_case("double origin", "403", test_request(
+            get,
+            "${good}Origin: chrome-extension://$TEST_ID\r\nOrigin: chrome-extension://$TEST_ID\r\n",
+            "",
+        )),
+        test_case("origin before token", "403", test_request("GET /nothing", "${host}Origin: null\r\n", "")),
+        test_case("no token", "401", test_request(get, host, "")),
+        test_case("no token on an unknown path", "401", test_request("GET /nothing", host, "")),
+        test_case("no token with a bad body", "401", test_request(post, "${host}Transfer-Encoding: chunked\r\n", "")),
+        test_case("wrong token", "401", test_request(get, "${host}Authorization: Bearer 1${TEST_TOKEN[1..]}\r\n", "")),
+        test_case("wrong last digit", "401", test_request(get, "${host}Authorization: Bearer ${TEST_TOKEN[..63]}0\r\n", "")),
+        test_case("extra byte", "401", test_request(get, "${host}Authorization: Bearer ${TEST_TOKEN}0\r\n", "")),
+        test_case("short token", "401", test_request(get, "${host}Authorization: Bearer ${TEST_TOKEN[..63]}\r\n", "")),
+        test_case("empty token", "401", test_request(get, "${host}Authorization: Bearer \r\n", "")),
+        test_case("basic scheme", "401", test_request(get, "${host}Authorization: Basic $TEST_TOKEN\r\n", "")),
+        test_case("double token", "401", test_request(get, "$good$auth", "")),
+        test_case("unknown path", "404", test_request("GET /", good, "")),
+        test_case("path with a query", "404", test_request("GET /v1/refreshes?a=1", good, "")),
+        test_case("refresh id that is no number", "404", test_request("POST /v1/refreshes/+7", good, "")),
+        test_case("refresh without id", "404", test_request("POST /v1/refreshes/", good, "")),
+        test_case("refresh id too large", "404", test_request("POST /v1/refreshes/99999999999999999999999", good, "")),
+        test_case("get on a post route", "405", test_request("GET /v1/downloads", good, "")),
+        test_case("post on a get route", "405", test_request("POST /v1/refreshes", "$good$json$sized", TEST_BODY)),
+        test_case("delete", "405", test_request("DELETE /v1/refreshes/7", good, "")),
+        test_case("unknown method", "405", test_request("STEAL /v1/refreshes", good, "")),
+        test_case("preflight", "405", test_request(
+            "OPTIONS /v1/downloads",
+            "${good}Origin: chrome-extension://$TEST_ID\r\nAccess-Control-Request-Method: POST\r\n",
+            "",
+        )),
+        test_case("preflight without token", "401", test_request("OPTIONS /v1/downloads", host, "")),
+        test_case("get with a body", "400", test_request(get, "${good}Content-Length: 2\r\n", "{}")),
+        test_case("form body", "415", test_request(post, "${good}Content-Type: text/plain\r\n$sized", TEST_BODY)),
+        test_case("no content type", "415", test_request(post, "$good$sized", TEST_BODY)),
+        test_case("double content type", "415", test_request(post, "$good$json$json$sized", TEST_BODY)),
+        test_case("no length", "411", test_request(post, "$good$json", "")),
+        test_case("2 MiB", "413", test_request(post, "$good${json}Content-Length: 2097152\r\n", "{")),
+        test_case("one byte over 1 MiB", "413", test_request(post, "$good${json}Content-Length: 1048577\r\n", "{")),
+        test_case("double length", "400", test_request(post, "$good$json$sized$sized", TEST_BODY)),
+        test_case("negative length", "400", test_request(post, "$good${json}Content-Length: -1\r\n", "")),
+        test_case("chunked", "400", test_request(post, "$good${json}Transfer-Encoding: chunked\r\n", "0\r\n\r\n")),
+        test_case("chunked and length", "400", test_request(post, "$good$json${sized}Transfer-Encoding: chunked\r\n", TEST_BODY)),
+        test_case("other transfer encoding", "400", test_request(post, "$good${json}Transfer-Encoding: gzip\r\n", "")),
+        test_case("broken json", "400", test_post("/v1/downloads", port, "{\"url\":")),
+        test_case("empty body", "400", test_post("/v1/downloads", port, "")),
+        test_case("json of another type", "400", test_post("/v1/downloads", port, "[1]")),
+        test_case("two documents", "400", test_post("/v1/downloads", port, "$TEST_BODY$TEST_BODY")),
+        test_case("double url", "400", test_post(
+            "/v1/downloads", port, "{\"url\":\"https://a.example/\",\"url\":\"https://b.example/\",\"page_url\":\"\"}",
+        )),
+        test_case("file url", "400", test_post(
+            "/v1/downloads", port, "{\"url\":\"file:///C:/Windows/win.ini\",\"page_url\":\"\",\"headers\":[]}",
+        )),
+        test_case("url with a line break", "400", test_post(
+            "/v1/downloads", port, "{\"url\":\"https://a.example/\\r\\nX: y\",\"page_url\":\"\",\"headers\":[]}",
+        )),
+        test_case("line break in a value", "400", test_post(
+            "/v1/downloads", port, "$bad_headers\"Cookie\",\"value\":\"a\\r\\nHost: evil\"}]}",
+        )),
+        test_case("line feed in a value", "400", test_post("/v1/downloads", port, "$bad_headers\"Cookie\",\"value\":\"a\\nb\"}]}")),
+        test_case("nul in a value", "400", test_post("/v1/downloads", port, "$bad_headers\"Cookie\",\"value\":\"a\\u0000\"}]}")),
+        test_case("line break in a name", "400", test_post("/v1/downloads", port, "$bad_headers\"A\\r\\nB\",\"value\":\"a\"}]}")),
+        test_case("colon in a name", "400", test_post("/v1/downloads", port, "$bad_headers\"Host:\",\"value\":\"a\"}]}")),
+        test_case("space in a name", "400", test_post("/v1/downloads", port, "$bad_headers\"Host \",\"value\":\"a\"}]}")),
+        test_case("101 headers", "400", test_post("/v1/downloads", port, many)),
+        test_case("refresh with a file url", "400", test_post(
+            "/v1/refreshes/7", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"headers\":[]}",
+        )),
+        test_case("no http", "421", "hello\r\n\r\n"),
+        test_case("broken request line", "400", "GET\r\n$good\r\n"),
+        test_case("broken field line", "400", test_request(get, "${good}No colon\r\n", "")),
+        test_case("folded field line", "400", test_request(get, "${good}A: b\r\n c\r\n", "")),
+    ]
+}
+
+test "refused requests get their status, never reach the inbox and never stop the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let wrong: Vec<str> = []
+            for c in test_refusals(port) {
+                let answer = test_ask(port, c.request)
+                let status = test_status(answer)
+                if status != c.want { wrong.push("${c.name}: $status, not ${c.want}") }
+                if std.text.ascii_lower_str(answer).contains("access-control-") { wrong.push("${c.name}: CORS") }
+                if answer.contains(TEST_TOKEN[..32]) { wrong.push("${c.name}: token in the answer") }
+                if !answer.contains("Connection: close\r\n") { wrong.push("${c.name}: stays open") }
+            }
+            let calls = TestProbe.log().calls
+            let after = test_ask(port, test_post("/v1/downloads", port, TEST_BODY))
+            stop.store(true, .Release)
+            server.join()?
+            assert std.text.join(wrong, "; ") == ""
+            assert calls == 0
+            assert test_status(after) == "201"
+        }
+    }
+}
+
+test "every route answers and the engine's own headers are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let origin = "Host: localhost:$port\r\nOrigin: chrome-extension://$TEST_ID\r\n${test_auth()}"
+            let ping = test_ask(port, test_request("GET /v1/ping", origin, ""))
+            let list = test_ask(port, test_request("GET /v1/refreshes", origin, ""))
+            let body = "{\"url\":\"https://a.example/f?x=1\",\"page_url\":\"https://a.example/p\",\"file_name\":\"../a:b.zip\",\"headers\":["
+            for name in ["Host", "range", "If-Range", "ACCEPT-ENCODING", "Content-Length", "Connection", "Transfer-Encoding"] {
+                body.push("{\"name\":\"$name\",\"value\":\"x\"},")
+            }
+            body.push("{\"name\":\"Cookie\",\"value\":\"a=b; c=d\"},{\"name\":\"Referer\",\"value\":\"https://a.example/p\"}]}")
+            let added = test_ask(port, test_post("/v1/downloads", port, body))
+            let script_page = "{\"url\":\"http://a.example/f\",\"page_url\":\"javascript:alert(1)\",\"file_name\":null}"
+            let fresh = test_ask(port, test_post("/v1/refreshes/7", port, script_page))
+            let unknown = test_ask(port, test_post("/v1/refreshes/8", port, script_page))
+            stop.store(true, .Release)
+            server.join()?
+            assert ping.starts_with("HTTP/1.1 200 OK\r\n") && ping.ends_with("\r\n\r\n{\"app\":\"blood-dm\"}")
+            assert test_status(list) == "200"
+            assert list.ends_with("\r\n\r\n[{\"id\":7,\"page_url\":\"https://a.example/\\\"q\\\"\"}]")
+            assert test_status(added) == "201" && added.ends_with("\r\n\r\n{\"id\":41}")
+            assert test_status(fresh) == "204" && fresh.ends_with("\r\n\r\n")
+            assert test_status(unknown) == "404"
+            let l = TestProbe.log()
+            assert l.added.len() == 1 && l.refreshed.len() == 2 && l.calls == 4
+            assert l.added[0] == Handoff {
+                url: "https://a.example/f?x=1",
+                page_url: "https://a.example/p",
+                file_name: .Some(engine.sanitize_filename("../a:b.zip")),
+                headers: [
+                    engine.Header { name: "Cookie", value: "a=b; c=d" },
+                    engine.Header { name: "Referer", value: "https://a.example/p" },
+                ],
+            }
+            assert l.refreshed[0].page_url == "" && l.refreshed[0].file_name.is_none()
+        }
+    }
+}
+
+test "a body of 1 MiB in small parts arrives whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let body = TEST_BODY.clone()
+            body.push(" ".repeat(GATE_MAX_BODY - body.len()))
+            let request = test_post("/v1/downloads", port, body)
+            let answer = test_talk(port, request, 100) ?? ""
+            stop.store(true, .Release)
+            server.join()?
+            assert test_status(answer) == "201"
+        }
+    }
+}
+
+test "32 idle connections hold up a good request for 10 s at most" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let w = test_behind_idle(port, SRV_MAX_CONNS)
+            stop.store(true, .Release)
+            server.join()?
+            std.sys.Stdio.eprintln("idle: a good request waited ${w.spent_ns / 1_000_000} ms behind 32 idle connections")
+            assert w.connected == 32 && w.accepted
+            assert w.still_open == 0
+            // The good request waits, so there are never more than 32 connections.
+            assert w.spent_ns > 9 * TEST_SECOND_NS && w.spent_ns < 11 * TEST_SECOND_NS
+        }
+    }
+}
+
+test "a request that trickles in is cut off at the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { srv_serve(listener, port, options, stop, TEST_SECOND_NS)? }
+            let request = test_post("/v1/downloads", port, TEST_BODY)
+            let started = std.sys.Clock.now()
+            // The whole request would take far more than a second.
+            let sent = test_trickle(port, request) ?? request.len()
+            let spent = std.sys.Clock.now() - started
+            let calls = TestProbe.log().calls
+            let after = test_ask(port, test_post("/v1/downloads", port, TEST_BODY))
+            stop.store(true, .Release)
+            server.join()?
+            assert sent < request.len() && spent < 3 * TEST_SECOND_NS
+            assert calls == 0
+            assert test_status(after) == "201"
+        }
+    }
+}
+
+test "without a full token nobody gets in" {
+    let head = "GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1:9\r\nAuthorization: Bearer "
+    for token in ["", "abc"] {
+        let scan_at: u64 = 0
+        let verdict = gate_decide("$head$token\r\n\r\n", mut scan_at, 9, Options { token: token.clone(), extension_ids: [] })
+        assert verdict == Verdict.Refuse { status: 401, allow: "" }
+    }
+}
+
+test "a head without an end is refused at the limit" {
+    let scan_at: u64 = 0
+    let head = "GET /v1/ping HTTP/1.1\r\nA: ${"a".repeat(GATE_MAX_HEAD)}"
+    let verdict = gate_decide(head, mut scan_at, 9, test_options())
+    assert verdict == Verdict.Refuse { status: 431, allow: "" }
+}

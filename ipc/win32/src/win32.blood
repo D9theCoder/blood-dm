@@ -1,0 +1,40 @@
+namespace ipc.win32
+
+/// Every call answers 0 or a Win32 error code.
+pub extern service Native {
+    /// `exposed` is 1, and nothing is read, when somebody else has access to the file.
+    fn read(path: [u8], mut data: [u8], mut got: u64, mut exposed: u32) -> u32 = "bdm_vault_read";
+    fn write(path: [u8], data: [u8]) -> u32 = "bdm_vault_write";
+}
+
+priv const W32_FILE_NOT_FOUND: u32 = 2
+priv const W32_PATH_NOT_FOUND: u32 = 3
+priv const W32_ACCESS_DENIED: u32 = 5
+priv const W32_MAX_BYTES: u64 = 65_536
+
+/// `Vault` on Windows.
+pub layer Win32: ipc.Vault needs { Native } {
+    fn read_private(path: str) -> Vec<u8> fails { ipc.VaultError } { w32_read(path)? }
+    fn write_private(path: str, bytes: [u8]) -> () fails { ipc.VaultError } {
+        let code = Native.write(path, bytes)
+        if code != 0 { fail w32_error(code, path) }
+    }
+}
+
+priv fn w32_error(code: u32, path: str) -> ipc.VaultError {
+    ipc.VaultError.Io { detail: "$path: Windows error $code" }
+}
+
+priv fn w32_read(path: str) -> Vec<u8> needs { Native } fails { ipc.VaultError } {
+    let data = std.bytes.Bytes.zeroed(W32_MAX_BYTES)
+    let got: u64 = 0
+    let exposed: u32 = 0
+    let code = Native.read(path, mut data.slice_mut(0, W32_MAX_BYTES), mut got, mut exposed)
+    if exposed != 0 { fail ipc.VaultError.Exposed }
+    if code == W32_FILE_NOT_FOUND || code == W32_PATH_NOT_FOUND { fail ipc.VaultError.Missing }
+    // Access rights that lock out the user are not the ones this package writes.
+    if code == W32_ACCESS_DENIED { fail ipc.VaultError.Exposed }
+    if code != 0 { fail w32_error(code, path) }
+    data.truncate(got)
+    std.bytes.Bytes.into_vec(move data)
+}

@@ -1,0 +1,296 @@
+namespace ipc
+
+priv const SRV_LISTENER: u64 = 0
+priv const SRV_MAX_CONNS: u64 = 32
+priv const SRV_REQUEST_NS: u64 = 10_000_000_000
+/// For sending the answer and for the client to close after it.
+priv const SRV_ANSWER_NS: u64 = 2_000_000_000
+/// The longest wait, and so the time until `stop` is seen.
+priv const SRV_TICK_NS: u64 = 100_000_000
+priv const SRV_READ_BYTES: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum SrvPhase { Head, Body, Sending, Draining, Dead }
+
+@derive(Copy, Eq)
+priv enum SrvWatch { Nothing, Read, Write }
+
+priv linear struct SrvConn {
+    fd: std.os.Fd
+    token: u64
+    phase: SrvPhase = .Head
+    watch: SrvWatch = .Nothing
+    deadline_ns: u64
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan_at: u64 = 0
+    route: Route = .Ping
+    body_at: u64 = 0
+    body_len: u64 = 0
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx_at: u64 = 0
+}
+
+priv struct SrvState {
+    poller: std.sys.Poller
+    conns: Vec<SrvConn>
+    next_token: u64 = 1
+    listening: bool = false
+    /// No accepts before this time, after Windows refused one.
+    accept_at_ns: u64 = 0
+}
+
+/// Binds 127.0.0.1 only, on a port chosen by the OS. The caller closes the socket.
+pub fn listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    // On Windows, address reuse would let another process bind the same port.
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+    let ready = try srv_prepare(fd)
+    match ready {
+        .Ok(port) => (fd, port),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn srv_prepare(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.local_port(fd)?
+}
+
+/// Serves on `listener` until `stop`. One thread, many connections, one request per connection.
+/// Fails only when the poller fails.
+pub fn serve(listener: std.os.Fd, port: u16, options: Options, stop: std.sync.Atomic<bool>)
+    needs { Inbox, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    srv_serve(listener, port, options, stop, SRV_REQUEST_NS)?
+}
+
+priv fn srv_serve(listener: std.os.Fd, port: u16, options: Options, stop: std.sync.Atomic<bool>, limit_ns: u64)
+    needs { Inbox, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let s = SrvState { poller: std.sys.Poll.open()?, conns: Vec.new_linear<SrvConn>() }
+    let ended = try srv_loop(mut s, listener, port, options, stop, limit_ns)
+    let SrvState { poller, conns, .. } = move s
+    for c in move conns { srv_close(move c) }
+    let closed = try std.sys.Poll.close(mut poller)
+    ended?
+    closed?
+}
+
+priv fn srv_close(move c: SrvConn) needs { std.sys.Net } {
+    let SrvConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn srv_loop(
+    mut s: SrvState,
+    listener: std.os.Fd,
+    port: u16,
+    options: Options,
+    stop: std.sync.Atomic<bool>,
+    limit_ns: u64,
+) needs { Inbox, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !stop.load(.Acquire) {
+        srv_sweep(mut s, std.sys.Clock.now())
+        srv_listen(mut s, listener, std.sys.Clock.now())?
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(SRV_TICK_NS))?
+        let now = std.sys.Clock.now()
+        for ev in events {
+            if ev.token.raw == SRV_LISTENER {
+                srv_accept(mut s, listener, now, limit_ns)
+                continue
+            }
+            for i in 0..s.conns.len() {
+                if s.conns[i].token != ev.token.raw { continue }
+                srv_ready(mut s.conns[i], port, options, now)
+                break
+            }
+        }
+    }
+}
+
+/// Drops what is finished or late, and sets what the poller waits for.
+priv fn srv_sweep(mut s: SrvState, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = s.conns.len()
+    while i > 0 {
+        i -= 1
+        if now >= s.conns[i].deadline_ns { s.conns[i].phase = .Dead }
+        if (try srv_watch(mut s.poller, mut s.conns[i])).is_err() { s.conns[i].phase = .Dead }
+        if s.conns[i].phase is .Dead {
+            // Closing the socket ends the registration too, so a failure here changes nothing.
+            let _ = try srv_watch(mut s.poller, mut s.conns[i])
+            if (try s.conns.swap_remove(i)) is .Ok(c) { srv_close(move c) }
+        }
+    }
+}
+
+/// Further clients wait in the backlog while all places are taken.
+priv fn srv_listen(mut s: SrvState, listener: std.os.Fd, now: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let want = s.conns.len() < SRV_MAX_CONNS && now >= s.accept_at_ns
+    if want == s.listening { return }
+    if want {
+        let token = std.sys.Token { raw: SRV_LISTENER }
+        std.sys.Poll.register_fd(mut s.poller, listener.borrow(), token, std.sys.Interest.of(.Readable))?
+    } else {
+        std.sys.Poll.deregister_fd(mut s.poller, listener.borrow())?
+    }
+    s.listening = want
+}
+
+priv fn srv_accept(mut s: SrvState, listener: std.os.Fd, now: u64, limit_ns: u64) needs { std.sys.Net } {
+    while s.conns.len() < SRV_MAX_CONNS {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => {
+                s.conns.push(SrvConn { fd, token: s.next_token, deadline_ns: now + limit_ns })
+                s.next_token += 1
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { s.accept_at_ns = now + SRV_TICK_NS }
+                return
+            },
+        }
+    }
+}
+
+priv fn srv_watch(mut p: std.sys.Poller, mut c: SrvConn) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let want: SrvWatch = match c.phase {
+        .Head | .Body | .Draining => .Read,
+        .Sending => .Write,
+        .Dead => .Nothing,
+    }
+    if want == c.watch { return }
+    let had = c.watch
+    c.watch = want
+    if want is .Nothing {
+        std.sys.Poll.deregister_fd(mut p, c.fd.borrow())?
+        return
+    }
+    let token = std.sys.Token { raw: c.token }
+    let interest = std.sys.Interest.of(if want is .Read { .Readable } else { .Writable })
+    if had is .Nothing {
+        std.sys.Poll.register_fd(mut p, c.fd.borrow(), token, interest)?
+    } else {
+        std.sys.Poll.modify_fd(mut p, c.fd.borrow(), token, interest)?
+    }
+}
+
+priv fn srv_ready(mut c: SrvConn, port: u16, options: Options, now: u64) needs { Inbox, std.sys.Net } {
+    match c.phase {
+        .Head | .Body => srv_read(mut c, port, options, now),
+        .Sending => srv_send(mut c),
+        .Draining => {
+            c.rx.clear()
+            let _ = srv_receive(mut c)
+        },
+        .Dead => (),
+    }
+}
+
+/// `false` when nothing arrived. A closed or broken connection is then dead.
+priv fn srv_receive(mut c: SrvConn) -> bool needs { std.sys.Net } {
+    let got = try std.sys.Net.recv_upto(c.fd, mut c.rx, SRV_READ_BYTES)
+    match got {
+        .Ok(n) => {
+            if n == 0 { c.phase = .Dead }
+            n > 0
+        },
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { c.phase = .Dead }
+            false
+        },
+    }
+}
+
+priv fn srv_read(mut c: SrvConn, port: u16, options: Options, now: u64) needs { Inbox, std.sys.Net } {
+    if !srv_receive(mut c) { return }
+    if c.phase is .Head {
+        match gate_decide(c.rx.view_of(), mut c.scan_at, port, options) {
+            .More => return,
+            .Refuse { status, allow } => {
+                srv_answer(mut c, status, if allow.is_empty() { "" } else { "Allow: $allow\r\n" }, "", now)
+                return
+            },
+            .Accept { route, body_at, body_len } => {
+                c.route = route
+                c.body_at = body_at
+                c.body_len = body_len
+                c.phase = .Body
+            },
+        }
+    }
+    if c.rx.len() - c.body_at >= c.body_len { srv_act(mut c, now) }
+}
+
+@derive(std.Json, Copy)
+priv struct SrvCreated {
+    id: u64
+}
+
+priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
+    if c.route is .Ping {
+        srv_answer(mut c, 200, "", "{\"app\":\"blood-dm\"}", now)
+        return
+    }
+    if c.route is .List {
+        srv_answer(mut c, 200, "", std.json.encode(Inbox.refreshes()), now)
+        return
+    }
+    let .Some(handoff) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+        srv_answer(mut c, 400, "", "", now)
+        return
+    }
+    if c.route is .Refreshed { id } {
+        srv_answer(mut c, if Inbox.refreshed(id, handoff) { 204 } else { 404 }, "", "", now)
+        return
+    }
+    srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id: Inbox.add(handoff) }), now)
+}
+
+priv fn srv_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        421 => "Misdirected Request",
+        431 => "Request Header Fields Too Large",
+        _ => "Bad Request",
+    }
+}
+
+/// `extra` holds complete header lines.
+priv fn srv_answer(mut c: SrvConn, status: u16, extra: str, body: str, now: u64) needs { std.sys.Net } {
+    c.rx.clear()
+    c.tx.push_str("HTTP/1.1 $status ${srv_reason(status)}\r\nConnection: close\r\nCache-Control: no-store\r\n$extra")
+    if !body.is_empty() { c.tx.push_str("Content-Type: application/json\r\n") }
+    if status != 204 { c.tx.push_str("Content-Length: ${body.len()}\r\n") }
+    c.tx.push_str("\r\n$body")
+    c.deadline_ns = now + SRV_ANSWER_NS
+    c.phase = .Sending
+    srv_send(mut c)
+}
+
+priv fn srv_send(mut c: SrvConn) needs { std.sys.Net } {
+    while c.tx_at < c.tx.len() {
+        let sent = try std.sys.Net.send_from(c.fd, c.tx, c.tx_at)
+        match sent {
+            .Ok(n) => c.tx_at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { c.phase = .Dead }
+                return
+            },
+        }
+    }
+    // Closing with unread input makes Windows send a reset, and the client could lose the answer.
+    let ended = try std.sys.Net.shutdown_write(c.fd)
+    c.phase = if ended.is_ok() { .Draining } else { .Dead }
+}

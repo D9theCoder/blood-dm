@@ -1,0 +1,63 @@
+namespace ipc
+
+priv const TOKEN_BYTES: u64 = 32
+priv const TOKEN_CHARS: u64 = 64
+
+@derive(Eq, Show)
+pub enum VaultError {
+    Missing
+    /// Somebody other than the current user, SYSTEM and Administrators has access.
+    Exposed
+    Io { detail: str }
+}
+
+/// Small files that only the current user can access.
+pub service Vault {
+    fn read_private(path: str) -> Vec<u8> fails { VaultError };
+    /// Replaces the file in one step.
+    fn write_private(path: str, bytes: [u8]) -> () fails { VaultError };
+}
+
+/// The per-install token in `<dir>\token`. A missing, exposed or damaged file gives a new token.
+/// Any other read error fails, because a new token would lock out the paired extension.
+pub fn load_token(dir: str) -> str needs { Vault, std.sys.Random } fails { VaultError } {
+    let path = std.path.join(dir, "token")
+    let old = try {
+        Vault.read_private(path)?
+    } catch {
+        VaultError.Missing => [],
+        VaultError.Exposed => [],
+        VaultError.Io { detail } => fail VaultError.Io { detail },
+    }
+    if token_text(old) is .Some(token) { return token }
+    let token = token_new()?
+    Vault.write_private(path, token)?
+    token
+}
+
+/// Puts the listener's port in `<dir>\port`, where the native messaging host finds it.
+pub fn save_port(dir: str, port: u16) needs { Vault } fails { VaultError } {
+    Vault.write_private(std.path.join(dir, "port"), "$port")?
+}
+
+priv fn token_text(bytes: [u8]) -> Option<str> {
+    if bytes.len() != TOKEN_CHARS { return .None }
+    for b in bytes {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    let text = std.bytes.to_str(bytes) ?? return .None
+    .Some(text)
+}
+
+priv fn token_new() -> str needs { std.sys.Random } fails { VaultError } {
+    let drawn = try std.sys.Random.bytes(TOKEN_BYTES)
+    let .Ok(bytes) = drawn else { fail VaultError.Io { detail: "Windows gave no random bytes" } }
+    let digits = "0123456789abcdef"
+    let hex = std.bytes.Bytes.with_capacity(TOKEN_CHARS)
+    for b in bytes {
+        hex.push_byte(digits.byte((b >> 4).to_u64()))
+        hex.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    let .Some(token) = token_text(hex) else { fail VaultError.Io { detail: "Windows gave too few random bytes" } }
+    token
+}

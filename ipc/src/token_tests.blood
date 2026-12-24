@@ -1,0 +1,84 @@
+namespace ipc
+
+priv struct TestFiles {
+    paths: Vec<str> = []
+    bytes: Vec<Vec<u8>> = []
+    exposed: bool = false
+    broken: bool = false
+    writes: u64 = 0
+}
+
+priv fn test_drop<T>(move m: std.sync.Mutex<T>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv layer TestVault(files: view std.sync.Mutex<TestFiles>): Vault {
+    fn read_private(path: str) -> Vec<u8> fails { VaultError } {
+        files.with { mut f =>
+            if f.broken { fail VaultError.Io { detail: "sharing violation" } }
+            if f.exposed { fail VaultError.Exposed }
+            // The latest write wins.
+            for k in 1..f.paths.len() + 1 {
+                let i = f.paths.len() - k
+                if f.paths[i] == path { return f.bytes[i].clone() }
+            }
+            fail VaultError.Missing
+        }
+    }
+    fn write_private(path: str, bytes: [u8]) -> () fails { VaultError } {
+        files.with { mut f =>
+            f.writes += 1
+            f.exposed = false
+            f.paths.push(path.clone())
+            f.bytes.push(bytes.to_vec())
+        }
+    }
+}
+
+test "a token is 64 hex digits and survives a reload" {
+    let files = std.sync.Mutex.new(TestFiles {})
+    defer test_drop(move files)
+    provide { std.sys.Random.Live, TestVault(files) } {
+        let token = load_token("C:/app")?
+        assert token_text(token) == .Some(token.clone())
+        assert load_token("C:/app")? == token
+        assert load_token("C:/other")? != token
+    }
+    assert files.with { mut f => f.writes } == 2
+}
+
+test "an exposed or damaged token is replaced" {
+    let files = std.sync.Mutex.new(TestFiles {})
+    defer test_drop(move files)
+    provide { std.sys.Random.Live, TestVault(files) } {
+        let first = load_token("C:/app")?
+        files.with { mut f => f.exposed = true }
+        let second = load_token("C:/app")?
+        assert second != first
+        for damaged in ["", "abc", "${second}0", "${second[..63]}G", "${second[..63]}\n"] {
+            Vault.write_private(std.path.join("C:/app", "token"), damaged)?
+            let next = load_token("C:/app")?
+            assert next != damaged && token_text(next).is_some()
+        }
+    }
+}
+
+test "a token that cannot be read now is kept" {
+    let files = std.sync.Mutex.new(TestFiles {})
+    defer test_drop(move files)
+    provide { std.sys.Random.Live, TestVault(files) } {
+        let token = load_token("C:/app")?
+        files.with { mut f => f.broken = true }
+        assert (try load_token("C:/app")).is_err()
+        files.with { mut f => f.broken = false }
+        assert load_token("C:/app")? == token
+    }
+}
+
+test "the port is saved as text" {
+    let files = std.sync.Mutex.new(TestFiles {})
+    defer test_drop(move files)
+    provide { TestVault(files) } {
+        save_port("C:/app", 50123)?
+        let saved = Vault.read_private(std.path.join("C:/app", "port"))?
+        assert std.bytes.to_str(saved)? == "50123"
+    }
+}
