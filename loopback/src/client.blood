@@ -65,7 +65,7 @@ pub layer Client: transport.Transport needs { std.sys.Net, std.sys.Poll, std.sys
 priv fn cli_shutdown(move store: std.sync.Mutex<CliState>) needs { std.sys.Net, std.sys.Poll } {
     let CliState { pollers, conns, .. } = std.sync.Mutex.into_inner(move store)
     for c in move conns { cli_close(move c) }
-    for p in mut pollers { let _ = try std.sys.Poll.close(mut p) }
+    for p in mut pollers { let _ = (try std.sys.Poll.close(mut p)).is_ok() }
 }
 
 priv fn cli_close(move c: CliConn) needs { std.sys.Net } {
@@ -239,7 +239,7 @@ priv fn cli_watch(mut s: CliState, i: u64, want: CliWatch, mut events: Vec<trans
 
 /// Closes connection `i`. The last connection moves to its index.
 priv fn cli_drop(mut s: CliState, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let _ = try cli_rewatch(mut s.pollers[0], mut s.conns[i], .Nothing)
+    let _ = (try cli_rewatch(mut s.pollers[0], mut s.conns[i], .Nothing)).is_ok()
     if (try s.conns.swap_remove(i)) is .Ok(c) { cli_close(move c) }
 }
 

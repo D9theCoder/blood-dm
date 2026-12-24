@@ -226,6 +226,7 @@ test "fair shares let both workers finish together" {
     assert fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 9.0e9) == 0
 }
 
+@derive(Copy)
 priv struct LabWorker { active: bool = false, opened: bool = false, pos: u64 = 0, end: u64 = 0 }
 
 /// A random driver that keeps the promises of `Event` and checks every command.

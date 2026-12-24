@@ -6,7 +6,7 @@ priv fn print_progress(p: Progress) needs { std.sys.Stdio } {
     let speed = (p.bps / 1.0e6).to_u64()
     let line = "\r$mib / $size MiB  $speed MB/s  ${p.workers} workers    "
     // A closed stderr must not stop the download.
-    let _ = try std.sys.Stdio.write_err_bytes(line)
+    let _ = (try std.sys.Stdio.write_err_bytes(line)).is_ok()
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {

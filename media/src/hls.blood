@@ -56,7 +56,7 @@ pub fn read_hls_segments(mut t: Track, text: str, url: str) -> u64 fails { Error
 
 priv fn hls_lines(text: str) -> Vec<str> fails { Error } {
     let lines = text.lines()
-    for i in 0..lines.len() { lines[i] = lines[i].trim() }
+    for line in mut lines { line = line.trim() }
     if lines.is_empty() || (lines[0] != "#EXTM3U" && lines[0] != "\u{feff}#EXTM3U") { fail Error.NotAManifest }
     lines[0] = "#EXTM3U"
     lines

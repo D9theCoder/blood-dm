@@ -552,7 +552,7 @@ priv fn restart<P>(mut d: Download<P>) needs { disk.Disk } {
     d.pinned = false
     // Old bytes past the new end would stay in the file, so it goes away as a whole.
     close_file(mut d)
-    let _ = try disk.Disk.remove(d.part_path)
+    let _ = (try disk.Disk.remove(d.part_path)).is_ok()
 }
 
 /// Goes back to the original URL when that can lead to a fresh one, else asks the owner for it.
@@ -589,7 +589,7 @@ priv fn close_file<P>(mut d: Download<P>) needs { disk.Disk } {
 priv fn stop<P>(mut d: Download<P>, move end: End) needs { transport.Transport, disk.Disk } {
     for i in 0..d.slots.len() { drop_request(mut d, i) }
     // When this fails too, the last checkpoint stays the truth.
-    let _ = try flush(mut d)
+    let _ = (try flush(mut d)).is_ok()
     close_file(mut d)
     d.end = .Some(end)
 }

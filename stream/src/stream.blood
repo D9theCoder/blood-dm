@@ -55,6 +55,7 @@ priv struct PartFile {
     if_range: Option<str> = .None
 }
 
+@derive(Copy)
 priv struct TrackSize {
     total_ms: u64 = 0
     done_ms: u64 = 0

@@ -124,7 +124,7 @@ priv fn srv_sweep(mut s: SrvState, now: u64) needs { std.sys.Net, std.sys.Poll }
         if (try srv_watch(mut s.poller, mut s.conns[i])).is_err() { s.conns[i].phase = .Dead }
         if s.conns[i].phase is .Dead {
             // Closing the socket ends the registration too, so a failure here changes nothing.
-            let _ = try srv_watch(mut s.poller, mut s.conns[i])
+            let _ = (try srv_watch(mut s.poller, mut s.conns[i])).is_ok()
             if (try s.conns.swap_remove(i)) is .Ok(c) { srv_close(move c) }
         }
     }

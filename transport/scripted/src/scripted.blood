@@ -313,7 +313,7 @@ priv fn net_poll(mut s: NetState, timeout_ms: u64, mut out: transport.Batch) {
         }
         let waiting = s.conns[next].head.is_none() && s.conns[next].refused.is_none()
         if waiting && out.data.len() + net_chunk(s.conns[next]) > NET_BATCH_BYTES { break }
-        if net_step(mut s.conns[next], mut out) { let _ = try s.conns.remove(next) }
+        if net_step(mut s.conns[next], mut out) { let _ = (try s.conns.remove(next)).is_ok() }
     }
     out.now_ns = s.now_ns
 }
