@@ -6,6 +6,8 @@ pub const ALIGN: u64 = 65_536
 const NS_PER_MS: u64 = 1_000_000
 const TICK_MS: u64 = 100
 const MIN_BPS: f64 = 1024.0
+/// What TCP sends in the first round trip of a new connection: ten segments (RFC 6928).
+const INITIAL_WINDOW: f64 = 14_600.0
 
 @derive(Copy)
 pub struct SchedulerOptions {
@@ -141,11 +143,14 @@ priv fn plan_bps(s: Scheduler, i: u64, now_ns: u64) -> f64 {
     std.num.max(bps, MIN_BPS)
 }
 
-/// Median measured speed of the running workers, or the configured guess.
+/// Median current speed of the running workers, or the configured guess. The slow average alone
+/// would still hold their slow start.
 priv fn typical_bps(s: Scheduler, now_ns: u64) -> f64 {
     let speeds: Vec<f64> = []
     for w in s.workers {
-        if w.role != .Idle && w.opened && !w.meter.is_warming(now_ns) { speeds.push(w.meter.slow_bps(now_ns)) }
+        if w.role != .Idle && w.opened && !w.meter.is_warming(now_ns) {
+            speeds.push(std.num.max(w.meter.fast_bps(now_ns), w.meter.slow_bps(now_ns)))
+        }
     }
     if speeds.is_empty() { return s.options.guess_bps.to_f64() }
     speeds.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
@@ -157,13 +162,24 @@ priv fn open_ns(s: Scheduler, warm: bool) -> f64 {
     if warm && s.warm_open_ns > 0.0 { s.warm_open_ns } else { s.cold_open_ns }
 }
 
+/// Expected delay before a request runs at `bps`: the opening, and for a new connection the time that
+/// TCP slow start loses while its window doubles once per round trip.
+priv fn lead_ns(s: Scheduler, warm: bool, bps: f64) -> f64 {
+    let open = open_ns(s, warm)
+    if warm { return open }
+    // A new connection needs about three round trips to its first byte.
+    let trip = if s.warm_open_ns > 0.0 { std.num.min(s.warm_open_ns, open) } else { open / 3.0 }
+    let doublings = std.f64.log2(std.num.max(bps * trip / 1.0e9 / INITIAL_WINDOW, 1.0))
+    open + trip * std.num.max(doublings - 1.0, 0.0)
+}
+
 /// Expected time until the worker finishes its span at its current speed.
 priv fn eta_ns(s: Scheduler, i: u64, now_ns: u64) -> f64 {
     let w = s.workers[i]
     let body = remaining(w).to_f64() / plan_bps(s, i, now_ns) * 1.0e9
     if w.opened { return body }
     let waited = (now_ns - w.started_ns).to_f64()
-    let expected = open_ns(s, w.warm)
+    let expected = lead_ns(s, w.warm, plan_bps(s, i, now_ns))
     // Every moment past the expected opening makes a further wait as long as the one so far likely.
     body + if waited < expected { expected - waited } else { waited }
 }
@@ -284,7 +300,7 @@ priv fn slowest(s: Scheduler, now_ns: u64) -> Option<u64> {
 /// Gives the idle worker `thief` something useful to do. Returns whether it started a request.
 priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Vec<Command>) -> bool {
     let thief_bps = plan_bps(s, thief, now_ns)
-    let delay = open_ns(s, s.workers[thief].warm)
+    let delay = lead_ns(s, s.workers[thief].warm, thief_bps)
 
     if unclaimed(s, size) is .Some(gap) {
         let len = lease_len(s, thief_bps)
@@ -348,6 +364,24 @@ priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     }
 }
 
+/// Reports progress to the controller, which must not judge a new worker before it can show its speed.
+priv fn sample(mut s: Scheduler, now_ns: u64) {
+    let opened: u32 = 0
+    let settled: u32 = 0
+    for w in s.workers {
+        if w.role == .Idle { continue }
+        if w.opened {
+            opened += 1
+            if !w.meter.is_warming(now_ns) { settled += 1 }
+        } else if w.warm || (now_ns - w.started_ns).to_f64() >= 4.0 * s.cold_open_ns {
+            // A connection that takes far too long to open must not hold up the others.
+            opened += 1
+            settled += 1
+        }
+    }
+    s.concurrency.sample(now_ns, opened, settled, s.received)
+}
+
 /// Ends the download once every byte has arrived. Returns whether it did.
 priv fn complete(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) -> bool {
     let .Some(size) = s.size else { return false }
@@ -396,7 +430,7 @@ priv fn on_received(mut s: Scheduler, i: u64, now_ns: u64, len: u64, mut out: Ve
     s.failures = 0
     s.budget.earn(len)
     let _ = s.done.add(Span { start: from, end: from + len })
-    s.concurrency.sample(now_ns, s.active_workers(), s.received)
+    sample(mut s, now_ns)
 
     let rival: Option<u64> = if s.workers[i].role is .Hedge { of } { .Some(of.to_u64()) } else { hedge_of(s, i) }
     if rival is .Some(r) && s.workers[r].role != .Idle {
@@ -506,7 +540,7 @@ priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
             if s.stage == .Done { return }
         }
     }
-    s.concurrency.sample(now_ns, s.active_workers(), s.received)
+    sample(mut s, now_ns)
     resume_work(mut s, now_ns, mut out)
 }
 

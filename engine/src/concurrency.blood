@@ -2,6 +2,10 @@ namespace engine
 
 priv const HOLD_WINDOWS: u32 = 8
 priv const MAX_PROBE_STEP: u32 = 4
+/// Doubling goes on while it brings at least half of a perfect result. Below that, the
+/// measurement already shows how many connections the link can use.
+priv const STARTUP_GAIN: f64 = 0.5
+priv const FLAT_WINDOWS: u32 = 3
 priv const CEILING_NS: u64 = 30_000_000_000
 priv const FIRST_BACKOFF_MS: u64 = 500
 priv const MAX_BACKOFF_MS: u64 = 30_000
@@ -23,19 +27,25 @@ priv enum Phase {
     Up { from: u32, step: u32 }
     /// `target` is below `from`, the count that the baseline belongs to.
     Down { from: u32 }
+    /// The first climb: `target` was doubled from `from`.
+    Startup { from: u32 }
 }
 
 /// Finds the worker count that gives the best total throughput: it changes the count, measures,
-/// and keeps the change only when it helps.
-@derive(Copy)
+/// and keeps the change only when it helps. It starts by doubling the count, like TCP slow start,
+/// and later moves in small steps.
 pub struct Concurrency {
     priv options: ConcurrencyOptions
     priv target: u32
     priv phase: Phase
     priv next_up: bool
+    /// No probe has failed and no server has refused yet.
+    priv startup: bool
     priv baseline_bps: f64
     /// The first half window after a change is ramp-up and is not measured.
     priv settling: bool
+    /// Startup windows without growth in a row, all of them with settled connections.
+    priv flat: u32
     priv timing: bool
     priv window_start_ns: u64
     priv window_start_bytes: u64
@@ -56,8 +66,10 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
         target: start,
         phase: .Hold { left: 1 },
         next_up: true,
+        startup: true,
         baseline_bps: 0.0,
         settling: true,
+        flat: 0,
         timing: false,
         window_start_ns: 0,
         window_start_bytes: 0,
@@ -72,15 +84,20 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
 pub fn Concurrency.target(c: Concurrency) -> u32 { c.target }
 
 /// Takes the running count of delivered bytes. Call it often: it acts once per window.
-pub fn Concurrency.sample(mut c: Concurrency, now_ns: u64, active: u32, total_bytes: u64) {
+/// `opened` workers have their connection, and `settled` of them are past slow start.
+pub fn Concurrency.sample(mut c: Concurrency, now_ns: u64, opened: u32, settled: u32, total_bytes: u64) {
     if now_ns < c.blocked_until_ns {
         c.timing = false
         return
     }
     c.blocked_until_ns = 0
+    if c.startup {
+        concurrency_startup(mut c, now_ns, opened, settled, total_bytes)
+        return
+    }
     // Any other worker count would credit its throughput to `target`. A smaller total means the
     // download restarted.
-    if active != c.target || total_bytes < c.window_start_bytes {
+    if settled != c.target || total_bytes < c.window_start_bytes {
         c.timing = false
         c.window_start_bytes = 0
         return
@@ -139,6 +156,41 @@ pub fn Concurrency.on_reset(mut c: Concurrency, now_ns: u64, active: u32) {
 /// When new requests are allowed again, or 0 when they are allowed now. `sample` clears it.
 pub fn Concurrency.blocked_until_ns(c: Concurrency) -> u64 { c.blocked_until_ns }
 
+/// Startup uses quarter windows. Growth proves that the link has room, so the count doubles at
+/// once. A lack of growth means nothing before the new connections are at full speed, so startup
+/// ends only after `FLAT_WINDOWS` windows without growth once all have settled.
+priv fn concurrency_startup(mut c: Concurrency, now_ns: u64, opened: u32, settled: u32, total_bytes: u64) {
+    if opened != c.target || total_bytes < c.window_start_bytes || !c.timing {
+        c.timing = opened == c.target
+        c.flat = 0
+        c.window_start_ns = now_ns
+        c.window_start_bytes = if c.timing { total_bytes } else { 0 }
+        return
+    }
+    let elapsed = now_ns.saturating_sub(c.window_start_ns)
+    if elapsed < c.options.window_ms.saturating_mul(250_000) { return }
+    let bps = (total_bytes - c.window_start_bytes).to_f64() * 1.0e9 / elapsed.to_f64()
+    c.window_start_ns = now_ns
+    c.window_start_bytes = total_bytes
+    if bps <= 0.0 { return }
+
+    let .Startup { from } = c.phase else {
+        c.baseline_bps = bps
+        concurrency_probe(mut c, now_ns)
+        return
+    }
+    if bps >= c.baseline_bps * (1.0 + STARTUP_GAIN) {
+        c.baseline_bps = bps
+        if !concurrency_double(mut c, now_ns) { concurrency_hold(mut c, c.target, false) }
+        return
+    }
+    c.flat = if settled == c.target { c.flat + 1 } else { 0 }
+    if c.flat < FLAT_WINDOWS { return }
+    // At the speed each connection had before, this many carry what the link gave now.
+    let needed = std.f64.ceil(from.to_f64() * bps / c.baseline_bps - 0.05).to_u32()
+    concurrency_hold(mut c, std.num.clamp(needed, from, c.target), needed > from)
+}
+
 priv fn concurrency_judge(mut c: Concurrency, now_ns: u64, bps: f64) {
     match c.phase {
         .Hold { left } => {
@@ -149,6 +201,7 @@ priv fn concurrency_judge(mut c: Concurrency, now_ns: u64, bps: f64) {
                 concurrency_probe(mut c, now_ns)
             }
         }
+        .Startup { .. } => ()
         .Up { from, step } => {
             let margin = probe_margin(c.options.gain, from, c.target - from)
             if bps > 0.0 && bps >= c.baseline_bps * (1.0 + margin) {
@@ -183,7 +236,16 @@ priv fn probe_margin(gain: f64, from: u32, delta: u32) -> f64 {
     if gain < half_share { gain } else { half_share }
 }
 
+priv fn concurrency_double(mut c: Concurrency, now_ns: u64) -> bool {
+    let from = c.target
+    if !concurrency_raise(mut c, now_ns, from) { return false }
+    c.phase = .Startup { from }
+    true
+}
+
 priv fn concurrency_probe(mut c: Concurrency, now_ns: u64) {
+    if c.startup && c.baseline_bps > 0.0 && concurrency_double(mut c, now_ns) { return }
+    c.startup = false
     if c.next_up && concurrency_raise(mut c, now_ns, 1) { return }
     if c.target > c.options.min {
         concurrency_change(mut c, c.target - 1, .Down { from: c.target })
@@ -202,6 +264,7 @@ priv fn concurrency_raise(mut c: Concurrency, now_ns: u64, step: u32) -> bool {
 
 priv fn concurrency_hold(mut c: Concurrency, target: u32, next_up: bool) {
     c.next_up = next_up
+    c.startup = false
     concurrency_change(mut c, target, .Hold { left: HOLD_WINDOWS })
 }
 

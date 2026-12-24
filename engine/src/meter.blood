@@ -18,7 +18,6 @@ priv struct Ewma {
 }
 
 /// Tracks one connection's speed in bytes per second, with a fast and a slow moving average.
-@derive(Copy)
 pub struct Meter {
     priv opened_ns: u64
     priv last_byte_ns: u64

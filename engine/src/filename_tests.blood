@@ -24,6 +24,8 @@ test "filename sanitizing follows every Windows rule" {
         ("\u{202E}", "download"),
         ("../../etc/passwd", ".._.._etc_passwd"),
         ("CON", "_CON"),
+        ("conin$", "_conin$"),
+        ("CONOUT$.txt", "_CONOUT$.txt"),
         ("prn", "_prn"),
         ("Aux.c", "_Aux.c"),
         ("nul.tar.gz", "_nul.tar.gz"),
