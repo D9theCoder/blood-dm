@@ -25,7 +25,8 @@ pub struct SchedulerOptions {
     pub stall_ms: u64 = 5000
     pub hedge_percent: u64 = 5
     pub hedge_floor: u64 = 1_048_576
-    /// Failures in a row, with no byte received in between, before giving up.
+    /// Failures in a row, with no byte received in between, before giving up. Requests that were
+    /// running together and fail together count once.
     pub max_failures: u32 = 8
 }
 
@@ -82,6 +83,7 @@ pub struct Scheduler {
     priv cold_open_ns: f64 = 0.0
     priv warm_open_ns: f64 = 0.0
     priv failures: u32 = 0
+    priv failed_ns: u64 = 0
     priv restarts: u32 = 0
     priv retry_at_ns: u64 = 0
     priv next_tick_ns: u64 = 0
@@ -462,11 +464,14 @@ priv fn on_finished(mut s: Scheduler, i: u64, now_ns: u64, mut out: Vec<Command>
     if !complete(mut s, now_ns, mut out) { fill(mut s, now_ns, mut out) }
 }
 
-/// Decides when to ask again for the bytes of a request that failed and was released.
-priv fn retry(mut s: Scheduler, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
+/// Decides when to ask again for the bytes of worker `i`'s request, which failed and was released.
+priv fn retry(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
     let probing = s.stage == .Probing
     promote_hedges(mut s)
-    s.failures += 1
+    if s.failures == 0 || s.workers[i].started_ns >= s.failed_ns {
+        s.failures += 1
+        s.failed_ns = now_ns
+    }
     if s.failures >= s.options.max_failures {
         abort(mut s, now_ns, cause, mut out)
         return
@@ -501,11 +506,11 @@ priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out
     match cause {
         .Reset => {
             s.concurrency.on_reset(now_ns, active)
-            retry(mut s, now_ns, cause, mut out)
+            retry(mut s, i, now_ns, cause, mut out)
         }
         .Busy { retry_after_ms } => {
             s.concurrency.on_busy(now_ns, active, retry_after_ms)
-            retry(mut s, now_ns, cause, mut out)
+            retry(mut s, i, now_ns, cause, mut out)
         }
         .Expired => {
             cancel_all(mut s, now_ns, mut out)
@@ -516,7 +521,7 @@ priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out
         .Rejected { status } => {
             if status >= 500 {
                 s.concurrency.on_reset(now_ns, active)
-                retry(mut s, now_ns, cause, mut out)
+                retry(mut s, i, now_ns, cause, mut out)
             } else {
                 abort(mut s, now_ns, cause, mut out)
             }
@@ -536,7 +541,7 @@ priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
             cancel(mut s, i, now_ns, mut out)
             // The next lease on this slot starts small, whatever the connection did before.
             s.workers[i].prior_bps = MIN_BPS
-            retry(mut s, now_ns, .Reset, mut out)
+            retry(mut s, i, now_ns, .Reset, mut out)
             if s.stage == .Done { return }
         }
     }

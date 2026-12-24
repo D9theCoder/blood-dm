@@ -153,6 +153,27 @@ test "429 lowers the worker count and waits for Retry-After" {
     assert s.active_workers() == 3
 }
 
+test "requests that fail together count as one failure" {
+    let s = Scheduler.new(SchedulerOptions { max_failures: 3 })
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    assert s.active_workers() == 4
+    for w in 0u32..4 {
+        let out = send(mut s, 200, .Failed { worker: w, cause: .Busy { retry_after_ms: .None } })
+        for c in out { assert !(c is .Abort { .. }) }
+    }
+    assert s.failures == 1
+    let now: u64 = 200
+    while s.failures < 2 {
+        now += 100
+        for c in send(mut s, now, .Tick) {
+            if c is .Start { worker, .. } { let _ = send(mut s, now, .Failed { worker, cause: .Reset }) }
+        }
+        assert now < 60_000
+    }
+    assert s.failures == 2
+}
+
 test "fair shares let both workers finish together" {
     // 9 MiB left, 1 and 2 MiB/s: the thief takes 6 MiB and both need 3 s.
     let share = fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 0.0)
