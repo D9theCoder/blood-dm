@@ -22,9 +22,36 @@ priv struct Worker {
     awake: bool = false
 }
 
-/// Runs the queue until `stop`. The only code that touches the database and the files.
+/// Lets the other tasks start. Calls into C keep their place in the task pool, so on a PC with one or two CPUs
+/// a long task would keep the others waiting until it ends. One short sleep gives the place away for good.
+pub fn give_way() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
+
+/// Runs the queue until `stop`, and beside it the slow programs that it needs. The only code that touches the
+/// database and the files.
 pub fn work(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
-    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } {
+    needs {
+        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark,
+        std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+    } {
+    let bench = std.sync.Mutex.new(film.Bench.new())
+    let signals = film.Signals.new()
+    let idle = std.sync.Atomic.new<bool>(false)
+    scope {
+        let joins = fork { film.join_parts(bench, signals, idle) }
+        let pages = fork { film.read_pages(bench, signals, idle) }
+        let hashes = fork { film.hash_files(bench, signals, idle) }
+        give_way()
+        provide { film.Helper.Programs(bench, signals) } { work_with(mail, stop, places) }
+        idle.store(true, .Release)
+        std.tasks.Task.join_ok(move joins)
+        std.tasks.Task.join_ok(move pages)
+        std.tasks.Task.join_ok(move hashes)
+    }
+    let _ = std.sync.Mutex.into_inner(move bench)
+}
+
+priv fn work_with(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+    needs { queue.Services, power.Power } {
     let trouble = try {
         work_on(mail, stop, places)?
         ""
@@ -40,8 +67,7 @@ pub fn work(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: 
 }
 
 priv fn work_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
-    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock }
-    fails { bsqlite.Error, std.sys.IoError } {
+    needs { queue.Services, power.Power } fails { bsqlite.Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(places.data)?
     let s = store.Store.open(std.path.join(places.data, "blood-dm.db"))?
     defer store.Store.close(move s)
@@ -51,7 +77,7 @@ priv fn work_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, plac
 }
 
 priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: Places) -> Worker
-    needs { std.sys.Fs } fails { bsqlite.Error } {
+    needs { queue.Services } fails { bsqlite.Error } {
     let settings: Vec<str> = []
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
     let folder = folder_of(settings[0], places)
@@ -61,7 +87,7 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
 }
 
 priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
-    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } {
+    needs { queue.Services, power.Power } {
     let work = mail.with({ mut m => m.take_work() })
     let changed = !work.orders.is_empty() || !work.calls.is_empty()
     let failure = carry_out(mut w, mut s, mail, work)
@@ -86,7 +112,7 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
 
 /// What the user asked for just before the window closed still counts.
 priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
-    needs { transport.Transport, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let last = mail.with({ mut m => m.close() })
     let _ = carry_out(mut w, mut s, mail, last)
     let ended = try w.q.shutdown(mut s)
@@ -105,12 +131,18 @@ priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
 
 /// Returns the text of the last store error.
 priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, work: Work) -> Option<str>
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { queue.Services } {
     let failure: Option<str> = .None
     for o in work.orders {
         if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
-        let done = if o is .Add { url, dir, name } {
-            let placed = queue.Order.Add { url: url.clone(), dir: place(dir, w.folder), name: name.clone() }
+        let done = if o is .Add { url, dir, name, film, sha256 } {
+            let placed = queue.Order.Add {
+                url: url.clone()
+                dir: place(dir, w.folder)
+                name: name.clone()
+                film: film.clone()
+                sha256: sha256.clone()
+            }
             try w.q.order(mut s, w.now, placed)
         } else {
             try w.q.order(mut s, w.now, o)
@@ -118,20 +150,39 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
         if done is .Err(e) { failure = .Some("$e") }
     }
     for c in work.calls {
-        let result = if c.refresh is .Some(id) {
-            let found = try w.q.refresh(mut s, w.now, id, c.what.url, c.what.headers)
-            found.map({ move yes => if yes { 1 } else { 0 } })
-        } else {
-            let what = c.what.clone()
-            what.dir = place(what.dir, w.folder)
-            let id = try w.q.add(mut s, w.now, what)
-            id.map({ move n => n.to_u64() })
-        }
-        if result is .Err(e) { failure = .Some("$e") }
-        let answer = result.ok() ?? 0
-        mail.with({ mut m => m.answer(c.no, answer) })
+        let done = try grant(mut w, mut s, c.wish)
+        if done is .Err(e) { failure = .Some("$e") }
+        let reply = done.ok() ?? .Refused
+        mail.with({ mut m => m.answer(c.no, reply) })
     }
     failure
+}
+
+priv fn grant(mut w: Worker, mut s: store.Store, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
+    match wish {
+        .Add { what } => {
+            let placed = what.clone()
+            placed.dir = place(placed.dir, w.folder)
+            .Done { id: w.q.add(mut s, w.now, placed)? }
+        }
+        .Refresh { id, what } => if w.q.refresh(mut s, w.now, id, what.url, what.headers)? { .Done { id } } else { .Refused }
+        .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state) } } else { .Refused }
+        .GiveBack { id } => {
+            let state = w.q.state(id) ?? return .Refused
+            if state.status == .Complete { return .Refused }
+            w.q.order(mut s, w.now, .Remove { id, delete_file: false })?
+            .Done { id }
+        }
+    }
+}
+
+priv fn shown_state(state: queue.State) -> ipc.State {
+    match state.status {
+        .Complete => .Complete
+        .Paused => .Paused
+        .Failed | .NeedsRefresh => .Refused
+        .Queued | .Active => if state.has_bytes { .Running } else { .Waiting }
+    }
 }
 
 priv fn folder_of(setting: str, places: Places) -> str {

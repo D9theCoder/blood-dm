@@ -1,13 +1,9 @@
 namespace app
 
-/// The browser extension's id, when there is one. Until then every request is refused.
-const EXTENSION_IDS: [str; 0] = []
-
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let flags = app.core.parse_flags(std.os.args())
-    let ids: Vec<str> = []
-    for id in EXTENSION_IDS { ids.push(id.clone()) }
+    let ids: Vec<str> = [ipc.EXTENSION_ID.clone()]
     let stop = std.sync.Atomic.new<bool>(false)
     let mail = std.sync.Mutex.new(app.core.Mailbox.new())
     let status: u8 = 0
@@ -19,6 +15,10 @@ pub fn main() -> u8
         system.win32.Folders
         system.win32.Shell
         system.win32.Look
+        system.win32.Cipher
+        system.win32.Digest
+        system.win32.Program
+        system.win32.WebMark
         disk.win32.Native
         disk.win32.Live
         transport.curl.Native
@@ -35,6 +35,7 @@ pub fn main() -> u8
             scope {
                 let worker = fork { app.core.work(mail, stop, places) }
                 let listener = fork { app.core.listen(mail, stop, places.data, ids) }
+                app.core.give_way()
                 provide { ui.WindowHost } { status = app.core.show(mail, flags) }
                 stop.store(true, .Release)
                 std.tasks.Task.join_ok(move worker)

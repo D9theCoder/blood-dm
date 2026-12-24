@@ -6,37 +6,55 @@ const ASK_AGAIN_MS: u64 = 10
 
 /// Hands what the browser sends to the worker.
 priv layer Desk(mail: view std.sync.Mutex<Mailbox>): ipc.Inbox needs { std.sys.Clock } {
-    fn add(h: ipc.Handoff) -> u64 { ask(mail, .None, h) }
+    fn add(h: ipc.Handoff) -> u64 {
+        if ask(mail, .Add { what: addition(h) }) is .Done { id } { id.to_u64() } else { 0 }
+    }
+    fn state(id: u64) -> Option<ipc.State> {
+        let known = known_id(id)?
+        if ask(mail, .State { id: known }) is .State { state } { .Some(state) } else { .None }
+    }
+    fn give_back(id: u64) -> bool {
+        let known = known_id(id) ?? return false
+        ask(mail, .GiveBack { id: known }) is .Done { .. }
+    }
     fn refreshes() -> Vec<ipc.Refresh> {
         let list = mail.with({ mut m => m.waiting_for_refresh() })
         let out: Vec<ipc.Refresh> = []
-        for (id, page_url) in list { out.push(ipc.Refresh { id: id.to_u64(), page_url: page_url.clone() }) }
+        for r in list {
+            out.push(ipc.Refresh { id: r.id.to_u64(), page_url: r.page_url.clone(), url: r.url.clone(), stream: r.film })
+        }
         out
     }
     fn refreshed(id: u64, h: ipc.Handoff) -> bool {
-        // The id comes from outside, and the store counts in `i64`.
-        if id > std.i64.MAX.to_u64() { return false }
-        ask(mail, .Some(id.to_i64()), h) != 0
+        let known = known_id(id) ?? return false
+        ask(mail, .Refresh { id: known, what: addition(h) }) is .Done { .. }
     }
 }
 
-/// Waits for the worker's answer. 0: refused, or no answer in time.
-priv fn ask(mail: std.sync.Mutex<Mailbox>, refresh: Option<i64>, h: ipc.Handoff) -> u64 needs { std.sys.Clock } {
-    let what = queue.Addition {
+/// The id comes from outside, and the store counts in `i64`.
+priv fn known_id(id: u64) -> Option<i64> { if id > std.i64.MAX.to_u64() { .None } else { .Some(id.to_i64()) } }
+
+priv fn addition(h: ipc.Handoff) -> queue.Addition {
+    queue.Addition {
         url: h.url.clone()
         dir: ""
         name: h.file_name.clone()
         headers: h.headers.clone()
         page_url: h.page_url.clone()
+        film: if h.stream { .Some(film.Plan {}) } else { .None }
     }
-    let called = mail.with({ mut m => m.call(refresh, what.clone()) })
-    let .Some(no) = called else { return 0 }
+}
+
+/// Waits for the worker's answer. No answer in time is a refusal.
+priv fn ask(mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { std.sys.Clock } {
+    let called = mail.with({ mut m => m.call(wish.clone()) })
+    let .Some(no) = called else { return .Refused }
     for _ in 0..ANSWER_MS / ASK_AGAIN_MS {
-        if mail.with({ mut m => m.collect(no) }) is .Some(id) { return id }
+        if mail.with({ mut m => m.collect(no) }) is .Some(reply) { return reply }
         std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS.to_i64()))
     }
     mail.with({ mut m =>
-        let late = m.collect(no) ?? 0
+        let late = m.collect(no) ?? .Refused
         m.abandon(no)
         late
     })

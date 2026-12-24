@@ -5,6 +5,11 @@ priv const MAX_WORKERS: u64 = 32
 priv const CHECKPOINT_NS: u64 = 5_000_000_000
 /// Bytes per second of a limit for each connection.
 priv const LIMIT_PER_WORKER: u64 = 500_000
+/// Marks the helper's jobs that belong to a question or to the check of a finished file.
+priv const ASK_JOB: u64 = 0x8000_0000_0000_0000
+priv const CHECK_JOB: u64 = 0x4000_0000_0000_0000
+/// How often a running check is asked for its answer.
+priv const CHECK_AGAIN_NS: u64 = 100_000_000
 /// Pause before the database is tried again after an error.
 priv const RETRY_NS: u64 = 1_000_000_000
 
@@ -15,6 +20,19 @@ pub struct Addition {
     pub name: Option<str> = .None
     pub headers: Vec<engine.Header> = []
     pub page_url: str = ""
+    /// For a video that comes in segments. `film.Offer` says when an address is one.
+    pub film: Option<film.Plan> = .None
+    /// The expected SHA-256. Text that is none counts as empty.
+    pub sha256: str = ""
+}
+
+/// A download that needs a fresh address from the page it came from.
+@derive(Eq, Show)
+pub struct Stale {
+    pub id: i64
+    pub page_url: str
+    pub url: str
+    pub film: bool
 }
 
 priv struct Entry {
@@ -31,7 +49,7 @@ priv struct Entry {
 
 priv struct Run {
     priv id: i64
-    priv d: download.Download<engine.Scheduler>
+    priv work: Work
     /// `workers` before a limit lowered it.
     priv full: u32
     priv workers: u32
@@ -46,18 +64,37 @@ priv struct Run {
     priv restarted: bool = false
 }
 
+/// The question what is behind an address, before the user decides.
+priv struct Question {
+    priv no: u64
+    priv url: str
+    priv headers: Vec<engine.Header>
+    priv page_url: str
+    priv film: film.Film
+}
+
 /// All downloads, and the ones that run now. Every function that `fails` has done its work on the
 /// transfers anyway: the error only says that the store is behind, and `step` tries again.
 pub struct Queue {
     /// Oldest first.
     priv entries: Vec<Entry> = []
     priv runs: Vec<Run> = []
+    /// None or one.
+    priv questions: Vec<Question> = []
+    priv asked: u64 = 0
+    /// Finished downloads whose files are compared with their SHA-256.
+    priv checks: Vec<i64> = []
+    priv next_check_ns: u64 = 0
+    /// Its proxy also counts for the transport.
+    priv tools: film.Tools = film.Tools {}
     priv batch: transport.Batch = transport.Batch {}
     priv now_ns: u64 = 0
     priv lane: u32 = 0
     priv bucket: Bucket = Bucket {}
     priv workers: engine.ConcurrencyOptions = engine.ConcurrencyOptions {}
     priv headers: Vec<engine.Header> = []
+    /// Tell Windows that a finished file comes from the internet.
+    priv mark: bool = true
     /// Removed downloads that the store still has.
     priv removed: Vec<i64> = []
     priv retry_ns: u64 = 0
@@ -66,10 +103,10 @@ pub struct Queue {
 
 /// Reads the store. Downloads that were running or waiting go on; paused, failed and finished ones
 /// stay as they are.
-pub fn Queue.load(mut s: store.Store) -> Queue needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Queue.load(mut s: store.Store) -> Queue needs { Services } fails { bsqlite.Error } {
     let _ = s.begin_session()?
     let q = Queue {}
-    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit"] {
+    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "proxy", "ffmpeg", "ytdlp"] {
         if s.get_setting(key)? is .Some(value) { let _ = use_setting(mut q, key, value) }
     }
     for r in s.list()? {
@@ -82,6 +119,9 @@ pub fn Queue.load(mut s: store.Store) -> Queue needs { std.sys.Fs } fails { bsql
     q.entries.sort_by { a, b =>
         if a.record.id < b.record.id { .Less } else if a.record.id > b.record.id { .Greater } else { .Equal }
     }
+    use_tools(q)
+    // The app ended before these were compared.
+    for i in 0..q.entries.len() { begin_check(mut q, i) }
     q
 }
 
@@ -95,19 +135,49 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
         name: a.name.clone() ?? ""
         created_ms: now_ms()
     }
+    let headers = a.headers.clone()
+    if headers.is_empty() && !q.questions.is_empty() && q.questions[0].url == a.url {
+        // The user chose from the answer to this question, so what the browser sent with it counts here too.
+        headers = q.questions[0].headers.clone()
+        if r.page_url.is_empty() { r.page_url = q.questions[0].page_url.clone() }
+    }
+    if a.film is .Some(plan) {
+        r.film = plan.encode()
+        if !r.name.is_empty() { r.name = engine.sanitize_filename(r.name) }
+    }
+    r.sha256 = system.parse_sha256(a.sha256) ?? ""
     r.id = s.insert(r)?
     let id = r.id
-    q.entries.push(Entry { record: move r, headers: a.headers.clone(), done: engine.SpanSet.new() })
+    q.entries.push(Entry { record: move r, headers, done: engine.SpanSet.new() })
     id
+}
+
+/// Asks what is behind an address. The answer comes in the snapshots, and a new question replaces it.
+pub fn Queue.ask(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) needs { Services } {
+    q.forget_question()
+    q.asked += 1
+    q.lane += 1
+    // The numbers of downloads are positive `i64`, so these are free.
+    let look = film.Film.look(ASK_JOB | q.asked, url, with_defaults(q, headers), q.lane)
+    look.begin(now_ns)
+    q.questions.push(Question { no: q.asked, url: url.clone(), headers: headers.clone(), page_url: page_url.clone(), film: move look })
+}
+
+pub fn Queue.forget_question(mut q: Queue) needs { Services } {
+    for question in mut q.questions { if question.film.offer().is_none() { question.film.pause() } }
+    q.questions.clear()
 }
 
 /// Carries out what the user asks for. An unknown id does nothing.
 pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    needs { Services } fails { bsqlite.Error } {
     match o {
-        .Add { url, dir, name } => {
-            let _ = q.add(mut s, now_ns, Addition { url: url.clone(), dir: dir.clone(), name: name.clone() })?
+        .Add { url, dir, name, film, sha256 } => {
+            let what = Addition { url: url.clone(), dir: dir.clone(), name: name.clone(), film: film.clone(), sha256: sha256.clone() }
+            let _ = q.add(mut s, now_ns, what)?
         }
+        .Ask { url } => q.ask(now_ns, url, [], "")
+        .ForgetQuestion => q.forget_question()
         .Pause { id } => pause(mut q, mut s, now_ns, id)
         .Resume { id } => resume(mut q, mut s, now_ns, id)
         .Remove { id, delete_file } => remove(mut q, mut s, now_ns, id, delete_file)
@@ -125,6 +195,7 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
             set(mut q, mut s, now_ns, key, "$bps")?
         }
         .Refresh { id, url } => { let _ = q.refresh(mut s, now_ns, id, url, [])? }
+        .Check { id, sha256 } => check(mut q, mut s, now_ns, id, sha256)
         .Setting { key, value } => set(mut q, mut s, now_ns, key, value)?
     }
     report(mut q)?
@@ -150,20 +221,38 @@ pub fn Queue.refresh(
 }
 
 /// Downloads with status NeedsRefresh and a page URL, for the browser extension.
-pub fn Queue.waiting_for_refresh(q: Queue) -> Vec<(i64, str)> {
-    let out: Vec<(i64, str)> = []
+pub fn Queue.waiting_for_refresh(q: Queue) -> Vec<Stale> {
+    let out: Vec<Stale> = []
     for e in q.entries {
         if e.record.status == .NeedsRefresh && !e.record.page_url.is_empty() {
-            out.push((e.record.id, e.record.page_url.clone()))
+            out.push(Stale {
+                id: e.record.id
+                page_url: e.record.page_url.clone()
+                url: e.record.source_url.clone()
+                film: !e.record.film.is_empty()
+            })
         }
     }
     out
 }
 
+@derive(Copy, Eq, Show)
+pub struct State {
+    pub status: store.Status
+    /// Something has arrived.
+    pub has_bytes: bool
+}
+
+pub fn Queue.state(q: Queue, id: i64) -> Option<State> {
+    let i = entry_of(q, id)?
+    let has_bytes = if run_of(q, id) is .Some(j) { work_received(q.runs[j].work) > 0 } else { q.entries[i].done.total() > 0 }
+    .Some(State { status: q.entries[i].record.status, has_bytes })
+}
+
 /// One turn: polls the transport for at most `timeout_ms`, hands events to their downloads, saves
 /// checkpoints, starts what may start. Returns the batch's time.
 pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
-    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock }
+    needs { Services }
     fails { bsqlite.Error } {
     let wait = wait_ms(q, timeout_ms)
     let batch = std.mem.replace(mut q.batch, transport.Batch {})
@@ -173,9 +262,11 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
     for ev in batch.events { deliver(mut q, mut s, now, ev, batch.data.view_of()) }
     q.batch = move batch
     for j in 0..q.runs.len() {
-        q.runs[j].d.on_time(now)
+        work_on_time(mut q.runs[j].work, now)
         notice_restart(mut q, mut s, now, j)
     }
+    for question in mut q.questions { question.film.on_time(now) }
+    take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
     fit_workers(mut q, now)
@@ -189,6 +280,9 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
 
 pub fn Queue.snapshot(q: Queue, now_ns: u64) -> Snapshot {
     let snap = Snapshot { limit_bps: q.bucket.rate }
+    for question in q.questions {
+        snap.answer = .Some(Answer { no: question.no, url: question.url.clone(), offer: question.film.offer() })
+    }
     for e in q.entries {
         let r = e.record
         let item = Item {
@@ -203,12 +297,18 @@ pub fn Queue.snapshot(q: Queue, now_ns: u64) -> Snapshot {
             error: r.error.clone()
             created_ms: r.created_ms
             finished_ms: r.finished_ms
+            film: !r.film.is_empty()
+            sha256: r.sha256.clone()
+            checked: r.checked
         }
+        if q.checks.contains(r.id) { item.phase = .Checking }
         if run_of(q, r.id) is .Some(j) {
             show_run(mut item, q.runs[j], now_ns)
         } else if r.status == .Complete {
             item.done = r.size ?? 0
             if item.done > 0 { item.spans.push(engine.Span { start: 0, end: item.done }) }
+        } else if item.film {
+            show_saved_film(mut item, r)
         } else {
             item.done = e.done.total()
             for span in e.done.spans() { item.spans.push(span) }
@@ -221,7 +321,7 @@ pub fn Queue.snapshot(q: Queue, now_ns: u64) -> Snapshot {
 
 /// Everything received so far reaches the disk and the store, with one flush per running download.
 pub fn Queue.checkpoint(mut q: Queue, mut s: store.Store)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    needs { Services } fails { bsqlite.Error } {
     let now = q.now_ns
     for j in 0..q.runs.len() { save(mut q, mut s, now, j) }
     let _ = settle(mut q, mut s, now)
@@ -230,7 +330,7 @@ pub fn Queue.checkpoint(mut q: Queue, mut s: store.Store)
 
 /// Saves and stops everything. What was running goes on after the next `load`.
 pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    needs { Services } fails { bsqlite.Error } {
     let now = q.now_ns
     while !q.runs.is_empty() {
         let id = q.runs[0].id
@@ -239,6 +339,8 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
             enqueue(mut q, mut s, now, i)
         }
     }
+    q.forget_question()
+    for id in q.checks.clone() { end_check(mut q, id) }
     // The last chance for everything that an earlier error kept out of the store.
     q.retry_ns = 0
     store_again(mut q, mut s, now)
@@ -246,8 +348,8 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     s.end_session()?
 }
 
-/// Whether any download runs, so that the app holds its power request.
-pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() }
+/// Whether any download runs or is compared, so that the app holds its power request.
+pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
@@ -325,16 +427,18 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
     if q.now_ns == 0 || (q.runs.len() < MAX_RUNNING && next_waiting(q).is_some()) { return 0 }
     let due = std.u64.MAX
     for r in q.runs {
-        due = std.num.min(due, r.d.deadline_ns() ?? std.u64.MAX)
+        due = std.num.min(due, work_deadline_ns(r.work) ?? std.u64.MAX)
         if r.seen_total != r.saved_total { due = std.num.min(due, r.saved_ns + CHECKPOINT_NS) }
         if r.held_ns.is_some() { due = std.num.min(due, release_ns(q, r)) }
     }
+    for question in q.questions { due = std.num.min(due, question.film.deadline_ns() ?? std.u64.MAX) }
+    if !q.checks.is_empty() { due = std.num.min(due, q.next_check_ns) }
     if behind(q) { due = std.num.min(due, q.retry_ns) }
     std.num.min(due.saturating_sub(q.now_ns).saturating_add(999_999) / 1_000_000, timeout_ms)
 }
 
 priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Event, data: [u8])
-    needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    needs { Services } {
     let id = match ev {
         .Head { id, .. } => id
         .Body { id, .. } => id
@@ -342,23 +446,25 @@ priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Eve
         .Failed { id, .. } => id
     }
     for j in 0..q.runs.len() {
-        if !q.runs[j].d.owns(id) { continue }
+        if !work_owns(q.runs[j].work, id) { continue }
         if ev is .Body { len, .. } {
             speed_add(mut q.runs[j].speed, now_ns, len)
             bucket_charge(mut q.bucket, now_ns, len)
             if entry_of(q, q.runs[j].id) is .Some(i) { bucket_charge(mut q.entries[i].bucket, now_ns, len) }
         }
-        q.runs[j].d.on_event(now_ns, ev, data)
+        work_on_event(mut q.runs[j].work, now_ns, ev, data)
         notice_restart(mut q, mut s, now_ns, j)
         return
     }
+    for question in mut q.questions { if question.film.owns(id) { question.film.on_event(now_ns, ev, data) } }
 }
 
 /// When the driver started again from zero, the store must forget the old bytes before new ones
 /// land under the same part name.
 priv fn notice_restart(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64) needs { std.sys.Fs } {
-    let total = q.runs[j].d.policy().done().total()
-    let restarted = total < q.runs[j].seen_total
+    let total = work_received(q.runs[j].work)
+    // A film loses the bytes of a broken segment, and it knows itself what its files hold.
+    let restarted = total < q.runs[j].seen_total && q.runs[j].work.films.is_empty()
     q.runs[j].seen_total = total
     if !restarted { return }
     q.runs[j].saved_total = total
@@ -379,30 +485,41 @@ priv fn drop_bytes(mut e: Entry) {
 }
 
 /// Takes over what the driver has flushed. The file is safe before the store hears about it.
-priv fn take_saved(mut q: Queue, j: u64, i: u64) needs { transport.Transport, disk.Disk } {
-    let .Some(saved) = q.runs[j].d.checkpoint() else { return }
-    q.entries[i].record.name = saved.name.clone()
-    q.entries[i].record.part_path = saved.part_path.clone()
-    q.entries[i].record.size = saved.size
-    q.entries[i].record.etag = saved.validator.etag.clone()
-    q.entries[i].record.last_modified = saved.validator.last_modified.clone()
-    q.entries[i].done = saved.done.clone()
+priv fn take_saved(mut q: Queue, j: u64, i: u64) needs { Services } {
+    for f in mut q.runs[j].work.films {
+        q.entries[i].record.film = f.checkpoint().encode()
+        q.entries[i].record.name = f.name()
+    }
+    if !q.runs[j].work.films.is_empty() {
+        q.entries[i].record.size = work_size(q.runs[j].work)
+        return
+    }
+    let saved: Option<download.Saved> = .None
+    for d in mut q.runs[j].work.files { saved = d.checkpoint() }
+    if saved is .Some(kept) {
+        q.entries[i].record.name = kept.name.clone()
+        q.entries[i].record.part_path = kept.part_path.clone()
+        q.entries[i].record.size = kept.size
+        q.entries[i].record.etag = kept.validator.etag.clone()
+        q.entries[i].record.last_modified = kept.validator.last_modified.clone()
+        q.entries[i].done = kept.done.clone()
+    }
 }
 
 /// The driver can end in here, when the disk refuses.
 priv fn save(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    needs { Services } {
     let .Some(i) = entry_of(q, q.runs[j].id) else { return }
     take_saved(mut q, j, i)
     q.runs[j].saved_total = q.runs[j].seen_total
     q.runs[j].saved_ns = now_ns
-    if q.runs[j].d.name().is_some() { q.runs[j].known = true }
+    if work_name(q.runs[j].work).is_some() { q.runs[j].known = true }
     persist(mut q, mut s, now_ns, i)
 }
 
 /// Saves the one download that has waited longest, so that flushes do not pile up in one turn.
 priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { Services } {
     let found: Option<u64> = .None
     let oldest = std.u64.MAX
     for j in 0..q.runs.len() {
@@ -410,7 +527,7 @@ priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
         let due = now_ns - r.saved_ns >= CHECKPOINT_NS && r.seen_total != r.saved_total
         // After a restart the old name is there at once, but the new size and validator only come
         // with the first bytes.
-        let new = !r.known && r.d.name().is_some() && (!r.restarted || r.seen_total > 0)
+        let new = !r.known && work_name(r.work).is_some() && (!r.restarted || r.seen_total > 0)
         if (due || new) && r.saved_ns < oldest {
             found = .Some(j)
             oldest = r.saved_ns
@@ -424,11 +541,11 @@ priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
 
 /// Books every download that has ended. Returns whether there was one.
 priv fn settle(mut q: Queue, mut s: store.Store, now_ns: u64) -> bool
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { Services } {
     let any = false
     let j: u64 = 0
     while j < q.runs.len() {
-        if q.runs[j].d.ended().is_some() {
+        if work_ended(q.runs[j].work).is_some() {
             finish(mut q, mut s, now_ns, j)
             any = true
         } else {
@@ -448,8 +565,8 @@ priv fn file_name(path: str) -> str {
 
 /// Books the end of run `j` and frees its place.
 priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
-    let end = q.runs[j].d.ended() ?? .Paused
+    needs { Services } {
+    let end = work_ended(q.runs[j].work) ?? .Paused
     let found = entry_of(q, q.runs[j].id)
     if found is .Some(i) {
         if end is .Complete { path } {
@@ -458,9 +575,17 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
             // The name can have got a number, and `Remove` must find the right file.
             q.entries[i].record.name = file_name(path)
             q.entries[i].record.part_path = ""
-            q.entries[i].record.size = q.runs[j].d.size()
+            q.entries[i].record.size = if q.runs[j].work.films.is_empty() { work_size(q.runs[j].work) } else { size_on_disk(path) }
             q.entries[i].record.finished_ms = now_ms()
             q.entries[i].done.clear()
+            for d in q.runs[j].work.files {
+                if q.entries[i].record.sha256.is_empty() && d.repr_digest() is .Some(value) {
+                    q.entries[i].record.sha256 = system.sha256_from_repr_digest(value) ?? ""
+                }
+            }
+            begin_check(mut q, i)
+            // Not every volume can keep the mark, and the file is fine without it.
+            if q.mark { let _ = system.WebMark.mark(path, q.entries[i].record.source_url, q.entries[i].record.page_url) }
         } else {
             take_saved(mut q, j, i)
             match end {
@@ -483,13 +608,13 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
             }
         }
     }
-    let _ = try q.runs.remove(j)
+    let _ = (try q.runs.remove(j)).ok()
     if found is .Some(i) { persist(mut q, mut s, now_ns, i) }
 }
 
 priv fn stop_run(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
-    q.runs[j].d.pause()
+    needs { Services } {
+    work_pause(mut q.runs[j].work)
     finish(mut q, mut s, now_ns, j)
 }
 
@@ -508,7 +633,7 @@ priv fn next_waiting(q: Queue) -> Option<u64> {
 }
 
 priv fn start_waiting(mut q: Queue, mut s: store.Store, now_ns: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { Services } {
     while q.runs.len() < MAX_RUNNING {
         let .Some(i) = next_waiting(q) else { return }
         start_run(mut q, mut s, now_ns, i)
@@ -517,10 +642,66 @@ priv fn start_waiting(mut q: Queue, mut s: store.Store, now_ns: u64)
     }
 }
 
+priv fn check(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64, text: str) needs { Services } {
+    let .Some(i) = entry_of(q, id) else { return }
+    let .Some(sha256) = system.parse_sha256(text) else { return }
+    end_check(mut q, id)
+    q.entries[i].record.sha256 = sha256
+    q.entries[i].record.checked = .No
+    begin_check(mut q, i)
+    persist(mut q, mut s, now_ns, i)
+}
+
+/// Asks for the hash of a finished file that was not compared yet.
+priv fn begin_check(mut q: Queue, i: u64) needs { Services } {
+    let r = q.entries[i].record.clone()
+    if r.status != .Complete || r.sha256.is_empty() || r.checked != .No { return }
+    film.Helper.hash(CHECK_JOB | r.id.to_u64(), std.path.join(r.dir, r.name))
+    q.checks.push(r.id)
+}
+
+priv fn end_check(mut q: Queue, id: i64) needs { Services } {
+    if !q.checks.contains(id) { return }
+    film.Helper.stop(CHECK_JOB | id.to_u64())
+    q.checks.retain({ other => other != id })
+}
+
+priv fn take_checks(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services } {
+    if q.checks.is_empty() || now_ns < q.next_check_ns { return }
+    q.next_check_ns = now_ns + CHECK_AGAIN_NS
+    for id in q.checks.clone() {
+        let .Some(answer) = film.Helper.answer(CHECK_JOB | id.to_u64()) else { continue }
+        q.checks.retain({ other => other != id })
+        let .Some(i) = entry_of(q, id) else { continue }
+        // A file that cannot be read stays as it is, and the next start of the app tries again.
+        let .Hashed { sha256 } = answer else { continue }
+        if sha256 == q.entries[i].record.sha256 {
+            q.entries[i].record.checked = .Right
+        } else {
+            q.entries[i].record.checked = .Wrong
+            q.entries[i].record.status = .Failed
+            q.entries[i].record.error = "the file does not match its checksum"
+        }
+        persist(mut q, mut s, now_ns, i)
+    }
+}
+
+priv fn size_on_disk(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat(path)).ok()?
+    .Some(stat.len)
+}
+
+/// A file that stays only wastes space, so nobody has to hear about it.
+priv fn deleted(path: str) -> bool needs { disk.Disk } { (try disk.Disk.remove(path)).is_ok() }
+
 priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
 
 priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    needs { Services } {
+    if !q.entries[i].record.film.is_empty() {
+        start_film(mut q, mut s, now_ns, i)
+        return
+    }
     let part = q.entries[i].record.part_path.clone()
     if q.entries[i].done.total() > 0 && !there(part) {
         if !there(q.entries[i].record.dir) {
@@ -533,28 +714,46 @@ priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
         drop_bytes(mut q.entries[i])
     } else if q.entries[i].done.total() == 0 && !part.is_empty() {
         // Bytes that the store does not know could stay behind the end of the new file.
-        let _ = try disk.Disk.remove(part)
+        let _ = deleted(part)
     }
     q.entries[i].record.status = .Active
     q.entries[i].record.error = ""
     persist(mut q, mut s, now_ns, i)
 
-    let full = std.num.max(q.workers.min, q.workers.max)
-    let workers = worker_cap(q, i, full)
-    let options = engine.SchedulerOptions { concurrency: q.workers }
-    options.concurrency.min = std.num.min(q.workers.min, workers)
-    options.concurrency.max = workers
+    let options = engine.SchedulerOptions { concurrency: worker_options(q, i) }
     let job = job_of(q, q.entries[i])
     let done = q.entries[i].done.clone()
     let total = done.total()
     let known = job.resume.is_some()
     let policy = engine.Scheduler.resume(options, if known { q.entries[i].record.size } else { .None }, move done)
     q.lane += 1
+    push_run(mut q, now_ns, i, work_of_file(download.Download.new(move job, move policy, q.lane)), total, known)
+}
+
+priv fn start_film(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64) needs { Services } {
+    let r = q.entries[i].record.clone()
+    let job = film.Job {
+        id: r.id.to_u64()
+        url: r.source_url.clone()
+        headers: with_defaults(q, q.entries[i].headers)
+        dir: r.dir.clone()
+        name: r.name.clone()
+        // Text that this version cannot read gives a new start with the best tracks.
+        plan: film.Plan.decode(r.film) ?? film.Plan {}
+    }
+    q.entries[i].record.status = .Active
+    q.entries[i].record.error = ""
+    persist(mut q, mut s, now_ns, i)
+    q.lane += 1
+    push_run(mut q, now_ns, i, work_of_film(film.Film.new(move job, worker_options(q, i), q.lane)), 0, false)
+}
+
+priv fn push_run(mut q: Queue, now_ns: u64, i: u64, move work: Work, total: u64, known: bool) needs { Services } {
     q.runs.push(Run {
         id: q.entries[i].record.id
-        d: download.Download.new(move job, move policy, q.lane)
-        full
-        workers
+        work: move work
+        full: std.num.max(q.workers.min, q.workers.max)
+        workers: worker_options(q, i).max
         speed: Speed { since_ns: now_ns }
         saved_ns: now_ns
         saved_total: total
@@ -562,7 +761,15 @@ priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
         known
     })
     let j = q.runs.len() - 1
-    q.runs[j].d.begin(now_ns)
+    work_begin(mut q.runs[j].work, now_ns)
+}
+
+/// The numbers of connections that a new run of entry `i` may use.
+priv fn worker_options(q: Queue, i: u64) -> engine.ConcurrencyOptions {
+    let options = q.workers
+    options.max = worker_cap(q, i, std.num.max(q.workers.min, q.workers.max))
+    options.min = std.num.min(q.workers.min, options.max)
+    options
 }
 
 /// How many connections a download may use under its limits. Every connection adds a burst when a
@@ -579,13 +786,13 @@ priv fn worker_cap(q: Queue, i: u64, full: u32) -> u32 {
 }
 
 /// Changed limits change the number of connections at once.
-priv fn fit_workers(mut q: Queue, now_ns: u64) needs { transport.Transport, disk.Disk } {
+priv fn fit_workers(mut q: Queue, now_ns: u64) needs { Services } {
     for j in 0..q.runs.len() {
         let .Some(i) = entry_of(q, q.runs[j].id) else { continue }
         let cap = worker_cap(q, i, q.runs[j].full)
         if cap == q.runs[j].workers { continue }
         q.runs[j].workers = cap
-        q.runs[j].d.use_workers(now_ns, cap)
+        work_use_workers(mut q.runs[j].work, now_ns, cap)
     }
 }
 
@@ -594,16 +801,9 @@ priv fn job_of(q: Queue, e: Entry) -> download.Job {
     let job = download.Job {
         id: r.id.to_u64()
         url: r.source_url.clone()
-        headers: e.headers.clone()
+        headers: with_defaults(q, e.headers)
         dir: r.dir.clone()
         name: if r.name.is_empty() { .None } else { .Some(r.name.clone()) }
-    }
-    for h in q.headers {
-        let own = false
-        for mine in e.headers {
-            if std.text.eq_ignore_ascii_case(mine.name, h.name) { own = true }
-        }
-        if !own { job.headers.push(h.clone()) }
     }
     if e.done.total() > 0 {
         job.resume = .Some(download.Saved {
@@ -617,6 +817,15 @@ priv fn job_of(q: Queue, e: Entry) -> download.Job {
     job
 }
 
+/// The headers of a download, and the user's own for every download where it has none of that name.
+priv fn with_defaults(q: Queue, headers: Vec<engine.Header>) -> Vec<engine.Header> {
+    let out = headers.clone()
+    for h in q.headers {
+        if !headers.any({ mine => std.text.eq_ignore_ascii_case(mine.name, h.name) }) { out.push(h.clone()) }
+    }
+    out
+}
+
 /// When a held run may go on.
 priv fn release_ns(q: Queue, r: Run) -> u64 {
     let running: u64 = 0
@@ -628,19 +837,19 @@ priv fn release_ns(q: Queue, r: Run) -> u64 {
     std.num.max(ready, bucket_ready_ns(q.entries[i].bucket, 0))
 }
 
-priv fn apply_limits(mut q: Queue, now_ns: u64) needs { transport.Transport } {
+priv fn apply_limits(mut q: Queue, now_ns: u64) needs { Services } {
     bucket_fill(mut q.bucket, now_ns)
     for j in 0..q.runs.len() {
         let .Some(i) = entry_of(q, q.runs[j].id) else { continue }
         bucket_fill(mut q.entries[i].bucket, now_ns)
         if q.runs[j].held_ns.is_none() && (bucket_overdrawn(q.bucket) || bucket_overdrawn(q.entries[i].bucket)) {
             q.runs[j].held_ns = .Some(now_ns)
-            q.runs[j].d.hold(now_ns, true)
+            work_hold(mut q.runs[j].work, now_ns, true)
         }
     }
     while longest_held(q, now_ns) is .Some(j) {
         q.runs[j].held_ns = .None
-        q.runs[j].d.hold(now_ns, false)
+        work_hold(mut q.runs[j].work, now_ns, false)
     }
 }
 
@@ -660,24 +869,55 @@ priv fn longest_held(q: Queue, now_ns: u64) -> Option<u64> {
 
 /// Asks for the addresses of hosts whose downloads want them. An answer can take several turns.
 priv fn find_addresses(mut q: Queue) needs { transport.Resolver } {
+    // A proxy finds its own way.
+    if !q.tools.proxy.is_empty() { return }
     for j in 0..q.runs.len() {
-        let .Some(host) = q.runs[j].d.wants_addresses() else { continue }
-        transport.Resolver.lookup(host)
-        if transport.Resolver.addresses(host) is .Some(list) { q.runs[j].d.set_addresses(list) }
+        for d in mut q.runs[j].work.files {
+            let .Some(host) = d.wants_addresses() else { continue }
+            transport.Resolver.lookup(host)
+            if transport.Resolver.addresses(host) is .Some(list) { d.set_addresses(list) }
+        }
     }
 }
 
 priv fn show_run(mut item: Item, r: Run, now_ns: u64) {
-    if r.d.name() is .Some(name) { item.name = name }
-    item.size = r.d.size()
-    item.done = r.d.policy().done().total()
-    for span in r.d.policy().done().spans() { item.spans.push(span) }
+    if work_name(r.work) is .Some(name) { item.name = name }
+    item.size = work_size(r.work)
+    item.done = work_received(r.work)
     item.bps = speed_bps(r.speed, now_ns)
-    let policy_ns = r.d.policy_ns(now_ns)
+    for f in r.work.films { show_film(mut item, f) }
+    for d in r.work.files { show_file(mut item, d, r.full, now_ns) }
+}
+
+priv fn show_film(mut item: Item, f: film.Film) {
+    item.connections = f.active_workers()
+    match f.stage() {
+        .Asking | .Loading | .Listing => item.phase = .Preparing
+        .Fetching => ()
+        .Joining => {
+            item.phase = .Finishing
+            item.size = .Some(item.done)
+        }
+    }
+    if item.done > 0 { item.spans.push(engine.Span { start: 0, end: item.done }) }
+}
+
+/// A film that does not run: its size is an estimate, and its bytes are what the part files hold.
+priv fn show_saved_film(mut item: Item, r: store.Record) {
+    let .Some(plan) = film.Plan.decode(r.film) else { return }
+    for p in plan.parts { item.done += p.len }
+    if item.size is .Some(n) { item.size = .Some(std.num.max(n, item.done)) }
+    if item.done > 0 { item.spans.push(engine.Span { start: 0, end: item.done }) }
+}
+
+priv fn show_file(mut item: Item, d: download.Download<engine.Scheduler>, full: u32, now_ns: u64) {
+    for span in d.policy().done().spans() { item.spans.push(span) }
+    let policy_ns = d.policy_ns(now_ns)
     let sum = 0.0
-    for w in 0..r.full {
-        let .Some(span) = r.d.policy().worker_span(w) else { continue }
-        let bps = r.d.policy().worker_bps(w, policy_ns)
+    for w in 0..full {
+        let .Some(span) = d.policy().worker_span(w) else { continue }
+        item.connections += 1
+        let bps = d.policy().worker_bps(w, policy_ns)
         let end = std.num.min(span.end, item.size ?? span.end)
         if end <= span.start { continue }
         sum += bps
@@ -689,7 +929,7 @@ priv fn show_run(mut item: Item, r: Run, now_ns: u64) {
 }
 
 priv fn pause(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { Services } {
     if run_of(q, id) is .Some(j) {
         stop_run(mut q, mut s, now_ns, j)
         return
@@ -709,27 +949,36 @@ priv fn resume(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64) needs { s
 }
 
 priv fn enqueue(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64) needs { std.sys.Fs } {
+    if q.entries[i].record.checked == .Wrong {
+        // The bytes are wrong, so nothing of them helps the next try.
+        drop_bytes(mut q.entries[i])
+        q.entries[i].record.checked = .No
+    }
     q.entries[i].record.status = .Queued
     q.entries[i].record.error = ""
     persist(mut q, mut s, now_ns, i)
 }
 
 priv fn remove(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64, delete_file: bool)
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    needs { Services } {
     if run_of(q, id) is .Some(j) { stop_run(mut q, mut s, now_ns, j) }
+    end_check(mut q, id)
     let .Some(i) = entry_of(q, id) else { return }
-    if delete_file {
-        let r = q.entries[i].record
-        let path = if r.status == .Complete { std.path.join(r.dir, r.name) } else { r.part_path.clone() }
-        if !path.is_empty() { let _ = try disk.Disk.remove(path) }
-    }
-    let _ = try q.entries.remove(i)
+    for path in files_of(q.entries[i].record, delete_file) { let _ = deleted(path) }
+    let _ = (try q.entries.remove(i)).ok()
     forget(mut q, mut s, now_ns, id)
+}
+
+/// What goes with a removed download. Nobody can use the parts of an unfinished one.
+priv fn files_of(r: store.Record, delete_file: bool) -> Vec<str> {
+    if r.status == .Complete { return if delete_file { [std.path.join(r.dir, r.name)] } else { [] } }
+    if !r.film.is_empty() { return film.leftovers(r.id.to_u64(), r.dir, r.name, film.Plan.decode(r.film) ?? film.Plan {}) }
+    if r.part_path.is_empty() { [] } else { [r.part_path.clone()] }
 }
 
 /// Uses and stores a setting. A value that makes no sense is ignored.
 priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
-    needs { std.sys.Fs } fails { bsqlite.Error } {
+    needs { Services } fails { bsqlite.Error } {
     if key == "limit" || key.starts_with("limit.") {
         let .Some(bps) = (try std.num.parse_u64(value.trim())).ok() else { return }
         if key == "limit" {
@@ -742,7 +991,26 @@ priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
     } else if !use_setting(mut q, key, value) {
         return
     }
+    if key == "proxy" || key == "ffmpeg" || key == "ytdlp" { use_tools(q) }
     s.set_setting(key, value)?
+}
+
+priv fn use_tools(q: Queue) needs { Services } {
+    transport.Transport.use_proxy(q.tools.proxy)
+    film.Helper.use_tools(q.tools)
+}
+
+/// `http://host:port`, also with `https` or a SOCKS scheme. A name and password are refused, because the store would
+/// keep them as plain text.
+pub fn is_proxy(url: str) -> bool {
+    let at = url.find("://") ?? return false
+    let scheme = std.text.ascii_lower_str(url[..at].clone())
+    if scheme != "http" && scheme != "https" && scheme != "socks4" && scheme != "socks4a" && scheme != "socks5" && scheme != "socks5h" {
+        return false
+    }
+    // Only the scheme of a web address is known to the parser, and the rest has the same form.
+    let rest = url[at + 3..].clone()
+    !rest.contains("@") && engine.parse_origin("http://$rest").is_some()
 }
 
 /// `false` when `value` makes no sense for `key`.
@@ -770,6 +1038,14 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
             }
             q.headers = headers
         }
+        "mark" => q.mark = value.trim() != "off"
+        "proxy" => {
+            let url = value.trim()
+            if !url.is_empty() && !is_proxy(url) { return false }
+            q.tools.proxy = url.clone()
+        }
+        "ffmpeg" => q.tools.ffmpeg = value.trim()
+        "ytdlp" => q.tools.yt_dlp = value.trim()
         _ => ()
     }
     true

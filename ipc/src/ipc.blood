@@ -1,5 +1,8 @@
 namespace ipc
 
+/// The browser derives this id from `key` in `extension/manifest.json`, so it is the same on every PC.
+pub const EXTENSION_ID: str = "jfkpkoffdaclggofoacehilaefkdgjib"
+
 /// A download as the browser had it.
 @derive(Eq, Show)
 pub struct Handoff {
@@ -8,6 +11,8 @@ pub struct Handoff {
     pub page_url: str
     pub file_name: Option<str>
     pub headers: Vec<engine.Header>
+    /// The address is the playlist of a video, not a file.
+    pub stream: bool = false
 }
 
 /// A download that needs a fresh URL from the page it came from.
@@ -15,13 +20,32 @@ pub struct Handoff {
 pub struct Refresh {
     pub id: u64
     pub page_url: str
+    /// The address that the server refuses now. The fresh one mostly differs from it only after the `?`.
+    pub url: str
+    pub stream: bool
+}
+
+/// How far a download is, for a browser that keeps its own transfer until ours has started.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Nothing has arrived yet.
+    Waiting
+    Running
+    Paused
+    Complete
+    /// The server refuses the address, or the download failed.
+    Refused
 }
 
 /// What the listener does with accepted requests. The app implements it.
 /// Calls run on the listener's thread, so an answer that takes long holds up other requests.
 pub service Inbox {
-    /// Returns the download id.
+    /// Returns the download id. 0: the app cannot take it now.
     fn add(h: Handoff) -> u64;
+    fn state(id: u64) -> Option<State>;
+    /// The browser keeps an unfinished download after all, so ours goes away with its parts. `false`: unknown id, or
+    /// complete.
+    fn give_back(id: u64) -> bool;
     fn refreshes() -> Vec<Refresh>;
     /// `false`: unknown id.
     fn refreshed(id: u64, h: Handoff) -> bool;

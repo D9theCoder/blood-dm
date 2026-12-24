@@ -1,10 +1,25 @@
 namespace app.core
 
-/// A request from the browser: a new download, or a fresh link for download `refresh`.
+/// What the browser wants from the worker.
+pub enum Wish {
+    Add { what: queue.Addition }
+    /// A fresh link for a download that waits for one.
+    Refresh { id: i64, what: queue.Addition }
+    State { id: i64 }
+    /// The browser keeps this unfinished download itself.
+    GiveBack { id: i64 }
+}
+
 pub struct Call {
     pub no: u64 = 0
-    pub refresh: Option<i64> = .None
-    pub what: queue.Addition
+    pub wish: Wish
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reply {
+    Refused
+    Done { id: i64 }
+    State { state: ipc.State }
 }
 
 /// What the worker has to do next.
@@ -20,13 +35,6 @@ pub struct News {
     pub trouble: str = ""
 }
 
-@derive(Copy, Eq)
-priv struct Reply {
-    no: u64
-    /// 0 for a refusal.
-    id: u64
-}
-
 /// Everything the window, the worker and the listener tell each other. It stands behind one
 /// `Mutex`, and nobody does slow work while holding that.
 pub struct Mailbox {
@@ -35,9 +43,9 @@ pub struct Mailbox {
     priv next_call: u64 = 1
     /// Calls whose sender still waits.
     priv waiting: Vec<u64> = []
-    priv replies: Vec<Reply> = []
+    priv replies: Vec<(u64, Reply)> = []
     priv newest: Option<queue.Snapshot> = .None
-    priv refreshes: Vec<(i64, str)> = []
+    priv refreshes: Vec<queue.Stale> = []
     priv settings: Option<Vec<str>> = .None
     priv store_trouble: str = ""
     priv listener_trouble: str = ""
@@ -67,42 +75,42 @@ pub fn Mailbox.order(mut m: Mailbox, move o: queue.Order) {
 }
 
 /// From the listener. `.None` when no worker will answer any more.
-pub fn Mailbox.call(mut m: Mailbox, refresh: Option<i64>, move what: queue.Addition) -> Option<u64> {
+pub fn Mailbox.call(mut m: Mailbox, move wish: Wish) -> Option<u64> {
     if m.closed { return .None }
     let no = m.next_call
     m.next_call += 1
-    m.calls.push(Call { no, refresh, what: move what })
+    m.calls.push(Call { no, wish: move wish })
     m.waiting.push(no)
     .Some(no)
 }
 
 /// The answer to call `no`, once.
-pub fn Mailbox.collect(mut m: Mailbox, no: u64) -> Option<u64> {
-    let at = m.replies.find_index({ r => r.no == no }) ?? return .None
-    let id = m.replies[at].id
+pub fn Mailbox.collect(mut m: Mailbox, no: u64) -> Option<Reply> {
+    let at = m.replies.find_index({ r => r.0 == no }) ?? return .None
+    let reply = m.replies[at].1
     let _ = m.replies.swap_remove(at) ?? return .None
-    .Some(id)
+    .Some(reply)
 }
 
 /// The sender waits no longer. A call that the worker has not taken yet does not happen.
 pub fn Mailbox.abandon(mut m: Mailbox, no: u64) {
     m.calls.retain({ c => c.no != no })
     m.waiting.retain({ n => n != no })
-    m.replies.retain({ r => r.no != no })
+    m.replies.retain({ r => r.0 != no })
 }
 
 pub fn Mailbox.take_work(mut m: Mailbox) -> Work {
     Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []) }
 }
 
-pub fn Mailbox.answer(mut m: Mailbox, no: u64, id: u64) {
+pub fn Mailbox.answer(mut m: Mailbox, no: u64, reply: Reply) {
     if !m.waiting.contains(no) { return }
     m.waiting.retain({ n => n != no })
-    m.replies.push(Reply { no, id })
+    m.replies.push((no, reply))
 }
 
 /// Replaces a snapshot that the window has not taken.
-pub fn Mailbox.publish(mut m: Mailbox, move snapshot: queue.Snapshot, move refreshes: Vec<(i64, str)>) {
+pub fn Mailbox.publish(mut m: Mailbox, move snapshot: queue.Snapshot, move refreshes: Vec<queue.Stale>) {
     m.newest = .Some(move snapshot)
     m.refreshes = move refreshes
     if m.ticket is .Some(t) {
@@ -125,7 +133,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
     news
 }
 
-pub fn Mailbox.waiting_for_refresh(m: Mailbox) -> Vec<(i64, str)> { m.refreshes.clone() }
+pub fn Mailbox.waiting_for_refresh(m: Mailbox) -> Vec<queue.Stale> { m.refreshes.clone() }
 
 pub fn Mailbox.show_settings(mut m: Mailbox, move values: Vec<str>) { m.settings = .Some(move values) }
 
@@ -142,5 +150,5 @@ pub fn Mailbox.close(mut m: Mailbox) -> Work {
 
 /// Refuses the calls that still wait after the last work.
 pub fn Mailbox.refuse_waiting(mut m: Mailbox) {
-    for no in std.mem.replace(mut m.waiting, []) { m.replies.push(Reply { no, id: 0 }) }
+    for no in std.mem.replace(mut m.waiting, []) { m.replies.push((no, .Refused)) }
 }

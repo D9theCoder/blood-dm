@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "disk" }
         Dep { name: "engine" }
+        Dep { name: "film", caps: [.Fs] }
         Dep { name: "ipc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "power" }
         Dep { name: "queue", caps: [.Clock, .Fs, .Random, .Stdio] }

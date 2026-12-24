@@ -291,13 +291,13 @@ test "the add dialog waits for a web link" {
         assert !can_add(m) && send(mut m, .ConfirmAdd).is_empty() && m.dialog == .Add
     }
     let _ = send(mut m, .AddUrl(" HTTPS://example.com/a "))
-    assert send(mut m, .ConfirmAdd) == [.Add { url: "HTTPS://example.com/a", dir: "D:\\Files", name: .None }]
+    assert send(mut m, .ConfirmAdd) == [.Add { url: "HTTPS://example.com/a", dir: "D:\\Files", name: .None, film: .None, sha256: "" }]
     assert m.dialog == .None
     let _ = send(mut m, .AskAdd)
     assert m.add_url == ""
     let _ = send(mut m, .AddUrl("http://h/a"))
     let _ = send(mut m, .AddName("b.bin"))
-    assert send(mut m, .ConfirmAdd) == [.Add { url: "http://h/a", dir: "D:\\Files", name: .Some("b.bin") }]
+    assert send(mut m, .ConfirmAdd) == [.Add { url: "http://h/a", dir: "D:\\Files", name: .Some("b.bin"), film: .None, sha256: "" }]
 }
 
 test "each setting gives one order with its key" {
@@ -474,7 +474,7 @@ test "a tick takes links from other starts, but only when the guard is on" {
         update(mut d, mail, .Tick, mut cmds)
         assert d.model.dialog == .Add && d.model.add_url == "https://h/a" && d.model.offered.is_empty()
         update(mut d, mail, .ConfirmAdd, mut cmds)
-        assert mail.with({ mut m => m.take_work() }).orders == [.Add { url: "https://h/a", dir: "", name: .None }]
+        assert mail.with({ mut m => m.take_work() }).orders == [.Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: "" }]
         let _ = std.sync.Mutex.into_inner(move mail)
     }
     let _ = std.sync.Mutex.into_inner(move messages)

@@ -38,10 +38,28 @@ priv layer TestMemory: TestProbe {
 }
 
 priv layer TestInbox: Inbox needs { TestProbe } {
-    fn add(h: Handoff) -> u64 { TestProbe.change(.None, h) }
+    fn add(h: Handoff) -> u64 {
+        let id = TestProbe.change(.None, h)
+        if h.url.ends_with("/busy") { 0 } else { id }
+    }
+    fn state(id: u64) -> Option<State> {
+        TestProbe.look()
+        match id {
+            1 => .Some(.Waiting)
+            2 => .Some(.Running)
+            3 => .Some(.Paused)
+            4 => .Some(.Complete)
+            5 => .Some(.Refused)
+            _ => .None
+        }
+    }
+    fn give_back(id: u64) -> bool {
+        TestProbe.look()
+        id == 5
+    }
     fn refreshes() -> Vec<Refresh> {
         TestProbe.look()
-        [Refresh { id: 7, page_url: "https://a.example/\"q\"" }]
+        [Refresh { id: 7, page_url: "https://a.example/\"q\"", url: "https://a.example/f?sig=1", stream: true }]
     }
     fn refreshed(id: u64, h: Handoff) -> bool { TestProbe.change(.Some(id), h) == 7 }
 }
@@ -182,6 +200,11 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("get on a post route", "405", test_request("GET /v1/downloads", good, "")),
         test_case("post on a get route", "405", test_request("POST /v1/refreshes", "$good$json$sized", TEST_BODY)),
         test_case("delete", "405", test_request("DELETE /v1/refreshes/7", good, "")),
+        test_case("post on one download", "405", test_request("POST /v1/downloads/5", "$good$json$sized", TEST_BODY)),
+        test_case("state without id", "404", test_request("GET /v1/downloads/", good, "")),
+        test_case("state id that is no number", "404", test_request("GET /v1/downloads/5a", good, "")),
+        test_case("delete with a body", "400", test_request("DELETE /v1/downloads/5", "${good}Content-Length: 2\r\n", "{}")),
+        test_case("delete without token", "401", test_request("DELETE /v1/downloads/5", host, "")),
         test_case("unknown method", "405", test_request("STEAL /v1/refreshes", good, "")),
         test_case("preflight", "405", test_request(
             "OPTIONS /v1/downloads",
@@ -285,7 +308,7 @@ test "every route answers and the engine's own headers are dropped" {
             server.join()?
             assert ping.starts_with("HTTP/1.1 200 OK\r\n") && ping.ends_with("\r\n\r\n{\"app\":\"blood-dm\"}")
             assert test_status(list) == "200"
-            assert list.ends_with("\r\n\r\n[{\"id\":7,\"page_url\":\"https://a.example/\\\"q\\\"\"}]")
+            assert list.ends_with("\r\n\r\n[{\"id\":7,\"page_url\":\"https://a.example/\\\"q\\\"\",\"url\":\"https://a.example/f?sig=1\",\"stream\":true}]")
             assert test_status(added) == "201" && added.ends_with("\r\n\r\n{\"id\":41}")
             assert test_status(fresh) == "204" && fresh.ends_with("\r\n\r\n")
             assert test_status(unknown) == "404"
@@ -301,6 +324,39 @@ test "every route answers and the engine's own headers are dropped" {
                 ],
             }
             assert l.refreshed[0].page_url == "" && l.refreshed[0].file_name.is_none()
+        }
+    }
+}
+
+test "the browser can ask for one download and take it back, and a busy app says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let head = "Host: 127.0.0.1:$port\r\n${test_auth()}"
+            let states: Vec<str> = []
+            for id in 1..7 {
+                let answer = test_ask(port, test_request("GET /v1/downloads/$id", head, ""))
+                states.push("${test_status(answer)} ${answer[(answer.find("\r\n\r\n") ?? 0) + 4..]}")
+            }
+            let back = test_ask(port, test_request("DELETE /v1/downloads/5", head, ""))
+            let unknown = test_ask(port, test_request("DELETE /v1/downloads/6", head, ""))
+            let busy = test_ask(port, test_post("/v1/downloads", port, "{\"url\":\"https://a.example/busy\",\"page_url\":\"\",\"file_name\":null}"))
+            let video = "{\"url\":\"https://a.example/v.m3u8\",\"page_url\":\"\",\"file_name\":null,\"stream\":true}"
+            let film = test_ask(port, test_post("/v1/downloads", port, video))
+            stop.store(true, .Release)
+            server.join()?
+            assert states == [
+                "200 {\"state\":\"waiting\"}", "200 {\"state\":\"running\"}", "200 {\"state\":\"paused\"}",
+                "200 {\"state\":\"complete\"}", "200 {\"state\":\"refused\"}", "404 ",
+            ]
+            assert test_status(back) == "204" && test_status(unknown) == "404" && test_status(busy) == "503"
+            assert test_status(film) == "201"
+            let l = TestProbe.log()
+            assert l.added.len() == 2 && !l.added[0].stream && l.added[1].stream
         }
     }
 }

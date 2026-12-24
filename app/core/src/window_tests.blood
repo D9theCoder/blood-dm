@@ -174,7 +174,7 @@ test "the add dialog takes a link, blocks the page behind it and closes on escap
     click(mut b, head("settings").child("press"))
     assert b.rig.model.page == .Downloads
     click(mut b, confirm)
-    assert b.rig.orders == [.Add { url: "https://h.example/f", dir: "", name: .None }]
+    assert b.rig.orders == [.Add { url: "https://h.example/f", dir: "", name: .None, film: .None, sha256: "" }]
     click(mut b, head("add"))
     input(mut b, .Key { key: .Escape })
     assert b.rig.model.dialog == .None

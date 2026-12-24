@@ -1,0 +1,149 @@
+namespace queue
+
+priv const SHOW: str = "https://site.example/v/show.m3u8"
+
+priv fn test_drop_helper(move m: std.sync.Mutex<film.Memory>) { let _ = std.sync.Mutex.into_inner(move m) }
+priv fn test_drop_marks(move m: std.sync.Mutex<Vec<system.Mark>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn test_serve(name: str, text: str, bps: u64) needs { transport.scripted.Script } {
+    let body: Vec<u8> = []
+    for i in 0..text.len() { body.push(text.byte(i)) }
+    transport.scripted.Script.page(transport.scripted.Page { url: "https://site.example/v/$name", body, ranges: false, bps })
+}
+
+/// A film with a picture of 20 segments with 100 KB each and a sound of 5 small ones.
+priv fn test_serve_show(bps: u64) needs { transport.scripted.Script } {
+    test_serve("show.m3u8", "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=640x360,AUDIO=\"a\"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720,AUDIO=\"a\"\nhigh.m3u8\n", 0)
+    let lists: [(str, u64, u64); 3] = [("low", 20, 100), ("high", 20, 100_000), ("en", 5, 50)]
+    for (name, count, size) in lists {
+        let text = "#EXTM3U\n"
+        for i in 0..count {
+            text.push("#EXTINF:1,\n$name-$i.ts\n")
+            let start = "<$name $i>"
+            test_serve("$name-$i.ts", "$start${".".repeat(size - start.len())}", bps)
+        }
+        test_serve("$name.m3u8", "$text#EXT-X-ENDLIST\n", 0)
+    }
+}
+
+priv fn test_answer(mut q: Queue, mut s: store.Store) -> Option<film.Offer> needs { Services } fails { bsqlite.Error } {
+    for _ in 0..200 {
+        test_step(mut q, mut s, 50)?
+        if q.snapshot(q.now_ns).answer is .Some(a) && a.offer.is_some() { return a.offer.clone() }
+    }
+    .None
+}
+
+test "a question shows the qualities, and the chosen film arrives with the headers of the question" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(film.Memory.new(true))
+    defer test_drop_helper(move m)
+    let marks: std.sync.Mutex<Vec<system.Mark>> = std.sync.Mutex.new([])
+    defer test_drop_marks(move marks)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, system.WebMark.Memory(marks), film.Helper.Memory(m)
+    } {
+        std.sys.Fs.make_dir_all(DIR)?
+        test_serve_show(0)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.ask(0, SHOW, [engine.Header { name: "Cookie", value: "a=b" }], "https://site.example/watch")
+        assert q.snapshot(0).answer == .Some(Answer { no: 1, url: SHOW, offer: .None })
+        let .Some(.Film { videos, source, name, .. }) = test_answer(mut q, mut s)? else {
+            assert false
+            return
+        }
+        assert videos.len() == 2 && name == "show"
+        let choice = film.Choice { video: .Some(videos[1].pick.clone()) }
+        let plan = film.Plan { source, choice: .Some(choice) }
+        q.order(mut s, q.now_ns, .Add { url: SHOW, dir: DIR, name: .Some("My show: 1/2"), film: .Some(plan), sha256: "" })?
+        q.order(mut s, q.now_ns, .ForgetQuestion)?
+        assert q.snapshot(q.now_ns).answer.is_none()
+        let id = q.entries[0].record.id
+        test_drain(mut q, mut s)?
+        let item = test_item(q, id)?
+        assert item.status == .Complete && item.film && item.size == .Some(20 * 100 + 5 * 50)
+        assert std.sys.Fs.read_text(std.path.join(DIR, item.name))?.starts_with("<low 0>")
+        assert item.name.ends_with(".mp4") && !item.name.contains(":") && !item.name.contains("/")
+        assert test_file_count()? == 1
+        let seen = transport.scripted.Script.seen()
+        assert seen[seen.len() - 1].request.headers.any({ h => h.name == "Cookie" })
+        let marked = marks.with({ mut l => std.mem.take(mut l) })
+        assert marked.len() == 1 && marked[0].url == SHOW && marked[0].referrer == "https://site.example/watch"
+        assert !test_has(std.sys.Fs.read(DB)?, "a=b")
+        test_step(mut q, mut s, 0)?
+    }
+}
+
+test "a film goes on after a restart, and its removal leaves nothing behind" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(film.Memory.new(true))
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        std.sys.Fs.make_dir_all(DIR)?
+        // Each connection needs 3.3 s for a segment.
+        test_serve_show(30_000)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        for key in ["workers.min", "workers.start", "workers.max"] { q.order(mut s, 0, .Setting { key: key.clone(), value: "4" })? }
+        let id = q.add(mut s, 0, Addition { url: SHOW, dir: DIR, film: .Some(film.Plan {}) })?
+        test_run_ms(mut q, mut s, 5000)?
+        let running = test_item(q, id)?
+        assert running.done > 300_000 && running.done < 2_000_000 && running.connections > 1
+        assert running.name == "show" && running.phase == .Fetching
+        q.shutdown(mut s)?
+        let held = test_item(q, id)?.done
+        assert held >= 200_000
+        let before = transport.scripted.Script.seen().len()
+
+        let again = Queue.load(mut s)?
+        assert test_item(again, id)?.done == held
+        test_drain(mut again, mut s)?
+        let item = test_item(again, id)?
+        assert item.status == .Complete && item.size == .Some(20 * 100_000 + 5 * 50)
+        let text = std.sys.Fs.read_text("/dl/show.mp4")?
+        for i in 0u64..20 { assert text[i * 100_000..].starts_with("<high $i>") }
+        // Three lists, and fewer than all 25 segments.
+        assert transport.scripted.Script.seen().len() - before < 3 + 25
+
+        let other = again.add(mut s, again.now_ns, Addition { url: SHOW, dir: DIR, film: .Some(film.Plan {}) })?
+        test_run_ms(mut again, mut s, 2500)?
+        assert test_file_count()? > 1
+        again.order(mut s, again.now_ns, .Remove { id: other, delete_file: false })?
+        assert test_file_count()? == 1
+        again.order(mut s, again.now_ns, .Remove { id, delete_file: true })?
+        assert test_file_count()? == 0
+        again.shutdown(mut s)?
+    }
+}
+
+test "a limit holds for a film, and a new question replaces the old one" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        test_serve_show(0)
+        // One track needs no ffmpeg.
+        let list = "#EXTM3U\n"
+        for i in 0..20 { list.push("#EXTINF:1,\nhigh-$i.ts\n") }
+        test_serve("one.m3u8", "$list#EXT-X-ENDLIST\n", 0)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Limit { id: .None, bps: 400_000 })?
+        let id = q.add(mut s, 0, Addition { url: "https://site.example/v/one.m3u8", dir: DIR, film: .Some(film.Plan {}) })?
+        q.order(mut s, 0, .Ask { url: SHOW })?
+        q.order(mut s, 0, .Ask { url: "https://site.example/v/en-0.ts" })?
+        assert test_answer(mut q, mut s)? == .Some(.File { name: "en-0.ts", size: .Some(50) })
+        test_drain(mut q, mut s)?
+        assert test_item(q, id)?.status == .Complete && test_item(q, id)?.name == "one.ts"
+        // 2 MB at 400 KB/s.
+        assert q.now_ns > 4 * SECOND && q.now_ns < 7 * SECOND
+        q.shutdown(mut s)?
+    }
+}

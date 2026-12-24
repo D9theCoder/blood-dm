@@ -6,7 +6,7 @@ priv const GATE_MAX_BODY: u64 = 1_048_576
 priv const GATE_MAX_HANDOFF_HEADERS: u64 = 100
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Add, List, Refreshed { id: u64 } }
+priv enum Route { Ping, Add, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 } }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -101,31 +101,37 @@ priv fn gate_caller(f: GateFields, port: u16, options: Options) -> Option<u16> {
 }
 
 priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u64) -> Verdict {
-    let id = gate_refresh_id(target)
+    let refresh = gate_id(target, "/v1/refreshes/")
+    let download = gate_id(target, "/v1/downloads/")
     let allow = if target == "/v1/ping" || target == "/v1/refreshes" { "GET" }
-        else if target == "/v1/downloads" || id.is_some() { "POST" }
+        else if download.is_some() { "GET, DELETE" }
+        else if target == "/v1/downloads" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
-    let is_get = head.method is .Get
     let is_post = head.method is .Post
-    if (allow == "GET" && !is_get) || (allow == "POST" && !is_post) {
-        return Verdict.Refuse { status: 405, allow }
+    let may = match head.method {
+        .Get => allow != "POST",
+        .Post => allow == "POST",
+        .Delete => download.is_some(),
+        _ => false,
     }
+    if !may { return Verdict.Refuse { status: 405, allow } }
     if f.transfer_encoding > 0 { return gate_refuse(400) }
-    if is_get {
+    if !is_post {
         if head.content_length > 0 { return gate_refuse(400) }
-        let route: Route = if target == "/v1/ping" { .Ping } else { .List }
+        let route: Route = if download is .Some(id) {
+            if head.method is .Get { .State { id } } else { .GiveBack { id } }
+        } else if target == "/v1/ping" { .Ping } else { .List }
         return Verdict.Accept { route, body_at: end, body_len: 0 }
     }
     if f.content_type.len() != 1 || !gate_is_json(f.content_type[0]) { return gate_refuse(415) }
     if f.content_length == 0 { return gate_refuse(411) }
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
-    let route: Route = if id is .Some(n) { .Refreshed { id: n } } else { .Add }
+    let route: Route = if refresh is .Some(id) { .Refreshed { id } } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 
-priv fn gate_refresh_id(target: str) -> Option<u64> {
-    let prefix = "/v1/refreshes/"
+priv fn gate_id(target: str, prefix: str) -> Option<u64> {
     if !target.starts_with(prefix) || target.len() == prefix.len() { return .None }
     for i in prefix.len()..target.len() {
         if target.byte(i) < '0' || target.byte(i) > '9' { return .None }
@@ -151,6 +157,7 @@ priv struct WireHandoff {
     page_url: str
     file_name: Option<str>
     headers: Vec<WireHeader> = []
+    stream: bool = false
 }
 
 /// `.None` when the body is not a handoff the app may act on.
@@ -170,7 +177,7 @@ priv fn gate_handoff(body: [u8]) -> Option<Handoff> {
     }
     // The app may open this address later, so no other scheme may get through.
     let page_url = if engine.parse_origin(wire.page_url).is_some() { wire.page_url.clone() } else { "" }
-    .Some(Handoff { url: wire.url.clone(), page_url, file_name, headers })
+    .Some(Handoff { url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream })
 }
 
 /// Strict on purpose: a name such as `Host ` or `Host:` would get past `gate_is_ours`.

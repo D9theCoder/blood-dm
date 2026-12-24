@@ -531,6 +531,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
                 url: m.add_url.trim()
                 dir: m.add_dir.trim()
                 name: if name.is_empty() { .None } else { .Some(name) }
+                film: .None
+                sha256: ""
             })
             m.dialog = .None
         }

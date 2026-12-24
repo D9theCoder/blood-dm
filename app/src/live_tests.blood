@@ -43,6 +43,11 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
         transport.curl.NativeDns
         transport.curl.Dns
         power.Memory
+        system.win32.Native
+        system.win32.Cipher
+        system.win32.Digest
+        system.win32.Program
+        system.win32.WebMark
     } {
         let dir = std.r#test.TempDir.with_prefix("bdm-app")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -60,7 +65,7 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
         scope {
             let server = fork { loopback.serve(socket, options, server_stop)? }
             let one = fork { app.core.work(first, first_stop, places) }
-            put(first, .Add { url: "http://127.0.0.1:$port/file", dir: "", name: .Some("f.bin") })
+            put(first, .Add { url: "http://127.0.0.1:$port/file", dir: "", name: .Some("f.bin"), film: .None, sha256: "" })
             let started = wait_for(first, { i => i.done > 500_000 })
             put(first, .Pause { id: 1 })
             let paused = wait_for(first, { i => i.status == .Paused && i.lanes.is_empty() })
@@ -119,6 +124,11 @@ test "a handoff from the extension becomes a download, and another caller gets n
         transport.curl.NativeDns
         transport.curl.Dns
         power.Memory
+        system.win32.Native
+        system.win32.Cipher
+        system.win32.Digest
+        system.win32.Program
+        system.win32.WebMark
         ipc.win32.Native
         ipc.win32.Win32
     } {

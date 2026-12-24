@@ -6,6 +6,10 @@ priv fn first_id(n: News) -> i64 { if n.snapshot is .Some(s) { s.items[0].id } e
 
 priv fn wish(url: str) -> queue.Addition { queue.Addition { url: url.clone(), dir: "" } }
 
+priv fn add(url: str) -> Wish { .Add { what: wish(url) } }
+
+priv fn stale(id: i64) -> queue.Stale { queue.Stale { id, page_url: "https://page.example/", url: "https://h/a", film: false } }
+
 priv fn handoff(url: str) -> ipc.Handoff {
     ipc.Handoff { url: url.clone(), page_url: "https://page.example/", file_name: .None, headers: [] }
 }
@@ -22,11 +26,11 @@ test "one snapshot is in flight, and a newer one replaces it" {
     let m = Mailbox.new()
     assert first_id(m.take_news()) == 0
     m.publish(one(1), [])
-    m.publish(one(2), [(7, "https://page.example/")])
-    m.publish(one(3), [(8, "https://page.example/")])
+    m.publish(one(2), [stale(7)])
+    m.publish(one(3), [stale(8)])
     assert first_id(m.take_news()) == 3
     assert first_id(m.take_news()) == 0
-    assert m.waiting_for_refresh() == [(8, "https://page.example/")]
+    assert m.waiting_for_refresh() == [stale(8)]
     for id in 4i64..200 {
         m.publish(one(id), [])
         assert first_id(m.take_news()) == id
@@ -35,38 +39,38 @@ test "one snapshot is in flight, and a newer one replaces it" {
 
 test "a call gets its own answer once" {
     let m = Mailbox.new()
-    let a = m.call(.None, wish("https://h/a")) ?? 0
-    let b = m.call(.Some(5), wish("https://h/b")) ?? 0
+    let a = m.call(add("https://h/a")) ?? 0
+    let b = m.call(.Refresh { id: 5, what: wish("https://h/b") }) ?? 0
     let work = m.take_work()
-    assert work.calls.len() == 2 && work.calls[0].no == a && work.calls[1].refresh == .Some(5)
+    assert work.calls.len() == 2 && work.calls[0].no == a && work.calls[1].wish is .Refresh { id: 5, .. }
     assert m.collect(a).is_none()
-    m.answer(b, 1)
-    m.answer(a, 42)
-    assert m.collect(a) == .Some(42) && m.collect(a).is_none() && m.collect(b) == .Some(1)
+    m.answer(b, .State { state: .Running })
+    m.answer(a, .Done { id: 42 })
+    assert m.collect(a) == .Some(.Done { id: 42 }) && m.collect(a).is_none() && m.collect(b) == .Some(.State { state: .Running })
 }
 
 test "an abandoned call does not happen, and a late answer is dropped" {
     let m = Mailbox.new()
-    let a = m.call(.None, wish("https://h/a")) ?? 0
+    let a = m.call(add("https://h/a")) ?? 0
     m.abandon(a)
     assert m.take_work().calls.is_empty()
-    let b = m.call(.None, wish("https://h/b")) ?? 0
+    let b = m.call(add("https://h/b")) ?? 0
     assert m.take_work().calls.len() == 1
     m.abandon(b)
-    m.answer(b, 9)
+    m.answer(b, .Done { id: 9 })
     assert m.collect(b).is_none() && m.replies.is_empty()
 }
 
 test "after the end nothing is accepted, and nobody waits for an answer" {
     let m = Mailbox.new()
-    let a = m.call(.None, wish("https://h/a")) ?? 0
+    let a = m.call(add("https://h/a")) ?? 0
     m.order(.Pause { id: 1 })
     let last = m.close()
     assert last.orders.len() == 1 && last.calls.len() == 1
     m.refuse_waiting()
-    assert m.collect(a) == .Some(0)
+    assert m.collect(a) == .Some(.Refused)
     m.order(.Pause { id: 2 })
-    assert m.call(.None, wish("https://h/b")).is_none() && m.take_work().orders.is_empty()
+    assert m.call(add("https://h/b")).is_none() && m.take_work().orders.is_empty()
 }
 
 test "a store problem goes before a listener problem, and settings come once" {
@@ -85,7 +89,7 @@ test "a store problem goes before a listener problem, and settings come once" {
 test "a sender that gets no answer gives up after 2 seconds" {
     provide { std.sys.Clock.Fixed } {
         let mail = std.sync.Mutex.new(Mailbox.new())
-        assert ask(mail, .None, handoff("https://h/a")) == 0
+        assert ask(mail, .Add { what: addition(handoff("https://h/a")) }) == .Refused
         assert mail.with({ mut m => m.take_work() }).calls.is_empty()
         let _ = std.sync.Mutex.into_inner(move mail)
     }
@@ -95,8 +99,8 @@ test "a sender that gets no answer gives up after 2 seconds" {
 priv fn answer_all(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
     while !stop.load(.Acquire) {
         let work = mail.with({ mut m => m.take_work() })
-        for c in work.calls { mail.with({ mut m => m.answer(c.no, 77) }) }
-        std.sys.Clock.sleep(std.time.millis(1))
+        for c in work.calls { mail.with({ mut m => m.answer(c.no, .Done { id: 77 }) }) }
+        give_way()
     }
 }
 
@@ -106,17 +110,17 @@ test "a sender on another thread gets the worker's answer, and 0 when the worker
         let stop = std.sync.Atomic.new<bool>(false)
         scope {
             let worker = fork { answer_all(mail, stop) }
-            for _ in 0..5 { assert ask(mail, .None, handoff("https://h/a")) == 77 }
+            for _ in 0..5 { assert ask(mail, add("https://h/a")) == .Done { id: 77 } }
             stop.store(true, .Release)
             std.tasks.Task.join_ok(move worker)
-            let sender = fork { ask(mail, .None, handoff("https://h/b")) }
-            while mail.with({ mut m => m.waiting.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
+            let sender = fork { ask(mail, add("https://h/b")) }
+            while mail.with({ mut m => m.waiting.is_empty() }) { give_way() }
             let started = std.sys.Clock.now()
             mail.with({ mut m =>
                 let _ = m.close()
                 m.refuse_waiting()
             })
-            assert std.tasks.Task.join_ok(move sender) == 0
+            assert std.tasks.Task.join_ok(move sender) == .Refused
             assert std.sys.Clock.now() - started < 1_000_000_000
         }
         let _ = std.sync.Mutex.into_inner(move mail)

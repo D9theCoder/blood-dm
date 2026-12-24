@@ -8,6 +8,18 @@ pub struct Lane {
     pub bps: f64
 }
 
+/// What a running download does.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// A film: finds out which segments there are.
+    Preparing
+    Fetching
+    /// A film: ffmpeg makes one file of its tracks.
+    Finishing
+    /// Compares a finished file with its SHA-256.
+    Checking
+}
+
 /// One download as the user sees it.
 @derive(Eq, Show)
 pub struct Item {
@@ -22,6 +34,13 @@ pub struct Item {
     /// The parts that have arrived, in file order.
     pub spans: Vec<engine.Span> = []
     pub lanes: Vec<Lane> = []
+    pub connections: u32 = 0
+    pub phase: Phase = .Fetching
+    /// A video that comes in segments. Its size is an estimate until it is complete.
+    pub film: bool = false
+    /// The expected SHA-256 of the file, if anybody knows it.
+    pub sha256: str = ""
+    pub checked: store.Checked = .No
     pub bps: f64 = 0.0
     /// Bytes per second this download may use. 0 means no limit.
     pub limit_bps: u64 = 0
@@ -36,12 +55,29 @@ pub struct Snapshot {
     pub items: Vec<Item> = []
     pub bps: f64 = 0.0
     pub limit_bps: u64 = 0
+    /// For the newest question only.
+    pub answer: Option<Answer> = .None
+}
+
+/// What is behind the address that the user asked about.
+@derive(Eq, Show)
+pub struct Answer {
+    /// Counts the questions.
+    pub no: u64
+    pub url: str
+    /// `.None` while nobody knows.
+    pub offer: Option<film.Offer>
 }
 
 /// What the user asks the queue to do.
 @derive(Eq, Show)
 pub enum Order {
-    Add { url: str, dir: str, name: Option<str> }
+    /// `film` for a video that comes in segments, with the tracks that the user chose from an `Answer`.
+    /// `sha256` is the text that the user typed, see `system.parse_sha256`.
+    Add { url: str, dir: str, name: Option<str>, film: Option<film.Plan>, sha256: str }
+    /// What is behind this address? See `Snapshot.answer`.
+    Ask { url: str }
+    ForgetQuestion
     Pause { id: i64 }
     Resume { id: i64 }
     /// Forgets the download. `delete_file` also deletes what is on disk.
@@ -52,5 +88,7 @@ pub enum Order {
     Limit { id: Option<i64>, bps: u64 }
     /// A fresh link for a download that waits for one.
     Refresh { id: i64, url: str }
+    /// Compares a download with this SHA-256, now or when it is complete.
+    Check { id: i64, sha256: str }
     Setting { key: str, value: str }
 }

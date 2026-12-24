@@ -1,0 +1,93 @@
+namespace queue
+
+/// Everything the queue works with.
+pub bundle Services = {
+    transport.Transport, transport.Resolver, disk.Disk, system.Cipher, system.WebMark, film.Helper, std.sys.Fs, std.sys.Clock
+}
+
+/// A download that runs: a file, or a film that comes in segments. Exactly one of the lists has one entry. A list,
+/// because a value inside an `Option` cannot change in place.
+priv struct Work {
+    files: Vec<download.Download<engine.Scheduler>> = []
+    films: Vec<film.Film> = []
+}
+
+priv fn work_of_file(move d: download.Download<engine.Scheduler>) -> Work {
+    let w = Work {}
+    w.files.push(move d)
+    w
+}
+
+priv fn work_of_film(move f: film.Film) -> Work {
+    let w = Work {}
+    w.films.push(move f)
+    w
+}
+
+priv fn work_begin(mut w: Work, now_ns: u64) needs { Services } {
+    for d in mut w.files { d.begin(now_ns) }
+    for f in mut w.films { f.begin(now_ns) }
+}
+
+priv fn work_owns(w: Work, id: u64) -> bool {
+    for d in w.files { return d.owns(id) }
+    for f in w.films { return f.owns(id) }
+    false
+}
+
+priv fn work_on_event(mut w: Work, now_ns: u64, ev: transport.Event, data: [u8]) needs { Services } {
+    for d in mut w.files { d.on_event(now_ns, ev, data) }
+    for f in mut w.films { f.on_event(now_ns, ev, data) }
+}
+
+priv fn work_on_time(mut w: Work, now_ns: u64) needs { Services } {
+    for d in mut w.files { d.on_time(now_ns) }
+    for f in mut w.films { f.on_time(now_ns) }
+}
+
+priv fn work_deadline_ns(w: Work) -> Option<u64> {
+    for d in w.files { return d.deadline_ns() }
+    for f in w.films { return f.deadline_ns() }
+    .None
+}
+
+priv fn work_hold(mut w: Work, now_ns: u64, on: bool) needs { Services } {
+    for d in mut w.files { d.hold(now_ns, on) }
+    for f in mut w.films { f.hold(now_ns, on) }
+}
+
+priv fn work_use_workers(mut w: Work, now_ns: u64, max: u32) needs { Services } {
+    for d in mut w.files { d.use_workers(now_ns, max) }
+    for f in mut w.films { f.use_workers(now_ns, max) }
+}
+
+priv fn work_pause(mut w: Work) needs { Services } {
+    for d in mut w.files { d.pause() }
+    for f in mut w.films { f.pause() }
+}
+
+priv fn work_ended(w: Work) -> Option<download.End> {
+    for d in w.files { return d.ended() }
+    for f in w.films { return f.ended() }
+    .None
+}
+
+/// The name that the file will have, once it is known. For a film, that is when its segments start.
+priv fn work_name(w: Work) -> Option<str> {
+    for d in w.files { return d.name() }
+    for f in w.films { return if f.stage() == .Fetching || f.stage() == .Joining { .Some(f.name()) } else { .None } }
+    .None
+}
+
+/// Bytes so far. For a file they never become fewer, unless it starts again.
+priv fn work_received(w: Work) -> u64 {
+    for d in w.files { return d.policy().done().total() }
+    for f in w.films { return f.received() }
+    0
+}
+
+priv fn work_size(w: Work) -> Option<u64> {
+    for d in w.files { return d.size() }
+    for f in w.films { return if f.size() is .Some(n) { .Some(std.num.max(n, f.received())) } else { .None } }
+    .None
+}

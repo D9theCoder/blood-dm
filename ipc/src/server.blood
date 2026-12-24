@@ -238,6 +238,18 @@ priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
         srv_answer(mut c, 200, "", std.json.encode(Inbox.refreshes()), now)
         return
     }
+    if c.route is .State { id } {
+        if Inbox.state(id) is .Some(state) {
+            srv_answer(mut c, 200, "", "{\"state\":\"${srv_state(state)}\"}", now)
+        } else {
+            srv_answer(mut c, 404, "", "", now)
+        }
+        return
+    }
+    if c.route is .GiveBack { id } {
+        srv_answer(mut c, if Inbox.give_back(id) { 204 } else { 404 }, "", "", now)
+        return
+    }
     let .Some(handoff) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
         srv_answer(mut c, 400, "", "", now)
         return
@@ -246,7 +258,22 @@ priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
         srv_answer(mut c, if Inbox.refreshed(id, handoff) { 204 } else { 404 }, "", "", now)
         return
     }
-    srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id: Inbox.add(handoff) }), now)
+    let id = Inbox.add(handoff)
+    if id == 0 {
+        srv_answer(mut c, 503, "", "", now)
+        return
+    }
+    srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now)
+}
+
+priv fn srv_state(state: State) -> str {
+    match state {
+        .Waiting => "waiting",
+        .Running => "running",
+        .Paused => "paused",
+        .Complete => "complete",
+        .Refused => "refused",
+    }
 }
 
 priv fn srv_reason(status: u16) -> str {
@@ -263,6 +290,7 @@ priv fn srv_reason(status: u16) -> str {
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Bad Request",
     }
 }
