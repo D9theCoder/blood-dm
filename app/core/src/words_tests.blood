@@ -1,0 +1,121 @@
+namespace app.core
+
+const SAYS_AGAIN: str = "The connection broke off. Check your internet connection, then press Try again."
+const SAYS_WRONG: str = "The server sent wrong data. Press Try again."
+const SAYS_DRIVE: str = "Windows could not write the file. Check the drive, then press Try again."
+const SAYS_EXPIRED: str = "Link expired. Refresh from browser or paste a new link"
+const SAYS_UNSAFE: str = "The connection to this server is not safe, so nothing was downloaded. Look for another link."
+const SAYS_SLOW: str = "The server took too long to answer. Wait a few minutes, then press Try again."
+const SAYS_START: str = "The download could not start. Close blood-dm and open it again."
+const SAYS_VIDEO: str = "This kind of video cannot be downloaded."
+const SAYS_LINK: str = "This link is broken. Copy it again from the page."
+const SAYS_NOWHERE: str = "The server was not found. Check the link and your internet connection, then press Try again."
+const SAYS_SILENT: str = "The server does not answer. Check your internet connection, then press Try again."
+
+test "every error text of the engine becomes a sentence" {
+    for (raw, want) in [
+        ("the disk is full", "The disk is full. Free some space, then press Resume.")
+        ("the drive cannot hold a file this large", "This drive cannot hold a file this large. Remove this download and choose another folder.")
+        ("not found: D:\\ssl\\timeout", "The folder is not there any more. Put it back, then press Try again.")
+        ("access denied: C:\\Windows", "Windows does not let blood-dm write to this folder. Remove this download and choose another folder.")
+        ("D:\\connect: The device is not ready. (Windows error 21)", SAYS_DRIVE)
+        ("D:\\a.part: the volume took no bytes", SAYS_DRIVE)
+        ("file 3 is not open", SAYS_DRIVE)
+        ("the server refuses the URL", SAYS_EXPIRED)
+        ("the server answered HTTP 400", "The server did not send the file. Check the link, then press Try again.")
+        ("the server answered HTTP 401", "The server asks for a login. Sign in with your browser and copy a new link.")
+        ("the server answered HTTP 403", "The server refused this link. Open the page again and copy a new link.")
+        ("the server answered HTTP 404", "The file is no longer on the server. Look for a new link.")
+        ("the server answered HTTP 429", "The server is busy. Wait a few minutes, then press Try again.")
+        ("the server answered HTTP 503", "The server has a problem. Wait a few minutes, then press Try again.")
+        ("the server sent a part without saying which one", SAYS_WRONG)
+        ("the server sent another part than requested", SAYS_WRONG)
+        ("the server moved the file during the download", "The file moved to another place on the server. Press Try again.")
+        ("the server redirected to an address that is not allowed", "This link leads to an address that is not safe. Look for another link.")
+        ("the server redirected more than 10 times", "This link leads in circles. Look for another link.")
+        ("the server closed the connection too early", SAYS_AGAIN)
+        ("closed before the end of the body", SAYS_AGAIN)
+        ("the server sent nothing for 30 s", "The server stopped answering. Wait a few minutes, then press Try again.")
+        ("control character in the URL", SAYS_LINK)
+        ("bad request header or empty range", "One of your extra headers is not valid. Correct it in Settings, then press Try again.")
+        ("libcurl did not start", SAYS_START)
+        ("libcurl refused the request", SAYS_START)
+        ("Could not resolve host: h.example", SAYS_NOWHERE)
+        ("Couldn't resolve host name", SAYS_NOWHERE)
+        ("Failed to connect to h.example port 443 after 2 ms: Could not connect to server", SAYS_SILENT)
+        ("SSL certificate problem: unable to get local issuer certificate", SAYS_UNSAFE)
+        ("Operation timed out after 30000 milliseconds with 0 bytes received", SAYS_SLOW)
+        ("BadUrl", SAYS_LINK)
+        ("Resolve", SAYS_NOWHERE)
+        ("Connect", SAYS_SILENT)
+        ("Tls", SAYS_UNSAFE)
+        ("Timeout", SAYS_SLOW)
+        ("Reset", SAYS_AGAIN)
+        ("Protocol", SAYS_WRONG)
+        ("Expired", SAYS_EXPIRED)
+        ("Changed", "The file changed on the server. Press Try again to start over.")
+        ("the list of the video parts is larger than 16 MiB", SAYS_VIDEO)
+        ("yt-dlp.exe is needed for this page and was not found", "This page needs the program yt-dlp. Say where it is in Settings, then press Try again.")
+        ("ffmpeg.exe is needed to join picture and sound and was not found", "This video needs the program ffmpeg. Say where it is in Settings, then press Try again.")
+        ("ffmpeg.exe is needed to join the parts and was not found", "This video needs the program ffmpeg. Say where it is in Settings, then press Try again.")
+        ("ffmpeg could not join the parts: Invalid data", "The parts of the video could not be joined. Press Try again.")
+        ("there is no video on this page any more", "There is no video on this page any more.")
+        ("yt-dlp could not read this page: x", "The video on this page could not be read. Check that it still plays in your browser.")
+        ("this video is copy-protected (Widevine) and cannot be downloaded", "This video is copy-protected and cannot be downloaded.")
+        ("the server sent no list of video parts", SAYS_WRONG)
+        ("the list of video parts is broken in line 3: x", SAYS_WRONG)
+        ("the list of video parts has no tracks", SAYS_WRONG)
+        ("this is a live stream, which cannot be downloaded before it ends", "This is a live stream. Download it after it ends.")
+        ("this video needs something that is not supported: x", SAYS_VIDEO)
+        ("", "The download failed.")
+        ("something new", "The download failed.")
+    ] {
+        assert friendly(raw) == want
+    }
+}
+
+test "a row says only what the user has to know" {
+    let it = sample(1, "a.zip", .Failed, 10, 1)
+    it.error = "the server answered HTTP 404"
+    assert sentence(it) == "The file is no longer on the server. Look for a new link."
+    it.status = .Paused
+    it.error = "the disk is full"
+    assert sentence(it) == "The disk is full. Free some space, then press Resume."
+    it.error = ""
+    assert sentence(it) == "" && status_text(it.status) == "Paused"
+    it.status = .NeedsRefresh
+    assert sentence(it) == "Link expired. Refresh from browser or paste a new link"
+    it.status = .Active
+    // The last try failed, but the download goes on.
+    it.error = "Reset"
+    assert sentence(it) == ""
+}
+
+test "a problem in the background is short in the window" {
+    assert short_trouble("") == ""
+    assert short_trouble("Cannot use the data folder C:\\x: access denied") == "Cannot use the data folder C:\\x."
+    assert short_trouble("The download list is not saved: disk I/O error (10)") == "The download list is not saved."
+}
+
+test "done of all, with one unit when both have the same" {
+    assert done_text(1288490189, .Some(3650722202)) == "1.2 of 3.4 GB"
+    assert done_text(524288000, .Some(3650722202)) == "500.0 MB of 3.4 GB"
+    assert done_text(2048, .None) == "2.0 KB" && done_text(0, .None) == ""
+}
+
+test "the tile shows a short ending" {
+    assert kind_text("a.zip") == "ZIP" && kind_text("b.tar.gz") == "GZ" && kind_text("c.7z") == "7Z" && kind_text("映画.mp4") == "MP4"
+    for none in ["", "noend", "a.", "a.torrent", "a.001", "a.b c", "v1.2 final", "a.映画"] { assert kind_text(none) == "" }
+}
+
+test "completed downloads say when, on the user's clock" {
+    // 2026-05-03 12:05 UTC, seen from UTC+2.
+    let at: i64 = 1777809900000
+    let day: i64 = 86400000
+    assert when_text(at, Now { ms: at + 60000, zone: 7200 }) == "Today, 14:05"
+    // 22:30 UTC is already the next day there.
+    assert when_text(at, Now { ms: at + 37500000, zone: 7200 }) == "Yesterday, 14:05"
+    assert when_text(at, Now { ms: at + 5 * day, zone: 0 }) == "3 May, 12:05"
+    assert when_text(at, Now { ms: at + 300 * day, zone: 0 }) == "3 May 2026"
+    assert when_text(0, Now {}) == "" && when_text(std.i64.MAX, Now {}) == "" && when_text(-5, Now {}) == ""
+}

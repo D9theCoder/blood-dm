@@ -17,6 +17,8 @@ pub fn main() -> u8
         system.win32.Native
         system.win32.Instance
         system.win32.Folders
+        system.win32.Shell
+        system.win32.Look
         disk.win32.Native
         disk.win32.Live
         transport.curl.Native

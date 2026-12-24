@@ -1,15 +1,15 @@
 namespace app.core
 
-const DIALOG_W: f32 = 480.0
+const DIALOG_W: f32 = 520.0
+const DIALOG_IN: f32 = 520.0 - 48.0
 
 /// A panel over a scrim that covers the window, so `ui` keeps keys and clicks inside it.
 priv fn dialog(mut v: ui.View<Msg>, title: str, body: (mut ui.View<Msg>) -> ()) {
-    let quick = ui.Transition.Curve(ui.motion.LEAD.enter)
     let scrim = v.style(ui.Style {
         overlay: true
-        bg: .Some(ui.Color.srgb(0, 0, 0, 0.55))
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.6))
         fade_enter: true
-        transition: quick
+        transition: .Curve(ui.motion.LEAD.enter)
     })
     v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -21,15 +21,14 @@ priv fn dialog(mut v: ui.View<Msg>, title: str, body: (mut ui.View<Msg>) -> ()) 
                     border: .Some(Ink.line())
                     radius: 8.0
                     pad: ui.Insets.all(24.0)
+                    shadow_blur: 24.0
+                    shadow_dy: 8.0
+                    shadow_alpha: 0.5
                 })
-                v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, gap: 8.0, style: panel }) { mut v =>
+                v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, gap: 6.0, style: panel }) { mut v =>
                     v.describe_dialog()
                     v.key(.Escape, ui.Mods {}, .CloseDialog)
-                    let head = v.style(ui.Style {
-                        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
-                        color: .Some(Ink.text())
-                    })
-                    v.text("title", title, head)
+                    line(mut v, "title", title, DIALOG_IN, font(DISPLAY, 20.0), Ink.text())
                     body(mut v)
                 }
             }
@@ -37,89 +36,191 @@ priv fn dialog(mut v: ui.View<Msg>, title: str, body: (mut ui.View<Msg>) -> ()) 
     }
 }
 
+/// The name over a field.
+priv fn label(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { font: font(SMALL, 12.0), color: .Some(Ink.quiet()), pad: ui.Insets { top: 8.0 } })
+    v.text(key, text, style)
+}
+
+/// What is wrong with a field. The line keeps its place, so nothing moves while the user types.
+priv fn problem(mut v: ui.View<Msg>, key: str, text: str, w: f32) {
+    v.row(key, ui.Box { h: .Fixed { pt: 17.0 } }) { mut v =>
+        if !text.is_empty() { line(mut v, "text", text, w, font(SMALL, 12.0), Ink.wait()) }
+    }
+}
+
 priv fn add_dialog(m: Model, mut v: ui.View<Msg>) {
-    dialog(mut v, "Add link") { mut v => add_form(m, mut v) }
+    dialog(mut v, "Add download") { mut v => add_form(m, mut v) }
 }
 
 priv fn add_form(m: Model, mut v: ui.View<Msg>) {
-    let quiet = ink(mut v, Ink.muted())
-    let url_spec = field_spec(mut v, .Fill, m.add_url)
-    let dir_spec = field_spec(mut v, .Fill, m.add_dir)
-    let name_spec = field_spec(mut v, .Fill, m.add_name)
-    v.text("url-label", "Link", quiet)
+    let wrong = link_problem(m.add_url)
+    let url_spec = field_spec(mut v, .Fill, m.add_url, !wrong.is_empty())
+    label(mut v, "url-label", "Link")
     v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
     v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
-    v.text("dir-label", "Folder", quiet)
-    v.field("dir", "Downloads folder", m.add_dir, dir_spec) { move text => .AddDir(text) }
-    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
-    v.text("name-label", "File name (optional)", quiet)
-    v.field("name", "File name from the link", m.add_name, name_spec) { move text => .AddName(text) }
-    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    problem(mut v, "url-problem", wrong, DIALOG_IN)
+    label(mut v, "dir-label", "Save to")
+    folder_field(mut v, "dir", m.add_dir, .Add, .ConfirmAdd)
+    more_options(m, mut v)
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
+        button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+        button(mut v, "confirm", "Add Download", .Primary, can_add(m), .ConfirmAdd)
+    }
+}
+
+/// A folder to type or to choose in the dialog of Windows.
+priv fn folder_field(mut v: ui.View<Msg>, key: str, text: str, place: Place, move enter: Msg) {
+    let spec = field_spec(mut v, .Fill, text, false)
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.field("text", "Your Downloads folder", text, spec) { move typed =>
+            if place == .Add { .AddDir(typed) } else { .SettingText { row: 0, text: typed } }
+        }
+        v.on_key(.Enter, ui.Mods {}, move enter)
+        button(mut v, "browse", "Browse", .Plain, true, .PickFolder(place))
+    }
+}
+
+priv fn more_options(m: Model, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style {
+        font: font(WORDS, 14.0)
+        color: .Some(Ink.quiet())
+        hover_color: .Some(Ink.text())
+        pressed_color: .Some(Ink.text())
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        radius: 6.0
+        pad: ui.Insets.xy(0.0, 6.0)
+    })
+    v.row("more-row", ui.Box { pad: ui.Insets { top: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", if m.more { "chevron.down" } else { "chevron.right" }, 12.0, Ink.quiet())
+        v.button_box("more", "More options", .Hug, .Fixed { pt: CONTROL_H }, style, .MoreOptions)
+        if m.more { v.describe(ui.EXPANDED, "") }
+    }
+    if m.more {
+        label(mut v, "name-label", "File name")
+        let spec = field_spec(mut v, .Fill, m.add_name, false)
+        v.field("name", "The name from the link", m.add_name, spec) { move text => .AddName(text) }
+        v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    }
+}
+
+priv fn relink_dialog(m: Model, id: i64, mut v: ui.View<Msg>) {
+    let .Some(at) = find(m, id) else { return }
+    dialog(mut v, "Paste a new link") { mut v => relink_form(m, m.snapshot.items[at], mut v) }
+}
+
+priv fn relink_form(m: Model, item: queue.Item, mut v: ui.View<Msg>) {
+    line(mut v, "name", title_text(item), DIALOG_IN, font(STRONG, 14.0), Ink.text())
+    words(mut v, "how", "Open the page of this download again, copy its link and paste it here. The download goes on from where it stopped.",
+        DIALOG_IN, font(WORDS, 14.0), Ink.quiet())
+    let wrong = link_problem(m.fresh_draft)
+    let spec = field_spec(mut v, .Fill, m.fresh_draft, !wrong.is_empty())
+    label(mut v, "fresh-label", "New link")
+    v.field("fresh", "https://", m.fresh_draft, spec) { move text => .FreshText(text) }
+    v.on_key(.Enter, ui.Mods {}, .ApplyFresh)
+    problem(mut v, "fresh-problem", wrong, DIALOG_IN)
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
         button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
-        button(mut v, "confirm", "Add link", .Primary, can_add(m), .ConfirmAdd)
+        button(mut v, "confirm", "Use new link", .Primary, can_refresh(m), .ApplyFresh)
     }
 }
 
 priv fn remove_dialog(m: Model, id: i64, mut v: ui.View<Msg>) {
-    let .Some(at) = m.snapshot.items.find_index({ item => item.id == id }) else { return }
+    let .Some(at) = find(m, id) else { return }
     dialog(mut v, "Remove this download?") { mut v => remove_form(m.snapshot.items[at], mut v) }
 }
 
 priv fn remove_form(item: queue.Item, mut v: ui.View<Msg>) {
     let done = item.status == .Complete
-    line(mut v, "name", title_text(item), DIALOG_W - 48.0, Ink.muted())
+    line(mut v, "name", title_text(item), DIALOG_IN, font(STRONG, 14.0), Ink.text())
     // Nothing can continue a partial file without its place in the list, so it goes too.
-    if !done { line(mut v, "note", "The unfinished file is deleted too.", DIALOG_W - 48.0, Ink.text()) }
-    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
+    let note = if done {
+        "You can keep the file on your PC, or delete it as well."
+    } else {
+        "This download is not complete. The part that is already on your PC is deleted."
+    }
+    words(mut v, "note", note, DIALOG_IN, font(WORDS, 14.0), Ink.quiet())
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
         button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
-        button(mut v, "delete", if done { "Remove and delete file" } else { "Remove" }, .Danger, true, .Remove { delete_file: true })
-        if done { button(mut v, "forget", "Remove from list", .Primary, true, .Remove { delete_file: false }) }
+        if done {
+            button(mut v, "delete", "Delete the file too", .Danger, true, .Remove { delete_file: true })
+            button(mut v, "forget", "Remove from list", .Primary, true, .Remove { delete_file: false })
+        } else {
+            button(mut v, "delete", "Remove from list", .Danger, true, .Remove { delete_file: true })
+        }
     }
 }
 
-priv fn setting_label(row: u64) -> str {
+/// The name of a setting, and what an empty field means.
+priv fn setting_words(row: u64) -> (str, str) {
     match row {
-        0 => "Default folder"
-        1 => "Minimum connections"
-        2 => "Connections at start"
-        3 => "Maximum connections"
-        4 => "Proxy"
-        5 => "Extra headers"
-        6 => "Path of ffmpeg"
-        7 => "Path of yt-dlp"
-        _ => "Total speed limit (KB/s)"
+        0 => ("Save downloads to", "Your Downloads folder")
+        1 => ("At least", "Number")
+        2 => ("At the start", "Number")
+        3 => ("At most", "Number")
+        4 => ("Proxy server", "No proxy")
+        5 => ("Extra header", "Name: value")
+        6 => ("Place of ffmpeg.exe", "Not set")
+        7 => ("Place of yt-dlp.exe", "Not set")
+        _ => ("Limit for all downloads, in KB/s", "No limit")
     }
 }
 
-/// What an empty text means.
-priv fn setting_hint(row: u64) -> str {
-    match row {
-        0 => "Downloads folder"
-        1 => "Number"
-        2 => "Number"
-        3 => "Number"
-        4 => "No proxy"
-        5 => "Name: value"
-        6 => "Not set"
-        7 => "Not set"
-        _ => "No limit"
-    }
-}
+const SETTING_LABEL: f32 = 216.0
 
 priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
-    let w = std.num.min(v.width() - PAD * 2.0, 760.0)
-    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        for i in 0..SETTINGS {
-            v.row_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
-                let label = setting_label(i)
-                line(mut v, "label", label, 176.0, Ink.muted())
-                let short = i == LIMIT_ROW || (i >= 1 && i <= 3)
-                let spec = field_spec(mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i])
-                v.field("value", setting_hint(i), m.drafts[i], spec) { move text => .SettingText { row: i, text } }
-                v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))
-                button(mut v, "apply", "Apply", .Plain, can_save(m, i), .ApplySetting(i))
-            }
+    let w = std.num.min(v.width() - PAD * 2.0, 720.0)
+    v.key(.Escape, ui.Mods {}, .Open(.Downloads))
+    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center }) { mut v =>
+            line(mut v, "text", "Settings", 200.0, font(DISPLAY, 28.0), Ink.text())
+            v.space()
+            button(mut v, "back", "Back to downloads", .Plain, true, .Open(.Downloads))
+        }
+        group(mut v, "folder", "Folder", "", w)
+        setting(m, 0, w, mut v)
+        group(mut v, "speed", "Speed", "", w)
+        setting(m, LIMIT_ROW, w, mut v)
+        group(mut v, "connections", "Connections", "blood-dm opens several connections for one file and finds the best number itself.", w)
+        for i in 1..5 { setting(m, i, w, mut v) }
+        group(mut v, "browser", "Browser", "One line that every request sends, for example Referer: https://example.com", w)
+        setting(m, HEADERS_ROW, w, mut v)
+        group(mut v, "videos", "Videos", "Two free programs for videos that come in parts. ffmpeg joins picture and sound, yt-dlp reads video pages.", w)
+        for i in 6..8 { setting(m, i, w, mut v) }
+        if !m.trouble.is_empty() {
+            group(mut v, "trouble", "Problem", "", w)
+            words(mut v, "trouble-text", m.trouble, w, font(DIGITS, 12.0), Ink.text())
+        }
+    }
+}
+
+priv fn group(mut v: ui.View<Msg>, key: str, title: str, hint: str, w: f32) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 2.0, pad: ui.Insets { top: 20.0, bottom: 4.0 } }) { mut v =>
+        line(mut v, "title", title, w, font(STRONG, 16.0), Ink.text())
+        if !hint.is_empty() { words(mut v, "hint", hint, w, font(SMALL, 12.0), Ink.quiet()) }
+    }
+}
+
+priv fn setting(m: Model, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let (name, hint) = setting_words(i)
+    let wrong = if m.drafts[i].trim() == m.saved[i] { "" } else { setting_problem(m, i) }
+    v.row_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
+        line(mut v, "label", name, SETTING_LABEL, font(WORDS, 14.0), Ink.quiet())
+        if i == 0 {
+            v.col("value", ui.Box { w: .Fill }) { mut v => folder_field(mut v, "folder", m.drafts[0], .Settings, .ApplySetting(0)) }
+        } else {
+            let short = i == LIMIT_ROW || i <= 3
+            let spec = field_spec(mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i], !wrong.is_empty())
+            v.field("value", hint, m.drafts[i], spec) { move text => .SettingText { row: i, text } }
+            v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))
+        }
+        if can_save(m, i) { button(mut v, "save", "Save", .Primary, true, .ApplySetting(i)) }
+    }
+    if !wrong.is_empty() {
+        v.row_at("wrong", i, ui.Box { pad: ui.Insets { left: SETTING_LABEL + 8.0 } }) { mut v =>
+            line(mut v, "text", wrong, w - SETTING_LABEL - 8.0, font(SMALL, 12.0), Ink.wait())
         }
     }
 }

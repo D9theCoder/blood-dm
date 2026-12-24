@@ -1,0 +1,106 @@
+namespace app.core
+
+/// One connection on its way to the place in the file that it fills. `x` and `y` are in points: the
+/// strand runs level at `y` and bends down at `x`.
+@derive(Copy, Eq, Show)
+pub struct Strand {
+    pub x: f32
+    pub y: f32
+    pub thick: f32
+    /// 0 for the slowest, 1 for the fastest.
+    pub pace: f32
+}
+
+const BUNDLE: f32 = 52.0
+const MAP_H: f32 = 12.0
+/// What one canvas of `ui` draws at most is 256 strokes, and a strand has two.
+const MAX_STRANDS: u64 = 100
+
+/// The strands of `lanes` over a map of `w` points, from the left. They leave the bundle from below,
+/// so no strand crosses another.
+pub fn strands(lanes: [queue.Lane], size: Option<u64>, w: f32) -> Vec<Strand> {
+    let out: Vec<Strand> = []
+    let .Some(total) = size else { return out }
+    if total == 0 { return out }
+    let top: f64 = 1.0
+    for lane in lanes {
+        if lane.start >= lane.end || lane.start >= total || out.len() >= MAX_STRANDS { continue }
+        let bps = whole_bps(lane.bps).to_f64()
+        top = std.num.max(top, bps)
+        let x = (lane.start.to_f64() / total.to_f64()).to_f32() * w
+        out.push(Strand { x, y: 0.0, thick: 0.0, pace: bps.to_f32() })
+    }
+    out.sort_by_key({ s => (s.x * 64.0).to_u64() })
+    let n = out.len()
+    if n == 0 { return out }
+    let pitch = std.num.min(BUNDLE / n.to_f64().to_f32(), 7.0)
+    for i in 0..n {
+        let pace = out[i].pace / top.to_f32()
+        out[i].pace = pace
+        out[i].thick = std.num.max(pitch * (0.2 + 0.45 * pace), 0.6)
+        // The strand that goes farthest runs on top.
+        out[i].y = 4.0 + (n - 1 - i).to_f64().to_f32() * pitch + pitch / 2.0
+    }
+    out
+}
+
+/// The file as one bar, and over it a strand for each connection.
+priv fn strand_map(mut v: ui.View<Msg>, item: queue.Item, w: f32, h: f32) {
+    let room = std.num.max(h - MAP_H, 0.0)
+    let found = if item.status == .Active { strands(item.lanes.view_of(), item.size, w) } else { [] }
+    v.stack("strands", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        file_map(item, w, room, mut v)
+        if !found.is_empty() {
+            for i in 0..found.len() { found[i].x = v.spring("x$i", to_half_point(found[i].x), ui.motion.GLIDE) }
+            v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(s, room + 1.0, mut c) } }
+        }
+        v.decorative()
+    }
+}
+
+priv fn strand(s: Strand, floor: f32, mut c: ui.canvas.Ctx) {
+    let ink = ui.Color.mix_srgb(Ink.dark(), Ink.lit(), s.pace)
+    let pen = ui.canvas.StrokeStyle { width: s.thick, ..ui.canvas.StrokeStyle.plain(ink) }
+    let drop = floor - s.y
+    let bend = std.num.min(s.x, drop * 1.1)
+    let from = s.x - bend
+    // Out of the dark on the left, so that many strands stay calm and the eye goes to their ends.
+    if from > 0.0 {
+        c.line(ui.canvas.Pt.new(0.0, s.y), ui.canvas.Pt.new(from, s.y), ui.canvas.StrokeStyle { tail_feather_px: from, ..pen })
+    }
+    c.cubic_bezier(
+        ui.canvas.Pt.new(from, s.y)
+        ui.canvas.Pt.new(from + bend * 0.7, s.y)
+        ui.canvas.Pt.new(s.x, s.y + drop * 0.35)
+        ui.canvas.Pt.new(s.x, floor)
+        pen
+    )
+}
+
+priv fn file_map(item: queue.Item, w: f32, y: f32, mut v: ui.View<Msg>) {
+    let count = cell_count(item.size, w)
+    let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), count)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, MAP_H), fill: Ink.hover() })
+    if count == 0 { return }
+    let step = w / count.to_f64().to_f32()
+    for r in runs(cells.view_of()) {
+        let x = r.from.to_f64().to_f32() * step
+        let end = r.to.to_f64().to_f32() * step
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, end - x, MAP_H), fill: cell_ink(item.status, r.cell) })
+    }
+}
+
+priv fn cell_ink(status: store.Status, cell: Cell) -> ui.Color {
+    let full = match status {
+        .Active => Ink.fresh()
+        .Complete => Ink.good()
+        .Queued | .Failed => Ink.disabled()
+        _ => Ink.wait()
+    }
+    match cell {
+        .Empty => Ink.hover()
+        .Lane => if status == .Active { Ink.track() } else { Ink.hover() }
+        .Part => ui.Color.mix_srgb(Ink.hover(), full, 0.5)
+        .Done => full
+    }
+}

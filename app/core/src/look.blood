@@ -1,56 +1,71 @@
 namespace app.core
 
-const PAD: f32 = 16.0
-const TEXT_PT: f32 = 13.0
+const PAD: f32 = 20.0
+const CONTROL_H: f32 = 32.0
+/// Digits that change stay in the plain Segoe UI: in the Variable faces the 1 is narrower.
+const DIGITS: u8 = ui.FACE_REGULAR
+const WORDS: u8 = ui.FACE_USER
+const STRONG: u8 = ui.FACE_USER + 1
+const DISPLAY: u8 = ui.FACE_USER + 2
+const SMALL: u8 = ui.FACE_USER + 3
+
+/// A face slot, its font family, and the weight. Windows 10 has no Variable faces, so `show` falls
+/// back to Segoe UI in the same slot.
+priv const FACES: [(u8, str, u8); 4] = [
+    (WORDS, "Segoe UI Variable Text", ui.FACE_REGULAR)
+    (STRONG, "Segoe UI Variable Text", ui.FACE_SEMIBOLD)
+    (DISPLAY, "Segoe UI Variable Display", ui.FACE_SEMIBOLD)
+    (SMALL, "Segoe UI Variable Small", ui.FACE_REGULAR)
+]
 
 @derive(Copy)
 pub struct Ink {}
 
-pub fn Ink.bg() -> ui.Color { ui.Color.from_rgb(0x15171A, 1.0) }
-pub fn Ink.panel() -> ui.Color { ui.Color.from_rgb(0x1B1E22, 1.0) }
-pub fn Ink.raised() -> ui.Color { ui.Color.from_rgb(0x262A30, 1.0) }
-pub fn Ink.hover() -> ui.Color { ui.Color.from_rgb(0x30353C, 1.0) }
-pub fn Ink.line() -> ui.Color { ui.Color.from_rgb(0x30353C, 1.0) }
-pub fn Ink.text() -> ui.Color { ui.Color.from_rgb(0xE4E7EB, 1.0) }
-pub fn Ink.muted() -> ui.Color { ui.Color.from_rgb(0x9AA3AE, 1.0) }
-pub fn Ink.accent() -> ui.Color { ui.Color.from_rgb(0x4C9AFF, 1.0) }
-pub fn Ink.selected() -> ui.Color { ui.Color.from_rgb(0x22344D, 1.0) }
-pub fn Ink.danger() -> ui.Color { ui.Color.from_rgb(0xE8776F, 1.0) }
+pub fn Ink.ground() -> ui.Color { ui.Color.from_rgb(0x0E0B0C, 1.0) }
+pub fn Ink.panel() -> ui.Color { ui.Color.from_rgb(0x171314, 1.0) }
+pub fn Ink.raised() -> ui.Color { ui.Color.from_rgb(0x221C1E, 1.0) }
+pub fn Ink.hover() -> ui.Color { ui.Color.from_rgb(0x2C2427, 1.0) }
+pub fn Ink.line() -> ui.Color { ui.Color.from_rgb(0x3A2E32, 1.0) }
+pub fn Ink.selected() -> ui.Color { ui.Color.from_rgb(0x2B161B, 1.0) }
+pub fn Ink.text() -> ui.Color { ui.Color.from_rgb(0xF6F0F0, 1.0) }
+pub fn Ink.quiet() -> ui.Color { ui.Color.from_rgb(0xB3A6A9, 1.0) }
+pub fn Ink.disabled() -> ui.Color { ui.Color.from_rgb(0x85777B, 1.0) }
+/// The primary fill, always under white text.
+pub fn Ink.blood() -> ui.Color { ui.Color.from_rgb(0xC81E3A, 1.0) }
+pub fn Ink.fresh() -> ui.Color { ui.Color.from_rgb(0xD8324C, 1.0) }
+pub fn Ink.dark() -> ui.Color { ui.Color.from_rgb(0xA5162F, 1.0) }
+pub fn Ink.track() -> ui.Color { ui.Color.from_rgb(0x3A151C, 1.0) }
+/// Red for text, lines and the focus on a dark ground.
+pub fn Ink.lit() -> ui.Color { ui.Color.from_rgb(0xFF6176, 1.0) }
+pub fn Ink.good() -> ui.Color { ui.Color.from_rgb(0x4DBD83, 1.0) }
+pub fn Ink.wait() -> ui.Color { ui.Color.from_rgb(0xE8A93E, 1.0) }
 
-pub fn Ink.cell(cell: Cell) -> ui.Color {
-    match cell {
-        .Empty => Ink.raised()
-        .Part => ui.Color.from_rgb(0x37659F, 1.0)
-        .Lane => ui.Color.from_rgb(0x2C4263, 1.0)
-        .Done => Ink.accent()
-    }
-}
+/// Hover follows the pointer in about 90 ms.
+const QUICK: ui.Transition = .Curve(ui.motion.Spring { duration: 0.09, bounce: 0.0 })
 
-priv fn font(align: ui.TextAlign) -> ui.Font { ui.Font.aligned(TEXT_PT, ui.FACE_REGULAR, align) }
-
-priv fn ink(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
-    v.style(ui.Style { font: font(.Left), color: .Some(color) })
-}
+priv fn font(face: u8, size: f32) -> ui.Font { ui.Font.sized(size, face) }
 
 /// Text in one line of `w` points, cut with an ellipsis when it is longer.
-priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
-    let style = ink(mut v, color)
-    let shown = fit(mut v, text, w)
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color: ui.Color) {
+    let style = v.style(ui.Style { font: f, color: .Some(color) })
+    let shown = fit(mut v, text, w, f)
     v.text_box(key, shown, .Fixed { pt: std.num.max(w, 0.0) }, .Hug, style)
 }
 
-/// Right-aligned. The digits of Segoe UI, the Windows face, all have the same width.
-priv fn number(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
-    let style = v.style(ui.Style {
-        font: font(.Right)
-        color: .Some(color)
-    })
+/// A changing number, right-aligned.
+priv fn number(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, color: ui.Color) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, DIGITS, .Right), color: .Some(color) })
     v.text_box(key, text, .Fixed { pt: w }, .Hug, style)
 }
 
+/// Text that may take several lines of `w` points.
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color: ui.Color) {
+    let style = v.style(ui.Style { font: f, color: .Some(color) })
+    v.text_box(key, text, .Fixed { pt: std.num.max(w, 0.0) }, .Hug, style)
+}
+
 /// `ui` wraps text that is too long and has no ellipsis, so the cut is measured here.
-priv fn fit(mut v: ui.View<Msg>, text: str, w: f32) -> str {
-    let f = font(.Left)
+priv fn fit(mut v: ui.View<Msg>, text: str, w: f32, f: ui.Font) -> str {
     // No glyph run needs more than this many bytes to fill a line, so a huge text stays cheap.
     let cap = text.floor_char_boundary(std.num.min(text.len(), (std.num.max(w, 0.0) * 4.0).to_u64()))
     if cap == text.len() && v.measure_text(text, f) <= w { return text.clone() }
@@ -64,65 +79,153 @@ priv fn fit(mut v: ui.View<Msg>, text: str, w: f32) -> str {
     "${text[0..lo]}…"
 }
 
+/// Decoration beside a text, so a screen reader skips it.
+priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, size + 2.0, size, 0, .Color { color })
+    v.decorative()
+}
+
 @derive(Copy, Eq)
 priv enum Tone { Plain, Primary, Danger }
 
-priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
-    let shown = if enabled { tone } else { Tone.Plain }
-    let (bg, fg) = match shown {
-        .Plain => (Ink.raised(), Ink.text())
-        .Primary => (Ink.accent(), ui.Color.from_rgb(0x0B1726, 1.0))
-        .Danger => (Ink.raised(), Ink.danger())
-    }
+/// The faces of a control. `ui` rings the focused control in white, and the red border goes inside.
+priv fn face_of(tone: Tone) -> ui.Style {
     let base = ui.Style {
-        font: font(.Center)
-        bg: .Some(bg)
-        color: .Some(fg)
-        radius: 4.0
+        font: ui.Font.aligned(14.0, WORDS, .Center)
+        color: .Some(Ink.text())
+        radius: 6.0
+        border_w: 1.0
         pad: ui.Insets.xy(12.0, 6.0)
+        transition: QUICK
     }
+    match tone {
+        .Plain => ui.Style {
+            bg: .Some(Ink.raised())
+            hover_bg: .Some(Ink.hover())
+            pressed_bg: .Some(Ink.line())
+            border: .Some(Ink.line())
+            hover_border: .Some(Ink.line())
+            pressed_border: .Some(Ink.lit())
+            ..base
+        }
+        .Primary => ui.Style {
+            font: ui.Font.aligned(14.0, STRONG, .Center)
+            bg: .Some(Ink.blood())
+            hover_bg: .Some(Ink.fresh())
+            pressed_bg: .Some(Ink.dark())
+            color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
+            border_w: 0.0
+            ..base
+        }
+        .Danger => ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(Ink.track())
+            pressed_bg: .Some(Ink.selected())
+            color: .Some(Ink.lit())
+            border: .Some(Ink.lit())
+            ..base
+        }
+    }
+}
+
+/// Ctrl+V outside of a field adds the link from the clipboard, also while a button has the focus.
+const KEY_V: u32 = 'v'
+
+priv fn takes_paste(mut v: ui.View<Msg>) { v.on_key(.Char { ch: KEY_V }, ui.Mods { cmd: true }, .Paste) }
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
+    let face = face_of(if enabled { tone } else { .Plain })
     if !enabled {
-        let style = v.style(ui.Style { opacity: 0.4, ..base })
-        v.text_box(key, label, .Hug, .Fixed { pt: 28.0 }, style)
+        // `ui` paints no ground under a plain text.
+        let box = v.style(ui.Style { pad: ui.Insets.unset(), ..face })
+        let ink = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(Ink.disabled()) })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, style: box, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("text", label, ink)
+        }
         v.describe(ui.DISABLED, "")
         return
     }
-    let hover = if tone == .Primary { bg.with_alpha(0.85) } else { Ink.hover() }
-    let style = v.style(ui.Style {
-        hover_bg: .Some(hover)
-        pressed_bg: .Some(bg.with_alpha(0.7))
-        transition: .Curve(ui.motion.LEAD.enter)
-        ..base
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, style, move msg)
+    v.button_box(key, label, .Hug, .Fixed { pt: CONTROL_H }, v.style(face), move msg)
+    takes_paste(mut v)
 }
 
-/// A tab or a filter: only the chosen one has a background.
-priv fn choice(mut v: ui.View<Msg>, key: str, label: str, chosen: bool, move msg: Msg) {
-    let style = v.style(ui.Style {
-        font: font(.Center)
-        bg: .Some(if chosen { Ink.selected() } else { ui.Color.clear() })
-        hover_bg: .Some(if chosen { Ink.selected() } else { Ink.raised() })
-        color: .Some(if chosen { Ink.text() } else { Ink.muted() })
-        radius: 4.0
-        pad: ui.Insets.xy(10.0, 6.0)
-        transition: .Curve(ui.motion.LEAD.enter)
-    })
-    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, style, move msg)
-    if chosen { v.describe(ui.SELECTED, "") }
+/// A square button with a picture. `label` is its name for a screen reader.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H } }) { mut v =>
+        let style = v.style(ui.Style {
+            // The name is there for a screen reader, not for the eye.
+            font: font(WORDS, 0.0)
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(Ink.hover())
+            pressed_bg: .Some(Ink.line())
+            radius: 6.0
+            transition: QUICK
+        })
+        v.button_box("press", label, .Fill, .Fill, style, move msg)
+        takes_paste(mut v)
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "icon", symbol, 16.0, Ink.quiet())
+        }
+    }
+}
+
+/// One of a few choices side by side. `send` gets the place of the clicked one.
+priv fn choices(mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64>, send: u64 -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+        for i in 0..labels.len() {
+            let on = chosen == .Some(i)
+            let base = face_of(.Plain)
+            let style = v.style(ui.Style {
+                bg: .Some(if on { Ink.selected() } else { Ink.raised() })
+                border: .Some(if on { Ink.lit() } else { Ink.line() })
+                hover_border: .Some(if on { Ink.lit() } else { Ink.line() })
+                color: .Some(if on { Ink.text() } else { Ink.quiet() })
+                ..base
+            })
+            v.button_box(labels[i], labels[i], .Hug, .Fixed { pt: CONTROL_H }, style, send(i))
+            if on { v.describe(ui.SELECTED, "") }
+            takes_paste(mut v)
+        }
+    }
 }
 
 /// An empty field shows its label as a hint, so the hint is dimmed.
-priv fn field_spec(mut v: ui.View<Msg>, w: ui.Sizing, text: str) -> ui.FieldSpec {
+priv fn field_spec(mut v: ui.View<Msg>, w: ui.Sizing, text: str, wrong: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        font: font(.Left)
-        bg: .Some(Ink.bg())
-        color: .Some(if text.is_empty() { Ink.muted() } else { Ink.text() })
-        caret_ink: .Some(Ink.accent())
+        font: font(WORDS, 14.0)
+        bg: .Some(Ink.ground())
+        color: .Some(if text.is_empty() { Ink.disabled() } else { Ink.text() })
+        caret_ink: .Some(Ink.lit())
         border_w: 1.0
-        border: .Some(Ink.line())
-        radius: 4.0
-        pad: ui.Insets.xy(8.0, 6.0)
+        border: .Some(if wrong { Ink.wait() } else { Ink.line() })
+        hover_border: .Some(if wrong { Ink.wait() } else { Ink.disabled() })
+        pressed_border: .Some(Ink.lit())
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
     })
-    ui.FieldSpec { w, h: .Fixed { pt: 28.0 }, style }
+    ui.FieldSpec { w, h: .Fixed { pt: CONTROL_H }, style }
+}
+
+/// A drop, the app's mark. A fan of triangles, because `ui` draws no filled curves.
+priv fn drop(mut v: ui.View<Msg>, key: str, h: f32) {
+    let r = h / 2.0
+    v.stack(key, ui.Box { w: .Fixed { pt: h * 0.72 }, h: .Fixed { pt: h } }) { mut v =>
+        let mid = h * 0.36
+        let steps: u64 = 28
+        let last = drop_point(0.0, mid, r)
+        for i in 1..=steps {
+            let next = drop_point(i.to_f64().to_f32() / steps.to_f64().to_f32(), mid, r)
+            v.tri(ui.engine.tri_solid(last.0, last.1, next.0, next.1, mid, r * 1.3, Ink.fresh(), 1.0, ui.engine.NO_CLIP,
+                ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+            last = next
+        }
+        v.decorative()
+    }
+}
+
+/// The outline of a drop: `x = sin t * sin(t/2)^1.4`, `y = -cos t`, with the tip on top.
+priv fn drop_point(part: f32, mid: f32, r: f32) -> (f32, f32) {
+    let t = part * ui.motion.TAU
+    let round = std.f32.pow(std.num.max(std.f32.sin(t / 2.0), 0.0), 1.4)
+    (mid + std.f32.sin(t) * round * r * 0.86, r - std.f32.cos(t) * r)
 }

@@ -2,19 +2,45 @@ namespace app.core
 
 /// Snapshots arrive 4 times a second, so this is the last 60 seconds.
 pub const HISTORY: u64 = 240
-pub const ROW_H: f32 = 28.0
+pub const ROW_H: f32 = 72.0
+/// A message about a click stays this many ticks, 6 seconds.
+const NOTICE_TICKS: u64 = 24
 
 @derive(Copy, Eq, Show)
-pub enum Page { Downloads, Speed, Settings }
+pub enum Page { Downloads, Settings }
 
 @derive(Copy, Eq, Show)
-pub enum Filter { All, Active, Waiting, Finished, Failed }
+pub enum Filter {
+    All
+    /// Everything that is not completed, so also what waits for the user.
+    Active
+    Completed
+}
 
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
     Add
     Remove { id: i64 }
+    /// A new link for a download whose link expired.
+    Relink { id: i64 }
+}
+
+/// What the buttons of one download do.
+@derive(Copy, Eq, Show)
+pub enum Deed { Pause, Resume, Relink, OpenFile, OpenFolder, Remove }
+
+/// The field that a chosen folder goes to.
+@derive(Copy, Eq, Show)
+pub enum Place { Add, Settings }
+
+/// What the window needs from Windows. `update` carries these out.
+@derive(Eq, Show)
+pub enum Ask {
+    OpenFile { path: str }
+    ShowInFolder { path: str }
+    ChooseFolder { start: str }
+    ReadClipboard
 }
 
 /// Speeds over the last minute, oldest first.
@@ -44,6 +70,13 @@ pub fn Speeds.peak(s: Speeds) -> f32 {
     top
 }
 
+/// The speeds of one download.
+@derive(Eq, Show)
+pub struct History {
+    pub id: i64
+    pub speeds: Speeds = Speeds {}
+}
+
 /// The settings page has one text per row, in this order. The last row is the total speed limit.
 pub const SETTINGS: u64 = 9
 pub const LIMIT_ROW: u64 = 8
@@ -71,10 +104,15 @@ pub struct Model {
     pub snapshot: queue.Snapshot = queue.Snapshot {}
     /// Places in `snapshot.items` that match the filter and the search, in order.
     pub shown: Vec<u64> = []
-    pub speeds: Speeds = Speeds {}
-    /// One history per worker of the selected download, by its place in `lanes`.
-    pub lane_speeds: Vec<Speeds> = []
+    /// How many downloads each `Filter` has, whatever the search says.
+    pub counts: [u64; 3] = [0; 3]
+    /// For each download that runs, and for the selected one.
+    pub histories: Vec<History> = []
     pub selected: Option<i64> = .None
+    /// Whether the panel under the list shows the selected download.
+    pub panel: bool = false
+    /// The row under the pointer.
+    pub hover: Option<u64> = .None
     pub search: str = ""
     pub filter: Filter = .All
     pub page: Page = .Downloads
@@ -83,6 +121,7 @@ pub struct Model {
     pub add_url: str = ""
     pub add_dir: str = ""
     pub add_name: str = ""
+    pub more: bool = false
     pub limit_draft: str = ""
     pub fresh_draft: str = ""
     pub saved: Vec<str> = default_settings()
@@ -91,6 +130,12 @@ pub struct Model {
     pub offered: Vec<str> = []
     /// Why something in the background does not work. Empty when all is well.
     pub trouble: str = ""
+    /// What came of a click, for a few seconds.
+    pub notice: str = ""
+    pub notice_ticks: u64 = 0
+    pub picking: Option<Place> = .None
+    pub asks: Vec<Ask> = []
+    pub now: Now = Now {}
 }
 
 @derive(Eq, Show)
@@ -109,18 +154,31 @@ pub enum Msg {
     Select { row: u64, view_h: f32 }
     Move { down: bool, view_h: f32 }
     Scroll { dy: f32, view_h: f32 }
+    /// The pointer is over this row.
+    Hover(Option<u64>)
+    /// Space on the selection.
     Toggle
-    Pause
-    Resume
+    /// Enter or a double click on the selection.
+    Activate
+    ClosePanel
+    Do { id: i64, deed: Deed }
     AskRemove
     Remove { delete_file: bool }
     AskAdd
     AddUrl(str)
     AddDir(str)
     AddName(str)
+    MoreOptions
     ConfirmAdd
     CloseDialog
-    Prioritize { up: bool }
+    Paste
+    /// The text from the clipboard.
+    Pasted(str)
+    PickFolder(Place)
+    Happened(system.ShellEvent)
+    CloseNotice
+    /// 0 is low, 1 normal, 2 high.
+    Prioritize(u64)
     LimitText(str)
     ApplyLimit
     FreshText(str)
@@ -134,7 +192,7 @@ pub enum Msg {
 pub struct Actions {
     pub pause: bool = false
     pub resume: bool = false
-    pub remove: bool = false
+    pub open: bool = false
     /// Priority and speed limit.
     pub tune: bool = false
     pub refresh: bool = false
@@ -142,12 +200,12 @@ pub struct Actions {
 
 pub fn actions(status: store.Status) -> Actions {
     match status {
-        .Queued => Actions { pause: true, remove: true, tune: true }
-        .Active => Actions { pause: true, remove: true, tune: true }
-        .Paused => Actions { resume: true, remove: true, tune: true }
-        .NeedsRefresh => Actions { remove: true, tune: true, refresh: true }
-        .Failed => Actions { resume: true, remove: true, tune: true }
-        .Complete => Actions { remove: true }
+        .Queued => Actions { pause: true, tune: true }
+        .Active => Actions { pause: true, tune: true }
+        .Paused => Actions { resume: true, tune: true }
+        .NeedsRefresh => Actions { tune: true, refresh: true }
+        .Failed => Actions { resume: true, tune: true }
+        .Complete => Actions { open: true }
     }
 }
 
@@ -163,16 +221,31 @@ pub fn Model.actions(m: Model) -> Actions {
 pub fn passes(filter: Filter, status: store.Status) -> bool {
     match filter {
         .All => true
-        .Active => status == .Active
-        .Waiting => status == .Queued || status == .Paused || status == .NeedsRefresh
-        .Finished => status == .Complete
-        .Failed => status == .Failed
+        .Active => status != .Complete
+        .Completed => status == .Complete
+    }
+}
+
+pub fn Filter.place(f: Filter) -> u64 {
+    match f {
+        .All => 0
+        .Active => 1
+        .Completed => 2
     }
 }
 
 pub fn can_add(m: Model) -> bool { is_web_link(m.add_url) }
 
-pub fn can_refresh(m: Model) -> bool { m.actions().refresh && is_web_link(m.fresh_draft) }
+/// What is wrong with a link that the user typed. Empty while there is nothing to say.
+pub fn link_problem(text: str) -> str {
+    if text.trim().is_empty() || is_web_link(text) { return "" }
+    "This is not a web link. It must start with http:// or https://."
+}
+
+pub fn can_refresh(m: Model) -> bool { m.dialog is .Relink { .. } && is_web_link(m.fresh_draft) }
+
+/// The place in `choices` for a priority. The queue takes any number.
+pub fn priority_step(priority: i64) -> u64 { if priority < 0 { 0 } else if priority == 0 { 1 } else { 2 } }
 
 pub fn can_limit(m: Model) -> bool {
     let .Some(at) = m.selected_at() else { return false }
@@ -198,15 +271,36 @@ priv fn whole(text: str) -> Option<u64> {
     if n >= 1 { .Some(n) } else { .None }
 }
 
+pub const HEADERS_ROW: u64 = 5
+
+/// Why the text in `row` cannot be saved. Empty when it can.
+pub fn setting_problem(m: Model, row: u64) -> str {
+    let text = m.drafts[row].trim()
+    if row == LIMIT_ROW {
+        return if parse_limit(text).is_some() { "" } else { "Use a whole number, or leave it empty for no limit." }
+    }
+    if row == HEADERS_ROW { return headers_problem(text) }
+    if row < 1 || row > 3 { return "" }
+    let most = engine.ConcurrencyOptions {}.max.to_u64()
+    let low = if row > 1 { whole(m.saved[row - 1]) ?? 1 } else { 1 }
+    let high = if row < 3 { whole(m.saved[row + 1]) ?? most } else { most }
+    if whole(text) is .Some(n) && n >= low && n <= high { return "" }
+    "Use a number from $low to $high."
+}
+
+/// The queue refuses names that carry a login, and drops a text without a colon.
+priv fn headers_problem(text: str) -> str {
+    if text.is_empty() { return "" }
+    let at = text.find(":") ?? 0
+    if engine.is_credential_header(if at > 0 { text[0..at].clone() } else { text.clone() }) {
+        return "Cookies and passwords cannot be saved here."
+    }
+    if at == 0 { "Write a name, a colon and a value." } else { "" }
+}
+
 /// Whether the text in `row` is a change that the queue can use.
 pub fn can_save(m: Model, row: u64) -> bool {
-    if m.drafts[row].trim() == m.saved[row] { return false }
-    if row == LIMIT_ROW { return parse_limit(m.drafts[row]).is_some() }
-    if row < 1 || row > 3 { return true }
-    let .Some(n) = whole(m.drafts[row]) else { return false }
-    let low = if row > 1 { whole(m.saved[row - 1]) ?? 1 } else { 1 }
-    let high = if row < 3 { whole(m.saved[row + 1]) ?? n } else { engine.ConcurrencyOptions {}.max.to_u64() }
-    n >= low && n <= high
+    m.drafts[row].trim() != m.saved[row] && setting_problem(m, row).is_empty()
 }
 
 pub fn clamp_scroll(y: f32, rows: u64, view_h: f32) -> f32 {
@@ -216,10 +310,14 @@ pub fn clamp_scroll(y: f32, rows: u64, view_h: f32) -> f32 {
 
 priv fn refilter(mut m: Model) {
     m.shown.clear()
+    m.counts = [0; 3]
     let part = m.search.trim()
     let kept = false
     for i in 0..m.snapshot.items.len() {
-        let matches = passes(m.filter, m.snapshot.items[i].status)
+        let status = m.snapshot.items[i].status
+        m.counts[Filter.All.place()] += 1
+        m.counts[if status == .Complete { Filter.Completed.place() } else { Filter.Active.place() }] += 1
+        let matches = passes(m.filter, status)
             && (contains_folded(m.snapshot.items[i].name, part) || contains_folded(m.snapshot.items[i].url, part))
         if matches {
             m.shown.push(i)
@@ -232,14 +330,13 @@ priv fn refilter(mut m: Model) {
 
 priv fn clear_selection(mut m: Model) {
     m.selected = .None
-    m.lane_speeds.clear()
+    m.panel = false
     m.limit_draft = ""
-    m.fresh_draft = ""
 }
 
 priv fn select(mut m: Model, id: i64) {
+    m.panel = true
     if m.selected == .Some(id) { return }
-    clear_selection(mut m)
     m.selected = .Some(id)
     if m.selected_at() is .Some(at) { m.limit_draft = limit_text(m.snapshot.items[at].limit_bps) }
 }
@@ -249,18 +346,27 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
     let new_limit = limit_text(snapshot.limit_bps)
     if m.drafts[LIMIT_ROW] == old_limit { m.drafts[LIMIT_ROW] = new_limit.clone() }
     m.saved[LIMIT_ROW] = new_limit
-    m.speeds.add(snapshot.bps)
     m.snapshot = snapshot
     refilter(mut m)
-    if m.selected_at() is .Some(at) {
-        let count = m.snapshot.items[at].lanes.len()
-        m.lane_speeds.truncate(count)
-        if m.lane_speeds.len() < count { m.lane_speeds.reserve(count - m.lane_speeds.len()) }
-        while m.lane_speeds.len() < count { m.lane_speeds.push(Speeds {}) }
-        for i in 0..count { m.lane_speeds[i].add(m.snapshot.items[at].lanes[i].bps) }
+    remember_speeds(mut m)
+    match m.dialog {
+        .Remove { id } => if find(m, id).is_none() { m.dialog = .None }
+        // The browser can bring the new link first.
+        .Relink { id } => if m.snapshot.items.find_index({ it => it.id == id && it.status == .NeedsRefresh }).is_none() { m.dialog = .None }
+        _ => {}
     }
-    if m.dialog is .Remove { id } {
-        if m.snapshot.items.find_index({ item => item.id == id }).is_none() { m.dialog = .None }
+}
+
+priv fn find(m: Model, id: i64) -> Option<u64> { m.snapshot.items.find_index({ item => item.id == id }) }
+
+priv fn remember_speeds(mut m: Model) {
+    let old = std.mem.replace(mut m.histories, [])
+    for item in m.snapshot.items {
+        if item.status != .Active && m.selected != .Some(item.id) { continue }
+        let at = old.find_index({ h => h.id == item.id })
+        let h = if at is .Some(i) { old.swap_remove(i) ?? History { id: item.id } } else { History { id: item.id } }
+        h.speeds.add(if item.status == .Active { item.bps } else { 0.0 })
+        m.histories.push(move h)
     }
 }
 
@@ -286,7 +392,64 @@ priv fn select_row(mut m: Model, row: u64, view_h: f32) {
     if top + ROW_H > m.scroll + view_h { m.scroll = top + ROW_H - view_h }
 }
 
+priv fn first_line(text: str) -> str {
+    let t = text.trim()
+    let end = t.find("\n") ?? t.len()
+    t[0..end].trim()
+}
+
+priv fn tell_user(mut m: Model, text: str) {
+    m.notice = text.clone()
+    m.notice_ticks = NOTICE_TICKS
+}
+
+/// Carries out a button of one download, when its status allows that.
+priv fn act(mut m: Model, id: i64, deed: Deed, mut orders: Vec<queue.Order>) {
+    let .Some(at) = find(m, id) else { return }
+    let can = actions(m.snapshot.items[at].status)
+    match deed {
+        .Pause => if can.pause { orders.push(.Pause { id }) }
+        .Resume => if can.resume { orders.push(.Resume { id }) }
+        .Relink => if can.refresh {
+            m.fresh_draft = ""
+            m.dialog = .Relink { id }
+        }
+        .Remove => m.dialog = .Remove { id }
+        .OpenFile => if can.open { m.asks.push(.OpenFile { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
+        .OpenFolder => if can.open { m.asks.push(.ShowInFolder { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
+    }
+}
+
+priv fn happened(mut m: Model, event: system.ShellEvent, mut orders: Vec<queue.Order>) {
+    match event {
+        .FolderChosen { path } => {
+            if m.picking == .Some(.Add) { m.add_dir = path.clone() }
+            if m.picking == .Some(.Settings) {
+                m.drafts[0] = path.clone()
+                save(mut m, 0, mut orders)
+            }
+            m.picking = .None
+        }
+        .FolderNotChosen => m.picking = .None
+        .Missing { .. } => tell_user(mut m, "The file is no longer there. It was moved or deleted.")
+        .Failed { .. } => tell_user(mut m, "Windows could not open this file.")
+    }
+}
+
+priv fn save(mut m: Model, row: u64, mut orders: Vec<queue.Order>) {
+    if row >= SETTINGS || !can_save(m, row) { return }
+    let value = m.drafts[row].trim()
+    m.drafts[row] = value.clone()
+    m.saved[row] = value.clone()
+    if row == LIMIT_ROW {
+        orders.push(.Limit { id: .None, bps: parse_limit(value) ?? 0 })
+    } else {
+        orders.push(.Setting { key: setting_key(row), value })
+    }
+}
+
 priv fn ask_add(mut m: Model, url: str) {
+    m.more = false
     m.add_url = url.clone()
     m.add_name = ""
     m.add_dir = m.saved[0].clone()
@@ -305,7 +468,10 @@ pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
 
 priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
     match move msg {
-        .Tick => {}
+        .Tick => {
+            m.notice_ticks = m.notice_ticks.saturating_sub(1)
+            if m.notice_ticks == 0 { m.notice = "" }
+        }
         .Arrived(snapshot) => arrive(mut m, move snapshot)
         .Stored(values) => m.use_settings(values)
         .Trouble(text) => m.trouble = text
@@ -327,15 +493,17 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             let from = clamp_scroll(m.scroll, m.shown.len(), view_h)
             m.scroll = clamp_scroll(from + dy, m.shown.len(), view_h)
         }
+        .Hover(row) => m.hover = row
         .Toggle => {
             let can = m.actions()
-            if m.selected is .Some(id) {
-                if can.pause { orders.push(.Pause { id }) } else if can.resume { orders.push(.Resume { id }) }
-            }
+            if m.selected is .Some(id) { act(mut m, id, if can.pause { .Pause } else { .Resume }, mut orders) }
         }
-        .Pause => if m.selected is .Some(id) && m.actions().pause { orders.push(.Pause { id }) }
-        .Resume => if m.selected is .Some(id) && m.actions().resume { orders.push(.Resume { id }) }
-        .AskRemove => if m.selected is .Some(id) && m.actions().remove { m.dialog = .Remove { id } }
+        .Activate => if m.selected is .Some(id) {
+            if m.actions().open { act(mut m, id, .OpenFile, mut orders) } else { m.panel = true }
+        }
+        .ClosePanel => m.panel = false
+        .Do { id, deed } => act(mut m, id, deed, mut orders)
+        .AskRemove => if m.selected is .Some(id) { act(mut m, id, .Remove, mut orders) }
         .Remove { delete_file } => if m.dialog is .Remove { id } {
             orders.push(.Remove { id, delete_file })
             m.dialog = .None
@@ -344,6 +512,19 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .AddUrl(text) => m.add_url = text
         .AddDir(text) => m.add_dir = text
         .AddName(text) => m.add_name = text
+        .MoreOptions => m.more = !m.more
+        .Paste => if m.dialog == .None { m.asks.push(.ReadClipboard) }
+        .Pasted(text) => if m.dialog == .None {
+            let link = first_line(text)
+            if is_web_link(link) { ask_add(mut m, link) } else { tell_user(mut m, "There is no web link in the clipboard.") }
+        }
+        .PickFolder(place) => if m.picking.is_none() {
+            m.picking = .Some(place)
+            let typed = if place == .Add { m.add_dir.trim() } else { m.saved[0].clone() }
+            m.asks.push(.ChooseFolder { start: typed })
+        }
+        .Happened(event) => happened(mut m, event, mut orders)
+        .CloseNotice => m.notice = ""
         .ConfirmAdd => if m.dialog == .Add && can_add(m) {
             let name = m.add_name.trim()
             orders.push(.Add {
@@ -354,30 +535,22 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             m.dialog = .None
         }
         .CloseDialog => m.dialog = .None
-        .Prioritize { up } => if m.selected_at() is .Some(at) && m.actions().tune {
-            let now = m.snapshot.items[at].priority
-            let priority = if up { now.saturating_add(1) } else { now.saturating_sub(1) }
-            orders.push(.Prioritize { id: m.snapshot.items[at].id, priority })
+        .Prioritize(step) => if m.selected_at() is .Some(at) && m.actions().tune {
+            let item = m.snapshot.items[at]
+            if step != priority_step(item.priority) {
+                orders.push(.Prioritize { id: item.id, priority: step.to_i64() - 1 })
+            }
         }
         .LimitText(text) => m.limit_draft = text
         .ApplyLimit => if can_limit(m) {
             orders.push(.Limit { id: m.selected, bps: parse_limit(m.limit_draft) ?? 0 })
         }
         .FreshText(text) => m.fresh_draft = text
-        .ApplyFresh => if m.selected is .Some(id) && can_refresh(m) {
+        .ApplyFresh => if m.dialog is .Relink { id } && can_refresh(m) {
             orders.push(.Refresh { id, url: m.fresh_draft.trim() })
-            m.fresh_draft = ""
+            m.dialog = .None
         }
         .SettingText { row, text } => if row < SETTINGS { m.drafts[row] = text }
-        .ApplySetting(row) => if row < SETTINGS && can_save(m, row) {
-            let value = m.drafts[row].trim()
-            m.drafts[row] = value.clone()
-            m.saved[row] = value.clone()
-            if row == LIMIT_ROW {
-                orders.push(.Limit { id: .None, bps: parse_limit(value) ?? 0 })
-            } else {
-                orders.push(.Setting { key: setting_key(row), value })
-            }
-        }
+        .ApplySetting(row) => save(mut m, row, mut orders)
     }
 }

@@ -58,25 +58,27 @@ priv fn settle(mut b: Bench) {
 
 priv fn main_id() -> ui.Id { ui.key("root").child("main") }
 
-priv fn tool(name: str) -> ui.Id { main_id().child("toolbar").child(name) }
+priv fn head(name: str) -> ui.Id { main_id().child("header").child(name) }
 
-priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel") }
+priv fn deed(row: u64, name: str) -> ui.Id { list_id().child("rows").index(row).child("deeds").child(name) }
+
+priv fn trash(row: u64) -> ui.Id { deed(row, "remove").child("press") }
 
 priv fn click_row(mut b: Bench, row: u64) {
     let r = rect(b, list_id())
     press(mut b, r.x + 40.0, r.y + (row.to_f64().to_f32() + 0.5) * ROW_H)
 }
 
-test "a click selects a row and the toolbar sends its order" {
+test "a click opens the panel, a button in the row does its work without it" {
     let b = open_bench(1100.0, 680.0, samples())
-    click(mut b, tool("pause"))
-    assert b.rig.orders.is_empty()
+    click(mut b, deed(1, "pause"))
+    assert b.rig.orders == [.Pause { id: 2 }] && b.rig.model.selected.is_none()
     click_row(mut b, 1)
-    assert b.rig.model.selected == .Some(2)
-    click(mut b, tool("resume"))
-    assert b.rig.orders.is_empty()
-    click(mut b, tool("pause"))
-    assert b.rig.orders == [.Pause { id: 2 }]
+    settle(mut b)
+    assert b.rig.model.selected == .Some(2) && b.rig.model.panel
+    assert rect(b, main_id().child("panel")).h > 200.0
+    input(mut b, .Key { key: .Escape })
+    assert !b.rig.model.panel && b.rig.model.selected == .Some(2)
 }
 
 test "keys work in the list" {
@@ -88,23 +90,60 @@ test "keys work in the list" {
     assert b.rig.model.selected == .Some(1)
     input(mut b, .Key { key: .Space })
     assert b.rig.orders == [.Pause { id: 1 }]
+    input(mut b, .Key { key: .Char { ch: KEY_V }, mods: ui.Mods { cmd: true } })
+    assert b.rig.model.asks == [.ReadClipboard]
     input(mut b, .Key { key: .Delete })
     assert b.rig.model.dialog == .Remove { id: 1 }
     settle(mut b)
-    click(mut b, panel_id().child("buttons").child("delete"))
+    click(mut b, dialog_id().child("buttons").child("delete"))
     assert b.rig.orders == [.Pause { id: 1 }, .Remove { id: 1, delete_file: true }]
 }
 
-test "only a finished download can leave the list and keep its file" {
-    let buttons = panel_id().child("buttons")
+test "enter opens the file of a completed download" {
+    let b = open_bench(1100.0, 900.0, samples())
+    click_row(mut b, 7)
+    input(mut b, .Key { key: .Enter })
+    assert b.rig.model.asks == [.OpenFile { path: std.path.join("D:\\Downloads", "readme.pdf") }]
+}
+
+test "a double click opens the file of a completed download" {
+    let b = open_bench(1100.0, 900.0, samples())
+    click_row(mut b, 7)
+    assert b.rig.model.asks.is_empty()
+    click_row(mut b, 7)
+    assert b.rig.model.asks == [.OpenFile { path: std.path.join("D:\\Downloads", "readme.pdf") }]
+}
+
+test "space on a focused button presses that button only" {
+    let b = open_bench(1100.0, 680.0, samples())
+    click_row(mut b, 0)
+    input(mut b, .Key { key: .Tab })
+    for _ in 0..60 {
+        if b.scene.focused() == deed(1, "pause") { break }
+        input(mut b, .Key { key: .Tab })
+    }
+    assert b.scene.focused() == deed(1, "pause") && b.scene.focus_visible()
+    input(mut b, .Key { key: .Space })
+    assert b.rig.orders == [.Pause { id: 2 }]
+}
+
+test "the pointer marks the row under it, and leaves nothing behind" {
+    let b = open_bench(1100.0, 680.0, samples())
+    let r = rect(b, list_id())
+    input(mut b, .Move { x: 300.0, y: r.y + ROW_H * 1.5 })
+    assert b.rig.model.hover == .Some(1)
+    input(mut b, .Move { x: 300.0, y: r.y + ROW_H * 2.5 })
+    assert b.rig.model.hover == .Some(2)
+}
+
+test "only a completed download can leave the list and keep its file" {
+    let buttons = dialog_id().child("buttons")
     for row in 0..8 {
-        let b = open_bench(1100.0, 680.0, samples())
-        click_row(mut b, row)
-        click(mut b, tool("remove"))
+        let b = open_bench(1100.0, 900.0, samples())
+        click(mut b, trash(row))
         settle(mut b)
         let done = b.rig.model.snapshot.items[row].status == .Complete
         assert b.scene.rect_of(buttons.child("forget")).is_some() == done
-        assert b.scene.rect_of(panel_id().child("note")).is_some() != done
         click(mut b, buttons.child(if done { "forget" } else { "delete" }))
         assert b.rig.orders == [.Remove { id: row.to_i64() + 1, delete_file: !done }]
     }
@@ -113,50 +152,78 @@ test "only a finished download can leave the list and keep its file" {
 test "typing in the search box does not reach the list" {
     let b = open_bench(1100.0, 680.0, samples())
     click_row(mut b, 0)
-    click(mut b, tool("search"))
+    click(mut b, head("search").child("text"))
     input(mut b, .Key { key: .Space })
     input(mut b, .Key { key: .Delete })
-    assert b.rig.orders.is_empty() && b.rig.model.dialog == .None
+    input(mut b, .Key { key: .Char { ch: KEY_V }, mods: ui.Mods { cmd: true } })
+    assert b.rig.orders.is_empty() && b.rig.model.dialog == .None && b.rig.model.asks.is_empty()
     input(mut b, .Commit { text: "csv" })
     assert b.rig.model.search.trim() == "csv" && b.rig.model.shown == [2]
 }
 
 test "the add dialog takes a link, blocks the page behind it and closes on escape" {
     let b = open_bench(820.0, 480.0, queue.Snapshot {})
-    click(mut b, tool("add"))
+    click(mut b, head("add"))
     assert b.rig.model.dialog == .Add
     settle(mut b)
-    let confirm = panel_id().child("buttons").child("confirm")
+    let confirm = dialog_id().child("buttons").child("confirm")
     click(mut b, confirm)
     assert b.rig.orders.is_empty() && b.rig.model.dialog == .Add
-    click(mut b, add_url_id())
+    click(mut b, dialog_id().child("url"))
     input(mut b, .Commit { text: "https://h.example/f" })
-    click(mut b, main_id().child("nav").child("settings"))
+    click(mut b, head("settings").child("press"))
     assert b.rig.model.page == .Downloads
     click(mut b, confirm)
     assert b.rig.orders == [.Add { url: "https://h.example/f", dir: "", name: .None }]
-    click(mut b, tool("add"))
+    click(mut b, head("add"))
     input(mut b, .Key { key: .Escape })
     assert b.rig.model.dialog == .None
 }
 
-test "every page and every status draws at the smallest and a 4K size" {
-    for (w, h) in [(820.0f32, 480.0f32), (3840.0, 2160.0)] {
+test "the file name is under more options" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    click(mut b, head("add"))
+    settle(mut b)
+    assert b.scene.rect_of(dialog_id().child("name")).is_none()
+    click(mut b, dialog_id().child("more-row").child("more"))
+    assert rect(b, dialog_id().child("name")).h > 0.0
+    // The dialog still fits into the smallest window.
+    let all = rect(b, dialog_id())
+    assert all.y >= 0.0 && all.bottom() <= 480.0
+}
+
+test "each status shows its own buttons" {
+    let b = open_bench(1100.0, 900.0, samples())
+    let names = ["pause", "resume", "relink", "file", "folder"]
+    let want = [[true, false, false, false, false], [true, false, false, false, false], [true, false, false, false, false],
+        [true, false, false, false, false], [false, true, false, false, false], [false, false, true, false, false],
+        [false, true, false, false, false], [false, false, false, true, true]]
+    for row in 0..8 {
+        for i in 0..5 { assert b.scene.rect_of(deed(row, names[i])).is_some() == want[row][i] }
+        assert b.scene.rect_of(trash(row)).is_some()
+    }
+}
+
+test "everything fits at the smallest and a 4K size, for every status" {
+    for (w, h) in [(820.0f32, 480.0f32), (1100.0, 680.0), (3840.0, 2160.0)] {
         for row in 0..8 {
             let b = open_bench(w, h, samples())
             on(mut b.rig.model, .Select { row, view_h: 200.0 }, mut b.rig.orders)
             redraw(mut b)
-            assert b.scene.rect_of(main_id().child("detail")).is_some()
+            settle(mut b)
+            let panel = rect(b, main_id().child("panel"))
+            assert panel.h > 200.0 && panel.bottom() <= h + 0.5
+            let list = rect(b, list_id())
+            for name in ["pause", "resume", "relink", "file", "remove"] {
+                if b.scene.rect_of(deed(row, name)) is .Some(r) { assert r.x >= 0.0 && r.right() <= w && r.y >= list.y - 0.5 }
+            }
         }
         let b = open_bench(w, h, samples())
-        for page in [Page.Speed, .Settings] {
-            on(mut b.rig.model, .Open(page), mut b.rig.orders)
-            redraw(mut b)
-            assert b.scene.rect_of(main_id().child(if page == .Speed { "speed" } else { "settings" })).is_some()
-        }
+        on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+        redraw(mut b)
+        assert b.scene.rect_of(main_id().child("settings")).is_some()
     }
 }
-
 priv fn thousand() -> queue.Snapshot {
     let items: Vec<queue.Item> = []
     for i in 0..1000 {
@@ -171,10 +238,11 @@ test "only visible rows are built, wherever a list of 1000 is scrolled" {
     let few = open_bench(1100.0, 680.0, samples())
     let b = open_bench(1100.0, 680.0, thousand())
     let top = b.scene.node_count()
-    assert top < few.scene.node_count() * 5
+    assert top <= few.scene.node_count() * 2
     let r = rect(b, list_id())
-    input(mut b, .Wheel { x: 200.0, y: r.y + 100.0, dy: 14000.0 })
+    input(mut b, .Wheel { x: 200.0, y: r.y + 100.0, dy: 3500.0 })
+    settle(mut b)
     assert b.rig.model.scroll == 14000.0
     click_row(mut b, 0)
-    assert b.rig.model.selected == .Some(501)
+    assert b.rig.model.selected == .Some(195)
 }

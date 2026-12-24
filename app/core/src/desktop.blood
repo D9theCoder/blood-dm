@@ -12,6 +12,11 @@ priv struct Desktop {
     guarded: bool = false
     /// Quit after this many ticks. 0 keeps the window open.
     auto_close: u64 = 0
+    /// Windows runs without animations.
+    still: bool = false
+    wants_clipboard: bool = false
+    /// A dialog opened outside of `update`, so the next tick moves the focus.
+    refocus: bool = false
 }
 
 @derive(Eq, Show)
@@ -34,20 +39,46 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
 }
 
 priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { system.Instance } {
+    needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
     let was = d.model.dialog
     let first = msg == .Tick && d.ticks == 0
-    if msg == .Tick { tick(mut d, mail, mut cmds) } else { on(mut d.model, move msg, mut d.orders) }
+    if msg == .Tick { tick(mut d, mail, mut cmds) }
+    on(mut d.model, move msg, mut d.orders)
     // The first tick also gives the window its first focus.
-    if d.model.dialog != was || first {
-        cmds.focus(if d.model.dialog == .Add { add_url_id() } else { list_id() })
+    if d.model.dialog != was || first || d.refocus {
+        d.refocus = false
+        cmds.focus(focus_id(d.model))
     }
+    for ask in std.mem.replace(mut d.model.asks, []) { answer(mut d, ask) }
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
     d.orders.clear()
 }
 
-priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Msg>) needs { system.Instance } {
+priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
+    let taken = match ask {
+        .OpenFile { path } => system.Shell.open_file(path)
+        .ShowInFolder { path } => system.Shell.show_in_folder(path)
+        .ChooseFolder { start } => system.Shell.choose_folder("Choose a folder for downloads", start)
+        .ReadClipboard => {
+            d.wants_clipboard = true
+            true
+        }
+    }
+    if taken { return }
+    if ask is .ChooseFolder { .. } { d.model.picking = .None }
+    tell_user(mut d.model, "Windows is still busy. Try again in a moment.")
+}
+
+priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Msg>)
+    needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
+    if d.ticks % 4 == 0 {
+        d.still = system.Look.reduced_motion()
+        let wall = std.sys.Clock.wall()
+        // Without a time zone the times are in UTC.
+        d.model.now = Now { ms: wall.ns / 1_000_000, zone: std.sys.Clock.zone_offset(wall) ?? 0 }
+    }
     d.ticks += 1
+    while system.Shell.event() is .Some(event) { on(mut d.model, .Happened(event), mut d.orders) }
     if d.guarded {
         for link in system.Instance.received() {
             let _ = system.Instance.show_window(TITLE)
@@ -64,23 +95,42 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Ms
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
-pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8 needs { ui.WindowHost, system.Instance } {
-    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
+pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
+    needs { ui.WindowHost, system.Instance, system.Shell, system.Look, std.sys.Clock } {
+    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), still: system.Look.reduced_motion() }
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
+    for (slot, family, weight) in FACES { r.font(slot, family, weight) }
     let opened = false
-    while r.next(mut desktop, { _, mut sh =>
+    while r.next(mut desktop, { d, mut sh =>
         sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
+            motion: if d.still { .Instant } else { .Full }
         })
         sh.every("tick", std.time.millis(TICK_MS), .Tick)
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
-        if r.is_open(ui.app.MAIN) { opened = true }
+        if !opened && r.is_open(ui.app.MAIN) {
+            opened = true
+            let missing = false
+            let _ = r.with_window(ui.app.MAIN, { mut w =>
+                for (slot, family, weight) in FACES {
+                    if !w.font(slot, family, weight) { missing = true }
+                }
+            })
+            if missing { for (slot, _, weight) in FACES { r.font(slot, "Segoe UI", weight) } }
+        }
+        if desktop.wants_clipboard {
+            desktop.wants_clipboard = false
+            let text = ""
+            let _ = r.with_window(ui.app.MAIN, { mut w => text = w.clipboard_read() ?? "" })
+            let was = desktop.model.dialog
+            on(mut desktop.model, .Pasted(text), mut desktop.orders)
+            desktop.refocus = desktop.model.dialog != was
+        }
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }
-
 /// A folder that Windows does not know stays empty, and its use then fails with a text in the window.
 pub fn places_of(data: str) -> Places needs { system.Folders } {
     let own = if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }

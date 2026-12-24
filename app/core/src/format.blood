@@ -64,13 +64,59 @@ pub fn title_text(item: queue.Item) -> str { if item.name.is_empty() { item.url.
 
 pub fn status_text(status: store.Status) -> str {
     match status {
-        .Queued => "Waiting in queue"
+        .Queued => "Waiting"
         .Active => "Downloading"
         .Paused => "Paused"
-        .NeedsRefresh => "Waiting for a fresh link"
+        .NeedsRefresh => "Link expired"
         .Failed => "Failed"
-        .Complete => "Finished"
+        .Complete => "Completed"
     }
+}
+
+/// "1.2 of 3.4 GB", and both units when they differ. Empty while nothing is known.
+pub fn done_text(done: u64, size: Option<u64>) -> str {
+    let have = size_text(done)
+    let .Some(total) = size else { return if done == 0 { "" } else { have } }
+    let all = size_text(total)
+    let cut = have.find(" ") ?? have.len()
+    let unit = all.find(" ") ?? all.len()
+    if have[cut..] == all[unit..] { "${have[0..cut]} of $all" } else { "$have of $all" }
+}
+
+/// What fills the file tile: the ending of the name, when it is short enough to read there.
+pub fn kind_text(name: str) -> str {
+    let dot = name.rfind(".") ?? return ""
+    let end = name[dot + 1..].clone()
+    if end.is_empty() || end.len() > 4 { return "" }
+    let letter = false
+    for i in 0..end.len() {
+        let b = lower(end.byte(i))
+        let digit = b >= '0' && b <= '9'
+        if !digit && !(b >= 'a' && b <= 'z') { return "" }
+        if !digit { letter = true }
+    }
+    if letter { std.text.ascii_upper_str(end) } else { "" }
+}
+
+/// The time on the user's clock.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub ms: i64 = 0
+    /// Seconds east of UTC.
+    pub zone: i64 = 0
+}
+
+pub fn when_text(ms: i64, now: Now) -> str {
+    if ms <= 0 || ms > 4_102_444_800_000 { return "" }
+    let t = std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, now.zone)
+    let today = std.time.at_offset(std.time.Timestamp { ns: now.ms * 1_000_000 }, now.zone).date
+    let clock = "${two_digits(t.time.hour.to_u64())}:${two_digits(t.time.minute.to_u64())}"
+    let days = std.time.days_from_civil(today) - std.time.days_from_civil(t.date)
+    if days == 0 { return "Today, $clock" }
+    if days == 1 { return "Yesterday, $clock" }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let day = "${t.date.day.to_u64()} ${months[t.date.month.to_u64() - 1]}"
+    if t.date.year == today.year { "$day, $clock" } else { "$day ${t.date.year}" }
 }
 
 /// Reads a limit typed in KB/s. An empty text means no limit.
