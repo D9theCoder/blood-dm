@@ -137,11 +137,24 @@ uint32_t bdm_disk_reserve(uint64_t file, uint64_t size, uint32_t *sparse) {
     return bdm_set_size(handle, size);
 }
 
+/* One event waits here between transfers, so that most of them need no new one. */
+static HANDLE volatile spare_event;
+
+static HANDLE bdm_take_event(void) {
+    HANDLE event = InterlockedExchangePointer((PVOID volatile *)&spare_event, NULL);
+    return event != NULL ? event : CreateEventW(NULL, TRUE, FALSE, NULL);
+}
+
+static void bdm_give_event(HANDLE event) {
+    HANDLE old = InterlockedExchangePointer((PVOID volatile *)&spare_event, event);
+    if (old != NULL) CloseHandle(old);
+}
+
 /* Moves up to `len` bytes; `done` is less than `len` only at the end of the file or on an error. */
 static uint32_t bdm_transfer(HANDLE file, uint64_t at, uint8_t *into, const uint8_t *from, size_t len, uint64_t *done) {
     *done = 0;
     if (len == 0) return 0;
-    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE event = bdm_take_event();
     if (event == NULL) return GetLastError();
     uint32_t code = 0;
     while (*done < len) {
@@ -164,7 +177,7 @@ static uint32_t bdm_transfer(HANDLE file, uint64_t at, uint8_t *into, const uint
         }
         *done += got;
     }
-    CloseHandle(event);
+    bdm_give_event(event);
     return code;
 }
 

@@ -57,6 +57,9 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
     let _ = db.exec("PRAGMA foreign_keys = ON")?
     let version = st_int(db.query("PRAGMA user_version")?, 0, 0)?
     if version < 0 || version > ST_SCHEMA_VERSION { fail .Unsupported }
+    // A checkpoint then flushes once instead of several times. Each commit still reaches the disk at once.
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA wal_autocheckpoint = 256")?
     if version < ST_SCHEMA_VERSION {
         db.transaction_immediate() { mut tx =>
             let _ = tx.exec(if version == 0 { ST_SCHEMA } else { ST_FROM_1 })?
@@ -68,6 +71,8 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
 /// Releases the file. Does not mark the session as cleanly ended.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { db } = move s
+    // The database file alone then holds everything. When this fails, the next open reads the log.
+    let _ = (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")).is_ok()
     bsqlite.Database.close(move db)
 }
 

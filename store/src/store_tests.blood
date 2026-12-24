@@ -277,6 +277,27 @@ test "random span sets survive a checkpoint" {
     }
 }
 
+test "the log stays small, and a closed store is one whole file" {
+    provide { std.sys.MemFs } {
+        let id: i64 = 0
+        {
+            let s = Store.open("/dm.db")?
+            defer Store.close(move s)
+            id = s.insert(st_plain("a"))?
+            for n in 0u64..600 { s.checkpoint(id, st_set([engine.Span { start: 0, end: n + 1 }]))? }
+            assert std.sys.Fs.read("/dm.db-wal")?.len() < 2_097_152
+        }
+        for file in std.sys.Fs.list("/")? {
+            if file.name != "dm.db" { assert std.sys.Fs.read("/${file.name}")?.is_empty() }
+        }
+        let whole = std.sys.Fs.read("/dm.db")?
+        std.sys.Fs.write("/copy.db", whole)?
+        let c = Store.open("/copy.db")?
+        defer Store.close(move c)
+        assert st_same(c.ranges(id)?, st_set([engine.Span { start: 0, end: 600 }]))
+    }
+}
+
 test "a store on the real disk survives a reopen" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("blood-dm-store")?
