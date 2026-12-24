@@ -324,13 +324,13 @@ priv fn scrollbar(p: Palette, scroll: f32, count: u64, view_h: f32, mut v: ui.Vi
     }
 }
 
-priv fn deeds_w(p: Palette) -> f32 { if p.inked() { 268.0 } else { DEEDS_W } }
+priv fn deeds_w(p: Palette, item: queue.Item) -> f32 { (if p.inked() { 268.0 } else { DEEDS_W }) + if browser_link(item).is_some() { 40.0 } else { 0.0 } }
 
 priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, mut v: ui.View<Msg>) {
     let chosen = m.selected == .Some(item.id)
     let bg = if chosen { p.selected } else if m.hover == .Some(i) { p.row_hover } else { p.row }
     let style = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0), transition: QUICK })
-    let mid = std.num.max(v.width() - PAD * 2.0 - TILE - GAP - deeds_w(p) - GAP, 120.0)
+    let mid = std.num.max(v.width() - PAD * 2.0 - TILE - GAP - deeds_w(p, item) - GAP, 120.0)
     v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP, align: .Center, style }) { mut v =>
         if chosen { v.describe(ui.SELECTED, "") }
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ROW_H - 1.0, v.width(), 1.0), fill: if p.inked() { p.line } else { p.raised } })
@@ -451,9 +451,10 @@ priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<
 priv fn deeds(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     let id = item.id
     let can = actions(item.status)
-    v.row("deeds", ui.Box { w: .Fixed { pt: deeds_w(p) }, gap: 8.0, align: .Center, justify: .End, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+    v.row("deeds", ui.Box { w: .Fixed { pt: deeds_w(p, item) }, gap: 8.0, align: .Center, justify: .End, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         if can.pause { button(p, mut v, "pause", "Pause", .Plain, true, .Do { id, deed: .Pause }) }
         if can.resume { button(p, mut v, "resume", if item.status == .Failed { "Try again" } else { "Resume" }, .Plain, true, .Do { id, deed: .Resume }) }
+        if browser_link(item).is_some() { button(p, mut v, "web", "Open in browser", .Plain, true, .Do { id, deed: .OpenPage }) }
         if can.refresh { button(p, mut v, "relink", "New link", .Plain, true, .Do { id, deed: .Relink }) }
         if can.open {
             button(p, mut v, "file", "Open file", .Plain, true, .Do { id, deed: .OpenFile })

@@ -106,10 +106,26 @@ test "a playlist is a video, also before the answer comes" {
 
 test "the dialog says what is wrong with a link in words without a button that it does not have" {
     let refused = offered("https://h/a", .Refused)
-    assert offer_line(refused) == ("The server refuses this link. Copy it again from the page.", true) && !can_add(refused) && !can_add_anyway(refused)
+    assert offer_line(refused) == ("The server refuses this link. Open it in your browser and start the download there.", true) && !can_add(refused) && !can_add_anyway(refused)
     for reason in ["yt-dlp.exe is needed for this page and was not found", "the server answered HTTP 503", "connect: refused", "strange"] {
         let (text, wrong) = offer_line(offered("https://h/a", .Failed { reason: reason.clone() }))
         assert wrong && !text.contains("Try again") && text.ends_with(".")
+    }
+}
+
+test "a refused link or a web page can be opened in the browser" {
+    for (offer, can) in [
+        (film.Offer.Refused, true)
+        (page_offer(false), true)
+        (.Failed { reason: "the server answered HTTP 403" }, true)
+        (.Failed { reason: "yt-dlp: this page needs the login of the browser" }, true)
+        (.Failed { reason: "the server answered HTTP 503" }, false)
+        (.File { url: "https://h/a", name: "a", size: .None }, false)
+    ] {
+        let m = offered("https://h/a", offer)
+        assert can_open_offer(m) == can && send(mut m, .OpenOffer).is_empty()
+        assert m.asks == if can { [Ask.OpenPage { url: "https://h/a" }] } else { [] }
+        assert m.dialog == .Add
     }
 }
 

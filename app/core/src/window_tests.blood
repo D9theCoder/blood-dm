@@ -149,7 +149,7 @@ test "only a completed download can leave the list and keep its file" {
     }
 }
 
-test "the dialog for an expired link opens the page of the download, if it has one" {
+test "the dialog for an expired link opens the page of the download, or else its link" {
     let stale = samples()
     stale.items[5].page_url = "https://page.example/files"
     let b = open_bench(820.0, 480.0, stale)
@@ -163,9 +163,31 @@ test "the dialog for an expired link opens the page of the download, if it has o
     let without = open_bench(820.0, 480.0, samples())
     let _ = send(mut without.rig.model, .Do { id: 6, deed: .Relink })
     settle(mut without)
-    assert without.scene.rect_of(dialog_id().child("page")).is_none()
-    let _ = send(mut without.rig.model, .Do { id: 6, deed: .OpenPage })
-    assert without.rig.model.asks.is_empty()
+    click(mut without, dialog_id().child("page").child("open"))
+    assert without.rig.model.asks == [.OpenPage { url: "https://downloads.example.com/files/signed-archive.zip" }]
+}
+
+test "the list opens a refused download in the browser, with all its buttons beside the name" {
+    let refused = samples()
+    refused.items[6].error = "the server answered HTTP 403"
+    for moon in [false, true] {
+        let b = open_bench(1100.0, 900.0, refused.clone())
+        if moon {
+            b.rig.model.eclipse.unlocked = true
+            on(mut b.rig.model, .FlipMoon, mut b.rig.orders)
+        }
+        settle(mut b)
+        for (row, other) in [(5u64, "relink"), (6, "resume")] {
+            let mid = rect(b, list_id().child("rows").index(row).child("mid"))
+            assert rect(b, deed(row, "web")).x >= mid.right() && rect(b, deed(row, "remove")).right() <= 1100.0 && rect(b, deed(row, other)).w > 0.0
+            click(mut b, deed(row, "web"))
+        }
+        assert b.rig.model.asks == [
+            .OpenPage { url: "https://downloads.example.com/files/signed-archive.zip" }
+            .OpenPage { url: "https://downloads.example.com/files/driver-package.exe" }
+        ]
+        assert b.scene.rect_of(deed(4, "web")).is_none()
+    }
 }
 
 test "typing in the search box does not reach the list" {

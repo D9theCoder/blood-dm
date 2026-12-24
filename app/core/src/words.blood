@@ -72,6 +72,12 @@ pub fn friendly(error: str) -> str {
     "The download failed."
 }
 
+/// Whether the server wants a login, a page before the file or a new link: things that a browser has.
+pub fn is_refusal(error: str) -> bool {
+    for part in ["http 401", "http 403", "needs the login of the browser", "the server refuses the url", "expired"] { if contains_folded(error, part) { return true } }
+    false
+}
+
 priv fn answered(status: str) -> str {
     match std.num.parse_u64(status.trim()) ?? 0 {
         401 | 407 => "The server asks for a login. Sign in with your browser and copy a new link."

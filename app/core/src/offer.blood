@@ -239,7 +239,7 @@ pub fn offer_line(m: Model) -> (str, bool) {
             let what = if yt_dlp && ffmpeg { "two free programs: yt-dlp and ffmpeg" } else { "the free program ${tool_names(yt_dlp, ffmpeg)}" }
             ("This video needs $what.", false)
         }
-        .Refused => ("The server refuses this link. Copy it again from the page.", true)
+        .Refused => ("The server refuses this link. Open it in your browser and start the download there.", true)
         .Failed { reason } => (without_retry(friendly(reason)), true)
     }
 }

@@ -246,6 +246,8 @@ pub enum Msg {
     ConfirmAdd
     /// Adds the link as it is, although nobody found a file or a video there.
     AddAnyway
+    /// Shows the link of the add dialog in the browser.
+    OpenOffer
     /// Goes on with one of the files that the page links to.
     FollowLink(u64)
     InstallTools
@@ -293,6 +295,24 @@ pub fn actions(status: store.Status) -> Actions {
         .NeedsRefresh => Actions { tune: true, refresh: true }
         .Failed => Actions { resume: true, tune: true }
         .Complete => Actions { open: true }
+    }
+}
+
+/// What to open in the browser for a download that the server refuses: its page, or else the link itself. The
+/// extension brings the download back, and it goes on where it stopped.
+pub fn browser_link(item: queue.Item) -> Option<str> {
+    if item.status != .NeedsRefresh && !(item.status == .Failed && is_refusal(item.error)) { return .None }
+    if is_web_link(item.page_url) { return .Some(item.page_url.clone()) }
+    if is_web_link(item.url) { .Some(item.url.clone()) } else { .None }
+}
+
+/// Whether the browser can do more with the link in the add dialog than blood-dm: sign in, or show a page.
+pub fn can_open_offer(m: Model) -> bool {
+    if !is_web_link(m.add_url) { return false }
+    match m.look.offer {
+        .Some(.Page { .. }) | .Some(.Refused) => true
+        .Some(.Failed { reason }) => is_refusal(reason)
+        _ => false
     }
 }
 
@@ -552,7 +572,7 @@ priv fn act(mut m: Model, id: i64, deed: Deed, mut orders: Vec<queue.Order>) {
             m.fresh_draft = ""
             m.dialog = .Relink { id }
         }
-        .OpenPage => if can.refresh && is_web_link(m.snapshot.items[at].page_url) { m.asks.push(.OpenPage { url: m.snapshot.items[at].page_url.clone() }) }
+        .OpenPage => if browser_link(m.snapshot.items[at]) is .Some(url) { m.asks.push(.OpenPage { url }) }
         .Remove => m.dialog = .Remove { id }
         .OpenFile => if can.open { m.asks.push(.OpenFile { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
         .OpenFolder => if can.open { m.asks.push(.ShowInFolder { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
@@ -736,6 +756,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .CloseNotice => m.notice = ""
         .ConfirmAdd => if m.dialog == .Add && can_add(m) { add_link(mut m, mut orders) }
         .AddAnyway => if m.dialog == .Add && can_add_anyway(m) { add_link(mut m, mut orders) }
+        .OpenOffer => if m.dialog == .Add && can_open_offer(m) { m.asks.push(.OpenPage { url: m.add_url.trim() }) }
         .FollowLink(at) => follow_link(mut m, at)
         .InstallTools => if !m.snapshot.tools.work.running { orders.push(.InstallTools) }
         .CloseDialog => m.dialog = .None
