@@ -3,8 +3,8 @@ namespace sim
 pub const MB: u64 = 1_000_000
 pub const MIB: u64 = 1_048_576
 
-/// Speed profile of a connection: the `k`th one of a run gets `paths[k % paths.len()]`, as when a
-/// host name spreads new connections over its servers.
+/// Speed profile of a connection. The `k`th one of a run gets `paths[k % paths.len()]`, as when a
+/// host name spreads new connections over its servers. With `Net.edges`, a policy can choose.
 /// The times count from the start of the run; a `*_at_ms` of 0 means "never".
 @derive(Copy)
 pub struct Path {
@@ -27,6 +27,8 @@ pub struct Net {
     pub retry_after_ms: Option<u64> = .None
     pub knows_size: bool = true
     pub ranges: bool = true
+    /// DNS shows one address for each path, so a policy may ask for path `i` as its edge `i`.
+    pub edges: bool = false
     /// Every n-th request resets halfway through its span. 0 means never.
     pub fail_every: u64 = 0
 }
@@ -66,7 +68,7 @@ pub fn scenarios() -> Vec<Scenario> {
     })
     list.push(Scenario {
         name: "mixed edges"
-        net: Net { size: 512 * MIB, paths: edges, link_bps: 100 * MB }
+        net: Net { size: 512 * MIB, paths: edges, link_bps: 100 * MB, edges: true }
     })
     list.push(Scenario {
         name: "straggler 2% at 3 s"

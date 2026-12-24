@@ -106,7 +106,7 @@ priv fn in_flight(sim: Sim) -> u32 {
     n
 }
 
-priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended: bool) {
+priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended: bool, edge: Option<u32>) {
     let unknown = span.end == engine.UNKNOWN_END
     if worker >= MAX_WORKERS || span.is_empty() || (!unknown && span.end > net.size) || span.start > net.size {
         sim.status = .Bug
@@ -130,7 +130,7 @@ priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended
     } else if !net.ranges && span.start > 0 {
         refusal = .Some(.Changed)
     }
-    let path = if warm { sim.conns[w].path } else { sim.handshakes % net.paths.len() }
+    let path = if warm { sim.conns[w].path } else { (edge ?? sim.handshakes.to_u32()).to_u64() % net.paths.len() }
     sim.requests += 1
     if !warm { sim.handshakes += 1 }
     let resets = net.fail_every > 0 && sim.requests % net.fail_every == 0
@@ -159,9 +159,9 @@ priv fn shrink(mut sim: Sim, worker: u32, end: u64) {
     sim.conns[w].end = end
 }
 
-priv fn execute(mut sim: Sim, net: Net, cmd: engine.Command) {
+priv fn execute(mut sim: Sim, net: Net, cmd: engine.Command, edge: Option<u32>) {
     match cmd {
-        .Start { worker, span, open_ended } => start(mut sim, net, worker, span, open_ended)
+        .Start { worker, span, open_ended } => start(mut sim, net, worker, span, open_ended, edge)
         .Shrink { worker, end } => shrink(mut sim, worker, end)
         .Cancel(worker) => {
             if worker.to_u64() < sim.conns.len() { sim.conns[worker.to_u64()] = Conn {} }
@@ -180,7 +180,8 @@ priv fn send<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, ev: engine
     policy.on(sim.now_ms * NS_PER_MS, ev, mut out)
     for cmd in out {
         if sim.status != .Running { return }
-        execute(mut sim, net, cmd)
+        let edge: Option<u32> = if cmd is .Start { worker, .. } { policy.edge(worker) } else { .None }
+        execute(mut sim, net, cmd, edge)
     }
 }
 
@@ -256,6 +257,7 @@ priv fn deliver<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, w: u64)
     }
     if !sim.conns[w].opened {
         sim.conns[w].opened = true
+        if net.edges && sim.requests == 1 { policy.use_edges(net.paths.len().to_u32()) }
         let size: Option<u64> = if net.knows_size { .Some(net.size) } else { .None }
         send(mut sim, net, mut policy, .Opened { worker, size, ranges: net.ranges })
         if interrupted(sim, w) { return }
