@@ -166,8 +166,8 @@ pub layer Program: system.Program needs { Native } {
 
 /// `Launcher` over `CreateProcessW`.
 pub layer Launcher: system.Launcher needs { Native } {
-    fn start(path: str) -> bool {
-        w32_is_program(path) && Native.launch(path, std.sys.win_build_command_line(path, [])) == 0
+    fn start(path: str, args: Vec<str>) -> bool {
+        w32_is_program(path) && Native.launch(path, std.sys.win_build_command_line(path, args)) == 0
     }
 }
 

@@ -355,6 +355,17 @@ test "a choice that is gone becomes the nearest one of the right group" {
     assert versions(m, .Audio, best_choice(m)).len() == 2
 }
 
+test "a sound that comes in several qualities is offered in the best one" {
+    let m = media.Manifest { duration_ms: 8000, tracks: [
+        media.Track { kind: .Video, id: "v0", height: 720, bandwidth: 9, audio_group: "s" },
+        media.Track { kind: .Audio, id: "low", language: "en", bandwidth: 50, audio_group: "s", codecs: "opus" },
+        media.Track { kind: .Audio, id: "high", language: "en", bandwidth: 130, audio_group: "s", codecs: "mp4a.40.2" },
+        media.Track { kind: .Audio, id: "middle", language: "en", bandwidth: 70, audio_group: "s", codecs: "opus" },
+    ] }
+    let sounds = versions(m, .Audio, best_choice(m))
+    assert sounds.len() == 1 && sounds[0].pick.id == "high" && sounds[0].size == .Some(130) && sounds[0].codecs == "mp4a.40.2"
+}
+
 // The look inside of web pages.
 
 priv fn found_clip(title: str, url: str) -> Answer {

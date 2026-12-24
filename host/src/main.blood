@@ -29,6 +29,8 @@ priv enum Caller { Chromium, Firefox }
 @derive(Eq, Show)
 priv struct Request {
     start: bool
+    /// An app that has to start shows only its tray icon.
+    quiet: bool = false
     origin: str = ""
 }
 
@@ -82,11 +84,12 @@ priv fn host_request(caller: Caller, bytes: [u8]) -> Option<Request> {
     if (kind.as_str() ?? "") != "connect" { return .None }
     let flag = v.get_view("start")?
     let start = flag.as_bool()?
+    let quiet = if v.get_view("quiet") is .Some(wish) { wish.as_bool() ?? false } else { false }
     let given = v.get_view("origin")
-    if caller == .Chromium { return if given.is_none() { .Some(Request { start }) } else { .None } }
+    if caller == .Chromium { return if given.is_none() { .Some(Request { start, quiet }) } else { .None } }
     let field = given?
     let origin = field.as_str()?
-    if host_is_origin(origin) { .Some(Request { start, origin }) } else { .None }
+    if host_is_origin(origin) { .Some(Request { start, quiet, origin }) } else { .None }
 }
 
 /// `moz-extension://` and a UUID in lower case.
@@ -107,7 +110,7 @@ priv fn host_answer(data: str, app: str, request: Request) -> str
     if !request.start { return host_error("not_running") }
     if !((try std.sys.Fs.exists(app)).ok() ?? false) { return host_error("not_installed") }
     let end = std.sys.Clock.now() + HOST_START_NS
-    if !system.Launcher.start(app) { return host_error("not_started") }
+    if !system.Launcher.start(app, if request.quiet { ["--tray"] } else { [] }) { return host_error("not_started") }
     while std.sys.Clock.now() < end {
         std.sys.Clock.sleep(std.time.millis(HOST_AGAIN_MS))
         if probe_app(data) is .Some(place) { return host_place(place, request) }

@@ -2,7 +2,10 @@ namespace app.core
 
 /// What the browser wants from the worker.
 pub enum Wish {
-    Add { what: queue.Addition }
+    /// `format`: one of the qualities in the answer to a `Probe`. Empty: whatever is best.
+    Add { what: queue.Addition, format: str }
+    /// What can be downloaded from this address? The window does not hear about it.
+    Probe { what: queue.Addition, title: str }
     /// A fresh link for a download that waits for one.
     Refresh { id: i64, what: queue.Addition }
     State { id: i64 }
@@ -17,11 +20,12 @@ pub struct Call {
     pub wish: Wish
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Reply {
     Refused
     Done { id: i64 }
     State { state: ipc.State }
+    Probe { found: ipc.Probe }
 }
 
 /// What the worker has to do next.
@@ -110,8 +114,7 @@ pub fn Mailbox.open_page(mut m: Mailbox, move page: Offered) -> bool {
 /// The answer to call `no`, once.
 pub fn Mailbox.collect(mut m: Mailbox, no: u64) -> Option<Reply> {
     let at = m.replies.find_index({ r => r.0 == no }) ?? return .None
-    let reply = m.replies[at].1
-    let _ = m.replies.swap_remove(at) ?? return .None
+    let (_, reply) = (try m.replies.swap_remove(at)).ok()?
     .Some(reply)
 }
 
@@ -126,7 +129,7 @@ pub fn Mailbox.take_work(mut m: Mailbox) -> Work {
     Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []) }
 }
 
-pub fn Mailbox.answer(mut m: Mailbox, no: u64, reply: Reply) {
+pub fn Mailbox.answer(mut m: Mailbox, no: u64, move reply: Reply) {
     if !m.waiting.contains(no) { return }
     m.waiting.retain({ n => n != no })
     m.replies.push((no, reply))

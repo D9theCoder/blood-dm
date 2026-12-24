@@ -24,8 +24,8 @@ priv layer TestVault(files: view std.sync.Mutex<Vec<(str, str)>>): ipc.Vault {
 
 /// Starts nothing. The app is then there with this port, or not at all when it is 0.
 priv layer TestStarter(started: view std.sync.Mutex<Vec<str>>, port: u16): system.Launcher needs { ipc.Vault } {
-    fn start(path: str) -> bool {
-        started.with { mut s => s.push(path.clone()) }
+    fn start(path: str, args: Vec<str>) -> bool {
+        started.with { mut s => s.push("$path ${std.text.join(args, " ")}".trim()) }
         port == 0 || (try test_install("d", port)).is_ok()
     }
 }
@@ -42,6 +42,7 @@ priv layer TestSleeper: std.sys.Clock {
 
 priv layer TestInbox: ipc.Inbox {
     fn add(_h: ipc.Handoff) -> u64 { 0 }
+    fn probe(_h: ipc.Handoff) -> Option<ipc.Probe> { .None }
     fn open_page(_h: ipc.Handoff) -> bool { false }
     fn state(_id: u64) -> Option<ipc.State> { .None }
     fn give_back(_id: u64) -> bool { false }
@@ -112,6 +113,8 @@ test "only a connect request with a bool is taken" {
 test "Firefox must name its origin, and Chromium must not" {
     let good = test_firefox(true, TEST_ORIGIN)
     assert host_request(.Firefox, std.bytes.of_str(good)) == .Some(Request { start: true, origin: TEST_ORIGIN })
+    let hidden = "{\"type\":\"connect\",\"start\":true,\"quiet\":true}"
+    assert host_request(.Chromium, std.bytes.of_str(hidden)) == .Some(Request { start: true, quiet: true })
     assert host_request(.Chromium, std.bytes.of_str(good)) is .None
     assert host_request(.Chromium, std.bytes.of_str("{\"type\":\"connect\",\"start\":true,\"origin\":null}")) is .None
     assert host_request(.Firefox, std.bytes.of_str(test_connect(true))) is .None
@@ -157,6 +160,9 @@ test "each message gets its answer, and a wrong one ends the host" {
         assert test_host(test_frames([test_connect(true)])) == (0, ["{\"error\":\"not_started\"}"])
         assert started.with({ mut s => s.clone() }) == ["/app/blood-dm.exe"]
         assert std.sys.Clock.now() == 15_000 * TEST_MS
+        let hidden = "{\"type\":\"connect\",\"start\":true,\"quiet\":true}"
+        assert test_host(test_frames([hidden])) == (0, ["{\"error\":\"not_started\"}"])
+        assert started.with({ mut s => s[s.len() - 1].clone() }) == "/app/blood-dm.exe --tray"
 
         assert test_host(test_frames([test_connect(false), "{}", test_connect(false)])) == (1, [not_running.clone()])
         for cut in [1u64, 4, 20] {

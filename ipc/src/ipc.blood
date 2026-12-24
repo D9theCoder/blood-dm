@@ -17,6 +17,43 @@ pub struct Handoff {
     pub headers: Vec<engine.Header>
     /// The address is the playlist of a video, not a file.
     pub stream: bool = false
+    /// One of the qualities that a probe found. Empty: whatever is best.
+    pub format_id: str = ""
+    /// What the browser calls the video.
+    pub title: str = ""
+}
+
+/// One thing that the user can download from a page or a playlist.
+@derive(Eq, Show, std.Json)
+pub struct Quality {
+    /// Its place in the list.
+    pub id: str
+    /// `1080p` or `Audio`.
+    pub label: str
+    /// 0 when nobody knows it, and for sound.
+    pub height: u32
+    pub ext: str
+    /// Mostly a guess.
+    pub size_bytes: Option<u64>
+    /// Goes back with the download. It stays the same when the page is asked again.
+    pub format_id: str
+    /// The address of the film. It can differ from the one that was asked about.
+    pub url: str
+    pub is_audio: bool
+    pub title: str
+}
+
+/// What is behind an address, for the menu of the extension.
+@derive(Eq, Show, std.Json)
+pub struct Probe {
+    /// `working`: ask again soon. `ready`, `needs_tool` or `error`.
+    pub status: str
+    pub title: str = ""
+    pub qualities: Vec<Quality> = []
+    /// The programs that blood-dm has to install first. With `ready`: for more qualities.
+    pub needs_tool: str = ""
+    /// Why there is nothing, in words for the user.
+    pub error: str = ""
 }
 
 /// A download that needs a fresh URL from the page it came from.
@@ -61,8 +98,11 @@ pub struct BrowserSettings {
 /// What the listener does with accepted requests. The app implements it.
 /// Calls run on the listener's thread, so an answer that takes long holds up other requests.
 pub service Inbox {
-    /// Returns the download id. 0: the app cannot take it now.
+    /// Returns the download id. 0: the app cannot take it now, or knows no answer with this `format_id` any more.
     fn add(h: Handoff) -> u64;
+    /// Finds out what the user can download from an address. It never waits for the answer, and the window stays where it
+    /// is. `.None`: the app cannot do that now.
+    fn probe(h: Handoff) -> Option<Probe>;
     /// Shows a web page in the add dialog, where the user decides. `false`: the app cannot do that now.
     fn open_page(h: Handoff) -> bool;
     fn state(id: u64) -> Option<State>;

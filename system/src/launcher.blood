@@ -3,15 +3,15 @@ namespace system
 /// Starts programs that live on without us, such as the app for the browser.
 pub service Launcher {
     /// Starts the `.exe` file `path`, always a full path, with its window and in its own folder. It gets nothing from
-    /// us: no handles, no arguments, and when Windows allows it, no job that ends it together with us.
+    /// us but `args`: no handles, and when Windows allows it, no job that ends it together with us.
     /// `false` when Windows did not start it.
-    fn start(path: str) -> bool;
+    fn start(path: str, args: Vec<str>) -> bool;
 }
 
-/// `Launcher` for tests: writes each path to `started` and answers `works`.
+/// `Launcher` for tests: writes each path with its arguments to `started` and answers `works`.
 pub layer Launcher.Memory(started: view std.sync.Mutex<Vec<str>>, works: bool): Launcher {
-    fn start(path: str) -> bool {
-        started.with { mut s => s.push(path.clone()) }
+    fn start(path: str, args: Vec<str>) -> bool {
+        started.with { mut s => s.push("$path ${std.text.join(args, " ")}".trim()) }
         works
     }
 }

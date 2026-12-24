@@ -6,7 +6,10 @@ const ANSWER_NS: u64 = 2_000_000_000
 /// Hands what the browser sends to the worker.
 priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<Bells>): ipc.Inbox {
     fn add(h: ipc.Handoff) -> u64 {
-        if ask(mail, bells, .Add { what: addition(h) }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
+        if ask(mail, bells, .Add { what: addition(h), format: h.format_id.clone() }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
+    }
+    fn probe(h: ipc.Handoff) -> Option<ipc.Probe> {
+        if ask(mail, bells, .Probe { what: addition(h), title: h.title.clone() }, ANSWER_NS) is .Probe { found } { .Some(found) } else { .None }
     }
     fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }
     fn state(id: u64) -> Option<ipc.State> {

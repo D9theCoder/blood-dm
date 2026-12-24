@@ -85,6 +85,8 @@ pub struct Queue {
     priv runs: Vec<Run> = []
     /// None or one.
     priv questions: Vec<Question> = []
+    /// Those of the browser, the oldest first.
+    priv probes: Vec<Probe> = []
     priv asked: u64 = 0
     /// Finished downloads whose files are compared with their SHA-256.
     priv checks: Vec<i64> = []
@@ -155,13 +157,9 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     let headers = a.headers.clone()
     if headers.is_empty() && !q.questions.is_empty() {
         // The user chose from the answer to this question, so what the browser sent with it counts here too.
-        let question = q.questions[0]
-        if question.url == a.url {
-            headers = question.headers.clone()
-            if r.page_url.is_empty() { r.page_url = question.page_url.clone() }
-        } else if offered_url(question.film.offer()) == a.url {
-            headers = question.film.headers()
-            if r.page_url.is_empty() { r.page_url = if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() } }
+        if question_loan(q.questions[0], a.url) is .Some((lent, page_url)) {
+            headers = lent.clone()
+            if r.page_url.is_empty() { r.page_url = page_url.clone() }
         }
     }
     if a.film is .Some(plan) {
@@ -176,6 +174,13 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     id
 }
 
+/// The headers and the page for a download from the answer to `question`.
+priv fn question_loan(question: Question, url: str) -> Option<(Vec<engine.Header>, str)> {
+    if question.url == url { return .Some((question.headers.clone(), question.page_url.clone())) }
+    if offered_url(question.film.offer()) != url { return .None }
+    .Some((question.film.headers(), if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() }))
+}
+
 priv fn offered_url(offer: Option<film.Offer>) -> str {
     match offer {
         .Some(.File { url, .. }) => url.clone()
@@ -187,12 +192,16 @@ priv fn offered_url(offer: Option<film.Offer>) -> str {
 /// Asks what is behind an address. The answer comes in the snapshots, and a new question replaces it.
 pub fn Queue.ask(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) needs { Services } {
     q.forget_question()
+    q.questions.push(begin_question(mut q, now_ns, url, headers, page_url))
+}
+
+priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Question needs { Services } {
     q.asked += 1
     q.lane += 1
     // The numbers of downloads are positive `i64`, so these are free.
     let look = film.Film.look(ASK_JOB | q.asked, url, with_defaults(q, headers), q.lane)
     look.begin(now_ns)
-    q.questions.push(Question { no: q.asked, url: url.clone(), headers: headers.clone(), page_url: page_url.clone(), film: move look })
+    Question { no: q.asked, url: url.clone(), headers: headers.clone(), page_url: page_url.clone(), film: move look }
 }
 
 pub fn Queue.forget_question(mut q: Queue) needs { Services } {
@@ -329,6 +338,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
         notice_restart(mut q, mut s, now, j)
     }
     for question in mut q.questions { question.film.on_time(now) }
+    probes_turn(mut q, now)
     install_turn(mut q, now)
     take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
@@ -360,6 +370,8 @@ pub fn Queue.running(q: Queue, now_ns: u64) -> Snapshot {
     }
     snap
 }
+
+pub fn Queue.tools(q: Queue) -> Tools { q.shown_tools.clone() }
 
 /// Counts what `Queue.running` does not show: new and removed downloads, and changes of those that do not run.
 pub fn Queue.changes(q: Queue) -> u64 { q.changes }
@@ -423,6 +435,7 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     let now = q.now_ns
     stop_all(mut q, mut s, now)
     q.forget_question()
+    drop_probes(mut q)
     install_stop(mut q)
     for id in q.checks.clone() { end_check(mut q, id) }
     // The last chance for everything that an earlier error kept out of the store.
@@ -455,6 +468,7 @@ pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty()
 pub fn Queue.idle(q: Queue) -> bool {
     q.now_ns > 0 && !q.busy() && !behind(q) && next_waiting(q).is_none()
         && q.questions.all({ question => question.film.offer().is_some() })
+        && q.probes.all({ p => p.question.film.offer().is_some() })
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -548,6 +562,7 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
         if r.held_ns.is_some() { due = std.num.min(due, release_ns(q, r)) }
     }
     for question in q.questions { due = std.num.min(due, question.film.deadline_ns() ?? std.u64.MAX) }
+    due = std.num.min(due, probes_due_ns(q))
     if !q.checks.is_empty() { due = std.num.min(due, q.next_check_ns) }
     due = std.num.min(due, install_due_ns(q))
     if behind(q) { due = std.num.min(due, q.retry_ns) }
@@ -574,6 +589,7 @@ priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Eve
         return
     }
     for question in mut q.questions { if question.film.owns(id) { question.film.on_event(now_ns, ev, data) } }
+    for p in mut q.probes { if p.question.film.owns(id) { p.question.film.on_event(now_ns, ev, data) } }
     for i in mut q.kits { if i.owns(id) { i.on_event(now_ns, ev, data) } }
 }
 

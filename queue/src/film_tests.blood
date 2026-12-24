@@ -291,3 +291,83 @@ test "a file from a page is loaded with what its server may see" {
         q.shutdown(mut s)?
     }
 }
+
+/// Asks like the browser does, until there is an answer.
+priv fn test_probe(mut q: Queue, mut s: store.Store, url: str, headers: Vec<engine.Header>) -> Option<film.Offer>
+    needs { Services } fails { bsqlite.Error } {
+    for _ in 0..200 {
+        let known = q.probe(q.now_ns, url, headers, "")
+        if known.is_some() { return known }
+        test_step(mut q, mut s, 50)?
+    }
+    .None
+}
+
+test "the browser gets an answer that the window does not see, and downloads from it" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        test_text("https://site.example/watch", "text/html", "<video src=\"https://cdn.example/a.mp4\"></video>")
+        test_text("https://cdn.example/a.mp4", "video/mp4", "clip")
+        test_text("https://site.example/empty", "text/html", "<p>nothing</p>")
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let headers: Vec<engine.Header> = [engine.Header { name: "Cookie", value: "a=b" }, engine.Header { name: "User-Agent", value: "B" }]
+        assert test_probe(mut q, mut s, "https://site.example/watch", headers)? is .Some(.File { url: "https://cdn.example/a.mp4", .. })
+        assert q.snapshot(q.now_ns).answer.is_none() && q.idle()
+
+        // Asked again, it is known at once.
+        let requests = transport.scripted.Script.seen().len()
+        assert q.probe(q.now_ns, "https://site.example/watch", headers, "").is_some()
+        assert transport.scripted.Script.seen().len() == requests && q.probes.len() == 1
+        for url in ["https://site.example/watch", "https://cdn.example/a.mp4"] {
+            let .Some(answer) = q.probed(url) else {
+                assert false
+                return
+            }
+            assert answer.page_url == "https://site.example/watch" || url.ends_with("/watch")
+            assert !answer.headers.any({ h => h.name == "Cookie" }) && answer.headers.any({ h => h.name == "User-Agent" })
+        }
+        assert q.probed("https://site.example/other").is_none()
+
+        // An answer without a video counts once, and an old one is forgotten.
+        assert test_probe(mut q, mut s, "https://site.example/empty", headers)? is .Some(.Page { .. })
+        assert q.probes.len() == 1
+        q.probes[0].begun_ns = 0
+        q.now_ns += PROBE_KEEP_NS
+        probes_turn(mut q, q.now_ns)
+        assert q.probes.is_empty()
+        q.shutdown(mut s)?
+    }
+}
+
+test "only a few questions of the browser wait, and those that nobody waits for end" {
+    let hosts = test_no_hosts()
+    let memory = test_memory("")
+    memory.page = .Some(.NotFound { error: .NotFound })
+    memory.delay = 100_000
+    let m = std.sync.Mutex.new(memory)
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        for i in 0..MAX_PROBES + 1 { assert q.probe(q.now_ns, "$WATCH$i", [], "").is_none() }
+        assert q.probes.len() == MAX_PROBES && m.with({ mut l => l.stopped.len() }) == 1
+        test_step(mut q, mut s, 50)?
+        assert !q.idle()
+        let last = "$WATCH$MAX_PROBES"
+        let until = q.now_ns + PROBE_WAITS_NS + SECOND
+        while q.now_ns < until {
+            test_step(mut q, mut s, 1000)?
+            let _ = q.probe(q.now_ns, last, [], "")
+        }
+        assert q.probes.len() == 1 && q.probes[0].question.url == last
+        q.shutdown(mut s)?
+        assert q.probes.is_empty() && m.with({ mut l => l.stopped.len() }) == MAX_PROBES + 1
+    }
+}

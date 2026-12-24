@@ -234,7 +234,7 @@ test "the browser sees that a download starts, and can take an unfinished one ba
     }
 }
 
-priv fn from_page(url: str) -> Wish { .Add { what: queue.Addition { url: url.clone(), dir: "", page_url: "https://page.example/" } } }
+priv fn from_page(url: str) -> Wish { .Add { what: queue.Addition { url: url.clone(), dir: "", page_url: "https://page.example/" }, format: "" } }
 
 test "an expired download that the browser starts again goes on, and the browser cannot take away what it had" {
     let hosts: Vec<str> = []
@@ -279,6 +279,41 @@ test "an expired download that the browser starts again goes on, and the browser
         for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Complete }
         assert holds("/dl/a.bin", 1, 24 * MIB)
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "the browser asks about a video and downloads it, and the window hears only about the download" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("clip.mp4", 1, 3 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let what = queue.Addition { url: "https://cdn.example/clip.mp4", dir: "", name: .Some("My clip.mp4"), page_url: "https://page.example/" }
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: WHOLE_FILE.clone() })? == .Refused
+        let found = ipc.Probe { status: "" }
+        for _ in 0..100 {
+            if grant(mut w, mut s, mail, .Probe { what: what.clone(), title: "My clip" })? is .Probe { found: now } { found = now.clone() }
+            if found.status != "working" { break }
+            worker_turn(mut w, mut s, mail, bells)
+        }
+        assert found.status == "ready" && found.title == "My clip" && found.qualities.len() == 1
+        let only = found.qualities[0]
+        assert only.label == "Video" && only.ext == "mp4" && only.size_bytes == .Some(3 * MIB) && !only.is_audio
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: "v-1080" })? == .Refused
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: only.format_id.clone() })? == .Done { id: 1 }
+        worker_turn(mut w, mut s, mail, bells)
+        let heard = news(mail)
+        assert heard.pages.is_empty() && (heard.snapshot ?? queue.Snapshot {}).answer.is_none()
+        for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
+        assert holds("/dl/My clip.mp4", 1, 3 * MIB)
         worker_end(mut w, mut s, mail, bells)?
     }
 }

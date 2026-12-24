@@ -148,7 +148,12 @@ priv fn nearest_named(m: media.Manifest, kind: media.Kind, p: Pick, group: Optio
     best
 }
 
-/// What the user can choose of one kind. Sound that several groups repeat in other qualities appears once.
+priv fn size_guess(m: media.Manifest, t: media.Track) -> Option<u64> {
+    if t.bandwidth == 0 || m.duration_ms == 0 { return .None }
+    .Some((t.bandwidth.to_f64() * m.duration_ms.to_f64() / 8000.0).to_u64())
+}
+
+/// What the user can choose of one kind. Sound that several groups repeat in other qualities appears once, in the best one.
 priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Version> {
     let out: Vec<Version> = []
     for t in m.tracks {
@@ -161,19 +166,26 @@ priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Versi
         } else {
             out.any({ v => v.pick.language == t.language && v.pick.name == t.name })
         }
-        if again { continue }
+        if again {
+            // The first one can be the worst. The choice of a language means its best sound.
+            if kind == .Audio {
+                for v in mut out {
+                    let same = v.pick.language == t.language && v.pick.name == t.name
+                    if !same || t.bandwidth <= v.pick.bandwidth { continue }
+                    v.pick = pick.clone()
+                    v.codecs = t.codecs.clone()
+                    v.size = size_guess(m, t)
+                }
+            }
+            continue
+        }
         let is_default = match kind {
             .Video => if best.video is .Some(b) { b == pick } else { false }
             .Audio => best.audio.any({ a => a.language == pick.language && a.name == pick.name })
             .Subtitle => false
         }
-        let size: Option<u64> = if t.bandwidth > 0 && m.duration_ms > 0 {
-            .Some((t.bandwidth.to_f64() * m.duration_ms.to_f64() / 8000.0).to_u64())
-        } else {
-            .None
-        }
         let joins = kind == .Video && !t.audio_group.is_empty() && m.tracks.any({ a => a.kind == .Audio && a.audio_group == t.audio_group })
-        out.push(Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size })
+        out.push(Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size: size_guess(m, t) })
     }
     if kind == .Video {
         out.sort_by { a, b =>

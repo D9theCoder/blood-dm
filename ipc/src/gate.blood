@@ -4,13 +4,14 @@ priv const GATE_MAX_HEAD: u64 = 16_384
 priv const GATE_MAX_FIELDS: u64 = 64
 priv const GATE_MAX_BODY: u64 = 1_048_576
 priv const GATE_MAX_HANDOFF_HEADERS: u64 = 100
+priv const GATE_MAX_NAME: u64 = 1_000
 priv const GATE_MAX_SITES: u64 = 65_536
 /// The largest whole number that a script has exactly.
 priv const GATE_MAX_TIME: u64 = 9_007_199_254_740_991
 priv const GATE_MOZ: str = "moz-extension://"
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Origin, Add, Page, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, Settings, NewSettings }
+priv enum Route { Ping, Origin, Add, Page, Probe, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, Settings, NewSettings }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -110,7 +111,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     let allow = if target == "/v1/ping" || target == "/v1/refreshes" { "GET" }
         else if download.is_some() { "GET, DELETE" }
         else if target == "/v1/settings" { "GET, PUT" }
-        else if target == "/v1/downloads" || target == "/v1/pages" || target == "/v1/origins" || refresh.is_some() { "POST" }
+        else if target == "/v1/downloads" || target == "/v1/pages" || target == "/v1/probe" || target == "/v1/origins" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
     let has_body = head.method is .Post || head.method is .Put
     let may = match head.method {
@@ -136,7 +137,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
     let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if target == "/v1/origins" { .Origin }
-        else if target == "/v1/pages" { .Page } else if target == "/v1/settings" { .NewSettings } else { .Add }
+        else if target == "/v1/pages" { .Page } else if target == "/v1/probe" { .Probe } else if target == "/v1/settings" { .NewSettings } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 
@@ -186,12 +187,18 @@ priv struct WireHandoff {
     file_name: Option<str>
     headers: Vec<WireHeader> = []
     stream: bool = false
+    format_id: str = ""
+    title: str = ""
+    start_now: bool = true
+    show_dialog: bool = false
 }
 
-/// `.None` when the body is not a handoff the app may act on.
-priv fn gate_handoff(body: [u8]) -> Option<Handoff> {
+/// The handoff, and whether the user decides about it in the add dialog. `.None` when the body is not one that the app
+/// may act on.
+priv fn gate_handoff(body: [u8]) -> Option<(Handoff, bool)> {
     let decoded = try std.json.decode_bytes<WireHandoff>(body)
     let .Ok(wire) = decoded else { return .None }
+    if wire.format_id.len() > GATE_MAX_NAME { return .None }
     if engine.parse_origin(wire.url).is_none() || wire.headers.len() > GATE_MAX_HANDOFF_HEADERS { return .None }
     let headers: Vec<engine.Header> = []
     for h in wire.headers {
@@ -205,7 +212,9 @@ priv fn gate_handoff(body: [u8]) -> Option<Handoff> {
     }
     // The app may open this address later, so no other scheme may get through.
     let page_url = if engine.parse_origin(wire.page_url).is_some() { wire.page_url.clone() } else { "" }
-    .Some(Handoff { url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream })
+    let title = wire.title[..std.text.floor_char_boundary(wire.title, std.num.min(wire.title.len(), GATE_MAX_NAME))].trim()
+    let handoff = Handoff { url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream, format_id: wire.format_id.clone(), title }
+    .Some((handoff, wire.show_dialog || !wire.start_now))
 }
 
 /// `.None` when the body holds no settings, or some that no person would make.

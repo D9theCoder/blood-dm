@@ -204,7 +204,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     for c in work.calls {
         let done = try grant(mut w, mut s, mail, c.wish)
         if done is .Err(e) { failure = .Some("$e") }
-        let reply = done.ok() ?? .Refused
+        let reply = (move done).ok() ?? .Refused
         mail.with({ mut m => m.answer(c.no, reply) })
         ring(bells, .Listener)
     }
@@ -213,7 +213,17 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
 
 priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
-        .Add { what } => {
+        .Probe { what, title } => {
+            let offer = w.q.probe(w.now, what.url, what.headers, what.page_url)
+            .Probe { found: probe_answer(offer, w.q.tools(), title) }
+        }
+        .Add { what, format } if !format.is_empty() => {
+            let answer = w.q.probed(what.url) ?? return .Refused
+            let chosen = quality_addition(what, answer, format) ?? return .Refused
+            chosen.dir = place(chosen.dir, w.folder)
+            .Done { id: w.q.add(mut s, w.now, chosen)? }
+        }
+        .Add { what, .. } => {
             if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }
             let placed = what.clone()
             placed.dir = place(placed.dir, w.folder)

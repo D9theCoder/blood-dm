@@ -45,6 +45,14 @@ priv layer TestInbox: Inbox needs { TestProbe } {
         let id = TestProbe.change(.None, h)
         if h.url.ends_with("/busy") { 0 } else { id }
     }
+    fn probe(h: Handoff) -> Option<Probe> {
+        let _ = TestProbe.change(.None, h)
+        if h.url.ends_with("/busy") { return .None }
+        let one = Quality {
+            id: "0", label: "1080p", height: 1080, ext: "mp4", size_bytes: .Some(5), format_id: "v-1", url: "https://a.example/m.mpd", is_audio: false, title: h.title.clone()
+        }
+        .Some(Probe { status: "ready", title: h.title.clone(), qualities: [one] })
+    }
     fn open_page(h: Handoff) -> bool {
         let _ = TestProbe.change(.None, h)
         !h.url.ends_with("/busy")
@@ -221,6 +229,11 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("page as a form", "415", test_request("POST /v1/pages", "${good}Content-Type: text/plain\r\n$sized", TEST_BODY)),
         test_case("page with broken json", "400", test_post("/v1/pages", port, "{\"url\":")),
         test_case("page with a file url", "400", test_post("/v1/pages", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"headers\":[]}")),
+        test_case("get on probe", "405", test_request("GET /v1/probe", good, "")),
+        test_case("probe without token", "401", test_request("POST /v1/probe", "$host$json$sized", TEST_BODY)),
+        test_case("probe from another host", "421", test_request("POST /v1/probe", "Host: evil.example\r\n$auth$json$sized", TEST_BODY)),
+        test_case("probe from a web page", "403", test_request("POST /v1/probe", "${good}Origin: https://evil.example\r\n$json$sized", TEST_BODY)),
+        test_case("probe of a file url", "400", test_post("/v1/probe", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"headers\":[]}")),
         test_case("post on a get route", "405", test_request("POST /v1/refreshes", "$good$json$sized", TEST_BODY)),
         test_case("delete", "405", test_request("DELETE /v1/refreshes/7", good, "")),
         test_case("post on one download", "405", test_request("POST /v1/downloads/5", "$good$json$sized", TEST_BODY)),
@@ -456,6 +469,37 @@ test "a page goes to the dialog of the app, and a busy app says so" {
             assert test_status(wrong) == "405" && wrong.contains("\r\nAllow: POST\r\n")
             let l = TestProbe.log()
             assert l.added.len() == 2 && l.added[0].file_name == .Some("A film") && l.added[0].headers.len() == 1
+        }
+    }
+}
+
+test "the browser asks about qualities and downloads one, with or without the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let film = "\"url\":\"https://a.example/watch\",\"page_url\":\"https://a.example/watch\",\"headers\":[{\"name\":\"Cookie\",\"value\":\"a=b\"}]"
+            let busy = "\"url\":\"https://a.example/busy\",\"page_url\":\"\""
+            let found = test_ask(port, test_post("/v1/probe", port, "{$film,\"title\":\" A \\\"film\\\" \"}"))
+            let not_now = test_ask(port, test_post("/v1/probe", port, "{$busy}"))
+            let started = test_ask(port, test_post("/v1/downloads", port, "{$film,\"format_id\":\"v-1\",\"start_now\":true,\"show_dialog\":false}"))
+            let gone = test_ask(port, test_post("/v1/downloads", port, "{$busy,\"format_id\":\"v-1\"}"))
+            let shown = test_ask(port, test_post("/v1/downloads", port, "{$film,\"show_dialog\":true}"))
+            let waits = test_ask(port, test_post("/v1/downloads", port, "{$film,\"start_now\":false}"))
+            let long = test_ask(port, test_post("/v1/downloads", port, "{$film,\"format_id\":\"${"v".repeat(1001)}\"}"))
+            stop.store(true, .Release)
+            server.join()?
+            let title = "A \\\"film\\\""
+            let quality = "{\"id\":\"0\",\"label\":\"1080p\",\"height\":1080,\"ext\":\"mp4\",\"size_bytes\":5,\"format_id\":\"v-1\",\"url\":\"https://a.example/m.mpd\",\"is_audio\":false,\"title\":\"$title\"}"
+            assert test_status(found) == "200"
+            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"qualities\":[$quality],\"needs_tool\":\"\",\"error\":\"\"}")
+            assert test_status(not_now) == "503" && test_status(started) == "201" && test_status(gone) == "409"
+            assert test_status(shown) == "204" && test_status(waits) == "204" && test_status(long) == "400"
+            let l = TestProbe.log()
+            assert l.added.len() == 6 && l.added[0].headers.len() == 1 && l.added[2].format_id == "v-1"
         }
     }
 }

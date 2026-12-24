@@ -281,7 +281,7 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_settings(mut c, Inbox.sync_settings(theirs), now)
         return
     }
-    let .Some(handoff) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+    let .Some((handoff, dialog)) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
         srv_answer(mut c, 400, "", "", now)
         return
     }
@@ -289,13 +289,18 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if Inbox.refreshed(id, handoff) { 204 } else { 404 }, "", "", now)
         return
     }
-    if c.route is .Page {
+    if c.route is .Probe {
+        if Inbox.probe(handoff) is .Some(found) { srv_answer(mut c, 200, "", std.json.encode(found), now) } else { srv_answer(mut c, 503, "", "", now) }
+        return
+    }
+    if c.route is .Page || dialog {
         srv_answer(mut c, if Inbox.open_page(handoff) { 204 } else { 503 }, "", "", now)
         return
     }
     let id = Inbox.add(handoff)
     if id == 0 {
-        srv_answer(mut c, 503, "", "", now)
+        // The answer that this quality is from is gone. The browser can ask once more.
+        srv_answer(mut c, if handoff.format_id.is_empty() { 503 } else { 409 }, "", "", now)
         return
     }
     srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now)
@@ -330,6 +335,7 @@ priv fn srv_reason(status: u16) -> str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",

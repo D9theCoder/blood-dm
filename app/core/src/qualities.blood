@@ -1,0 +1,112 @@
+namespace app.core
+
+/// The quality of something that has only one.
+const WHOLE_FILE: str = "file"
+
+/// What the menu in the browser shows for an answer of the queue. `title` is what the browser calls the video.
+priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) -> ipc.Probe {
+    let .Some(known) = offer else { return ipc.Probe { status: "working", title: title.clone() } }
+    match known {
+        .File { url, name, size } => {
+            let ext = ending_of(name)
+            let is_audio = is_sound_ending(ext)
+            let only = ipc.Quality {
+                id: "0", label: if is_audio { "Audio" } else { "Video" }, height: 0, ext: ext[std.num.min(ext.len(), 1)..].clone(), size_bytes: size
+                format_id: WHOLE_FILE.clone(), url: url.clone(), is_audio, title: if title.is_empty() { name.clone() } else { title.clone() }
+            }
+            ipc.Probe { status: "ready", title: only.title.clone(), qualities: [only.clone()] }
+        }
+        .Film { url, name, source, videos, sounds, .. } => {
+            // The address of a playlist mostly says less about the film than the browser does.
+            let shown = if name.is_empty() || (source == .Manifest && !title.is_empty()) { title.clone() } else { name.clone() }
+            film_answer(url, shown, source, videos, sounds, tools)
+        }
+        .NeedsTools { yt_dlp, ffmpeg } => ipc.Probe { status: "needs_tool", title: title.clone(), needs_tool: tool_names(yt_dlp, ffmpeg) }
+        .Page { no_yt_dlp, note, .. } => {
+            if no_yt_dlp { return ipc.Probe { status: "needs_tool", title: title.clone(), needs_tool: tool_names(true, !tools.ffmpeg) } }
+            ipc.Probe { status: "error", title: title.clone(), error: if note.is_empty() { "There is no video on this page." } else { without_retry(friendly(note)) } }
+        }
+        .Refused => ipc.Probe { status: "error", title: title.clone(), error: "The website refuses this video. Load the page again, then try again." }
+        .Failed { reason } => ipc.Probe { status: "error", title: title.clone(), error: without_retry(friendly(reason)) }
+    }
+}
+
+priv fn film_answer(url: str, title: str, source: film.Source, videos: [film.Version], sounds: [film.Version], tools: queue.Tools) -> ipc.Probe {
+    let out = ipc.Probe { status: "ready", title: title.clone() }
+    let sound_size: Option<u64> = if default_at(sounds) is .Some(at) { sounds[at].size } else { .None }
+    for i in 0..videos.len() {
+        let v = videos[i]
+        if v.joins && !tools.ffmpeg {
+            out.needs_tool = "ffmpeg"
+            continue
+        }
+        let label = picture_label(v, i)
+        if out.qualities.any({ q => q.label == label }) { continue }
+        let size: Option<u64> = if v.joins && v.size is .Some(bytes) { .Some(bytes + (sound_size ?? 0)) } else { v.size }
+        out.qualities.push(ipc.Quality {
+            id: "", label, height: v.pick.height, ext: if tools.ffmpeg { "mp4" } else { raw_ending(url, source, v) }, size_bytes: size
+            format_id: format_name("v", v), url: url.clone(), is_audio: false, title: title.clone()
+        })
+    }
+    let named = languages(sounds)
+    for entry in named {
+        let s = sounds[entry.at]
+        out.qualities.push(ipc.Quality {
+            id: "", label: if named.len() == 1 { "Audio" } else { "Audio, ${entry.label}" }, height: 0
+            ext: if tools.ffmpeg || !s.codecs.starts_with("opus") { "m4a" } else { "webm" }, size_bytes: s.size
+            format_id: format_name("a", s), url: url.clone(), is_audio: true, title: title.clone()
+        })
+    }
+    for i in 0..out.qualities.len() { out.qualities[i].id = "$i" }
+    if out.qualities.is_empty() {
+        out.status = if out.needs_tool.is_empty() { "error" } else { "needs_tool" }
+        if out.needs_tool.is_empty() { out.error = "There is no video on this page." }
+    }
+    out
+}
+
+/// `1080p`, and `1080p60` when it moves more smoothly than most.
+priv fn picture_label(v: film.Version, at: u64) -> str {
+    if v.pick.height == 0 { return if at == 0 { "Video" } else { "Video, version ${at + 1}" } }
+    if v.frame_rate >= 45.0 { "${v.pick.height}p${(v.frame_rate + 0.5).to_u64()}" } else { "${v.pick.height}p" }
+}
+
+/// Without ffmpeg a film keeps the format of its parts.
+priv fn raw_ending(url: str, source: film.Source, v: film.Version) -> str {
+    if source == .Manifest && std.text.ascii_lower_str(url).contains(".m3u8") { "ts" } else if v.codecs.starts_with("vp") { "webm" } else { "mp4" }
+}
+
+priv fn is_sound_ending(ending: str) -> bool {
+    for known in [".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"] { if std.text.ascii_lower_str(ending) == known { return true } }
+    false
+}
+
+/// The place in the list can change when the site is asked again, so this says what the track is.
+priv fn format_name(kind: str, v: film.Version) -> str { "$kind-${v.pick.height}-${v.pick.bandwidth}-${v.pick.language}-${v.pick.id}" }
+
+/// The download of one quality from an answer that the browser had. `.None` when the answer has no such quality.
+priv fn quality_addition(what: queue.Addition, answer: queue.Probed, format: str) -> Option<queue.Addition> {
+    let out = queue.Addition { url: what.url.clone(), dir: what.dir.clone(), headers: answer.headers.clone(), page_url: what.page_url.clone() }
+    if out.page_url.is_empty() { out.page_url = answer.page_url.clone() }
+    match answer.offer {
+        .File { url, name, .. } => {
+            if format != WHOLE_FILE { return .None }
+            out.name = if what.url == url && what.name.is_some() { what.name.clone() } else { .Some(name.clone()) }
+            out.url = url.clone()
+        }
+        .Film { url, name, source, videos, sounds, .. } => {
+            let choice = film.Choice {}
+            if videos.find_index({ v => format_name("v", v) == format }) is .Some(i) { choice.video = .Some(videos[i].pick.clone()) }
+            else if sounds.find_index({ s => format_name("a", s) == format }) is .Some(i) { choice.audio.push(sounds[i].pick.clone()) }
+            else { return .None }
+            let own = source == .Page || what.url != url || what.name.is_none()
+            out.name = if own && !name.is_empty() { .Some(name.clone()) } else { what.name.clone() }
+            out.url = url.clone()
+            out.film = .Some(film.Plan { source, choice: .Some(choice) })
+        }
+        _ => return .None
+    }
+    // Every server has its own headers. Those of the browser are the newest for the address that it knows.
+    if what.url == out.url && !what.headers.is_empty() { out.headers = what.headers.clone() }
+    .Some(out)
+}

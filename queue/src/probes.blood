@@ -1,0 +1,75 @@
+namespace queue
+
+/// How many addresses the browser may ask about at the same time.
+priv const MAX_PROBES: u64 = 4
+/// The browser asks again and again until it has the answer. When it stops, its page or menu is closed.
+priv const PROBE_WAITS_NS: u64 = 20_000_000_000
+/// Later the addresses inside of an answer can be too old.
+priv const PROBE_KEEP_NS: u64 = 600_000_000_000
+
+/// A question of the browser. The window never sees it.
+priv struct Probe {
+    priv question: Question
+    priv begun_ns: u64
+    priv asked_ns: u64
+}
+
+/// An answer that the browser has, with what a download from it needs.
+pub struct Probed {
+    pub offer: film.Offer
+    /// For the address of the offer. They stay in memory.
+    pub headers: Vec<engine.Header>
+    pub page_url: str
+}
+
+/// What is behind an address, for the browser. `.None` while nobody knows: the same question later has the answer. An
+/// answer with nothing to download counts once, so that a new question tries again.
+pub fn Queue.probe(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Option<film.Offer> needs { Services } {
+    let at = probe_of(q, url) ?? {
+        if q.probes.len() >= MAX_PROBES { drop_probe(mut q, 0) }
+        q.probes.push(Probe { question: begin_question(mut q, now_ns, url, headers, page_url), begun_ns: now_ns, asked_ns: now_ns })
+        q.probes.len() - 1
+    }
+    q.probes[at].asked_ns = now_ns
+    let offer = q.probes[at].question.film.offer()?
+    if offered_url(.Some(offer.clone())).is_empty() { drop_probe(mut q, at) }
+    .Some(offer)
+}
+
+/// The answer that the browser has for this address, or in which it is the address to download.
+pub fn Queue.probed(q: Queue, url: str) -> Option<Probed> {
+    for p in q.probes {
+        let offer = p.question.film.offer() ?? continue
+        let (headers, page_url) = question_loan(p.question, url) ?? continue
+        // The first address is not always the one that the offer leads to, and every server has its own headers.
+        let same = offered_url(.Some(offer.clone())) == url
+        return .Some(Probed { offer, headers: if same { headers } else { p.question.film.headers() }, page_url })
+    }
+    .None
+}
+
+priv fn probe_of(q: Queue, url: str) -> Option<u64> { q.probes.find_index({ p => p.question.url == url }) }
+
+priv fn drop_probe(mut q: Queue, at: u64) needs { Services } {
+    if q.probes[at].question.film.offer().is_none() { q.probes[at].question.film.pause() }
+    let _ = (try q.probes.remove(at)).is_ok()
+}
+
+priv fn drop_probes(mut q: Queue) needs { Services } { while !q.probes.is_empty() { drop_probe(mut q, 0) } }
+
+priv fn probes_turn(mut q: Queue, now_ns: u64) needs { Services } {
+    for p in mut q.probes { p.question.film.on_time(now_ns) }
+    let i = q.probes.len()
+    while i > 0 {
+        i -= 1
+        let p = q.probes[i]
+        let late = p.question.film.offer().is_none() && now_ns.saturating_sub(p.asked_ns) >= PROBE_WAITS_NS
+        if late || now_ns.saturating_sub(p.begun_ns) >= PROBE_KEEP_NS { drop_probe(mut q, i) }
+    }
+}
+
+priv fn probes_due_ns(q: Queue) -> u64 {
+    let due = std.u64.MAX
+    for p in q.probes { due = std.num.min(due, p.question.film.deadline_ns() ?? std.u64.MAX) }
+    due
+}
