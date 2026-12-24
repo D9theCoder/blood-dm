@@ -73,6 +73,9 @@ pub service Transport {
     fn start(id: u64, req: Request) -> ();
     /// Stops a request at once and closes its connection if its body was not complete.
     fn cancel(id: u64) -> ();
+    /// `true` stops the delivery of a request's body, `false` lets it go on. The connection stays
+    /// open, and the server has to slow down once the small buffers are full. Unknown ids are ignored.
+    fn hold(id: u64, on: bool) -> ();
     /// Waits up to `timeout_ms` for something to happen, then fills `out`.
     fn poll(timeout_ms: u64, mut out: Batch) -> ();
 }

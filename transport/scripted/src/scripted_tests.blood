@@ -347,3 +347,151 @@ test "the same script gives the same events" {
     let second = test_story()
     assert first.len() > 20 && first == second
 }
+
+/// Polls until request 0 has ended and appends its body to `r`. Other requests are ignored.
+priv fn test_rest(mut r: TestReply) needs { transport.Transport } {
+    let batch = transport.Batch {}
+    let polls: u64 = 0
+    while test_open(r) {
+        polls += 1
+        assert polls < 10_000
+        transport.Transport.poll(100, mut batch)
+        for ev in batch.events {
+            match ev {
+                .Body { id: 0, from, len } => r.body.push_bytes(batch.data.view_range(from, from + len)),
+                .Done(0) => {
+                    r.done = true
+                    r.end_ns = batch.now_ns
+                },
+                .Failed { id: 0, error } => {
+                    r.failed = .Some(error.kind)
+                    r.end_ns = batch.now_ns
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+test "a held body goes on where it stopped, without a burst" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000 })
+        test_get(0, .None, .None)
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        transport.Transport.poll(100, mut batch)
+        let r = TestReply {}
+        r.body.push_bytes(batch.data.view_of())
+        transport.Transport.poll(50, mut batch)
+        transport.Transport.hold(0, true)
+        transport.Transport.hold(77, true)
+        transport.Transport.poll(200, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_350_000_000
+        transport.Transport.hold(0, true)
+        transport.Transport.poll(100, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_450_000_000
+        transport.Transport.hold(0, false)
+        transport.Transport.hold(0, false)
+        transport.Transport.poll(100, mut batch)
+        assert batch.now_ns == 1_500_000_000 && batch.data.len() == 100_000
+        r.body.push_bytes(batch.data.view_of())
+        test_rest(mut r)
+        assert r.done && r.end_ns == 2_300_000_000
+        assert_content(r, 1, 0, 1_000_000)
+    }
+}
+
+test "a hold before the head lets only the head through" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000, first_byte_ms: 100 })
+        test_get(0, .None, .None)
+        transport.Transport.hold(0, true)
+        let batch = transport.Batch {}
+        transport.Transport.poll(1000, mut batch)
+        assert batch.events.len() == 1 && batch.events[0] is .Head { id: 0, .. }
+        assert batch.now_ns == 1_100_000_000
+        transport.Transport.poll(400, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_500_000_000
+        transport.Transport.hold(0, false)
+        let r = TestReply {}
+        test_rest(mut r)
+        assert r.done && r.end_ns == 2_500_000_000
+        assert_content(r, 1, 0, 1_000_000)
+    }
+}
+
+test "a hold that ends before the head changes nothing" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000, first_byte_ms: 100 })
+        test_get(0, .None, .None)
+        transport.Transport.hold(0, true)
+        let batch = transport.Batch {}
+        transport.Transport.poll(50, mut batch)
+        transport.Transport.hold(0, false)
+        assert test_collect(1).replies[0].end_ns == 2_100_000_000
+    }
+}
+
+test "empty and unlimited bodies wait for the release" {
+    for size in [0u64, 300_000] {
+        provide { Net } {
+            Script.page(Page { url: TEST_URL, size })
+            test_get(0, .None, .None)
+            transport.Transport.hold(0, true)
+            let batch = transport.Batch {}
+            transport.Transport.poll(10, mut batch)
+            assert batch.events.len() == 1 && batch.events[0] is .Head { id: 0, .. }
+            transport.Transport.poll(10, mut batch)
+            assert batch.events.is_empty()
+            transport.Transport.hold(0, false)
+            let r = TestReply {}
+            test_rest(mut r)
+            assert r.done && r.end_ns == 1_010_000_000
+            assert_content(r, 1, 0, size)
+        }
+    }
+}
+
+test "a held request fails and is cancelled like any other" {
+    provide { Net } {
+        test_get(0, .None, .None)
+        transport.Transport.hold(0, true)
+        assert test_collect(1).replies[0].failed == .Some(.Connect)
+        Script.page(Page { url: TEST_URL, size: 1000 })
+        test_get(0, .None, .None)
+        transport.Transport.hold(0, true)
+        transport.Transport.cancel(0)
+        let batch = transport.Batch {}
+        transport.Transport.poll(200, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_200_000_000
+        test_get(0, .None, .None)
+        assert_content(test_collect(1).replies[0], 1, 0, 1000)
+    }
+}
+
+test "a held request does not slow the other one" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000 })
+        test_get(0, .None, .None)
+        test_get(1, .None, .None)
+        transport.Transport.hold(0, true)
+        let batch = transport.Batch {}
+        let ended = false
+        while !ended {
+            transport.Transport.poll(5000, mut batch)
+            assert !batch.events.is_empty()
+            for ev in batch.events {
+                assert !(ev is .Body { id: 0, .. })
+                if ev is .Done(1) { ended = true }
+            }
+        }
+        assert batch.now_ns == 2_000_000_000
+        transport.Transport.poll(200, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 2_200_000_000
+        transport.Transport.hold(0, false)
+        let r = TestReply {}
+        test_rest(mut r)
+        assert r.end_ns == 3_200_000_000
+        assert_content(r, 1, 0, 1_000_000)
+    }
+}

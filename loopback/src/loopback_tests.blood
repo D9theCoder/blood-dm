@@ -20,43 +20,55 @@ priv fn test_header(r: TestReply, name: str) -> str {
     ""
 }
 
-/// Polls until requests `0..count` have all ended, checking the event order on the way.
-priv fn test_collect(count: u64) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
-    let replies: Vec<TestReply> = []
-    for _ in 0..count { replies.push(TestReply {}) }
+/// Adds a batch to the replies, checks the event order and returns how many requests ended.
+priv fn test_note(mut replies: Vec<TestReply>, batch: transport.Batch) -> u64 {
+    assert batch.data.len() <= CLI_BATCH_BYTES
+    let ended: u64 = 0
+    for ev in batch.events {
+        let id = cli_event_id(ev)
+        assert id < replies.len() && !replies[id].done && replies[id].failed.is_none()
+        replies[id].events += 1
+        match ev {
+            .Head { head, .. } => {
+                assert replies[id].events == 1
+                replies[id].status = head.status
+                replies[id].headers = head.headers.clone()
+            },
+            .Body { from, len, .. } => {
+                assert replies[id].events > 1 && len > 0
+                replies[id].body.push_bytes(batch.data.view_range(from, from + len))
+            },
+            .Done(_) => {
+                assert replies[id].events > 1
+                replies[id].done = true
+                ended += 1
+            },
+            .Failed { error, .. } => {
+                replies[id].failed = .Some(error.kind)
+                ended += 1
+            },
+        }
+    }
+    ended
+}
+
+/// Polls until `count` more requests have ended.
+priv fn test_finish(mut replies: Vec<TestReply>, count: u64) needs { transport.Transport, std.sys.Clock } {
     let batch = transport.Batch {}
     let begun = std.sys.Clock.now()
     let open = count
     while open > 0 {
         assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
         transport.Transport.poll(100, mut batch)
-        assert batch.data.len() <= CLI_BATCH_BYTES
-        for ev in batch.events {
-            let id = cli_event_id(ev)
-            assert id < count && !replies[id].done && replies[id].failed.is_none()
-            replies[id].events += 1
-            match ev {
-                .Head { head, .. } => {
-                    assert replies[id].events == 1
-                    replies[id].status = head.status
-                    replies[id].headers = head.headers.clone()
-                },
-                .Body { from, len, .. } => {
-                    assert replies[id].events > 1 && len > 0
-                    replies[id].body.push_bytes(batch.data.view_range(from, from + len))
-                },
-                .Done(_) => {
-                    assert replies[id].events > 1
-                    replies[id].done = true
-                    open -= 1
-                },
-                .Failed { error, .. } => {
-                    replies[id].failed = .Some(error.kind)
-                    open -= 1
-                },
-            }
-        }
+        open -= test_note(mut replies, batch)
     }
+}
+
+/// Polls until requests `0..count` have all ended.
+priv fn test_collect(count: u64) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
+    let replies: Vec<TestReply> = []
+    for _ in 0..count { replies.push(TestReply {}) }
+    test_finish(mut replies, count)
     replies
 }
 
@@ -394,6 +406,168 @@ test "an idle connection the server closed is replaced" {
                 server.join()?
                 assert r[0].done && r[0].body.len() == 2
             }
+        }
+    }
+}
+
+/// Polls until request 0 has at least `events` events.
+priv fn test_until(mut replies: Vec<TestReply>, events: u64) needs { transport.Transport, std.sys.Clock } {
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    while replies[0].events < events {
+        assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+        transport.Transport.poll(100, mut batch)
+        let _ = test_note(mut replies, batch)
+    }
+}
+
+priv fn assert_quiet(ms: u64) needs { transport.Transport, std.sys.Clock } {
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    transport.Transport.poll(ms, mut batch)
+    let took = (std.sys.Clock.now() - begun) / 1_000_000
+    assert batch.events.is_empty()
+    // Windows timers may end one 16 ms tick early.
+    assert took + 20 >= ms && took <= ms + 200
+}
+
+test "a hold in the middle of a body stops it and the rest arrives after the release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 1_048_576, paces: [Pace { bps: 2_097_152 }] }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            let replies: Vec<TestReply> = [TestReply {}]
+            test_until(mut replies, 2)
+            transport.Transport.hold(0, true)
+            transport.Transport.hold(0, true)
+            transport.Transport.hold(77, true)
+            assert replies[0].body.len() > 0 && replies[0].body.len() < 1_048_576
+            assert_quiet(100)
+            assert_quiet(200)
+            transport.Transport.hold(0, false)
+            transport.Transport.hold(0, false)
+            test_finish(mut replies, 1)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert replies[0].done
+            assert_content(replies[0].body, 0, 1_048_576)
+            assert stats.connections == 1
+        }
+    }
+}
+
+test "a hold before the head lets only the head through, for every body size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        for size in [0u64, 1000, 3_000_000] {
+            let stop = std.sync.Atomic.new(false)
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = ServerOptions { size, first_byte_ms: 30 }
+            scope {
+                let server = fork { serve(listener, options, stop)? }
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                transport.Transport.hold(0, true)
+                let replies: Vec<TestReply> = [TestReply {}]
+                test_until(mut replies, 1)
+                assert replies[0].status == 200 && replies[0].events == 1
+                assert_quiet(200)
+                transport.Transport.hold(0, false)
+                test_finish(mut replies, 1)
+                stop.store(true, .Release)
+                let _ = server.join()?
+                assert replies[0].done
+                assert_content(replies[0].body, 0, size)
+            }
+        }
+    }
+}
+
+test "a cancel ends a held request and the next one is not held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 3_000_000 }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            transport.Transport.hold(0, true)
+            let replies: Vec<TestReply> = [TestReply {}]
+            test_until(mut replies, 1)
+            transport.Transport.cancel(0)
+            assert_quiet(50)
+            for _ in 0..2 {
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                let r = test_collect(1)
+                assert r[0].done
+                assert_content(r[0].body, 0, 3_000_000)
+                // Holding a request that has ended must not reach the one that uses its connection next.
+                transport.Transport.hold(0, true)
+            }
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert stats.requests == 3 && stats.connections == 2
+        }
+    }
+}
+
+test "a held request does not slow the other one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 1_048_576, paces: [Pace { bps: 2_097_152 }] }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            let begun = std.sys.Clock.now()
+            for id in 0..2 { transport.Transport.start(id, transport.Request { url: test_url(port) }) }
+            transport.Transport.hold(0, true)
+            let replies: Vec<TestReply> = [TestReply {}, TestReply {}]
+            test_finish(mut replies, 1)
+            let took = (std.sys.Clock.now() - begun) / 1_000_000
+            assert replies[1].done && replies[0].events == 1
+            assert took >= 400 && took <= 900
+            transport.Transport.hold(0, false)
+            test_finish(mut replies, 1)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            for r in replies { assert_content(r.body, 0, 1_048_576) }
+        }
+    }
+}
+
+test "a poll with only a held request waits once instead of spinning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 50_000_000 }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            let s = CliState {}
+            let batch = transport.Batch {}
+            cli_start(mut s, 0, transport.Request { url: test_url(port) })
+            let begun = std.sys.Clock.now()
+            while batch.data.is_empty() {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                cli_poll(mut s, 100, mut batch)
+            }
+            cli_hold(mut s, 0, true)
+            let turns = s.turn
+            let held = std.sys.Clock.now()
+            cli_poll(mut s, 200, mut batch)
+            let took = (std.sys.Clock.now() - held) / 1_000_000
+            assert batch.events.is_empty() && took >= 180 && took <= 400
+            assert s.turn - turns <= 2
+            cli_shutdown(std.sync.Mutex.new(s))
+            stop.store(true, .Release)
+            let stats = server.join()?
+            // Only what the socket buffers took: the server was slowed down.
+            assert stats.body_bytes < 50_000_000
         }
     }
 }

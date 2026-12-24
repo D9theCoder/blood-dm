@@ -64,21 +64,26 @@ priv fn test_note(mut replies: Vec<TestReply>, starts: Vec<u64>, batch: transpor
     ended
 }
 
-/// Polls until one request per start offset, numbered from 0, has ended.
-priv fn test_collect(starts: Vec<u64>) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
-    let replies: Vec<TestReply> = []
-    for _ in starts { replies.push(TestReply {}) }
+/// Polls until `count` more requests have ended.
+priv fn test_finish(mut replies: Vec<TestReply>, starts: Vec<u64>, count: u64) needs { transport.Transport, std.sys.Clock } {
     let batch = transport.Batch {}
     let begun = std.sys.Clock.now()
     let last = begun
     let ended: u64 = 0
-    while ended < starts.len() {
+    while ended < count {
         assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
         transport.Transport.poll(100, mut batch)
         assert batch.data.len() <= CURL_BATCH_BYTES && batch.now_ns >= last
         last = batch.now_ns
         ended += test_note(mut replies, starts, batch)
     }
+}
+
+/// Polls until one request per start offset, numbered from 0, has ended.
+priv fn test_collect(starts: Vec<u64>) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
+    let replies: Vec<TestReply> = []
+    for _ in starts { replies.push(TestReply {}) }
+    test_finish(mut replies, starts, starts.len())
     replies
 }
 
@@ -394,6 +399,189 @@ test "the wire request is exact, 1xx heads are skipped and a short body fails wi
             assert r[0].status == 200 && r[0].peer_ip == "127.0.0.1"
             assert test_header(r[0], "x-late") == "2" && test_header(r[0], "x-early") == ""
             assert r[0].failed == .Some(.Reset)
+        }
+    }
+}
+
+/// Polls until request 0 has at least `events` events.
+priv fn test_until(mut replies: Vec<TestReply>, events: u64) needs { transport.Transport, std.sys.Clock } {
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    while replies[0].events < events {
+        assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+        transport.Transport.poll(100, mut batch)
+        let _ = test_note(mut replies, [0, 0], batch)
+    }
+}
+
+priv fn assert_quiet(ms: u64) needs { transport.Transport, std.sys.Clock } {
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    transport.Transport.poll(ms, mut batch)
+    let took = (std.sys.Clock.now() - begun) / 1_000_000
+    assert batch.events.is_empty()
+    // Windows timers may end one 16 ms tick early.
+    assert took + 20 >= ms && took <= ms + 200
+}
+
+test "a hold in the middle of a body stops it and the rest arrives after the release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 1_048_576, paces: [loopback.Pace { bps: 2_097_152 }] }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            let replies: Vec<TestReply> = [TestReply {}]
+            test_until(mut replies, 2)
+            transport.Transport.hold(0, true)
+            transport.Transport.hold(0, true)
+            transport.Transport.hold(77, true)
+            assert replies[0].body_len > 0 && replies[0].body_len < 1_048_576
+            assert_quiet(100)
+            assert_quiet(200)
+            transport.Transport.hold(0, false)
+            transport.Transport.hold(0, false)
+            test_finish(mut replies, [0, 0], 1)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert replies[0].done
+            assert replies[0].body_len == 1_048_576 && replies[0].wrong == 0
+            assert stats.connections == 1
+        }
+    }
+}
+
+test "a hold before the head lets only the head through, for every body size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        for size in [0u64, 1000, 3_000_000] {
+            let stop = std.sync.Atomic.new(false)
+            let (listener, port) = loopback.listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = loopback.ServerOptions { size, first_byte_ms: 30 }
+            scope {
+                let server = fork { loopback.serve(listener, options, stop)? }
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                transport.Transport.hold(0, true)
+                let replies: Vec<TestReply> = [TestReply {}]
+                test_until(mut replies, 1)
+                assert replies[0].status == 200 && replies[0].events == 1
+                assert_quiet(200)
+                transport.Transport.hold(0, false)
+                test_finish(mut replies, [0, 0], 1)
+                stop.store(true, .Release)
+                let _ = server.join()?
+                assert replies[0].done
+                assert replies[0].body_len == size && replies[0].wrong == 0
+            }
+        }
+    }
+}
+
+test "a cancel ends a held request and the next one is not held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 3_000_000 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            transport.Transport.hold(0, true)
+            let replies: Vec<TestReply> = [TestReply {}]
+            test_until(mut replies, 1)
+            transport.Transport.cancel(0)
+            assert_quiet(50)
+            for _ in 0..2 {
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                let r = test_collect([0])
+                assert r[0].done
+                assert r[0].body_len == 3_000_000 && r[0].wrong == 0
+                // Holding a request that has ended must not reach the one that uses its connection next.
+                transport.Transport.hold(0, true)
+            }
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert stats.requests == 3 && stats.connections == 2
+        }
+    }
+}
+
+test "a held request does not slow the other one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 1_048_576, paces: [loopback.Pace { bps: 2_097_152 }] }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let begun = std.sys.Clock.now()
+            for id in 0..2 { transport.Transport.start(id, transport.Request { url: test_url(port) }) }
+            transport.Transport.hold(0, true)
+            let replies: Vec<TestReply> = [TestReply {}, TestReply {}]
+            test_finish(mut replies, [0, 0], 1)
+            let took = (std.sys.Clock.now() - begun) / 1_000_000
+            assert replies[1].done && replies[0].events == 1
+            assert took >= 400 && took <= 900
+            transport.Transport.hold(0, false)
+            test_finish(mut replies, [0, 0], 1)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            for r in replies { assert r.body_len == 1_048_576 && r.wrong == 0 }
+        }
+    }
+}
+
+test "a held unlimited body leaves at most 256 KiB and one curl buffer in memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 67_108_864 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let s = CurlState {}
+            let batch = transport.Batch {}
+            let replies: Vec<TestReply> = [TestReply {}]
+            curl_start(mut s, 0, transport.Request { url: test_url(port) })
+            curl_hold(mut s, 0, true)
+            let begun = std.sys.Clock.now()
+            let peak: u64 = 0
+            while std.sys.Clock.now() - begun < 1_000_000_000 {
+                curl_poll(mut s, 50, mut batch)
+                let _ = test_note(mut replies, [0], batch)
+                peak = std.num.max(peak, Native.buffered(s.ctx))
+            }
+            assert replies[0].status == 200 && replies[0].events == 1
+            assert peak > 0 && peak <= 262_144 + 524_288
+            curl_hold(mut s, 0, false)
+            let ended: u64 = 0
+            while ended == 0 {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                curl_poll(mut s, 100, mut batch)
+                ended = test_note(mut replies, [0], batch)
+            }
+            curl_close(mut s)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            assert replies[0].done && replies[0].body_len == 67_108_864 && replies[0].wrong == 0
+        }
+    }
+}
+
+test "a held request still reports its failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { test_answer_once(listener, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd")? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            transport.Transport.hold(0, true)
+            let r = test_collect([0])
+            let _ = server.join()?
+            assert r[0].status == 200 && r[0].body_len == 0 && r[0].failed == .Some(.Reset)
         }
     }
 }

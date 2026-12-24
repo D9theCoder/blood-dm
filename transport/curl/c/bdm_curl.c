@@ -9,6 +9,7 @@
 #include "bdm_curl.h"
 
 #define RING_BYTES ((size_t)2 * 1024 * 1024)
+#define HELD_BYTES ((size_t)256 * 1024)
 #define TOTAL_BYTES ((uint64_t)64 * 1024 * 1024)
 #define MAX_HEAD ((size_t)64 * 1024)
 #define MAX_PEER 64
@@ -32,6 +33,7 @@ typedef struct transfer {
     size_t announced;
     uint64_t announced_at;
     int paused;
+    int held;
 
     char *head;
     size_t head_len;
@@ -114,7 +116,8 @@ static size_t on_body(char *data, size_t size, size_t count, void *user) {
     transfer *t = user;
     size_t len = size * count;
     if (len > RING_BYTES) return CURL_WRITEFUNC_ERROR;
-    if (t->ring_len + len > RING_BYTES || t->owner->buffered + len > TOTAL_BYTES) {
+    size_t limit = t->held ? HELD_BYTES : RING_BYTES;
+    if (t->ring_len + len > limit || t->owner->buffered + len > TOTAL_BYTES) {
         t->paused = 1;
         return CURL_WRITEFUNC_PAUSE;
     }
@@ -402,9 +405,16 @@ void bdm_curl_cancel(uint64_t handle, uint64_t id) {
     }
 }
 
+void bdm_curl_hold(uint64_t handle, uint64_t id, uint32_t on) {
+    for (transfer *t = from_handle(handle)->first; t; t = t->next) {
+        if (t->id == id) t->held = on != 0;
+    }
+}
+
 static void drive(context *ctx) {
     for (transfer *t = ctx->first; t; t = t->next) {
-        if (t->paused && t->easy && t->ring_len < RING_BYTES / 2 && ctx->buffered < TOTAL_BYTES / 2) {
+        /* A held ring does not drain: to continue here would only pause again, in a busy loop. */
+        if (t->paused && !t->held && t->easy && t->ring_len < RING_BYTES / 2 && ctx->buffered < TOTAL_BYTES / 2) {
             /* This can call on_body, which may pause again. */
             t->paused = 0;
             CURLcode code = curl_easy_pause(t->easy, CURLPAUSE_CONT);
@@ -497,7 +507,7 @@ static int collect(transfer *t, output *out) {
         put_text(out, t->head, t->head_len);
         t->head_sent = 1;
     }
-    if (t->ring_len && out->count < out->cap && out->data_len < out->data_cap) {
+    if (!t->held && t->ring_len && out->count < out->cap && out->data_len < out->data_cap) {
         uint64_t room = out->data_cap - out->data_len;
         t->announced = room < t->ring_len ? (size_t)room : t->ring_len;
         t->announced_at = out->data_len;
@@ -506,7 +516,9 @@ static int collect(transfer *t, output *out) {
         ev->from = t->announced_at;
         ev->len = t->announced;
     }
-    if (!t->finished || t->announced != t->ring_len || out->count == out->cap) return 0;
+    if (!t->finished || out->count == out->cap) return 0;
+    /* A failure does not wait for the release. The bytes still in the ring are dropped then. */
+    if (t->held ? t->error == BDM_CURL_OK : t->announced != t->ring_len) return 0;
     if (t->error == BDM_CURL_OK) {
         emit(out, t, BDM_CURL_DONE);
         return 1;

@@ -42,6 +42,7 @@ pub extern service Native {
         allow_compression: u32,
     ) -> u32 = "bdm_curl_start";
     fn cancel(ctx: u64, id: u64) -> () = "bdm_curl_cancel";
+    fn hold(ctx: u64, id: u64, on: u32) -> () = "bdm_curl_hold";
     fn poll(
         ctx: u64,
         timeout_ms: u32,
@@ -75,6 +76,9 @@ pub layer Client: transport.Transport needs { Native, std.sys.Clock } {
     }
     fn cancel(id: u64) -> () {
         std.sync.Mutex.with(store, { mut s => curl_cancel(mut s, id) })
+    }
+    fn hold(id: u64, on: bool) -> () {
+        std.sync.Mutex.with(store, { mut s => curl_hold(mut s, id, on) })
     }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
         std.sync.Mutex.with(store, { mut s => curl_poll(mut s, timeout_ms, mut out) })
@@ -175,6 +179,10 @@ priv fn curl_event_id(ev: transport.Event) -> u64 {
 priv fn curl_cancel(mut s: CurlState, id: u64) needs { Native } {
     s.pending.retain({ ev => curl_event_id(ev) != id })
     if s.ctx != 0 { Native.cancel(s.ctx, id) }
+}
+
+priv fn curl_hold(mut s: CurlState, id: u64, on: bool) needs { Native } {
+    if s.ctx != 0 { Native.hold(s.ctx, id, if on { 1 } else { 0 }) }
 }
 
 /// The values of `BDM_CURL_BAD_URL` and up.

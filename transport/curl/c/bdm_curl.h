@@ -52,6 +52,8 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
                         const uint8_t *edge_ip, size_t edge_ip_len,
                         uint32_t allow_compression);
 void bdm_curl_cancel(uint64_t handle, uint64_t id);
+/* While `on` is not 0, poll announces no body bytes and no DONE for the request. */
+void bdm_curl_hold(uint64_t handle, uint64_t id, uint32_t on);
 
 /* Announces at most data_cap body bytes and stores their number in data_len. The caller must
  * fetch them with bdm_curl_take before it calls anything else. */

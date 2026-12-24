@@ -51,6 +51,7 @@ pub service Script {
     fn now_ns() -> u64;
     priv fn start(id: u64, req: transport.Request) -> ();
     priv fn cancel(id: u64) -> ();
+    priv fn hold(id: u64, on: bool) -> ();
     priv fn poll(timeout_ms: u64, mut out: transport.Batch) -> ();
 }
 
@@ -73,6 +74,9 @@ pub layer Script.Memory: Script {
     fn cancel(id: u64) -> () {
         std.sync.Mutex.with(store, { mut s => s.conns.retain({ c => c.id != id }) })
     }
+    fn hold(id: u64, on: bool) -> () {
+        std.sync.Mutex.with(store, { mut s => net_hold(mut s, id, on) })
+    }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
         std.sync.Mutex.with(store, { mut s => net_poll(mut s, timeout_ms, mut out) })
     }
@@ -81,6 +85,7 @@ pub layer Script.Memory: Script {
 pub layer Client: transport.Transport needs { Script } {
     fn start(id: u64, req: transport.Request) -> () { Script.start(id, req) }
     fn cancel(id: u64) -> () { Script.cancel(id) }
+    fn hold(id: u64, on: bool) -> () { Script.hold(id, on) }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () { Script.poll(timeout_ms, mut out) }
 }
 
@@ -111,6 +116,9 @@ priv struct NetConn {
     /// The request fails without a response.
     priv refused: Option<transport.Error> = .None
     priv first_ns: u64
+    /// When the body started, moved later by every hold.
+    priv body_ns: u64 = 0
+    priv held_at: Option<u64> = .None
     priv seed: u64 = 0
     priv from: u64 = 0
     priv len: u64 = 0
@@ -193,6 +201,22 @@ priv fn net_start(mut s: NetState, id: u64, req: transport.Request) {
     net_refuse(mut s, id, .Connect, "no scripted page answers ${req.url}")
 }
 
+priv fn net_hold(mut s: NetState, id: u64, on: bool) {
+    let now = s.now_ns
+    for i in 0..s.conns.len() {
+        if s.conns[i].id != id { continue }
+        if s.conns[i].held_at is .Some(at) {
+            if on { continue }
+            // The time before the body was due is not lost by the hold.
+            let from = std.num.max(at, s.conns[i].body_ns)
+            if now > from { s.conns[i].body_ns += now - from }
+            s.conns[i].held_at = .None
+        } else if on {
+            s.conns[i].held_at = .Some(now)
+        }
+    }
+}
+
 priv fn net_wants_range(p: Page, req: transport.Request) -> bool {
     if p.status != 200 || !p.ranges || req.range.is_none() { return false }
     let .Some(validator) = req.if_range else { return true }
@@ -227,10 +251,12 @@ priv fn net_answer(p: Page, id: u64, now_ns: u64, req: transport.Request) -> Net
     if !p.hide_length { net_header(mut head, "Content-Length", "$len") }
     for h in p.headers { net_header(mut head, h.name, h.value) }
     let cut = p.cut_after > 0 && p.cut_after < len
+    let first_ns = now_ns + std.num.min(p.first_byte_ms, NET_MAX_WAIT_MS) * 1_000_000
     NetConn {
         id
         head: .Some(head)
-        first_ns: now_ns + std.num.min(p.first_byte_ms, NET_MAX_WAIT_MS) * 1_000_000
+        first_ns
+        body_ns: first_ns
         seed: p.seed
         from
         len: if cut { p.cut_after } else { len }
@@ -247,9 +273,11 @@ priv fn net_chunk(c: NetConn) -> u64 {
 
 /// When the next event of `c` happens: a chunk arrives together with its last byte.
 priv fn net_due(c: NetConn) -> u64 {
-    if c.bps == 0 || c.head.is_some() || c.refused.is_some() { return c.first_ns }
+    if c.head.is_some() || c.refused.is_some() { return c.first_ns }
+    if c.held_at.is_some() { return std.u64.MAX }
+    if c.bps == 0 { return c.body_ns }
     let bytes = c.sent + net_chunk(c)
-    c.first_ns + bytes / c.bps * NET_NS_PER_S + (bytes % c.bps * NET_NS_PER_S + c.bps - 1) / c.bps
+    c.body_ns + bytes / c.bps * NET_NS_PER_S + (bytes % c.bps * NET_NS_PER_S + c.bps - 1) / c.bps
 }
 
 priv fn net_poll(mut s: NetState, timeout_ms: u64, mut out: transport.Batch) {
@@ -289,14 +317,15 @@ priv fn net_step(mut c: NetConn, mut out: transport.Batch) -> bool {
     if move head is .Some(h) {
         out.events.push(.Head { id, head: h })
     } else {
+        // Zero only for an empty body that was held.
         let len = net_chunk(c)
         let from = out.data.len()
         let at = c.from + c.sent
         net_fill(mut out.data, c.seed, at, at + len)
-        out.events.push(.Body { id, from, len })
+        if len > 0 { out.events.push(.Body { id, from, len }) }
         c.sent += len
     }
-    if c.sent < c.len { return false }
+    if c.sent < c.len || c.held_at.is_some() { return false }
     match c.end {
         .Done => out.events.push(.Done { id }),
         .Cut => {
