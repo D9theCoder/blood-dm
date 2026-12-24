@@ -1011,14 +1011,18 @@ priv fn shatter(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
     if since < 0.7 {
         let fade = 1.0 - part(since, 0.03, 0.7)
         soft_spot(mut v, x, y, size * 13.0, size * 13.0, 30, dye(INK_RUST, fade * fade * 0.8))
-        soft_spot(mut v, x, y, size * 3.2 * fade, size * 3.2 * fade, 26, dye(WHITE_HOT, fade))
+        // White for a few frames only, then an ember. A white glow that fades is grey.
+        let hot = 1.0 - part(since, 0.02, 0.16)
+        soft_spot(mut v, x, y, size * (1.2 + 1.6 * fade), size * (1.2 + 1.6 * fade), 26, dye(INK_BLOOD, fade * fade))
+        if hot > 0.0 { soft_spot(mut v, x, y, size * 3.4 * hot, size * 3.4 * hot, 26, dye(WHITE_HOT, hot)) }
     }
     if since < 1.9 {
         let cool = std.f32.exp(since * -2.6)
         for s in m.eclipse.shards {
             let spot = Spot.of(x + s.x, y + s.y, s.turn, s.size * (1.0 - 0.6 * part(since, 1.0, 1.9)))
             let (a, b, c) = (spot.put(2.1, 0.0), spot.put(-0.8, 0.34), spot.put(-0.5, -0.40))
-            let hot = tinge(dye(INK_RUST, 1.0), dye(WHITE_HOT, 1.0), ui.clamp01(cool * (0.2 + s.heat)))
+            let glow = tinge(dye(INK_RUST, 1.0), dye(INK_WET, 1.0), ui.clamp01(cool * (0.4 + s.heat)))
+            let hot = tinge(dye(WHITE_HOT, 1.0), glow, part(since, 0.02, 0.18))
             v.tri(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, hot, dye(0x3A0A14, 1.0), hot, 1.0, ui.engine.NO_CLIP, 0))
         }
     }
@@ -1033,6 +1037,14 @@ priv fn splinters(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     let since = m.eclipse.since
     let (x, y, _) = m.eclipse.logo_at(m.eclipse.seat)
     let all = std.f32.hypot(w, h)
+    if since < 0.55 {
+        // The rays of a light that is too strong for the lens.
+        let dim = 1.0 - part(since, 0.0, 0.55)
+        for (dx, dy, long) in [(1.0f32, 0.0f32, 0.62f32), (-1.0, 0.0, 0.62), (0.0, 1.0, 0.5), (0.0, -1.0, 0.5), (0.8, 0.6, 0.2), (-0.8, 0.6, 0.2), (0.8, -0.6, 0.2), (-0.8, -0.6, 0.2)] {
+            let far = all * long * dim * dim
+            needle(mut c, x + dx * far, y + dy * far, x, y, 1.0, tinge(dye(INK_WET, dim), dye(WHITE_HOT, dim), dim * dim), far * 0.95)
+        }
+    }
     if since < 0.85 {
         for i in 0..96 {
             let own = grain(i * 3 + 3000)
