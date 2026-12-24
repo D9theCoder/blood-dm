@@ -147,7 +147,7 @@ export async function load(sniffer, url, { headers = {}, sent = { "User-Agent": 
 
 /** The app behind a real local server. `states(id)` says how a download goes on. */
 export async function fakeApp(test, { token = "secret", states = () => "running", status = 201 } = {}) {
-  const app = { token, states, status, added: new Map(), pages: [], pageStatus: 204, removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
+  const app = { token, states, status, forgets: 0, added: new Map(), pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -183,9 +183,16 @@ export async function fakeApp(test, { token = "secret", states = () => "running"
       if (app.pageStatus === 204) app.pages.push(JSON.parse(body));
       return answer(app.pageStatus);
     }
+    if (request.method === "POST" && request.url === "/v1/probe") {
+      app.probed.push(JSON.parse(body));
+      const found = app.probes.length > 1 ? app.probes.shift() : app.probes[0];
+      return typeof found === "number" || !found ? answer(found ?? 404) : answer(200, found);
+    }
     if (request.method === "POST") {
       if (app.status !== 201) return answer(app.status);
-      app.added.set(++nextId, JSON.parse(body));
+      const video = JSON.parse(body);
+      if (video.format_id && app.forgets-- > 0) return answer(409);
+      app.added.set(++nextId, video);
       return answer(201, { id: nextId });
     }
     if (request.method === "DELETE") {

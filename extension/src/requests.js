@@ -1,11 +1,16 @@
+import { AppError } from "./app.js";
 import { headersFor } from "./headers.js";
+import { Qualities } from "./qualities.js";
 import { OFTEN } from "./refresh.js";
 import { isWeb, postOnX, wholeAddress, withoutFragment } from "./rules.js";
 import { isHidden, readSettings, saveSettings, withSite } from "./settings.js";
-import { kindWords, nameForApp, nameWords, reasonWords } from "./words.js";
+import { endingOf, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "./words.js";
 
 const MOST_SOURCES = 20;
 const LONGEST_ADDRESS = 8192;
+const LONGEST_FORMAT = 1000;
+/** Only the app knows what is behind these. */
+const LISTED = ["page", "playlist"];
 
 /** The addresses in a message from a page. Nothing in it can be trusted. */
 function sourcesIn(sources) {
@@ -35,6 +40,7 @@ export class Requests {
   #sniffer;
   #refresh;
   #sync;
+  #qualities;
 
   constructor(browser, app, sniffer, refresh, sync) {
     this.#browser = browser;
@@ -42,15 +48,17 @@ export class Requests {
     this.#sniffer = sniffer;
     this.#refresh = refresh;
     this.#sync = sync;
+    this.#qualities = new Qualities(browser, app);
   }
 
   answer(message, sender) {
-    const { type, tabId, url } = message ?? {};
+    const { type, tabId, url, format, start } = message ?? {};
     if (this.#isFromPage(sender)) return this.#answerPage(message ?? {}, sender);
     if (type === "state") return this.#state();
     if (type === "list") return this.#list(tabId);
-    if (type === "download") return this.#download(tabId, url);
-    if (type === "check") return this.#check(tabId);
+    if (type === "qualities") return this.#find(tabId, url, start === true);
+    if (type === "download") return this.#download(tabId, url, format);
+    if (type === "choose") return this.#choose(tabId, url);
     return Promise.resolve(null);
   }
 
@@ -81,8 +89,9 @@ export class Requests {
         words: kindWords(entry),
       }));
     }
-    if (type === "overlay-download") {
-      const { error } = await this.#download(tabId, url);
+    if (type === "overlay-qualities") return this.#find(tabId, url, true);
+    if (type === "overlay-download" || type === "overlay-choose") {
+      const { error } = await (type === "overlay-choose" ? this.#choose(tabId, url) : this.#download(tabId, url, message.format));
       return error ? { error: reasonWords(error) } : {};
     }
     if (type === "overlay-hide") {
@@ -124,45 +133,89 @@ export class Requests {
     }));
   }
 
-  async #download(tabId, url) {
-    const entry = (await this.#sniffer.entries(tabId)).find((one) => one.url === url);
+  /** The found video with this address. Without an address it is the page itself, where the app looks with its own means and with yt-dlp. */
+  async #entry(tabId, tab, url) {
+    if (url !== undefined) return (await this.#sniffer.entries(tabId)).find((one) => one.url === url);
+    return isWeb(tab.url ?? "") ? { kind: "page", url: withoutFragment(tab.url), frame: 0 } : undefined;
+  }
+
+  /** What the app needs to load a video as this browser would. */
+  async #handoff(entry, tabId, tab) {
+    const { url, kind, frame } = entry;
+    const isPage = kind === "page";
+    const pageUrl = isPage ? url : (tab.url ?? "");
+    const headers = entry.headers ?? (await headersFor(this.#browser, url, tabId, isPage && frame === 0 ? url : tab.url));
+    if (!headers) throw new AppError("failed");
+    return { url, page_url: pageUrl, file_name: nameForApp(entry, tab.title), headers, stream: kind === "playlist" };
+  }
+
+  /** The qualities of one video for a menu. The address stays here. */
+  async #find(tabId, url, start) {
+    const tab = await this.#tab(tabId);
+    const entry = await this.#entry(tabId, tab, url);
+    if (!entry) return this.#refused("gone");
+    const name = nameWords(entry, tab.title);
+    if (!LISTED.includes(entry.kind)) {
+      const label = [entry.kind === "audio" ? "Audio" : "Video", endingOf(entry)].filter(Boolean).join(" ");
+      return { name, qualities: [{ format: "", label, words: entry.size ? sizeWords(entry.size) : "" }], needsTool: "" };
+    }
+    try {
+      const { title, error, words, ...found } = await this.#qualities.find(entry.url, () => this.#question(entry, tabId, tab), { start });
+      if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, name };
+      return { name: entry.kind === "page" && title ? title : name, ...found };
+    } catch (error) {
+      return { ...this.#refused(error.reason), name };
+    }
+  }
+
+  #refused(reason) {
+    return { error: reasonWords(reason), reason: reason ?? "failed", qualities: [], needsTool: "" };
+  }
+
+  async #question(entry, tabId, tab) {
+    return { ...(await this.#handoff(entry, tabId, tab)), title: nameWords(entry, tab.title) };
+  }
+
+  /** `format` is one of the found qualities. Without it, the app takes a file or a playlist as it is and shows a page to the user. */
+  async #download(tabId, url, format) {
+    const tab = await this.#tab(tabId);
+    const entry = await this.#entry(tabId, tab, url);
     if (!entry) return { error: "gone" };
+    const hasFormat = typeof format === "string" && format !== "" && format.length <= LONGEST_FORMAT;
+    if (entry.kind === "page" && !hasFormat) return this.#openPage(entry, tabId, tab);
+    return this.#hand(async () => {
+      const video = await this.#handoff(entry, tabId, tab);
+      if (!hasFormat) return this.#app.add(video);
+      const chosen = { ...video, format_id: format, start_now: true, show_dialog: false };
+      try {
+        return await this.#app.add(chosen);
+      } catch (error) {
+        if (error.reason !== "gone") throw error;
+        // The app forgets its answers after some minutes, and when it closes.
+        await this.#qualities.find(entry.url, () => this.#question(entry, tabId, tab), { start: true, again: true });
+        return this.#app.add(chosen);
+      }
+    }, tab.url ?? "");
+  }
+
+  /** The user decides in the app, where the folders are. */
+  async #choose(tabId, url) {
     const tab = await this.#tab(tabId);
-    if (entry.kind === "page") return this.#openPage(entry, tabId, tab);
-    const headers = entry.headers ?? (await headersFor(this.#browser, url, tabId, tab.url));
-    if (!headers) return { error: "failed" };
+    const entry = await this.#entry(tabId, tab, url);
+    return entry ? this.#openPage(entry, tabId, tab) : { error: url === undefined ? "bad_address" : "gone" };
+  }
+
+  #openPage(entry, tabId, tab) {
+    return this.#hand(async () => this.#app.openPage(await this.#handoff(entry, tabId, tab)), entry.kind === "page" ? entry.url : (tab.url ?? ""));
+  }
+
+  async #hand(send, page) {
     try {
-      await this.#app.add({
-        url,
-        page_url: tab.url ?? "",
-        file_name: nameForApp(entry, tab.title),
-        headers,
-        stream: entry.kind === "playlist",
-      });
+      await send();
     } catch (error) {
       return { error: error.reason ?? "failed" };
     }
-    await this.#refresh.handedOver(tab.url ?? "");
-    return {};
-  }
-
-  /** Nothing was found in this page, so the app looks at it with its own means and with yt-dlp. */
-  async #check(tabId) {
-    const tab = await this.#tab(tabId);
-    if (!isWeb(tab.url ?? "")) return { error: "bad_address" };
-    return this.#openPage({ kind: "page", url: withoutFragment(tab.url), frame: 0 }, tabId, tab);
-  }
-
-  async #openPage(entry, tabId, tab) {
-    const { url, frame } = entry;
-    const headers = await headersFor(this.#browser, url, tabId, frame === 0 ? url : tab.url);
-    if (!headers) return { error: "failed" };
-    try {
-      await this.#app.openPage({ url, page_url: url, file_name: nameForApp(entry, tab.title), headers, stream: false });
-    } catch (error) {
-      return { error: error.reason ?? "failed" };
-    }
-    await this.#refresh.handedOver(url);
+    await this.#refresh.handedOver(page);
     return {};
   }
 

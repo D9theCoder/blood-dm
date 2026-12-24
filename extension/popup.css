@@ -58,7 +58,19 @@ ul { max-height: 320px; overflow-y: auto; list-style: none; }
 .texts { flex: 1; min-width: 0; }
 .name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .kind { color: var(--quiet); font-size: 12px; line-height: 16px; }
-.reason { color: var(--amber); font-size: 12px; line-height: 16px; }
+.reason { color: var(--quiet); font-size: 12px; line-height: 16px; }
+.reason.error { color: var(--amber); }
+.reason:empty { display: none; }
+
+.listed { flex-wrap: wrap; row-gap: 6px; }
+.qualities { display: grid; flex-basis: 100%; gap: 4px; }
+.quality { display: flex; align-items: baseline; gap: 6px; padding: 4px 10px; text-align: left; }
+.quality .label { font-weight: 600; }
+.quality .size { color: var(--quiet); font-size: 12px; }
+.quality .state { margin-left: auto; color: var(--green); font-size: 12px; }
+.quality[aria-disabled="true"] { cursor: default; }
+.choose { justify-self: start; padding: 2px 0; border: 0; background: none; color: var(--quiet); font-size: 12px; }
+.choose:hover { background: none; color: var(--text); text-decoration: underline; }
 
 button {
   border: 1px solid var(--line);
@@ -71,7 +83,7 @@ button {
 }
 button:hover { background: var(--line); }
 
-.download, #allow, #check {
+.download, .install, #allow, #check {
   flex: none;
   min-width: 92px;
   padding: 5px 12px;
@@ -79,9 +91,9 @@ button:hover { background: var(--line); }
   background: var(--red);
   font-weight: 600;
 }
-.download:hover, #allow:hover, #check:hover { background: var(--red-hover); }
-.download:active, #allow:active, #check:active { background: var(--red-pressed); }
-.download[aria-disabled="true"], #check[aria-disabled="true"] {
+.download:hover, .install:hover, #allow:hover, #check:hover { background: var(--red-hover); }
+.download:active, .install:active, #allow:active, #check:active { background: var(--red-pressed); }
+.download[aria-disabled="true"], .install[aria-disabled="true"] {
   border-color: var(--line);
   background: var(--raised);
   color: var(--quiet);
@@ -91,7 +103,6 @@ button:hover { background: var(--line); }
 #permission { padding: 4px 16px; }
 #allow { margin-top: 10px; }
 #check { margin: 8px 16px 0; }
-#check-reason { padding: 4px 16px 0; }
 #more { margin: 8px 16px 0; padding: 4px 12px; }
 
 :focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }

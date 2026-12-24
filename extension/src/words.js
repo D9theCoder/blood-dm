@@ -13,6 +13,8 @@ const REASON_WORDS = {
   busy: "blood-dm is busy. Try again soon.",
   bad_address: "blood-dm cannot use this link.",
   too_old: "Update blood-dm, then try again.",
+  slow: "This takes too long. Try again soon.",
+  none: "There is no video here that blood-dm can download.",
   gone: "The page changed. Play the video again.",
 };
 
@@ -38,6 +40,12 @@ export function sizeWords(bytes) {
   }
   const number = size < 10 ? Math.floor(size * 10) / 10 : Math.floor(size);
   return `${number} ${units[unit]}`;
+}
+
+/** The kind of a file as its ending, such as "MP4". */
+export function endingOf({ url, type, name }) {
+  const own = /\.(\w{2,4})$/.exec(name ?? fileName(url))?.[1] ?? "";
+  return (EXTENSIONS[type]?.slice(1) ?? own).toUpperCase();
 }
 
 export function kindWords({ kind, size }) {

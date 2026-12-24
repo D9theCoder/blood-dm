@@ -17,7 +17,7 @@
   const LONGEST_ADDRESS = 8192;
   const SHORTEST_SOUND = 30;
   const GAP = 12;
-  const MENU = { width: 300, height: 200 };
+  const MENU = { width: 256, height: 240, most: 420 };
   // Players that load late keep the address here until somebody presses Play.
   const LATE = ["data-src", "data-hls", "data-video-src", "data-file"];
   const FILM_TAGS = new Set(["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]);
@@ -34,26 +34,34 @@
     [hidden] { display: none !important; }
     .box { position: relative; display: flex; width: max-content; color: #F6F0F0; font: 13px/18px "Segoe UI Variable", "Segoe UI", sans-serif; text-align: left; }
     button { margin: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background-color 120ms ease-out; }
-    .pill, .close { height: 32px; background: #C81E3A; }
-    .pill { padding: 0 6px 0 14px; border-radius: 16px 0 0 16px; font-weight: 600; white-space: nowrap; }
-    .close { width: 30px; padding: 0; border-radius: 0 16px 16px 0; font-size: 16px; text-align: center; }
-    .pill:hover, .close:hover { background: #D8324C; }
-    .pill:active, .close:active { background: #A5162F; }
-    .menu { position: absolute; top: 38px; right: 0; width: min(${MENU.width}px, calc(100vw - 16px)); max-height: 320px; overflow-y: auto; border: 1px solid #3A2E32; border-radius: 8px; background: #171314; box-shadow: 0 8px 24px rgb(0 0 0 / 50%); }
-    .menu.up { top: auto; bottom: 38px; }
+    .pill { display: block; width: 30px; height: 30px; padding: 0; border: 1px solid #3A2E32; border-radius: 8px; background: #141112; opacity: 0.78; transition: opacity 120ms ease-out, background-color 120ms ease-out; }
+    .pill:hover, .pill:focus-visible, .pill[aria-expanded="true"] { background: #221C1E; opacity: 1; }
+    .pill:active { background: #2B2326; }
+    .pill svg { display: block; width: 28px; height: 28px; }
+    .close { position: absolute; top: 5px; right: 30px; width: 20px; height: 20px; padding: 0; border-radius: 10px 0 0 10px; background: #141112; color: #B3A6A9; font-size: 13px; line-height: 18px; text-align: center; visibility: hidden; }
+    .box:hover .close, .box:focus-within .close { visibility: visible; }
+    .close:hover { background: #221C1E; color: #F6F0F0; }
+    .menu { position: absolute; top: 36px; right: 0; width: min(${MENU.width}px, calc(100vw - 16px)); max-height: ${MENU.most}px; overflow-y: auto; color-scheme: dark; scrollbar-width: thin; border: 1px solid #3A2E32; border-radius: 8px; background: #171314; box-shadow: 0 8px 24px rgb(0 0 0 / 50%); }
+    .menu.up { top: auto; bottom: 36px; }
     .menu.left { right: auto; left: 0; }
-    .row, .more, .hide { display: block; width: 100%; padding: 8px 12px; }
-    .row { border-bottom: 1px solid #221C1E; }
-    .row:hover, .more:hover, .hide:hover { background: #221C1E; }
+    .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .title { padding: 8px 12px 6px; color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .row { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 6px 12px; }
+    .row .label { font-weight: 600; white-space: nowrap; }
+    .row .state { margin-left: auto; color: #4DBD83; font-size: 12px; }
+    .other { display: block; }
+    .choose, .install, .more, .hide, .dismiss { display: block; width: 100%; padding: 6px 12px; }
+    .row:hover, .choose:hover, .install:hover, .more:hover, .hide:hover, .dismiss:hover { background: #221C1E; }
     .row[aria-disabled="true"] { cursor: default; }
-    .name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-    .words, .status, .more, .hide { color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .words, .status, .choose, .more, .hide, .dismiss { color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .install { color: #F6F0F0; font-weight: 600; }
     .status { padding: 0 12px; }
-    .status.sent { color: #4DBD83; }
     .status.error { color: #E8A93E; }
-    .status:not(:empty) { padding: 8px 12px; }
+    .status:not(:empty) { padding: 6px 12px 8px; }
+    .foot { position: sticky; bottom: 0; display: flex; border-top: 1px solid #221C1E; background: #171314; }
+    .foot .hide { width: auto; flex: 1; white-space: nowrap; }
+    .foot .dismiss { width: auto; white-space: nowrap; }
     :focus-visible { outline: 2px solid #FF6176; outline-offset: -2px; }
-    .pill:focus-visible, .close:focus-visible { outline-color: #F6F0F0; }
     @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   `;
 
@@ -204,6 +212,23 @@
     return made;
   }
 
+  const DROP = "M14 4.2C13 6.4 7.6 12.3 7.6 16.6a6.4 6.4 0 0 0 12.8 0C20.4 12.3 15 6.4 14 4.2Z";
+  const ARROW = "M14 11.6V17.2M11.6 15 14 17.4 16.4 15M11.4 19.9H16.6";
+
+  function shape(name, attributes) {
+    const made = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [key, value] of Object.entries(attributes)) made.setAttribute(key, value);
+    return made;
+  }
+
+  /** The drop of blood-dm with an arrow. Drawn here, because a page can forbid pictures from other places. */
+  function icon() {
+    const svg = shape("svg", { viewBox: "0 0 28 28", "aria-hidden": "true" });
+    const line = { fill: "none", stroke: "#F6F0F0", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round" };
+    svg.append(shape("path", { d: DROP, fill: "#C81E3A" }), shape("path", { d: ARROW, ...line }));
+    return svg;
+  }
+
   /** A page can make events too. Only those of a person count. */
   function on(target, type, listener) {
     target.addEventListener(type, (event) => {
@@ -211,23 +236,28 @@
     });
   }
 
-  /** The button on the video, with its list. */
+  /** The button on the video, with its menu. */
   class Pill {
     /** What the list is about: the sources of the video under the button, and its post. */
     subject = () => ({});
     #host = document.createElement("div");
     #box = element("div", "box");
-    #button = element("button", "pill", "Download this video");
+    #button = element("button", "pill");
     #menu = element("div", "menu");
     #opening = 0;
+    #onDismiss;
 
     constructor(onDismiss) {
+      this.#onDismiss = onDismiss;
+      this.#button.append(icon());
+      this.#button.title = "Download this video";
+      this.#button.setAttribute("aria-label", "Download this video");
       const close = element("button", "close", "×");
       close.setAttribute("aria-label", "Hide this button");
       close.title = "Hide this button";
       this.#button.setAttribute("aria-expanded", "false");
       this.#menu.setAttribute("role", "group");
-      this.#menu.setAttribute("aria-label", "Videos on this page");
+      this.#menu.setAttribute("aria-label", "Qualities of this video");
       this.#menu.hidden = true;
       this.#box.append(this.#button, close, this.#menu);
 
@@ -261,7 +291,9 @@
       const placed = this.#host.getBoundingClientRect();
       if (Math.abs(placed.left - x) > 1 || Math.abs(placed.top - y) > 1) this.#move(2 * x - placed.left, 2 * y - placed.top);
       const below = window.innerHeight - y;
-      this.#menu.className = ["menu", below < MENU.height && y > below && "up", x + width < MENU.width && "left"].filter(Boolean).join(" ");
+      const isUp = below < MENU.height && y > below;
+      this.#menu.className = ["menu", isUp && "up", x + width < MENU.width && "left"].filter(Boolean).join(" ");
+      this.#menu.style.setProperty("max-height", `${Math.max(120, Math.min(MENU.most, (isUp ? y : below - 36) - GAP))}px`);
     }
 
     hide() {
@@ -320,51 +352,103 @@
       }
     }
 
+    /** Asks what the video under the button offers. The list of the page starts with that one. */
     async #open() {
-      const opening = ++this.#opening;
-      const status = element("div", "status", "Looking for videos");
-      status.setAttribute("role", "status");
-      this.#menu.replaceChildren(status);
-      this.#menu.hidden = false;
-      this.#button.setAttribute("aria-expanded", "true");
-
+      const opening = this.#wait();
       const entries = (await ask({ type: "overlay-list", ...this.subject() })) ?? [];
       if (opening !== this.#opening) return;
-      status.textContent = entries.length > 0 ? "" : "No videos found yet. Play the video, then try again.";
-      const row = (entry) => this.#row(entry, status);
-      const rows = entries.filter(({ extra }) => !extra).map(row);
-      const waiting = entries.filter(({ extra }) => extra);
+      await this.#show(entries.find(({ extra }) => !extra), entries);
+    }
+
+    #wait() {
+      const status = element("div", "status", "Finding qualities…");
+      status.setAttribute("role", "status");
+      this.#menu.replaceChildren(status, this.#foot());
+      this.#menu.hidden = false;
+      this.#button.setAttribute("aria-expanded", "true");
+      return ++this.#opening;
+    }
+
+    /** Without an entry it is about the page itself: the app can find a video that nobody sees here. */
+    async #show(entry, entries) {
+      const opening = this.#wait();
+      const found = await ask({ type: "overlay-qualities", url: entry?.url });
+      if (opening !== this.#opening) return;
+      const { name = entry?.name ?? "", qualities = [], needsTool = "", error } = found ?? { error: "This did not work. Try again." };
+      const title = element("div", "name title", name);
+      title.title = name;
+      const status = element("div", "status");
+      status.setAttribute("role", "status");
+      const say = (text, isError = false) => {
+        status.className = isError ? "status error" : "status";
+        status.textContent = text;
+      };
+      if (error) say(error, true);
+      else if (qualities.length === 0) say(`This video needs ${needsTool}, free software.`);
+
+      const parts = [title, ...qualities.map((quality) => this.#row(entry, quality, say)), status];
+      const choose = (className, text) => this.#send(element("button", className, text), { type: "overlay-choose", url: entry?.url }, say);
+      if (needsTool) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
+      if (qualities.length > 0 || (error && found)) parts.push(choose("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
+      const others = entries.filter((one) => one !== entry);
+      if (others.length > 0) parts.push(this.#more(others, entries));
+      this.#menu.replaceChildren(...parts, this.#foot());
+    }
+
+    #foot() {
+      const foot = element("div", "foot");
       const hide = element("button", "hide", "Hide on this site");
       on(hide, "click", () => {
         this.hide();
         void ask({ type: "overlay-hide" });
       });
-      const more = element("button", "more", `Show ${waiting.length} more`);
-      on(more, "click", () => {
-        const added = waiting.map(row);
-        more.replaceWith(...added);
-        added[0].focus();
-      });
-      this.#menu.replaceChildren(...rows, ...(waiting.length > 0 ? [more] : []), status, hide);
+      const dismiss = element("button", "dismiss", "Hide button");
+      on(dismiss, "click", this.#onDismiss);
+      foot.append(hide, dismiss);
+      return foot;
     }
 
-    #row({ url, isPage, name, words }, status) {
-      const button = element("button", "row");
-      const nameLine = element("div", "name", name);
-      nameLine.title = name;
-      const wordLine = element("div", "words", isPage ? "Choose quality in blood-dm" : words);
-      button.append(nameLine, wordLine);
+    #more(others, entries) {
+      const more = element("button", "more", others.length === 1 ? "Show 1 more video" : `Show ${others.length} more videos`);
+      on(more, "click", () => {
+        const rows = others.map((entry) => {
+          const row = element("button", "row other");
+          const name = element("div", "name", entry.name);
+          name.title = entry.name;
+          row.append(name, element("div", "words", entry.words));
+          on(row, "click", () => {
+            this.#button.focus();
+            void this.#show(entry, entries);
+          });
+          return row;
+        });
+        more.replaceWith(...rows);
+        rows[0].focus();
+      });
+      return more;
+    }
+
+    #row(entry, { format, label, words }, say) {
+      const row = element("button", "row");
+      const state = element("span", "state");
+      row.append(element("span", "label", label), element("span", "words", words && `· ${words}`), state);
+      const tell = (text) => (state.textContent = text);
+      return this.#send(row, { type: "overlay-download", url: entry?.url, format }, say, tell);
+    }
+
+    /** Lets `button` send one message. A second click does nothing, unless the first one failed. */
+    #send(button, message, say, tell = say) {
       on(button, "click", async () => {
         if (button.getAttribute("aria-disabled") === "true") return;
         button.setAttribute("aria-disabled", "true");
-        status.className = "status";
-        status.textContent = "Sending to blood-dm";
-        const answer = await ask({ type: "overlay-download", url });
+        say("");
+        tell(message.format === undefined ? "Opening blood-dm…" : "Downloading…");
+        const answer = await ask(message);
         const failed = !answer || answer.error;
-        status.className = failed ? "status error" : "status sent";
-        status.textContent = failed ? (answer?.error ?? "This did not work. Try again.") : "Sent to blood-dm";
-        if (failed) button.setAttribute("aria-disabled", "false");
-        else wordLine.textContent = "Sent";
+        tell(failed ? "" : message.format === undefined ? "Sent to blood-dm" : "Started");
+        if (!failed) return;
+        say(answer?.error ?? "This did not work. Try again.", true);
+        button.setAttribute("aria-disabled", "false");
       });
       return button;
     }

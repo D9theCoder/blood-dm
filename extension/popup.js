@@ -1,5 +1,5 @@
 import { browser } from "./src/browser.js";
-import { showCheck, showEntries, showPages } from "./src/popup-view.js";
+import { PAGE, showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
 import { isHidden, readSettings, saveSettings, withoutSite } from "./src/settings.js";
 import { APP_WORDS } from "./src/words.js";
@@ -11,6 +11,7 @@ async function showState() {
   const state = await ask({ type: "state" });
   find("state").textContent = APP_WORDS[state] ?? "";
   find("state").dataset.state = state;
+  return state;
 }
 
 const activeTab = async () => (await browser.tabs.query({ active: true, currentWindow: true }))[0];
@@ -19,9 +20,17 @@ async function showFound() {
   const tab = await activeTab();
   const entries = tab ? await ask({ type: "list", tabId: tab.id }) : [];
   const parts = { list: find("list"), more: find("more"), empty: find("empty") };
-  showEntries(document, parts, entries ?? [], ({ url }) => ask({ type: "download", tabId: tab.id, url }));
-  const isPossible = !entries?.length && isWeb(tab?.url ?? "");
-  showCheck({ check: find("check"), reason: find("check-reason") }, isPossible, () => ask({ type: "check", tabId: tab.id }));
+  const about = ({ kind, url }, message) => ask({ ...message, tabId: tab.id, url: kind === PAGE ? undefined : url });
+  const actions = {
+    download: (entry, format) => about(entry, { type: "download", format }),
+    choose: (entry) => about(entry, { type: "choose" }),
+    // Only a click may start a closed app.
+    qualities: async (entry, isClick) => (isClick || (await ready) === "ready" ? about(entry, { type: "qualities", start: isClick }) : null),
+  };
+  showEntries(document, parts, entries ?? [], actions);
+  showCheck(find("check"), !entries?.length && isWeb(tab?.url ?? ""), () => {
+    showEntries(document, parts, [{ kind: PAGE, name: tab.title || tab.url }], actions, true);
+  });
 }
 
 /** A field that somebody types in keeps its text. */
@@ -62,6 +71,6 @@ async function showSettings() {
 }
 
 find("version").textContent = `blood-dm v${browser.runtime.getManifest().version}`;
-showState();
+const ready = showState();
 showPages({ permission: find("permission"), pages: find("pages"), allow: find("allow") }, browser.permissions, showFound);
 showSettings();

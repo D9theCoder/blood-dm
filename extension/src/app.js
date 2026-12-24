@@ -4,7 +4,7 @@ const HOST = "com.blood_dm.host";
 const ANSWER_WITHIN = 5000;
 const LARGEST_BODY = 1024 * 1024;
 
-/** Why the app did not take something: "not_installed", "not_running", "not_started", "busy", "bad_address", "unknown", "too_old" or "failed". */
+/** Why the app did not take something: "not_installed", "not_running", "not_started", "busy", "bad_address", "unknown", "too_old", "slow" or "failed". */
 export class AppError extends Error {
   constructor(reason) {
     super(reason);
@@ -12,7 +12,7 @@ export class AppError extends Error {
   }
 }
 
-const REASONS = { 400: "bad_address", 404: "unknown", 503: "busy" };
+const REASONS = { 400: "bad_address", 404: "unknown", 409: "gone", 503: "busy" };
 
 export class App {
   #browser;
@@ -57,6 +57,15 @@ export class App {
     }
   }
 
+  /** What a page or a playlist offers. The app answers at once, and mostly it has to be asked again. Its window stays away. */
+  async probe(question, start) {
+    try {
+      return await this.#call("POST", "/v1/probe", { body: question, start, quiet: true });
+    } catch (error) {
+      throw error.reason === "unknown" ? new AppError("too_old") : error;
+    }
+  }
+
   async downloadState(id) {
     return (await this.#call("GET", `/v1/downloads/${id}`)).state;
   }
@@ -79,11 +88,11 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
-  async #call(method, path, { body, start = false } = {}) {
+  async #call(method, path, { body, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");
     for (let again = true; ; again = false) {
-      const connection = await this.#connect(start);
+      const connection = await this.#connect(start, quiet);
       const response = await this.#send(connection, method, path, text);
       if (response && response.status !== 401 && response.status !== 403) {
         if (!response.ok) throw new AppError(REASONS[response.status] ?? "failed");
@@ -128,11 +137,11 @@ export class App {
     if (now?.token === token && now.port === port) await this.#browser.storage.session.remove("connection");
   }
 
-  async #connect(start) {
+  async #connect(start, quiet = false) {
     const stored = await this.#stored();
     if (stored) return stored;
     if (this.#asking && (this.#asking.start || !start)) return this.#asking.answer;
-    const asking = { start, answer: this.#askHost(start) };
+    const asking = { start, answer: this.#askHost(start, quiet) };
     this.#asking = asking;
     try {
       return await asking.answer;
@@ -146,10 +155,11 @@ export class App {
     return isFirefox(this.#browser) ? { origin: this.#browser.runtime.getURL("").replace(/\/$/, "") } : {};
   }
 
-  async #askHost(start) {
+  /** `quiet`: an app that has to start stays in the tray. */
+  async #askHost(start, quiet) {
     let answer;
     try {
-      answer = await this.#browser.runtime.sendNativeMessage(HOST, { type: "connect", start, ...this.#origin() });
+      answer = await this.#browser.runtime.sendNativeMessage(HOST, { type: "connect", start, ...(start && quiet && { quiet }), ...this.#origin() });
     } catch {
       throw new AppError("not_installed");
     }

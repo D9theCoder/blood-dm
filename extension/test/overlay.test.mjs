@@ -111,10 +111,11 @@ async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
   html.append(...media);
   const document = new Node("document");
   document.append(html);
-  Object.assign(document, { documentElement: html, hidden, baseURI: PAGE, fullscreenElement: null, createElement: (name) => new Node(name) });
+  Object.assign(document, { documentElement: html, hidden, baseURI: PAGE, fullscreenElement: null, createElement: (name) => new Node(name), createElementNS: (_, name) => new Node(name) });
   const timers = [];
   const page = { document, html, messages: [], now: 1000, storageListeners: [], timers };
-  page.answers = { "overlay-state": { show: true }, "overlay-list": [], "overlay-seen": {}, "overlay-download": {}, "overlay-hide": {}, ...answers };
+  page.answers = { "overlay-state": { show: true }, "overlay-list": [], "overlay-seen": {}, "overlay-download": {}, "overlay-choose": {}, "overlay-hide": {}, ...answers };
+  page.answers["overlay-qualities"] ??= { name: "Film", qualities: [{ format: "v-1", label: "1080p MP4", words: "~48 MB" }], needsTool: "" };
   const window = Object.assign(new Node("window"), { innerWidth: 1280, innerHeight: 720 });
   window.top = isTop ? window : {};
   const timer = (listener, time, every) => (timers.push({ listener, at: page.now + time, every }), timers.at(-1));
@@ -155,6 +156,7 @@ async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
           page.messages.push(JSON.parse(JSON.stringify(message)));
           const answer = page.answers[message.type];
           if (answer instanceof Error) throw answer;
+          if (typeof answer === "function") return answer(message);
           return answer;
         },
       },
@@ -195,7 +197,9 @@ test("a playing video gets one button at its top right, in a closed root", async
   const host = page.host();
   assert.equal(host.mode, "closed");
   assert.deepEqual([host.styles.position, host.styles["z-index"], host.styles.left, host.styles.top], ["fixed", "2147483647", "728px", "62px"]);
-  assert.equal(page.part("pill").textContent, "Download this video");
+  const icon = page.part("pill");
+  assert.deepEqual([icon.getAttribute("aria-label"), icon.title, icon.textContent], ["Download this video", "Download this video", ""]);
+  assert.deepEqual(icon.all().map(({ localName }) => localName), ["svg", "path", "path"]);
   assert.deepEqual(page.leaked, ["__bloodDmOverlay"]);
   page.mutate();
   await page.pass(3000);
@@ -392,62 +396,117 @@ test("a hidden document does nothing, a busy page is looked at twice a second at
   await empty.pass(5000);
 });
 
+const lines = (page, className) => page.host().closedRoot.find(className).map((node) => node.children.map(({ textContent }) => textContent).join(" ").trim());
+
 test("only a person can press the button", async () => {
-  const page = await run([player()], { answers: { "overlay-list": [{ url: "u", isPage: false, extra: false, name: "n", words: "Video" }] } });
+  const page = await run([player()], { answers: { "overlay-list": [{ url: "u", extra: false, name: "n", words: "Video" }] } });
   await page.click(page.part("pill"), false);
   assert.ok(page.part("menu").hidden);
   await page.click(page.part("pill"));
   assert.ok(!page.part("menu").hidden);
-  await page.click(page.part("row"), false);
-  await page.click(page.part("hide"), false);
-  await page.click(page.part("close"), false);
-  assert.deepEqual([page.of("overlay-download").length, page.of("overlay-hide").length, page.shown()], [0, 0, true]);
+  for (const part of ["row", "choose", "hide", "dismiss", "close"]) await page.click(page.part(part), false);
+  assert.deepEqual([page.of("overlay-download").length, page.of("overlay-choose").length, page.of("overlay-hide").length, page.shown()], [0, 0, 0, true]);
 });
 
-test("the list names the page and the files, sends once and says how it went", async () => {
+test("the menu lists the qualities, and a click downloads one without the window of the app", async () => {
   const name = "<img src=x onerror=alert(1)>";
+  const qualities = [
+    { format: "v-1080", label: "1080p MP4", words: "~48 MB" },
+    { format: "a-1", label: "Audio M4A", words: "" },
+  ];
+  let answer;
   const page = await run([player()], {
     answers: {
-      "overlay-list": [
-        { url: "page", isPage: true, extra: false, name, words: "Video page" },
-        { url: "file", isPage: false, extra: false, name: "a.mp4", words: "Video, 9 MB" },
-        { url: "part", isPage: false, extra: true, name: "b.mp4", words: "Video" },
-      ],
+      "overlay-list": [{ url: "page", extra: false, name: "Page", words: "Video page" }],
+      "overlay-qualities": () => new Promise((resolve) => (answer = resolve)),
       "overlay-download": { error: "Update blood-dm, then try again." },
     },
   });
   await page.click(page.part("pill"));
   assert.equal(page.part("pill").getAttribute("aria-expanded"), "true");
-  const rows = () => page.host().closedRoot.find("row");
-  assert.deepEqual(rows().map((row) => row.children.map(({ textContent }) => textContent)), [
-    [name, "Choose quality in blood-dm"],
-    ["a.mp4", "Video, 9 MB"],
-  ]);
-  await page.click(page.part("more"));
-  assert.ok(rows().length === 3 && rows()[2].focused);
+  assert.equal(page.part("status").textContent, "Finding qualities…");
+  answer({ name, qualities, needsTool: "" });
+  await tick();
+  assert.equal(page.part("title").textContent, name);
+  assert.deepEqual(lines(page, "row"), ["1080p MP4 · ~48 MB", "Audio M4A"]);
+  assert.deepEqual([page.part("status").textContent, page.part("install"), page.part("more")], ["", undefined, undefined]);
 
-  await page.click(rows()[0]);
+  const [first] = page.host().closedRoot.find("row");
+  await page.click(first);
   assert.equal(page.part("status").textContent, "Update blood-dm, then try again.");
   assert.ok(page.part("error"));
-  page.answers["overlay-download"] = {};
-  await page.click(rows()[0]);
-  await page.click(rows()[0]);
+  let sent;
+  page.answers["overlay-download"] = () => new Promise((resolve) => (sent = resolve));
+  await page.click(first);
+  await page.click(first);
+  assert.equal(page.part("state").textContent, "Downloading…");
+  sent({});
+  await tick();
+  await page.click(first);
+  assert.deepEqual([page.part("state").textContent, page.part("status").textContent], ["Started", ""]);
+  assert.deepEqual(page.of("overlay-download"), Array(2).fill({ type: "overlay-download", url: "page", format: "v-1080" }));
+  assert.equal(page.of("overlay-choose").length, 0);
+
+  assert.equal(page.part("choose").textContent, "Choose folder in blood-dm…");
+  await page.click(page.part("choose"));
+  assert.deepEqual(page.of("overlay-choose"), [{ type: "overlay-choose", url: "page" }]);
   assert.equal(page.part("status").textContent, "Sent to blood-dm");
-  assert.deepEqual(page.of("overlay-download"), Array(2).fill({ type: "overlay-download", url: "page" }));
 
   page.part("box").fire("keydown", { key: "Escape" });
   assert.ok(page.part("menu").hidden && page.part("pill").focused);
 });
 
+test("the other videos of the page wait behind one line and open their own menu", async () => {
+  const entry = (url, extra = false) => ({ url, extra, name: url, words: "Video" });
+  const page = await run([player()], {
+    answers: {
+      "overlay-list": [entry("part", true), entry("a"), entry("b")],
+      "overlay-qualities": ({ url }) => ({ name: url, qualities: [{ format: "f", label: url, words: "" }], needsTool: "" }),
+    },
+  });
+  await page.click(page.part("pill"));
+  assert.equal(page.part("title").textContent, "a");
+  assert.equal(page.part("more").textContent, "Show 2 more videos");
+  await page.click(page.part("more"));
+  assert.deepEqual(lines(page, "other"), ["part Video", "b Video"]);
+  assert.ok(page.part("other").focused);
+  await page.click(page.host().closedRoot.find("other")[1]);
+  assert.deepEqual([page.part("title").textContent, page.part("more").textContent], ["b", "Show 2 more videos"]);
+});
+
+test("a page without a known video asks the app, and problems and missing programs have a way on", async () => {
+  const page = await run([player()], { answers: { "overlay-qualities": { name: "Page", qualities: [], needsTool: "yt-dlp" } } });
+  await page.click(page.part("pill"));
+  assert.deepEqual(page.of("overlay-qualities"), [{ type: "overlay-qualities" }]);
+  assert.deepEqual([page.part("status").textContent, page.part("install").textContent, page.part("choose")], ["This video needs yt-dlp, free software.", "Install yt-dlp in blood-dm", undefined]);
+  await page.click(page.part("install"));
+  assert.equal(page.of("overlay-choose").length, 1);
+
+  const again = async (answer) => {
+    page.answers["overlay-qualities"] = answer;
+    await page.click(page.part("pill"));
+    await page.click(page.part("pill"));
+  };
+  await again({ name: "Page", qualities: [{ format: "v", label: "360p MP4", words: "" }], needsTool: "ffmpeg" });
+  assert.equal(page.part("install").textContent, "Install ffmpeg for more qualities");
+  await again({ name: "Page", error: "This is a live stream.", qualities: [], needsTool: "" });
+  assert.ok(page.part("error").textContent === "This is a live stream." && page.part("choose").textContent === "Open in blood-dm");
+  await again(new Error("the extension was updated"));
+  assert.ok(page.part("error").textContent.includes("Try again") && !page.part("choose"));
+});
+
 test("the x hides the button for this page view, and the settings for all", async () => {
   const page = await run([player()]);
-  await page.click(page.part("close"));
-  assert.ok(!page.shown());
-  await page.pass(3000);
-  assert.ok(!page.shown());
-  page.sandbox.location.href = "https://a.test/other";
-  await page.pass(3000);
-  assert.ok(page.shown());
+  for (const [i, part] of ["close", "dismiss"].entries()) {
+    if (part === "dismiss") await page.click(page.part("pill"));
+    await page.click(page.part(part));
+    assert.ok(!page.shown());
+    await page.pass(3000);
+    assert.ok(!page.shown());
+    page.sandbox.location.href = `https://a.test/other${i}`;
+    await page.pass(3000);
+    assert.ok(page.shown());
+  }
 
   const change = async (show, key) => {
     page.answers["overlay-state"] = { show };
