@@ -34,7 +34,7 @@ jobs:
         run: python3 tools/check-guardrails.py
 
       - name: Run browser extension tests (Chromium & Firefox)
-        run: node --test extension/test/
+        run: node --test "extension/test/*.test.mjs"
 
   windows-build-and-test:
     name: Windows x64 Build & Test (Blood)
@@ -97,14 +97,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .blood
-          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'blood.lock') }}
+          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}
           restore-keys: |
             blood-store-${{ env.BLOOD_VERSION }}-
 
-      - name: Blood check & lint
+      - name: Fetch Blood packages, check & lint
         run: |
           . .\tools\env.ps1
           blood --version
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
@@ -122,7 +124,7 @@ jobs:
 
       - name: Verify extension build & tests on Windows
         run: |
-          node --test extension/test/
+          node --test "extension/test/*.test.mjs"
 
       - name: Upload CI preview artifact
         if: github.ref == 'refs/heads/main'

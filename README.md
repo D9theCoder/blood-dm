@@ -46,10 +46,11 @@ pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
 pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
 . .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl on PATH/INCLUDE/LIB
 
+blood pkg fetch                     # once per fresh clone
 blood check
 blood lint
 blood test                          # 532 tests across all 28 Blood packages
-node --test extension/test/         # Chromium & Firefox MV3 extension tests
+node --test "extension/test/*.test.mjs"  # Chromium & Firefox MV3 extension tests
 python tools/check-guardrails.py    # LF & architectural boundary checks
 
 # Build & install locally for the current user:

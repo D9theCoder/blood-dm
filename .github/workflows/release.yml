@@ -88,17 +88,27 @@ jobs:
       - name: Install pinned libcurl
         run: pwsh -File tools/setup-curl.ps1
 
+      - name: Cache Blood workspace store
+        uses: actions/cache@v4
+        with:
+          path: .blood
+          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-store-${{ env.BLOOD_VERSION }}-
+
       - name: Run full verification gate
         run: |
           . .\tools\env.ps1
           blood --version
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test extension/test/
+          node --test "extension/test/*.test.mjs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package release artifacts
