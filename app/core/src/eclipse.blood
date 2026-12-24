@@ -9,12 +9,14 @@ const LONGEST_BEAT_S: f32 = 0.1
 /// A hold that ends too early fades away in this time.
 const RELAX_S: f32 = 0.4
 
-pub const MAX_DROPS: u64 = 120
+pub const MAX_DROPS: u64 = 150
 /// In the calm after the storm only this many of them still fall.
 pub const DRIZZLE: u64 = 34
-pub const MAX_SPRAY: u64 = 160
-pub const MAX_RIPPLES: u64 = 40
-pub const SHARDS: u64 = 56
+pub const MAX_SPRAY: u64 = 140
+pub const MAX_RIPPLES: u64 = 20
+pub const SHARDS: u64 = 60
+pub const MAX_VEINS: u64 = 190
+pub const MAX_RINGS: u64 = 8
 /// The first bats are small and pass the moon, the last ones fly over the window.
 pub const FAR_BATS: u64 = 4
 pub const MID_BATS: u64 = 5
@@ -39,6 +41,8 @@ const RIPPLE_S: f32 = 0.45
 const STAMP_S: f32 = 0.22
 /// When the logo lands again after a grand storm.
 pub const LANDING_S: f32 = 4.1
+/// The moon turns around itself once in this time.
+const MOON_DAY_S: f64 = 210.0
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Idle, Holding, Transforming, Active, Banishing }
@@ -114,6 +118,48 @@ pub struct Ripple {
     pub y: f32 = 0.0
     pub age: f32 = 1.0
     pub reach: f32 = 0.0
+}
+
+/// A shock that runs away from a point.
+@derive(Copy, Eq, Show)
+pub struct Ring {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub reach: f32 = 0.0
+    pub wide: f32 = 0.0
+    pub age: f32 = 0.0
+    /// 0 when it is gone.
+    pub life: f32 = 0.0
+}
+
+/// One piece of a vein, from its near to its far end. `near` and `far` tell how far the ritual has to be until the
+/// blood is there, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Vein {
+    pub ax: f32
+    pub ay: f32
+    pub bx: f32
+    pub by: f32
+    pub wide: f32
+    pub near: f32
+    pub far: f32
+    /// The directions of its two cuts, in radians. Neighbours have the same cut, so a bend has no gap.
+    pub cut_a: f32
+    pub cut_b: f32
+}
+
+/// The growing end of a vein.
+@derive(Copy)
+priv struct Tip {
+    x: f32
+    y: f32
+    /// Where it wants to go, and where it goes now.
+    aim: f32
+    turn: f32
+    wide: f32
+    far: f32
+    /// The piece that it goes on from.
+    from: Option<u64>
 }
 
 /// A piece of the logo, seen from the middle of the logo.
@@ -233,6 +279,12 @@ pub struct Eclipse {
     /// Seconds since the last lightning, and how strong it was.
     pub bolt_age: f32 = 9.0
     pub bolt: f32 = 0.0
+    /// Each lightning has its own shape.
+    pub bolt_no: u64 = 0
+    /// How high the blood stands at the end of the window, from 0 to 1.
+    pub pool: f32 = 0.0
+    pub veins: Vec<Vein> = []
+    pub rings: Vec<Ring> = []
     pub drops: Vec<Drop> = []
     pub spray: Vec<Spray> = []
     pub ripples: Vec<Ripple> = []
@@ -243,6 +295,7 @@ pub struct Eclipse {
     pub stamps: Vec<Stamping> = []
     priv next_spray: u64 = 0
     priv next_ripple: u64 = 0
+    priv next_ring: u64 = 0
     priv next_bolt: f32 = 20.0
     priv next_swoop: f32 = 25.0
     priv beads: f32 = 0.0
@@ -315,6 +368,8 @@ pub fn Eclipse.press(mut e: Eclipse, seat: Seat) {
     e.phase = .Holding
     e.seat = seat
     e.since = 0.0
+    e.fill()
+    e.grow()
 }
 
 pub fn Eclipse.let_go(mut e: Eclipse) {
@@ -370,6 +425,7 @@ pub fn Eclipse.replay(mut e: Eclipse) {
     e.moon = 0.0
     e.rain = 0.0
     e.hold = 0.0
+    e.pool = 0.0
     for d in mut e.drops { d.falls = false }
     for b in mut e.bats { b.flies = false }
     e.seat = .Header
@@ -383,6 +439,8 @@ priv fn Eclipse.fill(mut e: Eclipse) {
     for _ in 0..MAX_DROPS { e.drops.push(Drop {}) }
     e.spray = Vec.with_capacity(MAX_SPRAY)
     for _ in 0..MAX_SPRAY { e.spray.push(Spray {}) }
+    e.rings = Vec.with_capacity(MAX_RINGS)
+    for _ in 0..MAX_RINGS { e.rings.push(Ring {}) }
     e.ripples = Vec.with_capacity(MAX_RIPPLES)
     for _ in 0..MAX_RIPPLES { e.ripples.push(Ripple {}) }
     e.shards = Vec.with_capacity(SHARDS)
@@ -395,10 +453,10 @@ priv fn Eclipse.fill(mut e: Eclipse) {
 /// The drips under the header and on the card.
 priv fn Eclipse.hang(mut e: Eclipse) {
     for i in 0..SEAM_DRIPS {
-        let reach = e.between(12.0, 34.0)
+        let reach = e.between(18.0, 54.0)
         // The tabs are on the left, and blood over their words is hard to read.
         let at = 0.36 + 0.46 * (i.to_f64().to_f32() + e.roll() * 0.8) / SEAM_DRIPS.to_f64().to_f32()
-        e.seam.push(Drip { at, wide: e.between(1.6, 3.0), reach, long: reach * e.roll(), speed: e.between(3.0, 8.0) })
+        e.seam.push(Drip { at, wide: e.between(2.2, 4.0), reach, long: reach * e.roll(), speed: e.between(3.0, 8.0) })
     }
     for i in 0..CARD_DRIPS {
         let reach = e.between(14.0, 46.0)
@@ -420,8 +478,58 @@ pub fn Eclipse.watch(mut e: Eclipse, still: bool, card: bool, top: f32, ledge: f
     }
 }
 
+/// Lays the veins that the ritual fills. They leave the logo into the window and split on their way.
+priv fn Eclipse.grow(mut e: Eclipse) {
+    e.veins.clear()
+    e.veins.reserve(MAX_VEINS)
+    let (x, y, h) = e.logo_at(e.seat)
+    let step = std.num.clamp(std.num.min(e.w, e.h) * 0.042, 20.0, 64.0)
+    // The logo of the header is in a corner, so its veins go right and down.
+    let (first, width): (f32, f32) = if e.seat == .Header { (-0.05, 1.72) } else { (0.0, ui.motion.TAU) }
+    let roots: u64 = if e.seat == .Header { 7 } else { 9 }
+    let tips: Vec<Tip> = Vec.with_capacity(MAX_VEINS)
+    for i in 0..roots {
+        let aim = first + width * (i.to_f64().to_f32() + 0.2 + 0.6 * e.roll()) / roots.to_f64().to_f32()
+        tips.push(Tip { x: x + std.f32.cos(aim) * h * 0.4, y: y + std.f32.sin(aim) * h * 0.4, aim, turn: aim, wide: e.between(3.2, 5.0), far: 0.0, from: .None })
+    }
+    let at: u64 = 0
+    while at < tips.len() && e.veins.len() < MAX_VEINS {
+        let t = tips[at]
+        at += 1
+        let turn = mix(t.turn, t.aim, 0.35) + e.between(-0.62, 0.62)
+        let long = step * e.between(0.6, 1.35)
+        let (up, along) = std.f32.sin_cos(turn)
+        let far = t.far + 0.047 * long / step
+        let (bx, by) = (t.x + along * long, t.y + up * long)
+        if far > 1.0 || bx < -40.0 || by < -40.0 || bx > e.w + 40.0 || by > e.h + 40.0 { continue }
+        let cut = if t.from is .Some(i) { (t.turn + turn) / 2.0 } else { turn }
+        if t.from is .Some(i) { e.veins[i].cut_b = cut }
+        let me = e.veins.len()
+        e.veins.push(Vein { ax: t.x, ay: t.y, bx, by, wide: t.wide, near: t.far, far, cut_a: cut, cut_b: turn })
+        let wide = t.wide * 0.93
+        tips.push(Tip { x: bx, y: by, aim: t.aim, turn, wide, far, from: .Some(me) })
+        if wide > 1.0 && e.roll() < 0.26 {
+            let side: f32 = if e.roll() < 0.5 { -1.0 } else { 1.0 }
+            let aim = t.aim + side * e.between(0.45, 1.0)
+            tips.push(Tip { x: bx, y: by, aim, turn: aim, wide: wide * 0.62, far: far + 0.02, from: .None })
+        }
+    }
+}
+
+/// Sends a shock out from a point.
+priv fn Eclipse.shock(mut e: Eclipse, x: f32, y: f32, reach: f32, wide: f32, life: f32) {
+    if e.rings.is_empty() || e.still { return }
+    e.rings[e.next_ring] = Ring { x, y, reach, wide, age: 0.0, life }
+    e.next_ring = (e.next_ring + 1) % e.rings.len()
+}
+
 /// The logo flies apart.
 priv fn Eclipse.burst(mut e: Eclipse) {
+    let (x, y, _) = e.logo_at(e.seat)
+    let all = std.f32.hypot(e.w, e.h)
+    e.shock(x, y, all, 16.0, 0.95)
+    e.shock(x, y, all * 0.72, 10.0, 1.15)
+    e.shock(x, y, all * 0.4, 4.0, 1.3)
     e.shards.clear()
     for i in 0..SHARDS {
         let around = (i.to_f64().to_f32() + e.roll()) / SHARDS.to_f64().to_f32() * ui.motion.TAU
@@ -478,6 +586,12 @@ priv fn ease_out(t: f32) -> f32 {
     let left = 1.0 - ui.clamp01(t)
     1.0 - left * left * left
 }
+
+/// How far the moon has turned around itself, in radians. It comes up with a swing.
+pub fn Eclipse.moon_turn(e: Eclipse) -> f32 { (e.turn_of(MOON_DAY_S) * ui.motion.TAU) - (1.0 - ease_out(e.moon)) * 2.2 }
+
+/// How far the shadow of the eclipse has gone over the moon, from 0 to 1. Before it the moon is pale, after it red.
+pub fn Eclipse.eclipse(e: Eclipse) -> f32 { ease(part(e.moon, 0.42, 1.0)) }
 
 /// Where the crimson wave is now, in points from the top.
 pub fn Eclipse.edge(e: Eclipse) -> f32 { ease(e.wave) * (e.h + EDGE_ROOM + BLEED) - EDGE_ROOM }
@@ -586,7 +700,9 @@ priv fn Eclipse.bpm(e: Eclipse) -> f32 {
     if e.hold < 0.2 { 70.0 } else if e.hold < 0.5 { mix(70.0, 100.0, part(e.hold, 0.2, 0.5)) } else { mix(100.0, 178.0, part(e.hold, 0.5, 1.0)) }
 }
 
-/// One frame. Returns whether the ritual is complete with it.
+/// One frame. Returns whether the ritual is complete with it. All that moves has its room since the first touch, so a
+/// frame allocates nothing.
+@budget(max_heap_allocs: 0)
 pub fn Eclipse.beat(mut e: Eclipse) -> bool {
     let left = e.lapse
     e.lapse = BEAT_S
@@ -604,7 +720,9 @@ priv fn Eclipse.step(mut e: Eclipse, dt: f32) -> bool {
     let before = e.since
     e.clock += dt.to_f64()
     e.since += dt
+    let heart = e.heart
     e.heart += dt * e.bpm() / 60.0
+    if e.phase == .Holding && (e.heart >= 1.0 || (heart < 0.24 && e.heart >= 0.24)) { e.thump(if e.heart >= 1.0 { 1.0 } else { 0.6 }) }
     if e.heart >= 1.0 { e.heart -= std.f32.floor(e.heart) }
     if e.phase == .Holding {
         // A new hold goes on from the glow that is left of the last one.
@@ -627,38 +745,57 @@ priv fn Eclipse.step(mut e: Eclipse, dt: f32) -> bool {
     e.phase == .Holding && e.since >= RITUAL_S
 }
 
+/// Each beat of the heart goes through the window, wider and wider.
+priv fn Eclipse.thump(mut e: Eclipse, force: f32) {
+    let (x, y, h) = e.logo_at(e.seat)
+    e.shock(x, y, h * 1.5 + force * e.hold * std.num.min(e.w, e.h) * 0.75, 1.0 + 5.0 * force * e.hold, 0.5 + 0.35 * e.hold)
+}
+
 priv fn glide(from: f32, to: f32, step: f32) -> f32 { if from < to { std.num.min(from + step, to) } else { std.num.max(from - step, to) } }
 
 /// The usual theme has nothing in the air.
 priv fn Eclipse.clear(mut e: Eclipse) {
     e.rain = 0.0
+    e.pool = 0.0
     e.stamps.clear()
     e.shards.clear()
     for d in mut e.drops { d.falls = false }
     for b in mut e.bats { b.flies = false }
     for s in mut e.spray { s.life = 0.0 }
     for r in mut e.ripples { r.age = RIPPLE_S }
+    for r in mut e.rings { r.life = 0.0 }
 }
 
 priv fn Eclipse.weather(mut e: Eclipse, before: f32, dt: f32) {
     let goal = e.rain_goal()
     e.rain = glide(e.rain, goal, dt * (if goal > e.rain { 3.0 } else { 0.7 }))
     e.bolt_age += dt
+    e.pool = glide(e.pool, if e.phase == .Transforming { part(e.rain, 0.4, 0.8) } else { 0.0 }, dt * (if e.rain > 0.5 { 0.55 } else { 0.4 }))
     let grand = e.phase == .Transforming && e.rite == .Grand
     if grand {
-        for at in [1.5f32, 2.7] {
+        for at in [0.75f32, 1.5, 2.7] {
             if before < at && e.since >= at { e.strike(1.0) }
         }
+        if before < LANDING_S && e.since >= LANDING_S { e.land() }
     } else if e.phase == .Active {
         e.next_bolt -= dt
         if e.next_bolt <= 0.0 { e.strike(0.5) }
     }
-    if e.phase == .Holding && e.hold > 0.5 { e.weep(dt) }
+    if e.phase == .Holding {
+        if e.hold > 0.5 { e.weep(dt) }
+        for at in [3.2f32, 4.45] {
+            if before < at && e.since >= at { e.strike(0.45) }
+        }
+    }
     for s in mut e.stamps { s.age += dt }
     e.stamps.retain({ s => s.age < STAMP_S })
     e.pour(dt)
     e.fly_spray(dt)
     for r in mut e.ripples { r.age += dt }
+    for r in mut e.rings {
+        r.age += dt
+        if r.age >= r.life { r.life = 0.0 }
+    }
     let drag = std.f32.exp(dt * -1.5)
     for s in mut e.shards {
         s.x += s.vx * dt
@@ -673,6 +810,7 @@ priv fn Eclipse.weather(mut e: Eclipse, before: f32, dt: f32) {
 priv fn Eclipse.strike(mut e: Eclipse, bolt: f32) {
     e.bolt = bolt
     e.bolt_age = 0.0
+    e.bolt_no += 1
     e.next_bolt = e.between(18.0, 44.0)
 }
 
@@ -682,9 +820,22 @@ priv fn Eclipse.throw(mut e: Eclipse, s: Spray) {
     e.next_spray = (e.next_spray + 1) % e.spray.len()
 }
 
+/// The logo is whole again, and comes down hard.
+priv fn Eclipse.land(mut e: Eclipse) {
+    let (x, y, h) = e.logo_at(e.seat)
+    e.shock(x, y, 260.0, 7.0, 0.6)
+    e.shock(x, y, 130.0, 3.0, 0.5)
+    for i in 0..26 {
+        let (up, along) = std.f32.sin_cos((i.to_f64().to_f32() + e.roll()) / 26.0 * ui.motion.TAU)
+        let speed = e.between(90.0, 330.0)
+        let size = e.between(1.2, 3.0)
+        let life = e.between(0.3, 0.7)
+        e.throw(Spray { x: x + along * h * 0.4, y: y + up * h * 0.4, vx: along * speed, vy: up * speed - 40.0, size, life, pull: GRAVITY })
+    }
+}
+
 /// Drops fall from the logo while it cracks.
 priv fn Eclipse.weep(mut e: Eclipse, dt: f32) {
-    e.fill()
     e.beads += dt * mix(5.0, 22.0, part(e.hold, 0.5, 1.0))
     while e.beads >= 1.0 {
         e.beads -= 1.0
@@ -710,13 +861,13 @@ priv fn Eclipse.fall(mut e: Eclipse, i: u64) {
     let depth = e.roll()
     let fury = e.fury()
     let which = e.roll()
-    let ledge: u64 = if which < 0.16 { 0 } else if which < 0.30 { 1 } else if which < 0.52 && e.ledges[2] > 0.0 { 2 } else { 3 }
-    let long = mix(28.0, 95.0, depth)
+    let ledge: u64 = if which < 0.09 { 0 } else if which < 0.18 { 1 } else if which < 0.42 && e.ledges[2] > 0.0 { 2 } else { 3 }
+    let long = mix(30.0, 112.0, depth) * mix(0.8, 1.0, fury)
     e.drops[i] = Drop {
         x: e.roll() * (e.w + e.h * SLANT)
-        y: 0.0 - e.roll() * e.h * mix(0.9, 0.35, fury)
+        y: 0.0 - e.roll() * e.h * mix(0.9, 0.16, fury)
         long
-        wide: mix(1.2, 2.6, depth)
+        wide: mix(1.2, 3.0, depth)
         speed: (900.0 + 700.0 * depth) * mix(0.55, 1.0, fury)
         depth
         ledge

@@ -30,14 +30,20 @@ pub fn focus_id(m: Model) -> ui.Id {
 pub fn draw(m: Model, mut v: ui.View<Msg>) {
     // What the crimson wave has not reached is as dark as ever.
     let root = v.style(ui.Style { bg: .Some(Palette.at(if m.eclipse.wave >= 1.0 { 1.0 } else { 0.0 }).ground) })
-    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    let (w, h) = (v.width(), v.height())
+    // The logo burst, so all of the window jumps. Its size stays, or the text would wrap in a new way.
+    let (left, top) = m.eclipse.shake()
+    let (wide, tall): (ui.Sizing, ui.Sizing) = if left > 0.0 || top > 0.0 { (.Fixed { pt: w }, .Fixed { pt: h }) } else { (.Fill, .Fill) }
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root, pad: ui.Insets { left, top } }) { mut v =>
+        sky(m, mut v)
+        v.col("main", ui.Box { w: wide, h: tall }) { mut v =>
             header(m, mut v)
             match m.page {
                 .Downloads => downloads(m, mut v)
                 .Settings => settings_page(m, mut v)
             }
         }
+        storm(m, mut v)
         let p = m.eclipse.inks(m.eclipse.h * 0.5)
         match m.dialog {
             .None => {}

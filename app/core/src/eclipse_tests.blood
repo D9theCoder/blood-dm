@@ -251,3 +251,109 @@ test "the state knows where each logo is" {
         }
     }
 }
+
+/// What one frame gives to the graphics card. `ui` leaves out what is over its limits: 4096 triangles, boxes and strokes.
+priv fn load_of(b: Bench) -> (u64, u64, u64) {
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(b.scene.slab.v.decl, b.scene.slab.shown)
+    ui.engine.encode_gpu(b.scene.slab.v.decl, b.scene.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    (fb.tris.len(), fb.quads.len(), fb.strokes.len())
+}
+
+/// Shows the window for `seconds` at 30 frames a second and looks at each picture. The storm must not have more flaws
+/// than the `usual` ones, that the window has without it.
+priv fn watch_frames(mut b: Bench, seconds: f32, usual: u64) -> (u64, u64, u64) {
+    let most: (u64, u64, u64) = (0, 0, 0)
+    for i in 0..(seconds * 30.0).to_u64() {
+        b.rig.model.eclipse.wind(1_000_000_000 + i * 33_000_000)
+        if b.rig.model.moon_beats() { on(mut b.rig.model, .EclipseBeat, mut b.rig.orders) }
+        input(mut b, .Tick { now_ns: 2_000_000_000 + i * 33_000_000 })
+        let (tris, quads, strokes) = load_of(b)
+        most = (std.num.max(most.0, tris), std.num.max(most.1, quads), std.num.max(most.2, strokes))
+        if i % 10 == 0 { assert ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len() <= usual }
+    }
+    b.rig.model.eclipse.unwind()
+    most
+}
+
+test "the whole storm stays inside the limits of the graphics card, in every window" {
+    for (w, h) in [(820.0f32, 480.0f32), (1920.0, 1080.0), (3840.0, 2160.0)] {
+        let b = open_bench(w, h, thousand())
+        on(mut b.rig.model, .Sized { w, h, scale: 1.0 }, mut b.rig.orders)
+        // The panel with its strands and its graph is the most that the window ever shows.
+        on(mut b.rig.model, .Select { row: 0, view_h: 200.0 }, mut b.rig.orders)
+        for i in 0..70 {
+            let next = thousand()
+            next.items[0].bps = 1.0e6 * (1 + i % 7).to_f64()
+            on(mut b.rig.model, .Arrived(move next), mut b.rig.orders)
+        }
+        settle(mut b)
+        let usual = ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len()
+        on(mut b.rig.model, .Hold(.Header), mut b.rig.orders)
+        let awake = watch_frames(mut b, 10.2, usual)
+        assert b.rig.model.eclipse.phase == .Active
+        on(mut b.rig.model, .LetGo, mut b.rig.orders)
+        on(mut b.rig.model, .Hold(.Header), mut b.rig.orders)
+        let gone = watch_frames(mut b, 7.4, usual)
+        assert b.rig.model.eclipse.phase == .Idle
+        for (tris, quads, strokes) in [awake, gone] {
+            assert tris > 1500 && tris < 4096 && quads < 4096 && strokes < 4096
+        }
+    }
+}
+
+/// Fails for a number that no screen can show.
+priv fn sound(numbers: [f32]) { for n in numbers { assert std.f32.is_finite(n) && std.f32.abs(n) < 1.0e5 } }
+
+test "nothing in the storm grows without an end or loses its place" {
+    for hz in [37u64, 144] {
+        let m = Model {}
+        let orders: Vec<queue.Order> = []
+        on(mut m, .Hold(.Header), mut orders)
+        // The storm, 20 seconds of calm, a second ritual to the usual dark, and all of it once more.
+        for step in 0..60 {
+            if step == 12 { on(mut m, .LetGo, mut orders) }
+            if step == 30 { on(mut m, .Hold(.Header), mut orders) }
+            if step == 45 { on(mut m, .ReplayRitual, mut orders) }
+            if step == 47 { on(mut m, .Sized { w: 400.0, h: 200.0, scale: 2.0 }, mut orders) }
+            if step == 52 { on(mut m, .Sized { w: 0.0, h: 0.0, scale: 1.0 }, mut orders) }
+            if step == 54 { on(mut m, .Sized { w: 3840.0, h: 2160.0, scale: 1.0 }, mut orders) }
+            play(mut m, mut orders, hz, 1.0)
+            let e = m.eclipse
+            assert e.drops.len() == MAX_DROPS && e.spray.len() == MAX_SPRAY && e.ripples.len() == MAX_RIPPLES && e.rings.len() == MAX_RINGS
+            assert e.veins.len() <= MAX_VEINS && e.shards.len() <= SHARDS && e.bats.len() == FAR_BATS + MID_BATS + NEAR_BATS
+            assert e.hold >= 0.0 && e.hold <= 1.0 && e.wave >= 0.0 && e.wave <= 1.0 && e.moon >= 0.0 && e.moon <= 1.0 && e.pool >= 0.0 && e.pool <= 1.0
+            assert e.heart >= 0.0 && e.heart < 1.0
+            for d in e.drops { sound([d.x, d.y, d.long, d.wide, d.speed]) }
+            for s in e.spray { sound([s.x, s.y, s.vx, s.vy, s.size]) }
+            for b in e.bats { sound([b.x, b.y, b.vx, b.vy, b.kick_x, b.kick_y, b.span]) }
+            for s in e.shards { sound([s.x, s.y, s.turn]) }
+            for d in e.seam { assert d.long >= 0.0 && d.long <= d.reach * 1.1 && d.bead <= 430.0 }
+            let (x, y, r) = m.eclipse.moon_at()
+            sound([x, y, r, m.eclipse.edge(), m.eclipse.moon_turn()])
+        }
+        assert m.eclipse.phase == .Active
+    }
+}
+
+test "the calm rain is light, and the storm is heavy" {
+    let m = moonlit()
+    play(mut m, mut [], 60, 6.0)
+    let calm = m.eclipse.drops.filter({ d => d.falls }).len()
+    assert calm >= 20 && calm <= 48
+    on(mut m, .ReplayRitual, mut [])
+    play(mut m, mut [], 60, 2.0)
+    assert m.eclipse.drops.filter({ d => d.falls }).len() > 90
+}
+
+test "a minimized window holds its breath, and goes on from the same place" {
+    let m = moonlit()
+    play(mut m, mut [], 60, 2.0)
+    let (clock, y) = (m.eclipse.clock, m.eclipse.drops[0].y)
+    m.away = true
+    play(mut m, mut [], 60, 5.0)
+    assert m.eclipse.clock == clock && m.eclipse.drops[0].y == y
+    m.away = false
+    play(mut m, mut [], 60, 0.1)
+    assert m.eclipse.clock - clock < 0.2
+}

@@ -95,3 +95,25 @@ pub fn bench_speeds_stamp(mut b: std.perf.Bencher) -> u64 {
     }
     sum
 }
+
+/// A window with `count` downloads in the calm of the Blood Moon, or in the usual dark.
+priv fn bench_window(mut b: std.perf.Bencher, count: u64, awake: bool) -> u64 {
+    let m = bench_model(count)
+    refilter(mut m)
+    if awake { m.eclipse.restore(true, true) }
+    let scene = ui.Scene.open<Msg>(1024, 1100.0, 680.0)
+    let shell = ui.FakeShell {}
+    let sum: u64 = 0
+    while b.step() {
+        let _ = m.eclipse.beat()
+        scene.invalidate()
+        let _ = scene.step_with(m, mut shell, ui.OutlineText {}, { m, mut v => draw(m, mut v) })
+        sum = sum.wrapping_add(m.eclipse.spray.len())
+    }
+    sum
+}
+
+/// Everything that one frame costs before the graphics card gets it, without and with the Blood Moon.
+pub fn bench_dark_frame(mut b: std.perf.Bencher) -> u64 { bench_window(mut b, 6, false) }
+
+pub fn bench_moon_frame(mut b: std.perf.Bencher) -> u64 { bench_window(mut b, 6, true) }

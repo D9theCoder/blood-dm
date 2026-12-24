@@ -24,7 +24,8 @@ priv fn Spot.put(s: Spot, x: f32, y: f32) -> (f32, f32) {
     (s.x + (x * s.cos - y * s.sin) * s.scale, s.y + (x * s.sin + y * s.cos) * s.scale)
 }
 
-/// A straight band from `a` to `b` with its own width and color at both ends.
+/// A straight band from `a` to `b` with its own width and color at both ends. The ends are sharp, so that bands in a row
+/// have no seam.
 priv fn limb(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), wide_a: f32, wide_b: f32, ink_a: ui.Color, ink_b: ui.Color) {
     let long = std.f32.hypot(b.0 - a.0, b.1 - a.1)
     if long < 0.01 { return }
@@ -32,9 +33,9 @@ priv fn limb(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), wide_a: f32, wid
     let ny = (b.0 - a.0) / long * 0.5
     let (ax, ay, cx, cy) = (a.0 + nx * wide_a, a.1 + ny * wide_a, a.0 - nx * wide_a, a.1 - ny * wide_a)
     let (bx, by, dx, dy) = (b.0 + nx * wide_b, b.1 + ny * wide_b, b.0 - nx * wide_b, b.1 - ny * wide_b)
-    v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ink_a, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+    v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ink_a, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
     if wide_b > 0.0 {
-        v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, ink_b, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+        v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, ink_b, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_AB))
     }
 }
 
@@ -49,7 +50,7 @@ priv fn logo(m: Model, p: Palette, seat: Seat, mut v: ui.View<Msg>) {
     v.stack("logo", ui.Box { w: .Fixed { pt: drop_w(h) }, h: .Fixed { pt: tall } }) { mut v =>
         if calm {
             v.row("rest", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => drop(p, mut v, "mark", h) }
-        } else if !pose.gone {
+        } else if !pose.gone && !(m.eclipse.hold > 0.0 && m.eclipse.seat == seat) {
             posed_drop(p, pose, h, drop_w(h) / 2.0, tall / 2.0, mut v)
         }
         v.decorative()
@@ -99,4 +100,964 @@ priv fn posed_drop(p: Palette, q: Pose, h: f32, x: f32, y: f32, mut v: ui.View<M
     for (ax, ay) in [(0.0f32, std.f32.round(low * 0.4) - half), (-arm, tip_y - arm), (arm, tip_y - arm)] {
         limb(mut v, s.put(ax, ay), tip, pen, pen, p.text, p.text)
     }
+    if q.cracks > 0.0 { cracks(s, q, r, low - r - half, half, mut v) }
+}
+
+/// The logo breaks: light comes out along ragged lines, from the middle to the edge.
+priv fn cracks(s: Spot, q: Pose, r: f32, mid: f32, half: f32, mut v: ui.View<Msg>) {
+    let hot = dye(WHITE_HOT, 1.0)
+    let glow = dye(INK_LIT, 0.55)
+    for i in 0..6 {
+        let aim = (num(i) + 0.5 * grain(i + 5100)) / 6.0 * ui.motion.TAU
+        let from = (std.f32.cos(aim) * r * 0.12, mid + std.f32.sin(aim) * r * 0.12)
+        let pieces: u64 = 4
+        for k in 0..pieces {
+            let show = part(q.cracks * 1.15, num(k) / num(pieces), num(k + 1) / num(pieces))
+            if show <= 0.0 { break }
+            let turn = aim + (grain(i * 9 + k + 5200) - 0.5) * 1.5
+            let long = r * 0.27 * show
+            let to = (from.0 + std.f32.cos(turn) * long, std.num.max(from.1 + std.f32.sin(turn) * long * (if std.f32.sin(aim) < 0.0 { 1.5 } else { 1.0 }), -half + 2.0))
+            let thin = (1.0 - num(k) / num(pieces + 1)) * half * 0.042 * s.scale
+            limb(mut v, s.put(from.0, from.1), s.put(to.0, to.1), thin * 4.0, thin * 3.4, glow, glow)
+            limb(mut v, s.put(from.0, from.1), s.put(to.0, to.1), thin * 1.3, thin, hot, hot)
+            from = to
+        }
+    }
+}
+
+priv const INK_BLOOD: u32 = 0xDC1F3A
+priv const INK_WET: u32 = 0xF46876
+priv const INK_LIT: u32 = 0xFF4258
+priv const INK_DEEP: u32 = 0x8E1126
+priv const INK_CLOT: u32 = 0x4A0814
+priv const INK_NIGHT: u32 = 0x08080B
+priv const INK_BONE: u32 = 0xE9DFD0
+
+/// `ui` loses a pixel whose middle is exactly on a shared edge. No edge of a mesh gets there with this shift.
+const NUDGE_X: f32 = 0.0137
+const NUDGE_Y: f32 = 0.0071
+
+const ANY_SHARED: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+priv fn dye(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, ui.clamp01(a)) }
+
+/// Between two colors, in the light and not in the numbers of the screen. `Color.mix_srgb` costs far more, and the
+/// moon mixes a thousand times in each frame.
+@inline
+priv fn tinge(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    ui.Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+priv fn num(i: u64) -> f32 { i.to_f64().to_f32() }
+
+/// Four points with a color each. The sides `a` to `b` and `c` to `d` are smooth, the others meet a neighbour.
+priv fn panel_of(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32), ia: ui.Color, ib: ui.Color, ic: ui.Color, id: ui.Color) {
+    let (ax, ay, bx, by) = (a.0 + NUDGE_X, a.1 + NUDGE_Y, b.0 + NUDGE_X, b.1 + NUDGE_Y)
+    let (cx, cy, dx, dy) = (c.0 + NUDGE_X, c.1 + NUDGE_Y, d.0 + NUDGE_X, d.1 + NUDGE_Y)
+    v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ia, ib, ic, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+    v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, ib, id, ic, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+}
+
+/// A box that goes from one color at its top to another at its end.
+priv fn fall_off(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, top: ui.Color, low: ui.Color) {
+    panel_of(mut v, (x, y), (x + w, y), (x, y + h), (x + w, y + h), top, top, low, low)
+}
+
+/// The same from left to right.
+priv fn fade_over(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, left: ui.Color, right: ui.Color) {
+    panel_of(mut v, (x, y), (x + w, y), (x, y + h), (x + w, y + h), left, right, left, right)
+}
+
+/// A cloud or a glow: full in the middle and nothing at its edge.
+priv fn soft_spot(mut v: ui.View<Msg>, at_x: f32, at_y: f32, rx: f32, ry: f32, sides: u64, core: ui.Color) {
+    let edge = core.with_alpha(0.0)
+    let (x, y) = (at_x + NUDGE_X, at_y + NUDGE_Y)
+    let last = (x + rx, y)
+    for i in 1..=sides {
+        let (up, along) = std.f32.sin_cos(num(i) / num(sides) * ui.motion.TAU)
+        let next = (x + along * rx, y + up * ry)
+        v.tri(ui.engine.tri_inst(last.0, last.1, next.0, next.1, x, y, edge, edge, core, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+        last = next
+    }
+}
+
+/// A star with four points and a bright heart, as at the end of a bar that moves.
+priv fn flare(mut v: ui.View<Msg>, x: f32, y: f32, long: f32, turn: f32, ink: ui.Color) {
+    let (sin, cos) = std.f32.sin_cos(turn)
+    let thin = long * 0.12
+    let tip = ink.with_alpha(ink.a * 0.12)
+    for (dx, dy) in [(cos, sin), (-sin, cos)] {
+        let (px, py) = (-dy * thin, dx * thin)
+        v.tri(ui.engine.tri_inst(x + dx * long, y + dy * long, x + px, y + py, x - px, y - py, tip, ink, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+        v.tri(ui.engine.tri_inst(x - dx * long, y - dy * long, x + px, y + py, x - px, y - py, tip, ink, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+    }
+}
+
+/// A ray of light: bright along its middle at the near end, and nothing at its edges and its far end.
+priv fn ray(mut v: ui.View<Msg>, x: f32, y: f32, near: f32, far: f32, turn: f32, half: f32, ink: ui.Color) {
+    let none = ink.with_alpha(0.0)
+    let wide = mix(near, far, 0.82)
+    let (s, c) = std.f32.sin_cos(turn)
+    let (ax, ay, bx, by) = (x + c * near + NUDGE_X, y + s * near + NUDGE_Y, x + c * far + NUDGE_X, y + s * far + NUDGE_Y)
+    for side in [-half, half] {
+        let (es, ec) = std.f32.sin_cos(turn + side)
+        let (wx, wy) = (x + ec * wide + NUDGE_X, y + es * wide + NUDGE_Y)
+        v.tri(ui.engine.tri_inst(ax, ay, wx, wy, bx, by, ink, none, none, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+        // Without this part the side of the ray would be bright near its start.
+        let (ns, nc) = std.f32.sin_cos(turn + side * 2.6)
+        v.tri(ui.engine.tri_inst(ax, ay, x + nc * near + NUDGE_X, y + ns * near + NUDGE_Y, wx, wy, ink, none, none, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+    }
+}
+
+/// A piece of a vessel between two cuts: a glow that ends at its sides, and a core in it.
+priv fn vessel(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), cut_a: f32, cut_b: f32, wide_a: f32, wide_b: f32, glow_a: ui.Color, glow_b: ui.Color,
+    core_a: ui.Color, core_b: ui.Color) {
+    let (sa, ca) = std.f32.sin_cos(cut_a)
+    let (sb, cb) = std.f32.sin_cos(cut_b)
+    if glow_a.a > 0.0 || glow_b.a > 0.0 {
+        for side in [-2.8f32, 2.8] {
+            panel_of(mut v, a, b, (a.0 - sa * wide_a * side, a.1 + ca * wide_a * side), (b.0 - sb * wide_b * side, b.1 + cb * wide_b * side),
+                glow_a, glow_b, glow_a.with_alpha(0.0), glow_b.with_alpha(0.0))
+        }
+    }
+    let (ha, hb) = (wide_a * 0.5, wide_b * 0.5)
+    let (ax, ay, cx, cy) = (a.0 - sa * ha, a.1 + ca * ha, a.0 + sa * ha, a.1 - ca * ha)
+    let (bx, by, dx, dy) = (b.0 - sb * hb, b.1 + cb * hb, b.0 + sb * hb, b.1 - cb * hb)
+    v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, core_a, core_b, core_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+    v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, core_b, core_b, core_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA | ui.engine.TRI_SHARP_AB))
+}
+
+/// An arc of `wide` points from the angle `from` over `turn` radians.
+priv fn arc(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, wide: f32, from: f32, turn: f32, steps: u64, tail: ui.Color, head: ui.Color) {
+    if steps == 0 || r <= 0.0 { return }
+    let (inner, outer) = (std.num.max(r - wide / 2.0, 0.0), r + wide / 2.0)
+    let (s0, c0) = std.f32.sin_cos(from)
+    let (a, b, ink) = ((x + c0 * inner, y + s0 * inner), (x + c0 * outer, y + s0 * outer), tail)
+    for i in 1..=steps {
+        let u = num(i) / num(steps)
+        let (s1, c1) = std.f32.sin_cos(from + turn * u)
+        let (c, d) = ((x + c1 * inner, y + s1 * inner), (x + c1 * outer, y + s1 * outer))
+        let next = tinge(tail, head, u)
+        v.tri(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, ink, ink, next, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC))
+        v.tri(ui.engine.tri_inst(b.0, b.1, d.0, d.1, c.0, c.1, ink, next, next, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        a = c
+        b = d
+        ink = next
+    }
+}
+
+/// A ring that glows: bright on its line and nothing at both of its sides.
+priv fn hoop(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, wide: f32, much: f32) {
+    let sides = std.num.clamp((r * 0.12).to_u64(), 20, 60)
+    let line = tinge(dye(INK_WET, 1.0), dye(INK_BLOOD, 1.0), 0.25).with_alpha(ui.clamp01(much))
+    let none = dye(INK_BLOOD, 0.0)
+    let (inner, outer) = (std.num.max(r - wide * 4.0, 0.0), r + wide * 1.8)
+    let (ls, lc): (f32, f32) = (0.0, 1.0)
+    for i in 1..=sides {
+        let (s, c) = std.f32.sin_cos(num(i) / num(sides) * ui.motion.TAU)
+        let (a, b) = ((x + lc * r, y + ls * r), (x + c * r, y + s * r))
+        panel_of(mut v, (x + lc * inner, y + ls * inner), (x + c * inner, y + s * inner), a, b, none, none, line, line)
+        panel_of(mut v, a, b, (x + lc * outer, y + ls * outer), (x + c * outer, y + s * outer), line, line, none, none)
+        ls = s
+        lc = c
+    }
+}
+
+// The night behind the window.
+
+/// Everything that is behind the header, the list and the panel. It ends where the crimson wave is.
+priv fn sky(m: Model, mut v: ui.View<Msg>) {
+    let shown = m.eclipse.tint(0.0)
+    if m.eclipse.wave <= 0.0 { return }
+    let (w, h) = (v.width(), v.height())
+    let calm = m.eclipse.wave < 1.0 && m.eclipse.rite == .Calm
+    let tall = if m.eclipse.wave >= 1.0 || calm { h } else { std.num.clamp(m.eclipse.edge() - 8.0, 0.0, h) }
+    if tall <= 0.0 { return }
+    let style = v.style(ui.Style { bg: .Some(dye(0x15161B, if calm { shown } else { 1.0 })), clip_children: true, opacity: if calm { shown } else { 1.0 } })
+    v.stack("sky", ui.Box { w: .Fill, h: .Fixed { pt: tall }, style }) { mut v =>
+        // The moon and the light around it are most of the picture and move slowly, so in the calm 30 pictures in a
+        // second do for them. What flies in front of them is new in every frame.
+        let steady = m.eclipse.phase == .Active && m.eclipse.bolt_age > 0.8
+        let turn = (m.eclipse.clock * (if steady { 30.0 } else { 100_000.0 })).to_u64()
+        if v.begin_memo("heaven", ui.Stamp.stamp((ui.Stamp.stamp((w, h)), turn, m.eclipse.moon, m.eclipse.still))) is .Some(group) {
+            v.stack("heaven", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                night(m, w, h, mut v)
+                // It comes up behind the wave, and until then nobody sees it.
+                if m.eclipse.moon_at().1 - m.eclipse.moon_at().2 < tall { moon(m, mut v) }
+            }
+            v.end_memo(move group)
+        }
+        v.stack("near", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => far_side(m, w, h, mut v) }
+        v.decorative()
+    }
+}
+
+priv fn night(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let (mx, my, r) = m.eclipse.moon_at()
+    let glare = m.eclipse.lightning()
+    let storm = dye(0x6A3040, 1.0)
+    let top = tinge(dye(0x0F1015, 1.0), storm, glare * 0.55)
+    let mid = tinge(dye(0x1B1C24, 1.0), storm, glare * 0.4)
+    fall_off(mut v, 0.0, 0.0, w, h * 0.55, top, mid)
+    fall_off(mut v, 0.0, h * 0.55, w, h * 0.45, mid, tinge(dye(0x17121A, 1.0), storm, glare * 0.15))
+    for i in 0..38 {
+        let x = grain(i * 3 + 900) * w
+        let y = grain(i * 3 + 901) * h * 0.9
+        let size = 0.7 + grain(i * 3 + 902) * 1.5
+        let shine = 0.30 + 0.26 * (if m.eclipse.still { 0.5 } else { m.eclipse.sway(3.0 + grain(i + 77).to_f64() * 6.0, grain(i + 500)) })
+        let ink = dye(if i % 5 == 0 { INK_WET } else { INK_BONE }, shine)
+        if i % 7 == 0 {
+            flare(mut v, x, y, size * 3.2, 0.0, ink)
+        } else {
+            v.tri(ui.engine.tri_solid(x - size, y, x, y - size, x, y + size, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+            v.tri(ui.engine.tri_solid(x + size, y, x, y + size, x, y - size, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+        }
+    }
+    corona(m, mx, my, r, mut v)
+    if glare > 0.02 { bolt(m, w, h, glare, mut v) }
+}
+
+/// The light around the moon: rays that turn slowly, and a ragged ring that breathes.
+priv fn corona(m: Model, x: f32, y: f32, r: f32, mut v: ui.View<Msg>) {
+    let rise = m.eclipse.moon
+    if rise <= 0.0 { return }
+    let red = m.eclipse.eclipse()
+    let breath = if m.eclipse.still { 0.0 } else { m.eclipse.sway(4.2, 0.0) }
+    let much = ui.clamp01(rise * 2.0) * (1.0 + 0.14 * breath + 0.5 * m.eclipse.lightning())
+    let ink = tinge(dye(0xB9AEA6, 1.0), dye(INK_BLOOD, 1.0), red)
+    let rays: u64 = 13
+    let spin = m.eclipse.turn_of(95.0) * ui.motion.TAU
+    for i in 0..rays {
+        let own = grain(i + 40)
+        let turn = num(i) / num(rays) * ui.motion.TAU + spin + own * 0.3
+        let wave = if m.eclipse.still { 0.0 } else { m.eclipse.sway(7.0 + own.to_f64() * 6.0, own) }
+        let long = r * (3.0 + 2.6 * grain(i + 60) + 0.5 * wave)
+        let half = 0.08 + 0.13 * grain(i + 80)
+        ray(mut v, x, y, r * 0.9, long, turn, half, ink.with_alpha(ui.clamp01(0.28 * much * (0.65 + 0.35 * wave))))
+    }
+    let sides: u64 = 36
+    for (from, to, a0, a1) in [(0.97f32, 1.16f32, 0.52f32, 0.22f32), (1.16, 1.62, 0.22, 0.07), (1.62, 2.75, 0.07, 0.0)] {
+        let i0 = ink.with_alpha(ui.clamp01(a0 * much))
+        let i1 = ink.with_alpha(ui.clamp01(a1 * much))
+        let last = ragged(m, 0, sides, from, to)
+        let (ls, lc): (f32, f32) = (0.0, 1.0)
+        for i in 1..=sides {
+            let (s, c) = std.f32.sin_cos(num(i) / num(sides) * ui.motion.TAU)
+            let next = ragged(m, i % sides, sides, from, to)
+            panel_of(mut v, (x + lc * r * last.0, y + ls * r * last.0), (x + c * r * next.0, y + s * r * next.0),
+                (x + lc * r * last.1, y + ls * r * last.1), (x + c * r * next.1, y + s * r * next.1), i0, i0, i1, i1)
+            last = next
+            ls = s
+            lc = c
+        }
+    }
+}
+
+/// How far out the light reaches at one side: flames, as around the sun in an eclipse.
+priv fn ragged(m: Model, i: u64, sides: u64, from: f32, to: f32) -> (f32, f32) {
+    let at = num(i) / num(sides) * ui.motion.TAU
+    let time = if m.eclipse.still { 0.0 } else { m.eclipse.turn_of(60.0) * ui.motion.TAU }
+    let lick = std.f32.sin(at * 5.0 + time * 3.0) * 0.5 + std.f32.sin(at * 9.0 - time * 4.0) * 0.3 + std.f32.sin(at * 14.0 + time * 5.0) * 0.2
+    (1.0 + (from - 1.0) * (1.0 + 0.32 * lick), 1.0 + (to - 1.0) * (1.0 + 0.32 * lick))
+}
+
+/// A lightning from the upper edge, behind the window.
+priv fn bolt(m: Model, w: f32, h: f32, glare: f32, mut v: ui.View<Msg>) {
+    let seed = m.eclipse.bolt_no * 131
+    let x = w * (0.18 + 0.7 * grain(seed + 1))
+    let from = (x, -10.0f32)
+    let steps: u64 = 11
+    let ink = dye(0xFFD9DE, ui.clamp01(glare * 1.5))
+    let halo = dye(INK_LIT, glare * 0.3)
+    for i in 0..steps {
+        let to = (from.0 + (grain(seed + i * 5 + 2) - 0.5) * w * 0.085, from.1 + h * 0.62 / num(steps) * (0.6 + 0.8 * grain(seed + i * 5 + 3)))
+        let thin = 1.0 - num(i) / num(steps + 2)
+        limb(mut v, from, to, 13.0 * thin, 13.0 * thin, halo, halo)
+        limb(mut v, from, to, 2.8 * thin, 2.4 * thin, ink, ink)
+        if i % 3 == 1 {
+            let side: f32 = if grain(seed + i + 9) < 0.5 { -1.0 } else { 1.0 }
+            let mid = (to.0 + side * w * 0.05, to.1 + h * 0.06)
+            limb(mut v, to, mid, 1.8 * thin, 1.2 * thin, ink, ink)
+            limb(mut v, mid, (mid.0 + side * w * 0.015, mid.1 + h * 0.07), 1.2 * thin, 0.0, ink, ink.with_alpha(0.0))
+        }
+        from = to
+    }
+}
+
+/// The numbers around a point, smooth between whole ones, from 0 to 1.
+priv fn haze(x: f32, y: f32, z: f32) -> f32 {
+    let (fx, fy, fz) = (std.f32.floor(x), std.f32.floor(y), std.f32.floor(z))
+    let (ux, uy, uz) = (ease(x - fx), ease(y - fy), ease(z - fz))
+    // Far enough from 0 that no part is negative.
+    let (ix, iy, iz) = ((fx + 64.0).to_u64(), (fy + 64.0).to_u64(), (fz + 64.0).to_u64())
+    let at = ix * 73_856 + iy * 19_349 + iz * 83_492
+    let low = mix(mix(grain(at), grain(at + 73_856), ux), mix(grain(at + 19_349), grain(at + 73_856 + 19_349), ux), uy)
+    let far = at + 83_492
+    let high = mix(mix(grain(far), grain(far + 73_856), ux), mix(grain(far + 19_349), grain(far + 73_856 + 19_349), ux), uy)
+    mix(low, high, uz)
+}
+
+/// What one look at the moon needs.
+@derive(Copy)
+priv struct Globe {
+    x: f32
+    y: f32
+    r: f32
+    sin: f32
+    cos: f32
+    /// How far the shadow is, and how much of the light comes back.
+    shadow: f32
+    glow: f32
+}
+
+/// The light comes from the upper left, over the shoulder of the user.
+const SUN_X: f32 = -0.56
+const SUN_Y: f32 = -0.50
+const SUN_Z: f32 = 0.66
+
+/// The color of the ground at a point of the globe that the user sees: `x` and `y` from the middle, `z` to the user.
+priv fn Globe.ground(g: Globe, x: f32, y: f32, z: f32) -> ui.Color {
+    let (tx, tz) = (x * g.cos + z * g.sin, z * g.cos - x * g.sin)
+    let rough = haze(tx * 1.9 + 5.0, y * 1.9 + 9.0, tz * 1.9 + 3.0) * 0.68 + haze(tx * 5.2 + 1.0, y * 5.2 + 4.0, tz * 5.2 + 8.0) * 0.32
+    let sea = ease(part(rough, 0.46, 0.64))
+    let day = ui.clamp01(x * SUN_X + y * SUN_Y + z * SUN_Z)
+    g.light((0.16 + 0.84 * day) * (1.0 - 0.5 * sea) * (0.86 + 0.28 * rough) * (0.45 + 0.55 * std.f32.sqrt(z)), x, y)
+}
+
+/// Pale before the shadow of the earth, dark in it, and red after it.
+priv fn Globe.light(g: Globe, much: f32, x: f32, y: f32) -> ui.Color {
+    let lit = ui.clamp01(much * g.glow)
+    let blood = if lit < 0.5 { tinge(dye(0x1C0308, 1.0), dye(0xA3142A, 1.0), lit * 2.0) } else { tinge(dye(0xA3142A, 1.0), dye(0xF05A62, 1.0), lit * 2.0 - 1.0) }
+    if g.shadow >= 1.0 { return blood }
+    let bone = tinge(dye(0x1A1716, 1.0), dye(INK_BONE, 1.0), lit)
+    let past = mix(-1.5, 1.7, g.shadow) - (x * 0.94 + y * 0.34)
+    let ink = tinge(bone, blood, ease(part(past, -0.12, 0.34)))
+    let umbra = std.f32.exp(past * past * -7.0) * 0.82
+    tinge(ink, dye(0x120306, 1.0), umbra)
+}
+
+priv fn globe_of(m: Model, at_x: f32, at_y: f32, r: f32) -> Globe {
+    let (x, y) = (at_x + NUDGE_X, at_y + NUDGE_Y)
+    let (sin, cos) = std.f32.sin_cos(m.eclipse.moon_turn())
+    let breath = if m.eclipse.still { 0.0 } else { m.eclipse.sway(4.2, 0.0) }
+    Globe { x, y, r, sin, cos, shadow: m.eclipse.eclipse(), glow: 1.0 + 0.05 * breath + 0.45 * m.eclipse.lightning() }
+}
+
+priv fn moon(m: Model, mut v: ui.View<Msg>) {
+    if m.eclipse.moon <= 0.0 { return }
+    let (x, y, r) = m.eclipse.moon_at()
+    globe(globe_of(m, x, y, r), 11, 20, mut v)
+    let turn = m.eclipse.eclipse()
+    // The last light of the sun at the edge, before all of it is red.
+    let bead = part(turn, 0.72, 0.86) * (1.0 - part(turn, 0.88, 1.0))
+    if bead > 0.0 && !m.eclipse.still {
+        let (ex, ey) = (x + r * 0.93, y + r * 0.33)
+        soft_spot(mut v, ex, ey, r * 0.9 * bead, r * 0.9 * bead, 20, dye(INK_LIT, 0.55 * bead))
+        soft_spot(mut v, ex, ey, r * 0.36 * bead, r * 0.36 * bead, 16, dye(0xFFEDE6, bead))
+        flare(mut v, ex, ey, r * 0.62 * bead, 0.35, dye(0xFFD9D2, 0.9 * bead))
+    }
+}
+
+const GLOBE_SIDES: u64 = 42
+
+/// A globe of rings with mountains, seas and craters. It turns, and the craters get narrow at its edge.
+priv fn globe(g: Globe, rings: u64, craters: u64, mut v: ui.View<Msg>) {
+    let hub = g.ground(0.0, 0.0, 1.0)
+    // The colors of the ring before.
+    let inks: [ui.Color; 42] = [hub; 42]
+    let r0: f32 = 0.0
+    for i in 0..rings {
+        // Narrow rings at the edge, where the globe bends away.
+        let (z1, r1) = std.f32.sin_cos((1.0 - num(i + 1) / num(rings)) * ui.motion.TAU / 4.0)
+        let last_ring = i + 1 == rings
+        let flags = if last_ring { ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA } else { ANY_SHARED }
+        let first_inner = inks[0]
+        let first_outer = g.ground(r1, 0.0, z1)
+        let (inner, outer) = (first_inner, first_outer)
+        let (ls, lc): (f32, f32) = (0.0, 1.0)
+        for j in 1..=GLOBE_SIDES {
+            let (s, c) = std.f32.sin_cos(num(j) / num(GLOBE_SIDES) * ui.motion.TAU)
+            let next_inner = if j == GLOBE_SIDES { first_inner } else { inks[j] }
+            let next_outer = if j == GLOBE_SIDES { first_outer } else { g.ground(c * r1, s * r1, z1) }
+            let (ax, ay) = (g.x + lc * r1 * g.r, g.y + ls * r1 * g.r)
+            let (bx, by) = (g.x + c * r1 * g.r, g.y + s * r1 * g.r)
+            let (cx, cy) = (g.x + lc * r0 * g.r, g.y + ls * r0 * g.r)
+            v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, outer, next_outer, inner, 1.0, ui.engine.NO_CLIP, flags))
+            if i > 0 {
+                let (dx, dy) = (g.x + c * r0 * g.r, g.y + s * r0 * g.r)
+                v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, next_outer, next_inner, inner, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+            }
+            inks[j - 1] = outer
+            inner = next_inner
+            outer = next_outer
+            ls = s
+            lc = c
+        }
+        r0 = r1
+    }
+    for i in 0..craters { crater(g, i, mut v) }
+}
+
+/// A bowl in the ground. The light reaches its far wall, and the near one is dark.
+priv fn crater(g: Globe, i: u64, mut v: ui.View<Msg>) {
+    let up = (grain(i * 7 + 301) - 0.5) * 1.7
+    let around = grain(i * 7 + 302) * ui.motion.TAU
+    let flat = std.f32.sqrt(std.num.max(1.0 - up * up, 0.0))
+    let (ts, tc) = std.f32.sin_cos(around)
+    let (tx, tz) = (flat * ts, flat * tc)
+    let (x, z) = (tx * g.cos - tz * g.sin, tz * g.cos + tx * g.sin)
+    if z < 0.16 { return }
+    let size = 0.045 + 0.13 * grain(i * 7 + 303) * grain(i * 7 + 304)
+    let off = std.f32.hypot(x, up)
+    let (rx, ry): (f32, f32) = if off > 0.001 { (x / off, up / off) } else { (1.0, 0.0) }
+    let seen = part(z, 0.16, 0.4)
+    let ground = g.light(0.55 * ui.clamp01(x * SUN_X + up * SUN_Y + z * SUN_Z + 0.2), x, up)
+    let floor = tinge(ground, g.light(0.12, x, up), 0.75 * seen)
+    let bright = g.light(1.05, x, up)
+    let steps: u64 = if size > 0.08 { 12 } else { 8 }
+    let (px, py) = (g.x + x * g.r, g.y + up * g.r)
+    let long = size * g.r
+    let sun = std.f32.hypot(SUN_X, SUN_Y)
+    let first = crater_side(0.0, z, rx, ry)
+    let (last, last_day) = (first, -(first.2 * SUN_X + first.3 * SUN_Y) / sun)
+    for k in 1..=steps {
+        let next = crater_side(num(k) / num(steps) * ui.motion.TAU, z, rx, ry)
+        // 1 at the wall that the light hits, -1 at the one in its own shadow.
+        let day = -(next.2 * SUN_X + next.3 * SUN_Y) / sun
+        let wall_a = tinge(floor, if last_day > 0.0 { bright } else { g.light(0.02, x, up) }, std.f32.abs(last_day) * 0.62 * seen)
+        let wall_b = tinge(floor, if day > 0.0 { bright } else { g.light(0.02, x, up) }, std.f32.abs(day) * 0.62 * seen)
+        v.tri(ui.engine.tri_inst(px + last.0 * long, py + last.1 * long, px + next.0 * long, py + next.1 * long, px, py, wall_a, wall_b, floor, 1.0,
+            ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        // The rim stands up, so it is bright where the bowl is dark.
+        let rim_a = tinge(bright, ground, 0.2).with_alpha(ui.clamp01(0.25 - last_day * 0.75) * seen * 0.8)
+        let rim_b = tinge(bright, ground, 0.2).with_alpha(ui.clamp01(0.25 - day * 0.75) * seen * 0.8)
+        let out = long * 1.24
+        panel_of(mut v, (px + last.0 * long, py + last.1 * long), (px + next.0 * long, py + next.1 * long),
+            (px + last.0 * out, py + last.1 * out), (px + next.0 * out, py + next.1 * out), rim_a, rim_b, rim_a.with_alpha(0.0), rim_b.with_alpha(0.0))
+        last = next
+        last_day = day
+    }
+}
+
+/// A point on the round edge of a crater: its place, flat where the globe bends away, and its direction.
+priv fn crater_side(turn: f32, z: f32, rx: f32, ry: f32) -> (f32, f32, f32, f32) {
+    let (s, c) = std.f32.sin_cos(turn)
+    let (dx, dy) = (rx * c - ry * s, ry * c + rx * s)
+    (rx * c * z - ry * s, ry * c * z + rx * s, dx, dy)
+}
+
+/// What is between the moon and the window: far bats, mist, bats, and rain that is far away.
+priv fn far_side(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let ink = dye(0x060407, 0.96)
+    for b in m.eclipse.bats { if b.flies && b.layer == .Far { bat(m, b, ink, mut v) } }
+    let glare = m.eclipse.lightning()
+    for i in 0..9 {
+        let own = grain(i * 5 + 700)
+        let pace = 70.0 + 110.0 * own.to_f64()
+        let slide = if m.eclipse.still { own } else { m.eclipse.turn_of(pace) + own }
+        let x = (slide - std.f32.floor(slide)) * w * 1.7 - w * 0.35
+        let y = h * (0.12 + 0.82 * grain(i * 5 + 701))
+        let rx = w * (0.17 + 0.2 * grain(i * 5 + 702))
+        let ry = h * (0.05 + 0.08 * grain(i * 5 + 703))
+        let base = dye(if i % 3 == 0 { 0x4A1522 } else { 0x23202A }, 0.42 * m.eclipse.moon)
+        soft_spot(mut v, x, y, rx, ry, 12, tinge(base, dye(0xE88A98, 0.5), glare * 0.5))
+    }
+    for b in m.eclipse.bats { if b.flies && b.layer == .Mid { bat(m, b, dye(0x0A080C, 0.95), mut v) } }
+    let calm = 1.0 - m.eclipse.fury()
+    if calm > 0.0 { for d in m.eclipse.drops { if d.falls { streak(d, calm * 0.62, mut v) } } }
+}
+
+/// One drop of rain: it starts out of nothing and ends in a wet tip.
+priv fn streak(d: Drop, much: f32, mut v: ui.View<Msg>) {
+    let a = much * (0.4 + 0.6 * d.depth)
+    let half = d.wide * 0.55
+    let body = tinge(dye(INK_BLOOD, a), dye(INK_WET, a), 0.35 * d.depth)
+    v.tri(ui.engine.tri_inst(d.x + d.long * SLANT, d.y - d.long, d.x + half, d.y, d.x - half, d.y - half * SLANT * 2.0, dye(INK_DEEP, 0.0), body, body, 1.0,
+        ui.engine.NO_CLIP, 0))
+    if d.depth > 0.62 {
+        let wet = dye(INK_WET, a)
+        v.tri(ui.engine.tri_inst(d.x + d.long * SLANT * 0.13, d.y - d.long * 0.13, d.x + half, d.y, d.x - half, d.y - half * SLANT * 2.0, wet.with_alpha(0.0), wet, wet, 1.0,
+            ui.engine.NO_CLIP, 0))
+    }
+}
+
+/// A bat with ears, a body and two wings that bend at the wrist. The skin between the fingers hangs in arcs.
+priv fn bat(m: Model, b: Bat, ink: ui.Color, mut v: ui.View<Msg>) {
+    let still = m.eclipse.still
+    let beat = if still { 0.12 } else { b.flap }
+    let (lift, lag) = std.f32.sin_cos(beat * ui.motion.TAU)
+    let bank = std.num.clamp((b.vy + b.kick_y) / std.num.max(std.f32.abs(b.vx + b.kick_x), 40.0), -0.7, 0.7) * std.f32.copysign(0.6, b.vx + b.kick_x)
+    let s = Spot.of(b.x, b.y - lift * b.bob * 0.35, bank, b.span)
+    silhouette(s, lift, lag, b.layer == .Far, ink, mut v)
+    if b.layer == .Near {
+        for side in [-0.028f32, 0.028] {
+            let (x, y) = s.put(side, -0.105)
+            let size = b.span * 0.009 + 0.5
+            soft_spot(mut v, x, y, size * 3.4, size * 3.4, 8, dye(INK_LIT, 0.6))
+            v.tri(ui.engine.tri_solid(x - size, y, x, y - size, x, y + size, dye(WHITE_HOT, 1.0), 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+            v.tri(ui.engine.tri_solid(x + size, y, x, y + size, x, y - size, dye(WHITE_HOT, 1.0), 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+        }
+    }
+}
+
+/// `small` leaves out what nobody can see in a bat of a few points.
+priv fn silhouette(s: Spot, lift: f32, lag: f32, small: bool, ink: ui.Color, mut v: ui.View<Msg>) {
+    let arm = 0.12 + 0.62 * lift
+    let hand = arm - 0.38 + 0.42 * lag
+    for side in [-1.0f32, 1.0] {
+        let shoulder = (side * 0.05, -0.05f32)
+        let (as_, ac) = std.f32.sin_cos(arm)
+        let wrist = (shoulder.0 + side * 0.42 * ac, shoulder.1 - 0.42 * as_)
+        // From the tip of the wing around to the hip. The odd points hang between two fingers.
+        let points: [(f32, f32); 8] = [
+            shoulder
+            reach_of(wrist, side, hand, 0.60)
+            reach_of(wrist, side, hand - 0.42, 0.36)
+            reach_of(wrist, side, hand - 0.86, 0.44)
+            reach_of(wrist, side, hand - 1.32, 0.26)
+            reach_of(wrist, side, hand - 1.86, 0.34)
+            (side * 0.20, 0.10)
+            (side * 0.03, 0.17)
+        ]
+        let hub = s.put(wrist.0, wrist.1)
+        let last = s.put(points[1].0, points[1].1)
+        for k in 2..points.len() {
+            if small && (k == 3 || k == 5) { continue }
+            let next = s.put(points[k].0, points[k].1)
+            let flags = if k == 2 { ui.engine.TRI_SHARP_CA } else { ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA }
+            v.tri(ui.engine.tri_solid(hub.0, hub.1, last.0, last.1, next.0, next.1, ink, 1.0, ui.engine.NO_CLIP, flags))
+            last = next
+        }
+        let root = s.put(shoulder.0, shoulder.1)
+        v.tri(ui.engine.tri_solid(hub.0, hub.1, last.0, last.1, root.0, root.1, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC))
+        if !small {
+            let ear = (s.put(side * 0.012, -0.12), s.put(side * 0.065, -0.10), s.put(side * 0.058, -0.21))
+            v.tri(ui.engine.tri_solid(ear.0.0, ear.0.1, ear.1.0, ear.1.1, ear.2.0, ear.2.1, ink, 1.0, ui.engine.NO_CLIP, 0))
+        }
+        // Half of the head and of the body.
+        let (top, cheek, waist, tail) = (s.put(0.0, -0.14), s.put(side * 0.065, -0.09), s.put(side * 0.06, 0.05), s.put(0.0, 0.24))
+        let neck = s.put(0.0, 0.0)
+        v.tri(ui.engine.tri_solid(top.0, top.1, cheek.0, cheek.1, neck.0, neck.1, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        v.tri(ui.engine.tri_solid(cheek.0, cheek.1, waist.0, waist.1, neck.0, neck.1, ink, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
+        v.tri(ui.engine.tri_solid(waist.0, waist.1, tail.0, tail.1, neck.0, neck.1, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+    }
+}
+
+priv fn reach_of(from: (f32, f32), side: f32, turn: f32, long: f32) -> (f32, f32) {
+    let (s, c) = std.f32.sin_cos(turn)
+    (from.0 + side * c * long, from.1 - s * long)
+}
+
+// The storm over the window.
+
+/// Everything in front of the header, the list and the panel. It takes no click, so the downloads work in the storm.
+priv fn storm(m: Model, mut v: ui.View<Msg>) {
+    let busy = m.eclipse.hold > 0.0 || m.eclipse.phase == .Transforming || m.eclipse.phase == .Banishing
+    if !busy && !m.eclipse.awake { return }
+    let (w, h) = (v.width(), v.height())
+    let style = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+    v.stack("storm", ui.Box { w: .Fill, h: .Fill, style }) { mut v =>
+        if m.eclipse.still {
+            if m.eclipse.hold > 0.0 { quiet_ritual(m, w, h, mut v) }
+            if m.eclipse.awake { seam(m, w, mut v) }
+        } else {
+            if m.eclipse.hold > 0.0 {
+                gloom(m, w, h, mut v)
+                veins(m, mut v)
+            }
+            if m.eclipse.awake { seam(m, w, mut v) }
+            if m.eclipse.pool > 0.0 { pool(m, w, h, mut v) }
+            front(m, w, h, mut v)
+            rain(m, mut v)
+            for b in m.eclipse.bats { if b.flies && b.layer == .Near { bat(m, b, dye(0x050305, 0.97), mut v) } }
+            if m.eclipse.hold > 0.0 { scouts(m, w, h, mut v) }
+            shocks(m, mut v)
+            if m.eclipse.hold > 0.0 {
+                // Over the shocks, so that nothing hides the logo.
+                v.stack("altar", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    circle(m, mut v)
+                    held(m, mut v)
+                }
+            }
+            shatter(m, w, h, mut v)
+        }
+        v.decorative()
+    }
+}
+
+/// The ritual without any motion: only a ring that fills.
+priv fn quiet_ritual(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
+    edges(w, h, m.eclipse.hold * 0.4, mut v)
+    arc(mut v, x, y, size * 0.82, 2.0, ui.motion.TAU * -0.25, ui.motion.TAU * m.eclipse.hold, 48, dye(INK_BLOOD, 0.9), dye(INK_WET, 1.0))
+    held(m, mut v)
+}
+
+/// The logo in the hand of the user.
+priv fn held(m: Model, mut v: ui.View<Msg>) {
+    let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
+    posed_drop(m.eclipse.inks(y), m.eclipse.pose(m.eclipse.seat, false), size, x, y, mut v)
+}
+
+/// Dark blood that comes in from the edges of the window.
+priv fn edges(w: f32, h: f32, much: f32, mut v: ui.View<Msg>) {
+    let ink = dye(0x3A0310, much)
+    let none = dye(0x3A0310, 0.0)
+    let deep = std.num.min(w, h) * 0.42
+    fall_off(mut v, 0.0, 0.0, w, deep, ink, none)
+    fall_off(mut v, 0.0, h - deep, w, deep, none, ink)
+    fade_over(mut v, 0.0, 0.0, deep, h, ink, none)
+    fade_over(mut v, w - deep, 0.0, deep, h, none, ink)
+}
+
+/// The window gets dark around the logo, and it breathes with the heart.
+priv fn gloom(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let hold = m.eclipse.hold
+    let beat = m.eclipse.pulse()
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: dye(INK_NIGHT, part(hold, 0.12, 1.0) * 0.52) })
+    edges(w, h, part(hold, 0.08, 1.0) * (0.62 + 0.36 * beat), mut v)
+    let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
+    let far = size * (3.0 + 7.0 * hold + 2.0 * beat * hold)
+    soft_spot(mut v, x, y, far, far, 32, dye(INK_DEEP, (0.25 + 0.45 * hold) * (0.7 + 0.3 * beat)))
+    soft_spot(mut v, x, y, size * (1.3 + 1.1 * hold), size * (1.3 + 1.1 * hold), 24, dye(INK_LIT, (0.14 + 0.36 * hold) * (0.6 + 0.4 * beat)))
+    let glare = m.eclipse.lightning()
+    if glare > 0.0 { fall_off(mut v, 0.0, 0.0, w, h * 0.6, dye(INK_LIT, glare * 0.55), dye(INK_LIT, 0.0)) }
+}
+
+/// Blood runs out of the logo through the window. Each beat of the heart pushes a bright wave through it.
+priv fn veins(m: Model, mut v: ui.View<Msg>) {
+    let reach = m.eclipse.hold * 1.02
+    let push = m.eclipse.heart * 1.25
+    let swell = 0.45 + 0.75 * m.eclipse.hold
+    for n in m.eclipse.veins {
+        if n.near >= reach { continue }
+        let full = part(reach, n.near, n.far)
+        let end = (mix(n.ax, n.bx, full), mix(n.ay, n.by, full))
+        // Thin at the growing end.
+        let a = part(m.eclipse.hold, 0.0, 0.08)
+        let near = n.wide * swell * std.num.min((reach - n.near) * 9.0, 1.0)
+        let far = n.wide * 0.93 * swell * std.num.min((reach - mix(n.near, n.far, full)) * 9.0, 1.0)
+        let hot = vein_heat(n.near, push, m.eclipse.hold)
+        let hot_far = vein_heat(n.far, push, m.eclipse.hold)
+        let glow: f32 = if n.wide > 1.9 { 0.26 } else { 0.0 }
+        // A piece that still grows ends straight.
+        let cut = if full >= 1.0 { n.cut_b } else { std.f32.atan2(n.by - n.ay, n.bx - n.ax) }
+        vessel(mut v, (n.ax, n.ay), end, n.cut_a, cut, near, far, dye(INK_BLOOD, a * glow * (1.0 + 1.7 * hot)), dye(INK_BLOOD, a * glow * (1.0 + 1.7 * hot_far)),
+            tinge(dye(0x7A0A1E, a), dye(0xFF5468, a), hot), tinge(dye(0x7A0A1E, a), dye(0xFF5468, a), hot_far))
+    }
+}
+
+priv fn vein_heat(at: f32, push: f32, hold: f32) -> f32 {
+    let off = (at - push) * 7.0
+    ui.clamp01(std.f32.exp(-off * off) * (0.5 + 0.5 * hold) + part(hold, 0.8, 1.0) * 0.4)
+}
+
+/// The circle around the logo: a ring that fills, runes that light up one after the other, sparks and a reticle.
+priv fn circle(m: Model, mut v: ui.View<Msg>) {
+    let hold = m.eclipse.hold
+    let beat = m.eclipse.pulse()
+    let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
+    let come = ease(part(hold, 0.01, 0.10))
+    let r = size * (0.78 + 0.05 * beat * hold)
+    let spin = m.eclipse.turn_of(9.0) * ui.motion.TAU
+    arc(mut v, x, y, r, 1.0, 0.0, ui.motion.TAU, 40, dye(INK_DEEP, 0.7 * come), dye(INK_DEEP, 0.7 * come))
+    let wide = 1.6 + 1.6 * hold
+    let steps = 2 + (hold * 46.0).to_u64()
+    arc(mut v, x, y, r, wide * 3.0, ui.motion.TAU * -0.25, ui.motion.TAU * hold, steps, dye(INK_BLOOD, 0.05), dye(INK_LIT, 0.32 * come))
+    arc(mut v, x, y, r, wide, ui.motion.TAU * -0.25, ui.motion.TAU * hold, steps, dye(INK_BLOOD, 0.75 * come), dye(INK_WET, come))
+    let (hs, hc) = std.f32.sin_cos(ui.motion.TAU * (hold - 0.25))
+    flare(mut v, x + hc * r, y + hs * r, size * (0.2 + 0.16 * beat), spin * 2.0, dye(WHITE_HOT, come))
+
+    let count: u64 = 9
+    let far = size * mix(1.62, 1.16, ease(part(hold, 0.0, 0.3))) + size * 0.5 * ease(part(hold, 0.94, 1.0))
+    for i in 0..count {
+        let at = num(i) / num(count)
+        let lit = part(hold * num(count), num(i) * 0.96, num(i) * 0.96 + 0.5)
+        if lit <= 0.0 { continue }
+        rune(m, i, x, y, far, spin + at * ui.motion.TAU, size * 0.165 * mix(2.6, 1.0, ease(lit)), lit, mut v)
+    }
+    for i in 0..20 {
+        // Sparks fall into the logo, on a screw.
+        let own = grain(i * 3 + 1200)
+        let turns = m.eclipse.turn_of(1.1 + own.to_f64() * 1.3) + own
+        let go = turns - std.f32.floor(turns)
+        let show = part(hold, 0.16 + 0.5 * grain(i * 3 + 1201), 0.3 + 0.5 * grain(i * 3 + 1201))
+        if show <= 0.0 { continue }
+        let (s, c) = std.f32.sin_cos(own * 40.0 + go * 4.2)
+        let out = size * mix(2.6, 0.45, go * go)
+        let tail = size * mix(2.6, 0.45, go * go * 0.88)
+        let (ts, tc) = std.f32.sin_cos(own * 40.0 + go * 4.2 - 0.12)
+        limb(mut v, (x + tc * tail, y + ts * tail), (x + c * out, y + s * out), 0.3, 1.1 + 1.3 * own, dye(INK_BLOOD, 0.0), dye(INK_WET, show * std.f32.sin(go * 3.1)))
+    }
+    let aim = ease(part(hold, 0.62, 0.94))
+    if aim > 0.0 {
+        let lock = size * mix(3.4, 1.42, aim)
+        let turn = (1.0 - aim) * 2.6 - spin * 0.35 * aim
+        let ink = dye(INK_LIT, aim * 0.95)
+        for i in 0..4 {
+            let q = turn + num(i) * ui.motion.TAU / 4.0
+            arc(mut v, x, y, lock, 1.6, q - 0.34, 0.68, 8, ink, ink)
+            let (s, c) = std.f32.sin_cos(q)
+            limb(mut v, (x + c * (lock - size * 0.12), y + s * (lock - size * 0.12)), (x + c * (lock + size * 0.3), y + s * (lock + size * 0.3)), 1.8, 0.0, ink, ink)
+        }
+    }
+}
+
+/// A sign of a few strokes. Nobody can read it.
+priv fn rune(m: Model, i: u64, x: f32, y: f32, far: f32, turn: f32, size: f32, lit: f32, mut v: ui.View<Msg>) {
+    let (s, c) = std.f32.sin_cos(turn)
+    let at = Spot.of(x + c * far, y + s * far, turn + ui.motion.TAU / 4.0, size)
+    let ink = tinge(dye(WHITE_HOT, lit), dye(INK_LIT, 0.95), ease(lit) * (1.0 - 0.5 * m.eclipse.pulse()))
+    // A staff, and strokes between the points of a small grid.
+    limb(mut v, at.put(0.0, -1.0), at.put(0.0, 1.0), size * 0.26, size * 0.26, ink, ink)
+    for k in 0..3 {
+        let seed = i * 17 + k * 5 + 4000
+        let side: f32 = if grain(seed) < 0.5 { -1.0 } else { 1.0 }
+        let from = (grain(seed + 1) * 3.99).to_u64()
+        let to = (grain(seed + 2) * 3.99).to_u64()
+        let (a, b) = (at.put(0.0, num(from) * 0.6 - 0.9), at.put(side * (0.5 + 0.3 * grain(seed + 3)), num(to) * 0.6 - 0.9))
+        limb(mut v, a, b, size * 0.24, size * 0.16, ink, ink)
+    }
+}
+
+/// Bats that look what is going on, before there is a moon.
+priv fn scouts(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if m.eclipse.phase != .Holding { return }
+    for (i, at, long, from, to, size) in [
+        (0u64, 2.6f32, 1.15f32, (1.08f32, 0.02f32), (0.42f32, 0.42f32), 0.040f32)
+        (1, 3.5, 0.95, (-0.06, 0.62), (1.08, 0.10), 0.052)
+        (2, 4.15, 0.8, (1.1, 0.75), (0.2, -0.12), 0.075)
+    ] {
+        let u = (m.eclipse.since - at) / long
+        if u <= 0.0 || u >= 1.0 { continue }
+        let dip = std.f32.sin(u * 3.1416) * 0.12
+        let b = Bat {
+            layer: .Near
+            x: mix(from.0, to.0, u) * w
+            y: (mix(from.1, to.1, u) + dip) * h
+            vx: (to.0 - from.0) * w
+            vy: (to.1 - from.1 + 0.36 * std.f32.cos(u * 3.1416)) * h
+            span: size * std.num.max(w, 700.0)
+            flap: grain(i + 5) + u * long * 3.4
+            bob: 8.0
+        }
+        bat(m, b, dye(0x050305, 0.97), mut v)
+    }
+}
+
+/// Shocks that run through the window.
+priv fn shocks(m: Model, mut v: ui.View<Msg>) {
+    v.stack("shocks", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for r in m.eclipse.rings {
+            if r.life <= 0.0 { continue }
+            let u = r.age / r.life
+            let out = r.reach * ease_out(u)
+            let a = (1.0 - u) * (1.0 - u)
+            hoop(mut v, r.x, r.y, out, r.wide, a)
+        }
+    }
+}
+
+/// A flat ring where a drop hit an edge, seen from the side.
+priv fn ripple(r: Ripple, mut v: ui.View<Msg>) {
+    let u = r.age / RIPPLE_S
+    let out = r.reach * (0.25 + 0.75 * ease_out(u))
+    let ink = dye(INK_WET, (1.0 - u) * 0.85)
+    let last = (r.x + out, r.y)
+    for i in 1..=8 {
+        let (s, c) = std.f32.sin_cos(num(i) / 8.0 * ui.motion.TAU)
+        let next = (r.x + c * out, r.y + s * out * 0.26)
+        limb(mut v, last, next, 1.1, 1.1, ink, ink)
+        last = next
+    }
+}
+
+priv fn rain(m: Model, mut v: ui.View<Msg>) {
+    let much = mix(0.22, 1.0, m.eclipse.fury())
+    for d in m.eclipse.drops {
+        // In the calm only the close drops pass in front of the text, and they are thin.
+        if d.falls && (much > 0.3 || d.depth > 0.55) { streak(d, much, mut v) }
+    }
+    for r in m.eclipse.ripples { if r.age < RIPPLE_S { ripple(r, mut v) } }
+    for s in m.eclipse.spray {
+        if s.life <= 0.0 { continue }
+        let left = 1.0 - s.age / s.life
+        let quick = std.num.max(std.f32.hypot(s.vx, s.vy), 1.0)
+        let long = s.size * 1.5 + std.num.min(quick * 0.02, 8.0)
+        let (dx, dy) = (s.vx / quick, s.vy / quick)
+        let ink = if s.pull < 0.0 { dye(INK_LIT, left) } else { dye(INK_WET, std.num.min(left * 2.2, 1.0)) }
+        let half = s.size * 0.6
+        v.tri(ui.engine.tri_inst(s.x - dx * long, s.y - dy * long, s.x - dy * half, s.y + dx * half, s.x + dy * half, s.y - dx * half, ink.with_alpha(ink.a * 0.2), ink, ink, 1.0,
+            ui.engine.NO_CLIP, 0))
+    }
+}
+
+/// How far below or above its line the edge of the wave is at `x`.
+priv fn lip(m: Model, x: f32) -> f32 {
+    let time = m.eclipse.turn_of(40.0) * ui.motion.TAU
+    std.f32.sin(x * 0.021 + time * 14.0) * 7.0 + std.f32.sin(x * 0.057 - time * 22.0) * 4.0 + (haze(x * 0.045 + 7.0, time * 1.5, 2.0) - 0.4) * 26.0
+}
+
+/// The crimson wave that eats the usual theme. It hides the change of the colors under it and runs in long drips.
+priv fn front(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if m.eclipse.rite == .Calm || m.eclipse.wave <= 0.0 || m.eclipse.wave >= 1.0 { return }
+    let edge = m.eclipse.edge()
+    let shown = ease(part(m.eclipse.wave, 0.0, 0.08)) * (1.0 - part(m.eclipse.wave, 0.94, 1.0))
+    let trail = BLEED + 46.0
+    let columns = std.num.clamp((w / 15.0).to_u64(), 24, 90)
+    let step = w / num(columns)
+    let (none, dim, full, wet) = (dye(INK_CLOT, 0.0), dye(INK_CLOT, 0.82 * shown), dye(INK_BLOOD, 0.97 * shown), dye(INK_WET, shown))
+    let last = lip(m, 0.0)
+    for i in 0..columns {
+        let (x0, x1) = (num(i) * step, num(i + 1) * step)
+        let next = lip(m, x1)
+        let (y0, y1) = (edge + last, edge + next)
+        panel_of(mut v, (x0, y0 - trail), (x1, y1 - trail), (x0, y0 - 52.0), (x1, y1 - 52.0), none, none, dim, dim)
+        panel_of(mut v, (x0, y0 - 52.0), (x1, y1 - 52.0), (x0, y0), (x1, y1), dim, dim, full, full)
+        panel_of(mut v, (x0, y0 - 3.0), (x1, y1 - 3.0), (x0, y0), (x1, y1), full, full, wet, wet)
+        last = next
+    }
+    // Long runs hurry ahead of the wave.
+    let runs = std.num.clamp((w / 34.0).to_u64(), 12, 46)
+    let hurry = std.num.min(part(m.eclipse.wave, 0.0, 0.2), 1.0 - part(m.eclipse.wave, 0.8, 1.0))
+    for i in 0..runs {
+        let own = grain(i * 3 + 2100)
+        let x = (num(i) + 0.15 + 0.7 * grain(i * 3 + 2101)) / num(runs) * w
+        let from = edge + lip(m, x) - 6.0
+        let pump = if own > 0.72 { 1.0 } else { 0.45 }
+        let long = (18.0 + 150.0 * own * own * pump) * hurry * (0.8 + 0.2 * m.eclipse.sway(1.7 + own.to_f64(), own))
+        if long < 3.0 || from + long < 0.0 || from > h { continue }
+        let wide = 5.0 + 9.0 * grain(i * 3 + 2102)
+        limb(mut v, (x, from), (x, from + long * 0.3), wide * 2.0, wide * 0.8, full, full)
+        limb(mut v, (x, from + long * 0.3), (x, from + long), wide * 0.8, wide * 0.52, full, full)
+        bead(mut v, x, from + long, wide * 0.42, shown)
+    }
+}
+
+/// The round end of a drip, with a small light on it.
+priv fn bead(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, a: f32) {
+    let ink = dye(INK_BLOOD, a)
+    let last = (x + r, y)
+    for i in 1..=7 {
+        let (up, along) = std.f32.sin_cos(num(i) / 7.0 * ui.motion.TAU)
+        let next = (x + along * r, y + up * r * 1.18)
+        v.tri(ui.engine.tri_solid(last.0, last.1, next.0, next.1, x, y, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        last = next
+    }
+    if r > 2.0 { limb(mut v, (x - r * 0.38, y - r * 0.5), (x - r * 0.3, y + r * 0.3), r * 0.3, r * 0.2, dye(WHITE_HOT, a * 0.85), dye(INK_WET, a * 0.6)) }
+}
+
+/// Blood that collects at the end of the window in the storm.
+priv fn pool(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let level = 26.0 * ease(m.eclipse.pool)
+    let columns: u64 = 36
+    let step = w / num(columns)
+    let time = m.eclipse.turn_of(20.0) * ui.motion.TAU
+    let last = h - level + pool_wave(0.0, time) * m.eclipse.pool
+    for i in 0..columns {
+        let (x0, x1) = (num(i) * step, num(i + 1) * step)
+        let next = h - level + pool_wave(x1, time) * m.eclipse.pool
+        panel_of(mut v, (x0, last), (x1, next), (x0, h + 2.0), (x1, h + 2.0), dye(INK_BLOOD, 0.92), dye(INK_BLOOD, 0.92), dye(INK_CLOT, 1.0), dye(INK_CLOT, 1.0))
+        panel_of(mut v, (x0, last - 1.6), (x1, next - 1.6), (x0, last), (x1, next), dye(INK_WET, 0.95), dye(INK_WET, 0.95), dye(INK_WET, 0.95), dye(INK_WET, 0.95))
+        last = next
+    }
+}
+
+priv fn pool_wave(x: f32, time: f32) -> f32 { std.f32.sin(x * 0.018 + time * 9.0) * 3.4 + std.f32.sin(x * 0.043 - time * 13.0) * 1.8 }
+
+/// Blood that comes out under the header and hangs there.
+priv fn seam(m: Model, w: f32, mut v: ui.View<Msg>) {
+    let shown = m.eclipse.tint(HEADER_H)
+    if shown <= 0.0 || m.eclipse.seam.is_empty() { return }
+    let (from, to) = (w * 0.33, w * 0.87)
+    let columns: u64 = 30
+    let step = (to - from) / num(columns)
+    let last: f32 = 0.0
+    for i in 0..columns {
+        let u = num(i + 1) / num(columns)
+        let next = (haze(u * 13.0 + 3.0, 1.0, 5.0) * 4.6 - 0.9) * std.num.min(std.num.min(u, 1.0 - u) * 7.0, 1.0)
+        let (x0, x1) = (from + step * num(i), from + step * num(i + 1))
+        panel_of(mut v, (x0, HEADER_H - 1.0), (x1, HEADER_H - 1.0), (x0, HEADER_H - 1.0 + std.num.max(last, 0.0)), (x1, HEADER_H - 1.0 + std.num.max(next, 0.0)),
+            dye(INK_DEEP, shown), dye(INK_DEEP, shown), dye(INK_BLOOD, shown), dye(INK_BLOOD, shown))
+        last = next
+    }
+    for d in m.eclipse.seam { drip(d, d.at * w, HEADER_H, shown, mut v) }
+}
+
+/// A drip that hangs from `y`, and the drop that fell from it.
+priv fn drip(d: Drip, x: f32, y: f32, a: f32, mut v: ui.View<Msg>) {
+    let ink = dye(INK_BLOOD, a)
+    let last = (0.0f32, d.wide * 4.2)
+    // Wide where it leaves the edge, then a thread, and heavy again at its end.
+    for (at, wide) in [(0.08f32, 2.1f32), (0.26, 1.05), (0.7, 0.8), (1.0, 1.15)] {
+        limb(mut v, (x, y + last.0), (x, y + d.long * at), last.1, d.wide * wide, ink, ink)
+        last = (d.long * at, d.wide * wide)
+    }
+    let full = 0.75 + 0.5 * d.long / std.num.max(d.reach, 1.0)
+    bead(mut v, x, y + d.long, d.wide * 0.78 * full, a)
+    if d.bead >= 0.0 {
+        let left = a * (1.0 - part(d.bead, 190.0, 420.0))
+        let at = y + d.reach + d.bead
+        limb(mut v, (x, at - d.wide * 3.4), (x, at), 0.2, d.wide * 1.1, dye(INK_BLOOD, 0.0), dye(INK_BLOOD, left))
+        bead(mut v, x, at, d.wide * 0.6, left)
+    }
+}
+
+/// The logo bursts, and later its blood comes back.
+priv fn shatter(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if m.eclipse.phase != .Transforming { return }
+    let since = m.eclipse.since
+    let glare = m.eclipse.lightning()
+    if glare > 0.02 { fall_off(mut v, 0.0, 0.0, w, h, dye(0xFF8C9B, glare * 0.13), dye(INK_BLOOD, glare * 0.03)) }
+    if m.eclipse.rite != .Grand { return }
+    let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
+    if since < 0.95 {
+        let fade = 1.0 - part(since, 0.05, 0.95)
+        let long = std.f32.hypot(w, h) * ease_out(since / 0.5)
+        for i in 0..16 {
+            let turn = (num(i) + grain(i + 3000)) / 16.0 * ui.motion.TAU + since * 0.35
+            let half = 0.03 + 0.08 * grain(i + 3050)
+            let far = long * (0.45 + 0.75 * grain(i + 3100))
+            ray(mut v, x, y, 1.0, far, turn, half, dye(if i % 3 == 0 { 0xFF8A98 } else { INK_LIT }, 0.72 * fade))
+        }
+        soft_spot(mut v, x, y, size * 15.0 * fade, size * 15.0 * fade, 30, dye(INK_LIT, fade * 0.75))
+        soft_spot(mut v, x, y, size * 5.0 * fade, size * 5.0 * fade, 26, dye(WHITE_HOT, fade))
+    }
+    if since < 1.9 {
+        let cool = std.f32.exp(since * -2.6)
+        for s in m.eclipse.shards {
+            let at = Spot.of(x + s.x, y + s.y, s.turn, s.size * (1.0 - 0.6 * part(since, 1.0, 1.9)))
+            let (a, b, c) = (at.put(1.25, 0.0), at.put(-0.6, 0.62), at.put(-0.35, -0.66))
+            let hot = tinge(dye(INK_BLOOD, 1.0), dye(WHITE_HOT, 1.0), ui.clamp01(cool * (0.4 + s.heat)))
+            let quick = std.num.max(std.f32.hypot(s.vx, s.vy), 1.0)
+            let long = std.num.min(quick * 0.05, 34.0)
+            let (dx, dy) = (s.vx / quick, s.vy / quick)
+            let half = s.size * 0.45
+            v.tri(ui.engine.tri_inst(at.x - dx * long, at.y - dy * long, at.x - dy * half, at.y + dx * half, at.x + dy * half, at.y - dx * half, dye(INK_BLOOD, 0.0),
+                dye(INK_BLOOD, 0.6), dye(INK_BLOOD, 0.6), 1.0, ui.engine.NO_CLIP, 0))
+            v.tri(ui.engine.tri_inst(a.0, a.1, b.0, b.1, c.0, c.1, hot, dye(INK_DEEP, 1.0), hot, 1.0, ui.engine.NO_CLIP, 0))
+        }
+    }
+    if since < 0.35 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: dye(INK_LIT, 0.44 * (1.0 - since / 0.35)) }) }
+    let back = part(since, LANDING_S - 1.0, LANDING_S)
+    if back > 0.0 && back < 1.0 {
+        for i in 0..64 {
+            let own = grain(i * 3 + 3300)
+            let u = ui.clamp01(back * 1.5 - own * 0.5)
+            if u <= 0.0 || u >= 1.0 { continue }
+            let from = grain(i * 3 + 3301) * ui.motion.TAU
+            let wide = (0.18 + 0.5 * grain(i * 3 + 3302)) * std.f32.hypot(w, h) * 0.6
+            let to = pulled(x, y, from, wide, u)
+            let tail = pulled(x, y, from, wide, std.num.max(u - 0.07, 0.0))
+            limb(mut v, tail, to, 0.3, 1.8 + 3.2 * own, dye(INK_BLOOD, 0.0), dye(INK_WET, std.num.min(u * 5.0, 1.0)))
+        }
+        soft_spot(mut v, x, y, size * 1.8 * back, size * 1.8 * back, 20, dye(INK_LIT, back * 0.8))
+    }
+}
+
+/// A place on the way back into the logo.
+priv fn pulled(x: f32, y: f32, from: f32, wide: f32, u: f32) -> (f32, f32) {
+    let far = wide * (1.0 - u * u * u)
+    let (s, c) = std.f32.sin_cos(from + u * u * 2.8)
+    (x + c * far, y + s * far)
 }
