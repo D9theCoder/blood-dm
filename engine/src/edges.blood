@@ -1,0 +1,143 @@
+namespace engine
+
+priv const EDGE_WEIGHT: f64 = 0.3
+/// Speeds from this share of the best one upwards count as equal to it.
+priv const EDGE_EQUAL_SHARE: f64 = 0.8
+priv const EDGE_FIRST_PENALTY_NS: u64 = 1_000_000_000
+priv const EDGE_MAX_PENALTY_NS: u64 = 60_000_000_000
+priv const EDGE_STALE_NS: u64 = 30_000_000_000
+
+@derive(Copy)
+priv struct EdgeState {
+    priv in_use: u32 = 0
+    priv bps: Option<f64> = .None
+    priv measured_ns: u64 = 0
+    /// Length of the latest penalty in the current failure streak; `0` when there is no streak.
+    priv penalty_ns: u64 = 0
+    priv blocked_until_ns: u64 = 0
+    /// A connection is testing again whether the old speed still holds.
+    priv retrying: bool = false
+}
+
+/// What is known about the addresses of one host.
+pub struct Edges {
+    priv states: Vec<EdgeState>
+}
+
+/// A `count` of 0 is treated as 1.
+pub fn Edges.new(count: u32) -> Edges {
+    let states: Vec<EdgeState> = []
+    for _ in 0..std.num.max(count, 1) { states.push(EdgeState {}) }
+    Edges { states: move states }
+}
+
+pub fn Edges.len(e: Edges) -> u32 { e.states.len().to_u32() }
+
+/// The address for the next new connection. Counts it as in use there until `release` or `failed`.
+pub fn Edges.acquire(mut e: Edges, now_ns: u64) -> u32 {
+    let may_retry = !edge_any_retrying(e)
+    let i = edge_choose(e, now_ns, may_retry)
+    if may_retry && edge_wants_retry(e.states[i], now_ns) { e.states[i].retrying = true }
+    e.states[i].in_use += 1
+    i.to_u32()
+}
+
+/// A connection to `edge` ended. `bps` is its measured stable speed, `.None` when it was too short
+/// to measure.
+pub fn Edges.release(mut e: Edges, now_ns: u64, edge: u32, bps: Option<f64>) {
+    if edge.to_u64() >= e.states.len() { return }
+    edge_close(mut e, edge.to_u64())
+    if bps is .Some(sample) { e.observe(now_ns, edge, sample) }
+}
+
+/// A connection to `edge` failed (reset, refused, timed out, or busy).
+pub fn Edges.failed(mut e: Edges, now_ns: u64, edge: u32) {
+    let i = edge.to_u64()
+    if i >= e.states.len() { return }
+    edge_close(mut e, i)
+    let last = e.states[i].penalty_ns
+    let penalty = if last == 0 { EDGE_FIRST_PENALTY_NS } else { std.num.min(last * 2, EDGE_MAX_PENALTY_NS) }
+    e.states[i].penalty_ns = penalty
+    e.states[i].blocked_until_ns = std.num.max(e.states[i].blocked_until_ns, now_ns.saturating_add(penalty))
+}
+
+/// A speed measured on a connection that is still running.
+pub fn Edges.observe(mut e: Edges, now_ns: u64, edge: u32, bps: f64) {
+    let i = edge.to_u64()
+    if i >= e.states.len() || !std.f64.is_finite(bps) || bps <= 0.0 { return }
+    let old = e.states[i].bps ?? bps
+    e.states[i].bps = .Some(old + EDGE_WEIGHT * (bps - old))
+    e.states[i].measured_ns = std.num.max(e.states[i].measured_ns, now_ns)
+    // A penalty that already runs stays: older connections often live on while new ones are refused.
+    e.states[i].penalty_ns = 0
+    e.states[i].retrying = false
+}
+
+/// Expected speed of one connection to `edge`, for the warm start of a new worker. `.None` until
+/// measured.
+pub fn Edges.bps(e: Edges, edge: u32) -> Option<f64> {
+    if edge.to_u64() >= e.states.len() { return .None }
+    e.states[edge].bps
+}
+
+priv fn edge_close(mut e: Edges, i: u64) {
+    e.states[i].in_use = e.states[i].in_use.saturating_sub(1)
+    if e.states[i].in_use == 0 { e.states[i].retrying = false }
+}
+
+priv fn edge_any_retrying(e: Edges) -> bool {
+    for s in e.states {
+        if s.retrying { return true }
+    }
+    false
+}
+
+priv fn edge_blocked(s: EdgeState, now_ns: u64) -> bool { now_ns < s.blocked_until_ns }
+
+priv fn edge_wants_retry(s: EdgeState, now_ns: u64) -> bool {
+    s.bps.is_some() && s.in_use == 0 && now_ns.saturating_sub(s.measured_ns) >= EDGE_STALE_NS
+}
+
+/// While another address is being retried, an old speed still counts as measured.
+priv fn edge_unmeasured(s: EdgeState, now_ns: u64, may_retry: bool) -> bool {
+    s.bps.is_none() || s.retrying || (may_retry && edge_wants_retry(s, now_ns))
+}
+
+priv fn edge_choose(e: Edges, now_ns: u64, may_retry: bool) -> u64 {
+    let any_free = false
+    let any_measured = false
+    let best_bps = 0.0
+    for s in e.states {
+        if edge_blocked(s, now_ns) { continue }
+        any_free = true
+        if edge_unmeasured(s, now_ns, may_retry) { continue }
+        any_measured = true
+        best_bps = std.num.max(best_bps, s.bps ?? 0.0)
+    }
+    if !any_free { return edge_first_unblocked(e) }
+
+    let unmeasured: Option<u64> = .None
+    let measured: Option<u64> = .None
+    for i in 0..e.states.len() {
+        let s = e.states[i]
+        if edge_blocked(s, now_ns) { continue }
+        if edge_unmeasured(s, now_ns, may_retry) {
+            if !any_measured || s.in_use == 0 { unmeasured = edge_less_used(e, unmeasured, i) }
+        } else if (s.bps ?? 0.0) >= EDGE_EQUAL_SHARE * best_bps {
+            measured = edge_less_used(e, measured, i)
+        }
+    }
+    unmeasured ?? (measured ?? 0)
+}
+
+priv fn edge_less_used(e: Edges, best: Option<u64>, i: u64) -> Option<u64> {
+    if best is .Some(b) && e.states[b].in_use <= e.states[i].in_use { best } else { .Some(i) }
+}
+
+priv fn edge_first_unblocked(e: Edges) -> u64 {
+    let best: u64 = 0
+    for i in 1..e.states.len() {
+        if e.states[i].blocked_until_ns < e.states[best].blocked_until_ns { best = i }
+    }
+    best
+}
