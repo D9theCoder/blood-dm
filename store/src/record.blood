@@ -1,0 +1,37 @@
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Queued
+    Active
+    Paused
+    /// Waits for a fresh URL from the browser or the user.
+    NeedsRefresh
+    Failed
+    Complete
+}
+
+/// One download, as it survives a restart.
+@derive(Eq, Show)
+pub struct Record {
+    /// `0` until `Store.insert` assigns one.
+    pub id: i64 = 0
+    /// The URL the user or the browser gave, kept for a later refresh.
+    pub source_url: str
+    /// Where redirects led. Workers use this one.
+    pub final_url: str = ""
+    /// The page the download came from, for a silent refresh.
+    pub page_url: str = ""
+    pub dir: str
+    pub name: str
+    /// The file being written, before its final rename.
+    pub part_path: str = ""
+    pub size: Option<u64> = .None
+    pub etag: Option<str> = .None
+    pub last_modified: Option<str> = .None
+    pub status: Status = .Queued
+    pub priority: i64 = 0
+    pub error: str = ""
+    pub created_ms: i64 = 0
+    pub finished_ms: i64 = 0
+}

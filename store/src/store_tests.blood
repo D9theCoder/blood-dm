@@ -1,0 +1,296 @@
+namespace store
+
+priv fn st_plain(name: str) -> Record {
+    Record { source_url: "https://example.com/${name}", dir: "C:\\Downloads", name: name.clone() }
+}
+
+priv fn st_full() -> Record {
+    Record {
+        source_url: "https://example.com/a?x='1'&y=\"2\""
+        final_url: "https://cdn.example.com/日本語/🌍"
+        page_url: "'); DROP TABLE downloads; --"
+        dir: "D:\\Unduhan\\été"
+        name: "Robert'); DELETE FROM ranges; -- ?1.zip"
+        part_path: "D:\\Unduhan\\été\\a.part"
+        size: .Some(std.i64.MAX.to_u64())
+        etag: .Some("W/\"abc'def\"")
+        last_modified: .Some("")
+        status: .NeedsRefresh
+        priority: -3
+        error: "line one\nline two"
+        created_ms: 1_790_000_000_123
+        finished_ms: std.i64.MIN
+    }
+}
+
+priv fn st_set(spans: [engine.Span]) -> engine.SpanSet {
+    let set = engine.SpanSet.new()
+    for span in spans { let _ = set.add(span) }
+    set
+}
+
+priv fn st_same(a: engine.SpanSet, b: engine.SpanSet) -> bool {
+    if a.total() != b.total() || a.spans().len() != b.spans().len() { return false }
+    for i in 0..a.spans().len() {
+        if a.spans()[i] != b.spans()[i] { return false }
+    }
+    true
+}
+
+priv fn st_range_rows(mut s: Store) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_int(s.db.query("SELECT count(*) FROM ranges")?, 0, 0)?
+}
+
+priv fn st_open_error(path: str) -> Option<bsqlite.Error> needs { std.sys.Fs } {
+    let s = try { Store.open(path)? } catch { e => return .Some(e) }
+    Store.close(move s)
+    .None
+}
+
+test "every field survives insert, update and get" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/data/dm.db")?
+        defer Store.close(move s)
+        let full = st_full()
+        full.id = s.insert(full)?
+        let plain = st_plain("")
+        plain.id = s.insert(plain)?
+        assert full.id > 0 && plain.id > full.id
+        assert s.get(full.id)? == .Some(full.clone())
+        assert s.get(plain.id)? == .Some(plain.clone())
+        assert s.get(999)? is .None
+
+        full.id = plain.id
+        s.update(full)?
+        assert s.get(plain.id)? == .Some(full.clone())
+        plain.id = full.id
+        s.update(plain)?
+        assert s.get(plain.id)? == .Some(plain.clone())
+        plain.id = 999
+        assert (try s.update(plain)) is .Err(.NotFound)
+    }
+}
+
+test "every status survives, and an unknown name reads as Failed" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let id = s.insert(st_plain("a"))?
+        let all: Vec<Status> = [.Queued, .Active, .Paused, .NeedsRefresh, .Failed, .Complete]
+        for status in all {
+            s.set_status(id, status, "it's $id")?
+            let .Some(r) = s.get(id)? else { fail bsqlite.Error.NotFound }
+            assert r.status == status
+            assert r.error == "it's $id"
+        }
+        let _ = s.db.exec("UPDATE downloads SET status = 'from_the_future'")?
+        assert s.get(id)? is .Some(r) && r.status == .Failed
+        assert (try s.set_status(999, .Paused, "")) is .Err(.NotFound)
+    }
+}
+
+test "sizes and offsets above the signed range are refused" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let r = st_plain("a")
+        r.size = .Some(std.i64.MAX.to_u64() + 1)
+        assert (try s.insert(r)) is .Err(.IntegerOverflow)
+        assert s.list()?.len() == 0
+
+        r.size = .Some(5)
+        r.id = s.insert(r)?
+        r.size = .Some(std.u64.MAX)
+        assert (try s.update(r)) is .Err(.IntegerOverflow)
+        assert s.get(r.id)? is .Some(kept) && kept.size == .Some(5)
+
+        let good = st_set([engine.Span { start: 1, end: std.i64.MAX.to_u64() }])
+        s.checkpoint(r.id, good)?
+        let bad = st_set([engine.Span { start: 0, end: 9 }, engine.Span { start: 20, end: std.u64.MAX }])
+        assert (try s.checkpoint(r.id, bad)) is .Err(.IntegerOverflow)
+        assert st_same(s.ranges(r.id)?, good)
+    }
+}
+
+test "list sorts by priority, then id" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let priorities: Vec<i64> = [0, 5, -1, 5]
+        for p in priorities {
+            let r = st_plain("p")
+            r.priority = p
+            let _ = s.insert(r)?
+        }
+        let ids: Vec<i64> = [r.id for r in s.list()?]
+        assert ids == [2, 4, 1, 3]
+    }
+}
+
+test "search treats user text as plain text" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let names: Vec<str> = ["100% real.zip", "100 real.zip", "a_b.iso", "axb.iso", "back\\slash", "日本語.mkv"]
+        for name in names {
+            let r = st_plain(name)
+            r.source_url = "https://example.com/file"
+            let _ = s.insert(r)?
+        }
+        let cases: Vec<str> = ["%", "0% r", "_", "a_b", "\\", "本", "REAL", "' OR 1=1 --", "", "example.com"]
+        let found: Vec<u64> = []
+        for text in cases { found.push(s.search(text)?.len()) }
+        assert found == [1, 1, 1, 1, 1, 1, 2, 0, 6, 6]
+        assert s.search("a_b")?[0].name == "a_b.iso"
+    }
+}
+
+test "checkpoint replaces the ranges of one download only" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let a = s.insert(st_plain("a"))?
+        let b = s.insert(st_plain("b"))?
+        let first = st_set([engine.Span { start: 0, end: 10 }, engine.Span { start: 20, end: 30 }])
+        let second = st_set([engine.Span { start: 0, end: 25 }])
+        s.checkpoint(a, first)?
+        s.checkpoint(b, first)?
+        s.checkpoint(a, second)?
+        assert st_same(s.ranges(a)?, second)
+        assert st_same(s.ranges(b)?, first)
+        assert (try s.checkpoint(999, first)) is .Err(.Constraint)
+        s.checkpoint(b, engine.SpanSet.new())?
+        assert s.ranges(b)?.total() == 0
+    }
+}
+
+test "remove deletes the download and its ranges" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let a = s.insert(st_plain("a"))?
+        let b = s.insert(st_plain("b"))?
+        let spans = st_set([engine.Span { start: 0, end: 10 }, engine.Span { start: 20, end: 30 }])
+        s.checkpoint(a, spans)?
+        s.checkpoint(b, spans)?
+        s.remove(a)?
+        s.remove(a)?
+        assert s.get(a)? is .None
+        assert st_range_rows(mut s)? == 2
+        assert st_same(s.ranges(b)?, spans)
+    }
+}
+
+test "damaged range rows still give a sane set" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let id = s.insert(st_plain("a"))?
+        let _ = s.db.exec("INSERT INTO ranges VALUES(1, 0, 10), (1, 5, 20), (1, 5, 20), (1, 30, 30), (1, 50, 40), (1, -5, 3), (1, 'x', 90), (1, 60, 'y'), (1, 70, 80)")?
+        let want = st_set([engine.Span { start: 0, end: 20 }, engine.Span { start: 70, end: 80 }])
+        assert st_same(s.ranges(id)?, want)
+    }
+}
+
+test "settings are replaced and keep any text" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        assert s.get_setting("dir")? is .None
+        s.set_setting("dir", "")?
+        assert s.get_setting("dir")? == .Some("")
+        s.set_setting("dir", "'; DROP TABLE settings; -- 日本語")?
+        assert s.get_setting("dir")? == .Some("'; DROP TABLE settings; -- 日本語")
+        assert s.get_setting("' OR 1=1 --")? is .None
+    }
+}
+
+test "the session marker tells a clean end from a crash" {
+    provide { std.sys.MemFs } {
+        {
+            let s = Store.open("/dm.db")?
+            defer Store.close(move s)
+            assert s.begin_session()?
+            s.end_session()?
+            assert s.begin_session()?
+            let _ = s.insert(st_plain("a"))?
+            let _ = s.insert(st_plain("b"))?
+            s.set_status(1, .Active, "")?
+            s.set_status(2, .Paused, "")?
+        }
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        assert !s.begin_session()?
+        assert s.get(1)? is .Some(a) && a.status == .Queued
+        assert s.get(2)? is .Some(b) && b.status == .Paused
+        s.end_session()?
+        assert s.begin_session()?
+    }
+}
+
+test "reopening keeps everything, and a newer schema is refused" {
+    provide { std.sys.MemFs } {
+        let r = st_full()
+        let spans = st_set([engine.Span { start: 3, end: 10 }, engine.Span { start: 20, end: 30 }])
+        {
+            let s = Store.open("/dm.db")?
+            defer Store.close(move s)
+            r.id = s.insert(r)?
+            s.checkpoint(r.id, spans)?
+            s.set_setting("k", "v")?
+        }
+        {
+            let s = Store.open("/dm.db")?
+            defer Store.close(move s)
+            assert s.list()? == [r.clone()]
+            assert st_same(s.ranges(r.id)?, spans)
+            assert s.get_setting("k")? == .Some("v")
+            let _ = s.db.exec("PRAGMA user_version = 2")?
+        }
+        assert st_open_error("/dm.db") == .Some(.Unsupported)
+    }
+}
+
+priv fn st_survives(old: engine.SpanSet, want: engine.SpanSet) -> bool fails { bsqlite.Error } {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let id = s.insert(st_plain("a"))?
+        s.checkpoint(id, old)?
+        s.checkpoint(id, want)?
+        st_same(s.ranges(id)?, want)
+    }
+}
+
+test "random span sets survive a checkpoint" {
+    verify.property(seed: 21, trials: 60) { mut t =>
+        let want = engine.SpanSet.new()
+        for _ in 0..t.uint_span(0, 24) {
+            let start = t.uint_span(0, 400)
+            let _ = want.add(engine.Span { start, end: start + t.uint_span(0, 30) })
+        }
+        let old = st_set([engine.Span { start: t.uint_span(0, 50), end: 60 }])
+        (try st_survives(old, want)) is .Ok(same) && same
+    }
+}
+
+test "a store on the real disk survives a reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "sub/dm.db")
+        let r = st_full()
+        let pieces: Vec<engine.Span> = [engine.Span { start: i * 100, end: i * 100 + 50 } for i in 0u64..32]
+        let spans = st_set(pieces)
+        {
+            let s = Store.open(path)?
+            defer Store.close(move s)
+            r.id = s.insert(r)?
+            s.checkpoint(r.id, spans)?
+        }
+        let s = Store.open(path)?
+        defer Store.close(move s)
+        assert s.get(r.id)? == .Some(r.clone())
+        assert st_same(s.ranges(r.id)?, spans)
+    }
+}

@@ -1,0 +1,286 @@
+namespace store
+
+priv const ST_SCHEMA_VERSION: i64 = 1
+
+priv const ST_SCHEMA: str = """
+CREATE TABLE downloads(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_url TEXT NOT NULL,
+  final_url TEXT NOT NULL,
+  page_url TEXT NOT NULL,
+  dir TEXT NOT NULL,
+  name TEXT NOT NULL,
+  part_path TEXT NOT NULL,
+  size INTEGER,
+  etag TEXT,
+  last_modified TEXT,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  error TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  finished_ms INTEGER NOT NULL
+);
+CREATE TABLE ranges(
+  download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+  start INTEGER NOT NULL,
+  end INTEGER NOT NULL
+);
+CREATE INDEX ranges_download ON ranges(download_id);
+CREATE TABLE settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+CREATE TABLE session(id INTEGER PRIMARY KEY, running INTEGER NOT NULL);
+INSERT INTO session(id, running) VALUES(1, 0);
+PRAGMA user_version = 1;
+"""
+
+priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms FROM downloads"
+
+/// The download database. It holds the file exclusively until `Store.close`.
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
+
+/// Opens the database at `path` and creates or migrates its schema.
+/// Fails `Unsupported` for a file written by a newer version.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    let version = st_int(db.query("PRAGMA user_version")?, 0, 0)?
+    if version < 0 || version > ST_SCHEMA_VERSION { fail .Unsupported }
+    if version == 0 {
+        db.transaction_immediate() { mut tx =>
+            let _ = tx.exec(ST_SCHEMA)?
+        }?
+    }
+    Store { db: move db }
+}
+
+/// Releases the file. Does not mark the session as cleanly ended.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Stores `r` under a new id, which is returned. `r.id` is ignored.
+pub fn Store.insert(mut s: Store, r: Record) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params(
+        "INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        st_values(r)?,
+    )?
+    s.db.last_insert_rowid()
+}
+
+/// Replaces every field of the download `r.id`. Fails `NotFound` if there is none.
+pub fn Store.update(mut s: Store, r: Record) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let values = st_values(r)?
+    values.push(.Int(r.id))
+    let changed = s.db.exec_params(
+        "UPDATE downloads SET source_url = ?, final_url = ?, page_url = ?, dir = ?, name = ?, part_path = ?, size = ?, etag = ?, last_modified = ?, status = ?, priority = ?, error = ?, created_ms = ?, finished_ms = ? WHERE id = ?",
+        values,
+    )?
+    if changed == 0 { fail .NotFound }
+}
+
+/// Fails `NotFound` if there is no download `id`.
+pub fn Store.set_status(mut s: Store, id: i64, status: Status, error: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = s.db.exec_params(
+        "UPDATE downloads SET status = ?, error = ? WHERE id = ?",
+        [bsqlite.OwnedVal.text(st_status_name(status)), bsqlite.OwnedVal.text(error), .Int(id)],
+    )?
+    if changed == 0 { fail .NotFound }
+}
+
+pub fn Store.get(mut s: Store, id: i64) -> Option<Record> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("${ST_SELECT} WHERE id = ?", [.Int(id)])?
+    if rows.is_empty() { return .None }
+    .Some(st_record(rows, 0)?)
+}
+
+/// Every download, highest priority first, then oldest first.
+pub fn Store.list(mut s: Store) -> Vec<Record> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st_records(s.db.query("${ST_SELECT} ORDER BY priority DESC, id")?)?
+}
+
+/// Downloads whose name or source URL contains `text`, in `Store.list` order. ASCII case is ignored.
+pub fn Store.search(mut s: Store, text: str) -> Vec<Record> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let literal = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    let rows = s.db.query_params(
+        "${ST_SELECT} WHERE name LIKE ?1 ESCAPE '\\' OR source_url LIKE ?1 ESCAPE '\\' ORDER BY priority DESC, id",
+        [bsqlite.OwnedVal.text("%${literal}%")],
+    )?
+    st_records(rows)?
+}
+
+/// Forgets a download and its ranges. An unknown id is not an error.
+pub fn Store.remove(mut s: Store, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params("DELETE FROM downloads WHERE id = ?", [.Int(id)])?
+}
+
+/// Replaces the completed ranges of a download in one transaction.
+/// Flush the file first: these bytes are not downloaded again after a crash.
+pub fn Store.checkpoint(mut s: Store, id: i64, done: engine.SpanSet) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate() { mut tx =>
+        let _ = tx.exec_params("DELETE FROM ranges WHERE download_id = ?", [.Int(id)])?
+        for span in done.spans() {
+            let _ = tx.exec_params(
+                "INSERT INTO ranges(download_id, start, end) VALUES(?, ?, ?)",
+                [.Int(id), .Int(st_i64(span.start)?), .Int(st_i64(span.end)?)],
+            )?
+        }
+    }?
+}
+
+/// The completed ranges of a download. Damaged rows are skipped and overlaps are merged.
+pub fn Store.ranges(mut s: Store, id: i64) -> engine.SpanSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT start, end FROM ranges WHERE download_id = ? ORDER BY start", [.Int(id)])?
+    let done = engine.SpanSet.new()
+    for row in rows.rows {
+        let .Some(start) = row.vals[0].as_i64() else { continue }
+        let .Some(end) = row.vals[1].as_i64() else { continue }
+        if start < 0 || end <= start { continue }
+        let _ = done.add(engine.Span { start: start.to_u64(), end: end.to_u64() })
+    }
+    done
+}
+
+pub fn Store.get_setting(mut s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params("SELECT value FROM settings WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+    if rows.is_empty() { return .None }
+    .Some(st_text(rows, 0, 0)?)
+}
+
+pub fn Store.set_setting(mut s: Store, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec_params(
+        "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)],
+    )?
+}
+
+/// Marks this session as running and returns whether the last one ended cleanly.
+/// `Active` downloads left by a crash become `Queued`. A new database counts as clean.
+pub fn Store.begin_session(mut s: Store) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate() { mut tx =>
+        let rows = tx.query("SELECT running FROM session WHERE id = 1")?
+        let clean = !rows.is_empty() && st_int(rows, 0, 0)? == 0
+        let _ = tx.exec("INSERT OR REPLACE INTO session(id, running) VALUES(1, 1)")?
+        let _ = tx.exec("UPDATE downloads SET status = 'queued' WHERE status = 'active'")?
+        clean
+    }?
+}
+
+/// Marks this session as cleanly ended.
+pub fn Store.end_session(mut s: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = s.db.exec("INSERT OR REPLACE INTO session(id, running) VALUES(1, 0)")?
+}
+
+priv fn st_status_name(status: Status) -> str {
+    match status {
+        .Queued => "queued"
+        .Active => "active"
+        .Paused => "paused"
+        .NeedsRefresh => "needs_refresh"
+        .Failed => "failed"
+        .Complete => "complete"
+    }
+}
+
+priv fn st_status(name: str) -> Status {
+    match name {
+        "queued" => .Queued
+        "active" => .Active
+        "paused" => .Paused
+        "needs_refresh" => .NeedsRefresh
+        "complete" => .Complete
+        _ => .Failed
+    }
+}
+
+/// SQLite integers are signed, so a larger value would come back negative.
+priv fn st_i64(n: u64) -> i64 fails { bsqlite.Error } {
+    if n > std.i64.MAX.to_u64() { fail .IntegerOverflow }
+    n.to_i64()
+}
+
+priv fn st_optional(text: Option<str>) -> bsqlite.OwnedVal {
+    match text {
+        .Some(t) => bsqlite.OwnedVal.text(t)
+        .None => .Null
+    }
+}
+
+/// Every column but the id, in schema order.
+priv fn st_values(r: Record) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
+    let size: bsqlite.OwnedVal = match r.size {
+        .Some(n) => .Int(st_i64(n)?)
+        .None => .Null
+    }
+    [
+        bsqlite.OwnedVal.text(r.source_url),
+        bsqlite.OwnedVal.text(r.final_url),
+        bsqlite.OwnedVal.text(r.page_url),
+        bsqlite.OwnedVal.text(r.dir),
+        bsqlite.OwnedVal.text(r.name),
+        bsqlite.OwnedVal.text(r.part_path),
+        move size,
+        st_optional(r.etag),
+        st_optional(r.last_modified),
+        bsqlite.OwnedVal.text(st_status_name(r.status)),
+        .Int(r.priority),
+        bsqlite.OwnedVal.text(r.error),
+        .Int(r.created_ms),
+        .Int(r.finished_ms),
+    ]
+}
+
+priv fn st_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Corrupt }
+    let .Some(n) = cell.as_i64() else { fail .Corrupt }
+    n
+}
+
+priv fn st_optional_text(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Corrupt }
+    if cell.is_null() { return .None }
+    let .Some(text) = cell.as_str() else { fail .Corrupt }
+    .Some(text)
+}
+
+priv fn st_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(text) = st_optional_text(rows, row, column)? else { fail .Corrupt }
+    text
+}
+
+priv fn st_size(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<u64> fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail .Corrupt }
+    if cell.is_null() { return .None }
+    let n = st_int(rows, row, column)?
+    if n < 0 { fail .Corrupt }
+    .Some(n.to_u64())
+}
+
+/// Reads one row of `ST_SELECT`.
+priv fn st_record(rows: bsqlite.RowSet, row: u64) -> Record fails { bsqlite.Error } {
+    Record {
+        id: st_int(rows, row, 0)?
+        source_url: st_text(rows, row, 1)?
+        final_url: st_text(rows, row, 2)?
+        page_url: st_text(rows, row, 3)?
+        dir: st_text(rows, row, 4)?
+        name: st_text(rows, row, 5)?
+        part_path: st_text(rows, row, 6)?
+        size: st_size(rows, row, 7)?
+        etag: st_optional_text(rows, row, 8)?
+        last_modified: st_optional_text(rows, row, 9)?
+        status: st_status(st_text(rows, row, 10)?)
+        priority: st_int(rows, row, 11)?
+        error: st_text(rows, row, 12)?
+        created_ms: st_int(rows, row, 13)?
+        finished_ms: st_int(rows, row, 14)?
+    }
+}
+
+priv fn st_records(rows: bsqlite.RowSet) -> Vec<Record> fails { bsqlite.Error } {
+    let out: Vec<Record> = Vec.with_capacity(rows.len())
+    for row in 0..rows.len() { out.push(st_record(rows, row)?) }
+    out
+}

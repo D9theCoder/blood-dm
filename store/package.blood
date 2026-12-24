@@ -1,0 +1,9 @@
+/// Crash-safe download records in one SQLite file, written with `bsqlite`.
+Package {
+    name: "store"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
