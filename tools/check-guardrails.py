@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Repository guardrails for blood-dm (LF endings + AGENTS.md architecture rules)."""
+
+import os
+import re
+import subprocess
+import sys
+
+TEXT_EXTS = {
+    ".blood", ".md", ".json", ".c", ".h", ".js", ".mjs", ".ts",
+    ".ps1", ".css", ".html", ".yml", ".yaml", ".py", ".toml", ".sh",
+}
+
+FFI_ALLOWED_PKGS = {
+    "disk/win32",
+    "ipc/win32",
+    "power",
+    "system/win32",
+    "transport/curl",
+    "smoke/ffi",
+}
+
+ALLOW_FFI_DEP_PKGS = FFI_ALLOWED_PKGS | {
+    "app",
+    "app/core",
+    "cli",
+    "host",
+    "smoke/ui",
+}
+
+
+def tracked_files() -> list[str]:
+    out = subprocess.run(
+        ["git", "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return [p.replace("\\", "/") for p in out.splitlines() if os.path.isfile(p)]
+
+
+def strip_blood_comments(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        idx = line.find("//")
+        lines.append(line[:idx] if idx >= 0 else line)
+    return "\n".join(lines)
+
+
+def pkg_of(path: str) -> str:
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[1] in ("win32", "curl", "scripted", "core", "ffi", "ui"):
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def main() -> int:
+    errors: list[str] = []
+    files = tracked_files()
+
+    for path in files:
+        ext = os.path.splitext(path)[1].lower()
+        raw = open(path, "rb").read()
+
+        # 1. Enforce LF line endings on all text/code files.
+        if ext in TEXT_EXTS and b"\r\n" in raw:
+            errors.append(f"CRLF line ending found in {path}")
+
+        if path.startswith((".agents/", ".claude/")):
+            continue
+
+        text = raw.decode("utf-8", errors="replace")
+
+        # 2. Blood architectural guardrails.
+        if ext == ".blood":
+            code = strip_blood_comments(text)
+            pkg = pkg_of(path)
+            base = os.path.basename(path)
+
+            if base == "package.blood":
+                if re.search(r"\ballow_ffi\s*:\s*true\b", code) and pkg not in ALLOW_FFI_DEP_PKGS:
+                    errors.append(f"Disallowed allow_ffi: true in {path} (package '{pkg}')")
+                if re.search(r'"tls"|"http/tls"|"pkg/tls"', code):
+                    errors.append(f"Disallowed pkg/tls dependency in {path}")
+            elif path != "workspace.blood":
+                if pkg not in FFI_ALLOWED_PKGS:
+                    if re.search(r"\bstd\.Unsafe\b", code):
+                        errors.append(f"Disallowed std.Unsafe in safe package {path}")
+                    if re.search(r"\bextern\s+service\b", code):
+                        errors.append(f"Disallowed extern service in safe package {path}")
+                    if re.search(r"^\s*ffi\s*:\s*Ffi\b", code, re.MULTILINE):
+                        errors.append(f"Disallowed ffi: Ffi block in safe package {path}")
+
+                # Never route external HTTPS through Blood's unaudited pkg/tls.
+                if re.search(r"\b(?:pkg/tls|http\.tls|tls\.Client|tls\.connect)\b", code):
+                    errors.append(f"Disallowed Blood TLS usage in {path}")
+
+        # 3. Windows power guardrail: never use thread-affine SetThreadExecutionState.
+        if path.startswith("power/") and ext in (".c", ".h", ".blood"):
+            code = strip_blood_comments(text) if ext == ".blood" else text
+            if "SetThreadExecutionState" in code:
+                errors.append(f"Disallowed SetThreadExecutionState in {path}; use PowerCreateRequest/PowerSetRequest")
+
+        # 4. No Electron / Tauri / WebView2 wrappers.
+        if os.path.basename(path) in ("package.json", "Cargo.toml"):
+            if re.search(r"\b(electron|tauri|webview2)\b", text, re.IGNORECASE):
+                errors.append(f"Disallowed web-wrapper dependency in {path}")
+
+    if errors:
+        print(f"Guardrail check FAILED ({len(errors)} issue(s)):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(f"Guardrail check PASSED ({len(files)} tracked files checked).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

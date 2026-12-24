@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish (defaults to current ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if (-not $tag.StartsWith("v")) { throw "Release tag must start with 'v', got '$tag'." }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run repository guardrails
+        run: python tools/check-guardrails.py
+
+      - name: Verify LLVM (clang, lld-link, llvm-dlltool)
+        run: |
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          $needed = @("clang.exe", "lld-link.exe", "llvm-dlltool.exe") | ForEach-Object { Join-Path $llvmBin $_ }
+          $missing = $needed | Where-Object { -not (Test-Path -LiteralPath $_) }
+          if ($missing) {
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install LLVM (exit $LASTEXITCODE)." }
+          }
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Programs/Blood
+          key: blood-windows-x64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o "$tmp\install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer." }
+          pwsh -File "$tmp\install.ps1" -Version $env:BLOOD_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed (exit $LASTEXITCODE)." }
+
+      - name: Cache pinned Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/winsdk
+          key: winsdk-${{ hashFiles('tools/setup-winsdk.ps1') }}
+
+      - name: Install pinned Windows SDK
+        run: pwsh -File tools/setup-winsdk.ps1
+
+      - name: Cache pinned libcurl
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/curl
+          key: curl-${{ hashFiles('tools/setup-curl.ps1') }}
+
+      - name: Install pinned libcurl
+        run: pwsh -File tools/setup-curl.ps1
+
+      - name: Run full verification gate
+        run: |
+          . .\tools\env.ps1
+          blood --version
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test extension/test/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release artifacts
+        run: |
+          pwsh -File tools/package-release.ps1 -Version "${{ steps.meta.outputs.tag }}" -Out dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $dir = "dist/$tag"
+          $assets = @(
+            "$dir/blood-dm-$tag-windows-x64.zip",
+            "$dir/blood-dm-extension-chromium-$tag.zip",
+            "$dir/blood-dm-extension-firefox-$tag.zip",
+            "$dir/SHA256SUMS.txt"
+          )
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "blood-dm $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

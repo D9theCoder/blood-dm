@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  guardrails-and-extension:
+    name: Guardrails & Extension Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run repository guardrails (LF & architecture)
+        run: python3 tools/check-guardrails.py
+
+      - name: Run browser extension tests (Chromium & Firefox)
+        run: node --test extension/test/
+
+  windows-build-and-test:
+    name: Windows x64 Build & Test (Blood)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify LLVM (clang, lld-link, llvm-dlltool)
+        run: |
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          $needed = @("clang.exe", "lld-link.exe", "llvm-dlltool.exe") | ForEach-Object { Join-Path $llvmBin $_ }
+          $missing = $needed | Where-Object { -not (Test-Path -LiteralPath $_) }
+          if ($missing) {
+            Write-Host "LLVM tools missing ($($missing -join ', ')); installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install LLVM (exit $LASTEXITCODE)." }
+          }
+          & (Join-Path $llvmBin "clang.exe") --version | Select-Object -First 1
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Programs/Blood
+          key: blood-windows-x64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o "$tmp\install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer." }
+          pwsh -File "$tmp\install.ps1" -Version $env:BLOOD_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed (exit $LASTEXITCODE)." }
+
+      - name: Cache pinned Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/winsdk
+          key: winsdk-${{ hashFiles('tools/setup-winsdk.ps1') }}
+
+      - name: Install pinned Windows SDK
+        run: pwsh -File tools/setup-winsdk.ps1
+
+      - name: Cache pinned libcurl
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/curl
+          key: curl-${{ hashFiles('tools/setup-curl.ps1') }}
+
+      - name: Install pinned libcurl
+        run: pwsh -File tools/setup-curl.ps1
+
+      - name: Cache Blood workspace store
+        uses: actions/cache@v4
+        with:
+          path: .blood
+          key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'blood.lock') }}
+          restore-keys: |
+            blood-store-${{ env.BLOOD_VERSION }}-
+
+      - name: Blood check & lint
+        run: |
+          . .\tools\env.ps1
+          blood --version
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Blood test (full workspace)
+        run: |
+          . .\tools\env.ps1
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & package release preview
+        run: |
+          pwsh -File tools/package-release.ps1 -Version "ci-${{ github.run_number }}" -Out target/ci-dist
+
+      - name: Verify extension build & tests on Windows
+        run: |
+          node --test extension/test/
+
+      - name: Upload CI preview artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dm-windows-x64-ci-${{ github.run_number }}
+          path: |
+            target/ci-dist/ci-${{ github.run_number }}/*.zip
+            target/ci-dist/ci-${{ github.run_number }}/SHA256SUMS.txt
+          retention-days: 7

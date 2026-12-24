@@ -1,68 +1,95 @@
 # blood-dm
 
+[![CI](https://github.com/D9theCoder/blood-dm/actions/workflows/ci.yml/badge.svg)](https://github.com/D9theCoder/blood-dm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/D9theCoder/blood-dm)](https://github.com/D9theCoder/blood-dm/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
+
 A native Windows 10/11 (x86-64), local-first, high-speed desktop download manager written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language.
 
-`blood-dm` is designed to surpass Internet Download Manager (IDM) in real-world completion speed while matching its broad website and media capture support—with zero Electron, zero Tauri, and zero local web dashboard.
+`blood-dm` combines a D3D12 GPU-accelerated desktop UI (`pkg/ui` + `pkg/motion`), an adaptive multi-connection download scheduler, zero-rebuild Windows NTFS sparse I/O, crash-safe `bsqlite` persistence, HLS/DASH remuxing, and Chromium + Firefox Manifest V3 browser integration—with zero Electron, zero Tauri, and zero local web dashboard.
+
+## Quick Install (Windows x64)
+
+1. Download **`blood-dm-v0.1.0-windows-x64.zip`** from the [Releases](https://github.com/D9theCoder/blood-dm/releases) page and extract it.
+2. **Portable mode:** double-click `blood-dm.exe` (keep `libcurl-x64.dll` in the same folder).
+3. **Full per-user install + browser integration** (no admin rights needed):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   Then load the browser extension:
+   - **Chrome / Edge / Brave:** open Extensions, turn on **Developer mode**, click **Load unpacked**, and pick `%LOCALAPPDATA%\Programs\blood-dm\extension\chromium`.
+   - **Firefox (and forks like Zen/LibreWolf/Floorp):** open `about:debugging` → **This Firefox** → **Load Temporary Add-on** → pick `%LOCALAPPDATA%\Programs\blood-dm\extension\firefox\manifest.json`.
+
+Optional tools on `PATH`: `ffmpeg.exe` (lossless MP4/MKV remuxing for HLS/DASH streams) and `yt-dlp.exe` (optional fallback for manually pasted URLs).
 
 ## Architecture at a Glance
 
-- **Native Desktop App (`pkg/ui` on D3D12 + `bsqlite`):** GPU-accelerated UI, per-worker chunk map, live telemetry, queue controls, and crash-safe resume persistence under `%LOCALAPPDATA%`.
-- **Blood-Owned Headless Core Engine:** Pure, deterministically tested Blood scheduler (decoupled from `pkg/ui` with a CLI/TUI harness) featuring zero-extra-RTT start, adaptive EWMA-sized chunk leases with speed-weighted work-stealing, closed-loop adaptive concurrency, explicit connection-isolation vs. HTTP/2-3 multiplexing with multi-IP CDN fan-out, and endgame adaptive tail hedging.
-- **Zero-Rebuild Windows NTFS Disk I/O:** Coalesced aligned write buffers with RAM backpressure, sparse pre-sized target files (`FSCTL_SET_SPARSE`, with non-NTFS fallback), positioned `OVERLAPPED` offset writes, and atomic rename on completion—eliminating IDM's 100% file-rebuild stall.
-- **Mature HTTPS Transport via FFI:** External HTTP/TLS traffic runs behind a typed Blood service backed by `libcurl` (`curl_multi`) over tightly isolated FFI—never Blood's unaudited pre-alpha `pkg/tls`. Blood's built-in `pkg/http` is used only for localhost (`127.0.0.1`) IPC and local benchmark mocks.
-- **Media & Browser Pipeline:** Thin Manifest V3 browser extension with read-only `webRequest` non-DRM media sniffing (minimal toolbar popup/badge), toggleable `downloads` API file interception, authenticated `127.0.0.1` handoff, and silent token refresh; concurrent Blood-orchestrated HLS/DASH segment downloading, lossless remuxing via `ffmpeg.exe`, and optional `yt-dlp.exe` fallback for manually pasted URLs.
+- **Native Desktop App (`pkg/ui` on D3D12 + `bsqlite`):** Black & crimson GPU-accelerated UI with live per-worker strand progress, speed telemetry, queue controls, battery-saver pause, Mark-of-the-Web preservation, and crash-safe resume persistence under `%LOCALAPPDATA%\blood-dm`.
+- **Blood-Owned Headless Core Engine:** Pure, deterministically tested Blood scheduler (`engine/`, `caps: []`) featuring zero-extra-RTT start, dual-timescale EWMA adaptive leases, speed-weighted work-stealing, closed-loop adaptive concurrency, connection-isolation vs. HTTP/2-3 multiplexing with multi-IP CDN fan-out, and endgame tail hedging.
+- **Zero-Rebuild Windows NTFS Disk I/O:** Coalesced aligned write buffers with `CURL_WRITEFUNC_PAUSE` backpressure, sparse pre-sized files (`FSCTL_SET_SPARSE` with non-NTFS fallback), positioned `OVERLAPPED` writes, `FlushFileBuffers` before SQLite checkpointing, and atomic rename on completion.
+- **Mature HTTPS Transport via FFI:** External HTTP/TLS traffic runs behind a typed Blood service backed by `libcurl` (`curl_multi`, HTTP/2 & HTTP/3) over tightly isolated FFI—never Blood's unaudited pre-alpha `pkg/tls`. Blood's `pkg/http` is used only for the authenticated `127.0.0.1` IPC server and local test mocks.
+- **Media & Browser Pipeline:** Thin Manifest V3 extension (shared source for Chromium & Firefox) with read-only `webRequest` non-DRM media sniffing, toggleable `downloads` interception, Native Messaging auto-launch + constant-time bearer-token IPC, silent token refresh, concurrent HLS/DASH fetching, lossless `ffmpeg.exe` remuxing, and optional `yt-dlp.exe` fallback.
 
-See [PRODUCT.md](PRODUCT.md) for the full specification, design tradeoffs, and phased roadmap.
+See [PRODUCT.md](PRODUCT.md) for the full specification, architecture tradeoffs, and design details.
 
-## Windows Prerequisites
+## Build from Source (Windows Prerequisites)
 
 - **OS:** 64-bit Windows 10 or 11 (x86-64 with AVX2)
-- **Blood Compiler:** `0.0.21+` (`blood.exe` on `PATH`)
-- **LLVM:** Clang 16+ and `lld-link.exe` (`winget install LLVM.LLVM`)
-- **Visual Studio Build Tools:** C++ desktop workload
-- **Windows SDK:** `10.0.26100` or newer. `pkg/ui` in Blood `0.0.21` does not compile against `10.0.19041` (its `d3d12.h` has the old C signature of `ID3D12DescriptorHeap_Get*HandleForHeapStart`). `tools/setup-winsdk.ps1` installs a pinned, hash-checked copy inside the repository without admin rights.
-- **Runtime Media Tools (for Phase 4+):** `ffmpeg.exe` (required for HLS/DASH remuxing), `yt-dlp.exe` (optional fallback)
-- **Transport Library:** the official `libcurl` build for Windows x64 from curl.se (HTTP/2, HTTP/3). `tools/setup-curl.ps1` installs a pinned, hash-checked copy inside the repository without admin rights.
-
-## Build & Test
+- **Blood Compiler:** `0.0.21` (`blood.exe` installed via `anomalyco/blood` `install.ps1`)
+- **LLVM:** Clang 16+ with `lld-link.exe` and `llvm-dlltool.exe` (`winget install LLVM.LLVM`)
+- **Visual Studio Build Tools:** C++ x64 desktop workload
+- **Node.js:** 20+ (for browser extension tests)
+- **Pinned Windows SDK & libcurl:** installed locally into `third_party/build/` (no admin rights) by `tools/setup-winsdk.ps1` and `tools/setup-curl.ps1`
 
 ```powershell
-pwsh -File tools/setup-winsdk.ps1   # once; skip if SDK 10.0.26100+ is your default
-pwsh -File tools/setup-curl.ps1     # once
-. .\tools\env.ps1                   # each session: puts Blood, LLVM, that SDK and libcurl in the environment
+pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
+pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
+. .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl on PATH/INCLUDE/LIB
 
 blood check
 blood lint
-blood test
-blood build smoke.ffi.main -o target\smoke-ffi.exe
-blood build smoke.ui.main -o target\smoke-ui.exe
-.\target\smoke-ui.exe --auto-close 30
+blood test                          # 532 tests across all 28 Blood packages
+node --test extension/test/         # Chromium & Firefox MV3 extension tests
+python tools/check-guardrails.py    # LF & architectural boundary checks
+
+# Build & install locally for the current user:
+pwsh -File tools/install.ps1 -Build
+
+# Or package release archives into dist/<version>/:
+pwsh -File tools/package-release.ps1 -Version v0.1.0
 ```
 
-## Roadmap
+## Delivery Status
 
-0. **Phase 0 — Windows Toolchain Smoke Test:** Verify `pkg/ui` D3D12 window creation and minimal C FFI on Windows x86-64.
-1. **Phase 1 — Core Scheduler & Deterministic Simulation:** Pure Blood scheduler, `Tasks.Deterministic` / `MemFs` / `pkg/verify` tests, and local mock HTTP benchmark vs. static chunking and naive 50/50 splitting.
-2. **Phase 2 — FFI Transport, NTFS Sparse I/O & `bsqlite`:** `libcurl` (`curl_multi`) wrapper, Win32 sparse offset disk writer (with non-NTFS fallback), and crash-safe persistence.
-3. **Phase 3 — Native `pkg/ui` Desktop App & Local IPC:** D3D12 desktop interface, `ui.inbox` background telemetry bridge, and authenticated localhost IPC.
-4. **Phase 4 — HLS/DASH & Remuxing Pipeline:** Concurrent segment fetcher, `ffmpeg.exe` lossless remuxing, and optional `yt-dlp.exe` fallback.
-5. **Phase 5 — Manifest V3 Browser Extension (Chromium & Firefox):** Read-only `webRequest` media sniffer + minimal toolbar popup/badge, toggleable `downloads` API interception, Chromium + Firefox Native Messaging / authenticated loopback handoff, and silent token refresh.
+- [x] **Phase 0 — Windows Toolchain Smoke Test:** `smoke/ffi` C FFI + `smoke/ui` D3D12 window verified on Windows x86-64.
+- [x] **Phase 1 — Core Scheduler & Deterministic Simulation:** Pure Blood `engine/`, `sim/`, `loopback/`, `bench/` with property & deterministic tests.
+- [x] **Phase 2 — FFI Transport, NTFS Sparse I/O & `bsqlite`:** `transport/curl`, `disk/win32`, `store`, `power`, `download`, and `cli`.
+- [x] **Phase 3 — Native `pkg/ui` Desktop App & Local IPC:** `app/`, `app/core/`, `queue/`, `ipc/`, `ipc/win32`, `system/`, `system/win32`.
+- [x] **Phase 4 — HLS/DASH & Remuxing Pipeline:** `media/`, `stream/`, `remux/`, `extract/`, `film/` verified end-to-end with `ffmpeg.exe`.
+- [x] **Phase 5 — Manifest V3 Browser Extension (Chromium & Firefox):** `extension/`, `host/`, `tools/install.ps1` verified end-to-end in Edge and Firefox.
 
-## Repository Layout (Planned)
+## Repository Layout
 
 ```text
-.agents/skills/
-  blood/                # Project-scoped Blood skill (vendor-agnostic canonical copy)
-  update-blood-lang/    # Windows Blood upgrade, migration & skill-sync workflow
-.claude/skills/
-  blood/                # Claude Code entrypoint (-> .agents/skills/blood)
-  update-blood-lang/    # Claude Code entrypoint (-> .agents/skills/update-blood-lang)
-smoke/                  # Phase 0 toolchain checks: C FFI (`smoke.ffi`) and a D3D12 window (`smoke.ui`)
-tools/                  # Session environment, Windows SDK setup and maintainer scripts
-AGENTS.md               # Universal coding-agent guidelines
-CLAUDE.md               # Claude Code entrypoint (@AGENTS.md)
-PRODUCT.md              # Product specification, architecture & risk mitigations
-LICENSE                 # MIT License
+app/ & app/core/        # Native D3D12 desktop app (pkg/ui + pkg/motion)
+cli/                    # Headless CLI harness & crash-safe resume driver
+host/                   # Native Messaging host for Chrome, Edge, Brave & Firefox
+engine/                 # Pure Blood scheduler (EWMA work-stealing, adaptive concurrency, hedging)
+download/ & queue/      # Download driver, multi-file queue, bandwidth caps, checksum & battery rules
+transport/ & curl/      # Typed Transport service + isolated libcurl (curl_multi) C shim
+disk/ & disk/win32/     # Typed Disk service + Win32 NTFS sparse OVERLAPPED I/O
+store/                  # bsqlite persistence & crash-safe byte-range checkpoints
+ipc/ & ipc/win32/       # Authenticated 127.0.0.1 HTTP server + user-ACL bearer token vault
+power/                  # Handle-based PowerCreateRequest sleep lock + suspend checkpoint hook
+system/ & system/win32/ # Single-instance mutex, CNG SHA-256/AES-128, MOTW, sandboxed runner
+media/ stream/ remux/   # HLS/DASH parsers, parallel segment fetcher, ffmpeg remuxer
+extract/ & film/        # Optional yt-dlp fallback + stream download orchestrator
+sim/ loopback/ bench/   # Deterministic network simulator & real-socket loopback benchmark suite
+extension/              # Shared Manifest V3 extension (Chromium + Firefox) + Node test suite
+smoke/                  # Phase 0 C FFI and D3D12 UI smoke packages
+tools/                  # Toolchain setup, env, installer, release packager & guardrail scripts
+.github/workflows/      # Windows x64 CI & tagged release workflows
+AGENTS.md / PRODUCT.md  # Coding-agent rules & full product specification
 ```
 
 ## Working with Coding Agents
