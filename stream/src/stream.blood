@@ -628,6 +628,11 @@ priv fn lose(mut s: Stream, i: u64, now_ns: u64, cause: engine.Failure) needs { 
             stop(mut s, .Failed { reason: "the file changed on the server" })
             return
         }
+        // Video servers also answer so to an address that ended.
+        .Rejected { status } if status == 401 => {
+            stop(mut s, .NeedsRefresh)
+            return
+        }
         .Rejected { status } if status < 500 => {
             stop(mut s, .Failed { reason: s.last_error.clone() })
             return

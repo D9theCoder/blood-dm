@@ -242,6 +242,41 @@ test "yt-dlp is asked for a page only, and its tracks are downloaded" {
     }
 }
 
+test "yt-dlp gives new addresses when the server refuses the old ones, and the parts stay" {
+    let m = std.sync.Mutex.new(Memory { page: .Some(found_clip("Clip", "${SITE}clip.mp4")) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let size: u64 = 40 * 1_048_576
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}clip.mp4", size, uses: 3 })
+        for status in [401u16, 403] { transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}clip.mp4", status, uses: 1 }) }
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}clip.mp4", size })
+        let f = film(Job { id: 7, url: "${SITE}watch", dir: DIR, name: "Clip", plan: Plan { source: .Page } })
+        drive(mut f, 600_000)
+        let .Some(.Complete { path }) = f.ended() else {
+            assert false
+            return
+        }
+        assert m.with({ mut s => s.pages.len() }) >= 2
+        let got = std.sys.Fs.read(path)?
+        assert got.len() == size
+        for at in [0u64, 1, 9_000_000, size / 2, size - 1] { assert got[at] == transport.scripted.body_byte(1, at) }
+    }
+}
+
+test "an address that the server always refuses is not asked for forever" {
+    let m = std.sync.Mutex.new(Memory { page: .Some(found_clip("Clip", "${SITE}clip.mp4")) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}clip.mp4", status: 403 })
+        let f = film(Job { id: 7, url: "${SITE}watch", dir: DIR, name: "Clip", plan: Plan { source: .Page } })
+        drive(mut f, 600_000)
+        assert f.ended() == .Some(.NeedsRefresh)
+        assert m.with({ mut s => s.pages.len() }) == MAX_REFUSALS.to_u64() + 1
+    }
+}
+
 test "what cannot be downloaded says why" {
     let m = std.sync.Mutex.new(Memory { refuse: .Some(.Failed { detail: "bad data" }) })
     defer test_drop(move m)

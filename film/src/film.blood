@@ -7,6 +7,10 @@ priv const LANE_BITS: u64 = 32
 priv const MAX_NAME: u64 = 150
 /// How often a running program is asked for its answer.
 priv const ASK_NS: u64 = 100_000_000
+/// How often yt-dlp is asked for new addresses while hardly anything arrives, and how much longer each wait is.
+priv const MAX_REFUSALS: u32 = 5
+priv const REFUSAL_WAIT_NS: u64 = 2_000_000_000
+priv const ENOUGH_BYTES: u64 = 1_048_576
 
 @derive(Copy, Eq, Show)
 pub enum Stage {
@@ -40,6 +44,11 @@ pub struct Film {
     priv fetches: u64 = 0
     priv stage: Stage
     priv next_ask_ns: u64 = 0
+    /// Waits to ask yt-dlp for new addresses.
+    priv asks_again: bool = false
+    /// Refused addresses in a row, and how much had arrived when the last ones came.
+    priv refusals: u32 = 0
+    priv refused_at: u64 = 0
     priv first: Fetch
     priv manifest: media.Manifest = media.Manifest {}
     priv headers: Vec<engine.Header>
@@ -138,6 +147,11 @@ pub fn Film.on_time(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
     match f.stage {
         .Asking | .Joining => {
             if now_ns < f.next_ask_ns { return }
+            if f.asks_again {
+                f.asks_again = false
+                ask_page(mut f, now_ns)
+                return
+            }
             f.next_ask_ns = now_ns + ASK_NS
             if Helper.answer(f.job.id) is .Some(answer) { on_answer(mut f, now_ns, move answer) }
         }
@@ -424,6 +438,7 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
         let _ = (try f.lists.swap_remove(i)).ok()
         match move got {
             .Refused => {
+                if !f.look && new_addresses(mut f, now_ns) { return }
                 give_up(mut f, now_ns, .NeedsRefresh)
                 return
             }
@@ -488,6 +503,7 @@ priv fn start_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk
     }, f.workers, f.lane)
     f.job.plan.part_counts = s.part_counts()
     s.begin(now_ns)
+    f.s.clear()
     f.s.push(s)
     after_stream(mut f, now_ns)
 }
@@ -502,9 +518,28 @@ priv fn after_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk
         }
         .Paused => stop(mut f, .Paused)
         .DiskFull => stop(mut f, .DiskFull)
-        .NeedsRefresh => stop(mut f, .NeedsRefresh)
+        .NeedsRefresh => if !new_addresses(mut f, now_ns) { stop(mut f, .NeedsRefresh) }
         .Failed { reason } => stop(mut f, .Failed { reason: reason.clone() })
     }
+}
+
+/// YouTube refuses some of the addresses that it gave yt-dlp a moment ago, and all of them end after some hours. New
+/// ones mostly work, and the parts that are there stay. `false`: there are none, or they did not help.
+priv fn new_addresses(mut f: Film, now_ns: u64) -> bool needs { transport.Transport, disk.Disk } {
+    if f.job.plan.source != .Page { return false }
+    let received = f.received()
+    if received >= f.refused_at + ENOUGH_BYTES { f.refusals = 0 }
+    if f.refusals >= MAX_REFUSALS { return false }
+    f.refused_at = received
+    f.next_ask_ns = now_ns + f.refusals.to_u64() * REFUSAL_WAIT_NS
+    f.refusals += 1
+    for s in mut f.s { f.job.plan.parts = s.checkpoint() }
+    for l in mut f.lists { fetch_stop(mut l.fetch) }
+    f.lists.clear()
+    f.tracks.clear()
+    f.asks_again = true
+    f.stage = .Asking
+    true
 }
 
 priv fn join(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
