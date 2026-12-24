@@ -57,6 +57,8 @@ pub struct Snapshot {
     pub items: Vec<Item> = []
     pub bps: f64 = 0.0
     pub limit_bps: u64 = 0
+    /// The PC runs on battery and the user wants no downloads then, so they all wait.
+    pub on_battery: bool = false
     /// For the newest question only.
     pub answer: Option<Answer> = .None
 }

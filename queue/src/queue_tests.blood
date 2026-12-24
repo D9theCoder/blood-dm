@@ -750,6 +750,45 @@ priv fn test_story(seed: u64) -> str
     ""
 }
 
+test "with the battery saver, downloads wait for power and then go on from their bytes" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 24 * MIB))
+        transport.scripted.Script.page(test_page("b", 2, MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        q.power(true)
+        test_until(mut q, mut s, a, 4 * MIB)?
+        assert !q.snapshot(q.now_ns).on_battery
+
+        q.order(mut s, q.now_ns, .Setting { key: "battery", value: "pause" })?
+        let b = q.add(mut s, 0, test_add("b"))?
+        test_step(mut q, mut s, 0)?
+        let done = s.ranges(a)?
+        let asked = transport.scripted.Script.seen().len()
+        for _ in 0..20 { test_step(mut q, mut s, 1000)? }
+        assert q.snapshot(q.now_ns).on_battery && !q.busy() && transport.scripted.Script.seen().len() == asked
+        assert test_status(q, a) == .Some(.Queued) && test_status(q, b) == .Some(.Queued)
+        assert done.total() >= 4 * MIB && done.total() == test_item(q, a)?.done
+
+        q.power(false)
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a", 1, 24 * MIB) && test_holds("/dl/b", 2, MIB)
+        let seen = transport.scripted.Script.seen()
+        for i in asked..seen.len() {
+            let start = if seen[i].request.range is .Some(range) { range.start } else { 0 }
+            assert seen[i].request.url != test_url("a") || !done.contains(engine.Span { start, end: start + 1 })
+        }
+
+        let next = Queue.load(mut s)?
+        next.power(true)
+        assert next.snapshot(0).on_battery
+    }
+}
+
 test "random orders and time steps never damage a file" {
     verify.property(seed: 77, trials: 25) { mut t =>
         let hosts = test_no_hosts()

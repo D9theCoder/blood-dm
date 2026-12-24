@@ -5,6 +5,7 @@ const MIB: u64 = 1048576
 /// How often the worker asked for each thing, and whether Windows announces a suspend.
 priv service PowerLog {
     fn announce() -> ();
+    fn unplug(yes: bool) -> ();
     fn held() -> u64;
     fn answered() -> u64;
 }
@@ -13,6 +14,7 @@ priv service PowerLog {
 priv struct PowerState {
     held: u64 = 0
     suspending: bool = false
+    battery: bool = false
     answered: u64 = 0
 }
 
@@ -28,6 +30,8 @@ priv layer FakePower: power.Power, PowerLog {
             s.answered += 1
         })
     }
+    fn on_battery() -> bool { state.with({ mut s => s.battery }) }
+    fn unplug(yes: bool) -> () { state.with({ mut s => s.battery = yes }) }
     fn announce() -> () { state.with({ mut s => s.suspending = true }) }
     fn held() -> u64 { state.with({ mut s => s.held }) }
     fn answered() -> u64 { state.with({ mut s => s.answered }) }
@@ -149,6 +153,39 @@ test "the last orders and calls before the end still count, and the next start g
         assert holds("/other/a.bin", 1, 8 * MIB) && holds("/other/b.bin", 2, MIB)
         worker_end(mut again, mut s, next)?
         for r in s.list()? { assert r.status == .Complete && (r.id != 1 || r.priority == 3) }
+    }
+}
+
+test "on battery the downloads wait and the PC may sleep, if the user wants that" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        PowerLog.unplug(true)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Setting { key: "battery", value: "pause" })
+        assert grant(mut w, mut s, add("https://cdn.example/a.bin"))? is .Done { .. }
+        for _ in 0..5 { worker_turn(mut w, mut s, mail) }
+        assert !w.q.busy() && PowerLog.held() == 0 && transport.scripted.Script.seen().is_empty()
+        assert (news(mail).snapshot ?? queue.Snapshot {}).on_battery
+
+        PowerLog.unplug(false)
+        for _ in 0..8 { worker_turn(mut w, mut s, mail) }
+        assert w.q.busy() && PowerLog.held() == 1
+        PowerLog.unplug(true)
+        for _ in 0..8 { worker_turn(mut w, mut s, mail) }
+        assert !w.q.busy() && PowerLog.held() == 0
+        assert w.q.snapshot(w.now).items[0].status == .Queued
+
+        PowerLog.unplug(false)
+        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        assert holds("/dl/a.bin", 1, 24 * MIB)
+        worker_end(mut w, mut s, mail)?
     }
 }
 

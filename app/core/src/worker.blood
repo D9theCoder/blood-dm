@@ -79,11 +79,12 @@ priv fn work_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, plac
 }
 
 priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: Places) -> Worker
-    needs { queue.Services } fails { bsqlite.Error } {
+    needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let settings: Vec<str> = []
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
+    q.power(power.Power.on_battery())
     mail.with({ mut m => m.show_settings(settings.clone()) })
     Worker { q: move q, places: places.clone(), folder }
 }
@@ -109,7 +110,10 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
     }
     let trouble = if failure is .Some(text) { "The download list is not saved: $text" } else { "" }
     mail.with({ mut m => m.set_store_trouble(trouble) })
-    if changed || w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS { publish(mut w, mail) }
+    if changed || w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS {
+        w.q.power(power.Power.on_battery())
+        publish(mut w, mail)
+    }
 }
 
 /// What the user asked for just before the window closed still counts.

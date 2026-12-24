@@ -95,6 +95,9 @@ pub struct Queue {
     priv headers: Vec<engine.Header> = []
     /// Tell Windows that a finished file comes from the internet.
     priv mark: bool = true
+    /// No downloads while the PC runs on battery.
+    priv saver: bool = false
+    priv battery: bool = false
     /// Removed downloads that the store still has.
     priv removed: Vec<i64> = []
     priv retry_ns: u64 = 0
@@ -106,7 +109,7 @@ pub struct Queue {
 pub fn Queue.load(mut s: store.Store) -> Queue needs { Services } fails { bsqlite.Error } {
     let _ = s.begin_session()?
     let q = Queue {}
-    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "proxy", "ffmpeg", "ytdlp"] {
+    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "battery", "proxy", "ffmpeg", "ytdlp"] {
         if s.get_setting(key)? is .Some(value) { let _ = use_setting(mut q, key, value) }
     }
     for r in s.list()? {
@@ -296,6 +299,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
     take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
+    if waits_for_power(q) { stop_all(mut q, mut s, now) }
     fit_workers(mut q, now)
     start_waiting(mut q, mut s, now)
     apply_limits(mut q, now)
@@ -306,7 +310,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
 }
 
 pub fn Queue.snapshot(q: Queue, now_ns: u64) -> Snapshot {
-    let snap = Snapshot { limit_bps: q.bucket.rate }
+    let snap = Snapshot { limit_bps: q.bucket.rate, on_battery: waits_for_power(q) }
     for question in q.questions {
         snap.answer = .Some(Answer { no: question.no, url: question.url.clone(), offer: question.film.offer() })
     }
@@ -360,13 +364,7 @@ pub fn Queue.checkpoint(mut q: Queue, mut s: store.Store)
 pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     needs { Services } fails { bsqlite.Error } {
     let now = q.now_ns
-    while !q.runs.is_empty() {
-        let id = q.runs[0].id
-        stop_run(mut q, mut s, now, 0)
-        if entry_of(q, id) is .Some(i) && q.entries[i].record.status == .Paused && q.entries[i].record.error.is_empty() {
-            enqueue(mut q, mut s, now, i)
-        }
-    }
+    stop_all(mut q, mut s, now)
     q.forget_question()
     for id in q.checks.clone() { end_check(mut q, id) }
     // The last chance for everything that an earlier error kept out of the store.
@@ -374,6 +372,22 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     store_again(mut q, mut s, now)
     report(mut q)?
     s.end_session()?
+}
+
+/// Tells whether the PC runs on battery. The next `step` acts on it.
+pub fn Queue.power(mut q: Queue, on_battery: bool) { q.battery = on_battery }
+
+priv fn waits_for_power(q: Queue) -> bool { q.saver && q.battery }
+
+/// Stops every transfer. The downloads go on by themselves later.
+priv fn stop_all(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services } {
+    while !q.runs.is_empty() {
+        let id = q.runs[0].id
+        stop_run(mut q, mut s, now_ns, 0)
+        if entry_of(q, id) is .Some(i) && q.entries[i].record.status == .Paused && q.entries[i].record.error.is_empty() {
+            enqueue(mut q, mut s, now_ns, i)
+        }
+    }
 }
 
 /// Whether any download runs or is compared, so that the app holds its power request.
@@ -648,6 +662,7 @@ priv fn stop_run(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
 
 /// The waiting download that starts next: highest priority, then oldest.
 priv fn next_waiting(q: Queue) -> Option<u64> {
+    if waits_for_power(q) { return .None }
     let found: Option<u64> = .None
     let best = std.i64.MIN
     for i in 0..q.entries.len() {
@@ -1067,6 +1082,7 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
             q.headers = headers
         }
         "mark" => q.mark = value.trim() != "off"
+        "battery" => q.saver = value.trim() == "pause"
         "proxy" => {
             let url = value.trim()
             if !url.is_empty() && !is_proxy(url) { return false }

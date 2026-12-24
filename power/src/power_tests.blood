@@ -145,6 +145,16 @@ test "without a context every call does nothing" {
     }
 }
 
+test "the battery is what Windows says" {
+    provide { std.sys.Host, Native, Win32 } {
+        let command = std.sys.command("powershell.exe")
+        command.args = ["-NoProfile", "-NonInteractive", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus"]
+        let line = std.sys.Process.run(command)?.stdout.trim()
+        assert line == "Online" || line == "Offline" || line == "Unknown"
+        assert Power.on_battery() == (line == "Offline")
+    }
+}
+
 test "Memory counts holds and never suspends" {
     let holds: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer mem_close(move holds)

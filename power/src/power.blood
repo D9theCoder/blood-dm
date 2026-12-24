@@ -9,6 +9,8 @@ pub service Power {
     fn suspending() -> bool;
     /// The checkpoints are on disk: Windows may go on.
     fn suspend_done() -> ();
+    /// Whether the PC runs on battery now. `false` when Windows does not know.
+    fn on_battery() -> bool;
 }
 
 /// `open` answers 0 when Windows is out of resources. The other calls then do nothing.
@@ -20,6 +22,7 @@ pub shareable extern service Native {
     fn suspending(power: u64) -> u32 = "bdm_power_suspending";
     fn suspend_done(power: u64) -> () = "bdm_power_suspend_done";
     fn close(power: u64) -> () = "bdm_power_close";
+    fn on_battery() -> u32 = "bdm_power_on_battery";
     /// For tests: what the latest `open` on this thread answered, to look inside a `Win32` layer.
     fn latest() -> u64 = "bdm_power_latest";
     /// For tests: whether the power request is set at the moment.
@@ -41,13 +44,14 @@ pub layer Win32: Power needs { Native } {
     fn release() -> () { Native.release(power) }
     fn suspending() -> bool { Native.suspending(power) != 0 }
     fn suspend_done() -> () { Native.suspend_done(power) }
+    fn on_battery() -> bool { Native.on_battery() != 0 }
 }
 
 priv fn w32_open() -> u64 needs { Native } { Native.open() }
 
 priv fn w32_close(power: u64) needs { Native } { Native.close(power) }
 
-/// `Power` for tests on any machine: it counts holds and never suspends.
+/// `Power` for tests on any machine: it counts holds, never suspends and never runs on battery.
 pub layer Memory: Power {
     let holds: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     defer mem_close(move holds)
@@ -56,6 +60,7 @@ pub layer Memory: Power {
     fn release() -> () { mem_release(holds) }
     fn suspending() -> bool { false }
     fn suspend_done() -> () {}
+    fn on_battery() -> bool { false }
 }
 
 priv fn mem_close(move holds: std.sync.Shared<std.sync.Mutex<u64>>) {

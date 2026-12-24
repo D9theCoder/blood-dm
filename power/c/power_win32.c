@@ -138,6 +138,11 @@ void bdm_power_close(uint64_t power) {
     free(p);
 }
 
+uint32_t bdm_power_on_battery(void) {
+    SYSTEM_POWER_STATUS status;
+    return GetSystemPowerStatus(&status) && status.ACLineStatus == 0;
+}
+
 /* The functions below are for tests. */
 
 uint64_t bdm_power_latest(void) { return bdm_latest; }
