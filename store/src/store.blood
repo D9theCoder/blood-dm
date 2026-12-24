@@ -1,6 +1,6 @@
 namespace store
 
-priv const ST_SCHEMA_VERSION: i64 = 1
+priv const ST_SCHEMA_VERSION: i64 = 2
 
 priv const ST_SCHEMA: str = """
 CREATE TABLE downloads(
@@ -18,7 +18,10 @@ CREATE TABLE downloads(
   priority INTEGER NOT NULL,
   error TEXT NOT NULL,
   created_ms INTEGER NOT NULL,
-  finished_ms INTEGER NOT NULL
+  finished_ms INTEGER NOT NULL,
+  film TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  checked TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE ranges(
   download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
@@ -29,10 +32,17 @@ CREATE INDEX ranges_download ON ranges(download_id);
 CREATE TABLE settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE session(id INTEGER PRIMARY KEY, running INTEGER NOT NULL);
 INSERT INTO session(id, running) VALUES(1, 0);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 """
 
-priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms FROM downloads"
+priv const ST_FROM_1: str = """
+ALTER TABLE downloads ADD COLUMN film TEXT NOT NULL DEFAULT '';
+ALTER TABLE downloads ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';
+ALTER TABLE downloads ADD COLUMN checked TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 2;
+"""
+
+priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked FROM downloads"
 
 /// The download database. It holds the file exclusively until `Store.close`.
 pub linear struct Store {
@@ -47,9 +57,9 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
     let _ = db.exec("PRAGMA foreign_keys = ON")?
     let version = st_int(db.query("PRAGMA user_version")?, 0, 0)?
     if version < 0 || version > ST_SCHEMA_VERSION { fail .Unsupported }
-    if version == 0 {
+    if version < ST_SCHEMA_VERSION {
         db.transaction_immediate() { mut tx =>
-            let _ = tx.exec(ST_SCHEMA)?
+            let _ = tx.exec(if version == 0 { ST_SCHEMA } else { ST_FROM_1 })?
         }?
     }
     Store { db: move db }
@@ -64,7 +74,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 /// Stores `r` under a new id, which is returned. `r.id` is ignored.
 pub fn Store.insert(mut s: Store, r: Record) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = s.db.exec_params(
-        "INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         st_values(r)?,
     )?
     s.db.last_insert_rowid()
@@ -75,7 +85,7 @@ pub fn Store.update(mut s: Store, r: Record) needs { std.sys.Fs } fails { bsqlit
     let values = st_values(r)?
     values.push(.Int(r.id))
     let changed = s.db.exec_params(
-        "UPDATE downloads SET source_url = ?, final_url = ?, page_url = ?, dir = ?, name = ?, part_path = ?, size = ?, etag = ?, last_modified = ?, status = ?, priority = ?, error = ?, created_ms = ?, finished_ms = ? WHERE id = ?",
+        "UPDATE downloads SET source_url = ?, final_url = ?, page_url = ?, dir = ?, name = ?, part_path = ?, size = ?, etag = ?, last_modified = ?, status = ?, priority = ?, error = ?, created_ms = ?, finished_ms = ?, film = ?, sha256 = ?, checked = ? WHERE id = ?",
         values,
     )?
     if changed == 0 { fail .NotFound }
@@ -229,6 +239,13 @@ priv fn st_values(r: Record) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
         bsqlite.OwnedVal.text(r.error),
         .Int(r.created_ms),
         .Int(r.finished_ms),
+        bsqlite.OwnedVal.text(r.film),
+        bsqlite.OwnedVal.text(r.sha256),
+        bsqlite.OwnedVal.text(match r.checked {
+            .No => ""
+            .Right => "right"
+            .Wrong => "wrong"
+        }),
     ]
 }
 
@@ -276,6 +293,13 @@ priv fn st_record(rows: bsqlite.RowSet, row: u64) -> Record fails { bsqlite.Erro
         error: st_text(rows, row, 12)?
         created_ms: st_int(rows, row, 13)?
         finished_ms: st_int(rows, row, 14)?
+        film: st_text(rows, row, 15)?
+        sha256: st_text(rows, row, 16)?
+        checked: match st_text(rows, row, 17)? {
+            "right" => .Right
+            "wrong" => .Wrong
+            _ => .No
+        }
     }
 }
 

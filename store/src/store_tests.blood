@@ -20,6 +20,9 @@ priv fn st_full() -> Record {
         error: "line one\nline two"
         created_ms: 1_790_000_000_123
         finished_ms: std.i64.MIN
+        film: "{\"x\":\"'\"}"
+        sha256: "ab"
+        checked: .Wrong
     }
 }
 
@@ -245,7 +248,7 @@ test "reopening keeps everything, and a newer schema is refused" {
             assert s.list()? == [r.clone()]
             assert st_same(s.ranges(r.id)?, spans)
             assert s.get_setting("k")? == .Some("v")
-            let _ = s.db.exec("PRAGMA user_version = 2")?
+            let _ = s.db.exec("PRAGMA user_version = 3")?
         }
         assert st_open_error("/dm.db") == .Some(.Unsupported)
     }
@@ -292,5 +295,31 @@ test "a store on the real disk survives a reopen" {
         defer Store.close(move s)
         assert s.get(r.id)? == .Some(r.clone())
         assert st_same(s.ranges(r.id)?, spans)
+    }
+}
+
+test "a database of version 1 keeps its downloads" {
+    provide { std.sys.MemFs } {
+        {
+            let db = bsqlite.Database.open_rw("/dm.db")?
+            defer bsqlite.Database.close(move db)
+            let old = ST_SCHEMA.replace("user_version = 2", "user_version = 1")
+            for column in ["film", "sha256", "checked"] {
+                old = old.replace(",\n  $column TEXT NOT NULL DEFAULT ''", "")
+                assert !old.contains(column)
+            }
+            let _ = db.exec(old)?
+            let _ = db.exec("INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, status, priority, error, created_ms, finished_ms) VALUES('u', '', '', 'd', 'n', '', 'paused', 0, '', 1, 0)")?
+        }
+        for _ in 0..2 {
+            let s = Store.open("/dm.db")?
+            defer Store.close(move s)
+            assert s.list()? == [Record { id: 1, source_url: "u", dir: "d", name: "n", status: .Paused, created_ms: 1 }]
+        }
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let r = st_full()
+        r.id = s.insert(r)?
+        assert s.get(r.id)? == .Some(r.clone())
     }
 }

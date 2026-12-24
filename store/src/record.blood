@@ -11,6 +11,10 @@ pub enum Status {
     Complete
 }
 
+/// Whether a finished file has the expected SHA-256.
+@derive(Copy, Eq, Show)
+pub enum Checked { No, Right, Wrong }
+
 /// One download, as it survives a restart.
 @derive(Eq, Show)
 pub struct Record {
@@ -34,4 +38,9 @@ pub struct Record {
     pub error: str = ""
     pub created_ms: i64 = 0
     pub finished_ms: i64 = 0
+    /// For a video that arrives in segments: what the package `film` needs to go on. Empty for a file.
+    pub film: str = ""
+    /// The expected SHA-256 as 64 lower-case hex digits, from the user or the server. Empty: unknown.
+    pub sha256: str = ""
+    pub checked: Checked = .No
 }
