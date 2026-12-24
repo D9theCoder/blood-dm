@@ -71,6 +71,15 @@ pub fn Speeds.peak(s: Speeds) -> f32 {
     top
 }
 
+/// Differs when any speed or its place differs.
+impl ui.Stamp for Speeds {
+    fn stamp(v: Self) -> u64 {
+        let out = v.len()
+        for i in 0..v.len() { out = ui.stamp_mix(out, ui.Stamp.stamp(v.at(i))) }
+        out
+    }
+}
+
 /// The speeds of one download.
 @derive(Eq, Show)
 pub struct History {
@@ -153,7 +162,10 @@ pub struct Model {
 
 @derive(Eq, Show)
 pub enum Msg {
+    /// A quarter of a second went by.
     Tick
+    /// Nothing but a turn of `update`, which moves the focus.
+    Settle
     /// The next frame of what moves with the downloads.
     Beat
     /// The width of the window in pixels of the screen.
@@ -521,6 +533,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             if m.notice_ticks == 0 { m.notice = "" }
             look_behind(mut m, mut orders)
         }
+        .Settle => {}
         .Beat => m.glides.step()
         .Sized(pixels) => m.pixels = pixels
         .Arrived(snapshot) => arrive(mut m, move snapshot)

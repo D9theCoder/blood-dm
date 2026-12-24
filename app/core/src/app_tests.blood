@@ -468,10 +468,10 @@ test "a tick takes links from other starts, but only when the guard is on" {
         let mail = std.sync.Mutex.new(Mailbox.new())
         let cmds = ui.Cmds.new<Msg>()
         let alone = Desktop {}
-        update(mut alone, mail, .Tick, mut cmds)
+        let _ = tick(mut alone, mail)
         assert alone.model.dialog == .None
-        let d = Desktop { guarded: true }
-        update(mut d, mail, .Tick, mut cmds)
+        let d = Desktop { guarded: true, refocus: false }
+        assert tick(mut d, mail) && d.refocus
         assert d.model.dialog == .Add && d.model.add_url == "https://h/a" && d.model.offered.is_empty()
         update(mut d, mail, .ConfirmAdd, mut cmds)
         assert mail.with({ mut m => m.take_work() }).orders == [
@@ -496,11 +496,11 @@ test "the first focus goes to the add dialog when a link is there, else to the l
             let d = Desktop {}
             if link != "" { on(mut d.model, .Offer(link.clone()), mut d.orders) }
             let cmds = ui.Cmds.new<Msg>()
-            update(mut d, mail, .Tick, mut cmds)
+            update(mut d, mail, .Settle, mut cmds)
             let effect = cmds.pop()
             assert effect is .Some(.Focus { key }) && key == want
             assert cmds.is_empty()
-            update(mut d, mail, .Tick, mut cmds)
+            update(mut d, mail, .Settle, mut cmds)
             assert cmds.is_empty()
         }
         let _ = std.sync.Mutex.into_inner(move mail)
@@ -525,7 +525,7 @@ test "a tick brings the answers of Windows, and a button reaches Windows" {
         let mail = std.sync.Mutex.new(Mailbox.new())
         let cmds = ui.Cmds.new<Msg>()
         let d = Desktop { model: with(6) }
-        update(mut d, mail, .Tick, mut cmds)
+        assert tick(mut d, mail)
         assert d.model.still && d.model.notice == "The file is no longer there. It was moved or deleted."
         update(mut d, mail, .Activate, mut cmds)
         update(mut d, mail, .Do { id: 6, deed: .OpenFolder }, mut cmds)
@@ -564,4 +564,38 @@ test "the switches show what the store has" {
     m.use_settings(["", "", "", "", "", "", "", "", "off", "pause"])
     assert !switch_on(m, MARK_ROW) && switch_on(m, BATTERY_ROW)
     assert setting_key(MARK_ROW) == "mark" && setting_key(BATTERY_ROW) == "battery" && setting_key(LIMIT_ROW) == ""
+}
+
+test "a tick asks for a new picture only when there is something new" {
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+    let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+    provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let d = Desktop { refocus: false }
+        let _ = tick(mut d, mail)
+        for _ in 0..5 { assert !tick(mut d, mail) }
+
+        let resting = queue.Snapshot { items: [item(1, "a.bin", .Complete), item(2, "b.bin", .Paused)] }
+        for new in [true, false, false] {
+            mail.with({ mut m => m.publish(resting.clone(), []) })
+            assert tick(mut d, mail) == new
+        }
+        let running = queue.Snapshot { items: [item(1, "a.bin", .Active)] }
+        for _ in 0..3 {
+            mail.with({ mut m => m.publish(running.clone(), []) })
+            assert tick(mut d, mail)
+        }
+
+        mail.with({ mut m => m.set_store_trouble("no") })
+        assert tick(mut d, mail) && !tick(mut d, mail)
+        events.with({ mut e => e.push(.Missing { path: "x" }) })
+        assert tick(mut d, mail)
+        for _ in 2..NOTICE_TICKS { assert !tick(mut d, mail) }
+        assert d.model.notice != "" && tick(mut d, mail) && d.model.notice == ""
+        let _ = std.sync.Mutex.into_inner(move mail)
+    }
+    let _ = std.sync.Mutex.into_inner(move messages)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move events)
 }

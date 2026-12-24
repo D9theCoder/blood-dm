@@ -13,8 +13,8 @@ priv struct Desktop {
     /// Quit after this many ticks. 0 keeps the window open.
     auto_close: u64 = 0
     wants_clipboard: bool = false
-    /// A dialog opened outside of `update`, so the next tick moves the focus.
-    refocus: bool = false
+    /// Only `update` can move the focus. The window needs a first one, and a dialog can open outside of `update`.
+    refocus: bool = true
 }
 
 @derive(Eq, Show)
@@ -37,17 +37,18 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
 }
 
 priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
-    needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
+    needs { system.Shell } {
     let was = d.model.dialog
-    let first = msg == .Tick && d.ticks == 0
-    if msg == .Tick { tick(mut d, mail, mut cmds) }
     on(mut d.model, move msg, mut d.orders)
-    // The first tick also gives the window its first focus.
-    if d.model.dialog != was || first || d.refocus {
+    if d.model.dialog != was || d.refocus {
         d.refocus = false
         cmds.focus(focus_id(d.model))
     }
     for ask in std.mem.replace(mut d.model.asks, []) { answer(mut d, ask) }
+    send_orders(mut d, mail)
+}
+
+priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) {
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
     d.orders.clear()
 }
@@ -68,16 +69,27 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
     tell_user(mut d.model, "Windows is still busy. Try again in a moment.")
 }
 
-priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Msg>)
+/// Takes what is new from the worker, from Windows and from other program starts. Returns whether the window has
+/// to show it: `ui` draws the window again for every message, so a tick is none.
+priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
+    let changed = false
+    let dialog = d.model.dialog
+    let silent = d.model.notice.is_empty()
     if d.ticks % 4 == 0 {
         d.model.still = system.Look.reduced_motion()
         let wall = std.sys.Clock.wall()
         // Without a time zone the times are in UTC.
-        d.model.now = Now { ms: wall.ns / 1_000_000, zone: std.sys.Clock.zone_offset(wall) ?? 0 }
+        let now = Now { ms: wall.ns / 1_000_000, zone: std.sys.Clock.zone_offset(wall) ?? 0 }
+        // The list says "Today" and "Yesterday".
+        changed = now.zone != d.model.now.zone || now.ms / 60_000 != d.model.now.ms / 60_000
+        d.model.now = now
     }
     d.ticks += 1
-    while system.Shell.event() is .Some(event) { on(mut d.model, .Happened(event), mut d.orders) }
+    while system.Shell.event() is .Some(event) {
+        on(mut d.model, .Happened(event), mut d.orders)
+        changed = true
+    }
     if d.guarded {
         for link in system.Instance.received() {
             let _ = system.Instance.show_window(TITLE)
@@ -86,10 +98,22 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Ms
         }
     }
     let News { snapshot, settings, trouble } = mail.with({ mut m => m.take_news() })
-    if settings is .Some(values) { on(mut d.model, .Stored(values.clone()), mut d.orders) }
-    if trouble != d.model.trouble { on(mut d.model, .Trouble(trouble), mut d.orders) }
-    if move snapshot is .Some(s) { on(mut d.model, .Arrived(s), mut d.orders) }
-    if d.auto_close > 0 && d.ticks >= d.auto_close { cmds.quit() }
+    if settings is .Some(values) {
+        on(mut d.model, .Stored(values.clone()), mut d.orders)
+        changed = true
+    }
+    if trouble != d.model.trouble {
+        on(mut d.model, .Trouble(trouble), mut d.orders)
+        changed = true
+    }
+    if move snapshot is .Some(s) {
+        // The graph of a running download moves on even when its speed does not change.
+        if s != d.model.snapshot || s.items.any({ item => item.status == .Active }) { changed = true }
+        on(mut d.model, .Arrived(s), mut d.orders)
+    }
+    on(mut d.model, .Tick, mut d.orders)
+    if d.model.dialog != dialog { d.refocus = true }
+    changed || d.refocus || !d.orders.is_empty() || d.model.notice.is_empty() != silent
 }
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
@@ -103,13 +127,15 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
     defer r.close()
     for (slot, family, weight) in FACES { r.font(slot, family, weight) }
     let opened = false
+    let due: u64 = 0
+    r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
             motion: if d.model.still { .Instant } else { .Full }
         })
         sh.on_change({ info => .Sized(info.w * info.scale) })
-        sh.every("tick", std.time.millis(TICK_MS), .Tick)
+        if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
         if d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
@@ -128,8 +154,17 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
             let _ = r.with_window(ui.app.MAIN, { mut w => text = w.clipboard_read() ?? "" })
             let was = desktop.model.dialog
             on(mut desktop.model, .Pasted(text), mut desktop.orders)
-            desktop.refocus = desktop.model.dialog != was
+            if desktop.model.dialog != was { desktop.refocus = true }
+            r.invalidate(ui.app.MAIN)
         }
+        let now = std.sys.Clock.now()
+        if now >= due {
+            due = now + TICK_MS.to_u64() * 1_000_000
+            if tick(mut desktop, mail) { r.invalidate(ui.app.MAIN) }
+            if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
+        }
+        send_orders(mut desktop, mail)
+        r.set_idle_wait_ms((due - now) / 1_000_000 + 1)
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }

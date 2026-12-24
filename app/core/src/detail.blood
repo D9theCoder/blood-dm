@@ -117,14 +117,26 @@ const RIGHT_SHARED: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
 priv fn speed_graph(mut v: ui.View<Msg>, s: Speeds, w: f32, h: f32) {
     // The top eases, so the whole line does not jump when a new peak comes.
     let top = v.spring("top", graph_top(s.peak()), ui.motion.SETTLE)
-    let size = ui.Size { w, h }
     let ground = v.style(ui.Style { bg: .Some(Ink.ground()), radius: 4.0, clip_children: true })
+    v.stack("graph", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h / 2.0, w, 1.0), fill: Ink.raised() })
+        // The bars move many times between two speeds, and the graph is most of what the window draws.
+        if v.begin_memo("curve", ui.Stamp.stamp((ui.Stamp.stamp(s), top, w, h))) is .Some(group) {
+            speed_curve(mut v, s, top, w, h)
+            v.end_memo(move group)
+        }
+        v.decorative()
+    }
+}
+
+priv fn speed_curve(mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32, h: f32) {
+    let size = ui.Size { w, h }
     let n = s.len()
     let step = w / (HISTORY - 1).to_f64().to_f32()
     let fill = Ink.lit().with_alpha(0.16)
-    v.stack("graph", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h / 2.0, w, 1.0), fill: Ink.raised() })
+    v.stack("curve", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         for i in 1..std.num.max(n, 1) {
+            if s.at(i - 1) == 0.0 && s.at(i) == 0.0 { continue }
             let x0 = w - (n - i).to_f64().to_f32() * step
             let x1 = x0 + step
             let y0 = h - s.at(i - 1) / top * h
@@ -141,6 +153,5 @@ priv fn speed_graph(mut v: ui.View<Msg>, s: Speeds, w: f32, h: f32) {
                 c.line(a, b, pen)
             }
         }
-        v.decorative()
     }
 }
