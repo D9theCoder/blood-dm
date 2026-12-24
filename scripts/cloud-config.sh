@@ -1,0 +1,46 @@
+# What Claude Code cloud sessions (Linux) need to know about this project. Read by cloud-setup.sh and cloud-build.sh.
+# The functions run in the root of a checkout.
+#
+# Linux is a partial gate. The app, the CLI and the Win32 packages do not link here, so Windows CI stays the finish gate.
+
+# The compiler version has one pin, in workspace.blood.
+BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
+
+# Packages whose tests need Win32. Every other workspace member is tested, so a new package is picked up by itself.
+WINDOWS_ONLY="app cli disk/win32 host ipc/win32 power remux smoke/ffi system/win32 transport/curl"
+
+# The test targets. `<dir>/src` selects one package only: a bare `system` would also select `system.win32`.
+test_targets() {
+  local member
+  for member in $(sed -n 's/^ *members: \[\(.*\)\]/\1/p' workspace.blood | tr -d '",'); do
+    case " $WINDOWS_ONLY " in
+      *" $member "*) ;;
+      *) echo "$member/src" ;;
+    esac
+  done
+  # The rest of remux needs ffmpeg.exe.
+  echo remux/src/remux_tests.blood
+}
+
+tools() {
+  command -v clang > /dev/null || apt-get install -y -qq --no-install-recommends clang || return 1
+  if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -q "^blood $BLOOD_VERSION "; then
+    local dir
+    dir="$(mktemp -d)"
+    curl -fsSL -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
+      sh "$dir/install.sh" --version "$BLOOD_VERSION" || return 1
+    rm -rf "$dir"
+  fi
+  ln -sfn "$HOME/.blood/bin/blood" /usr/local/bin/blood
+}
+
+packages() { blood pkg fetch; }
+
+# Cheap checks first. Tests use the default --dev profile: --release belongs to the finish gate.
+build() {
+  python3 tools/check-guardrails.py &&
+    node --test "extension/test/*.test.mjs" &&
+    blood check &&
+    blood lint &&
+    blood test --all-reaching $(test_targets)
+}
