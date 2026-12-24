@@ -215,6 +215,17 @@ test "cut connections and a busy answer only cost time" {
     }
 }
 
+priv fn drive(mut d: Download<engine.Scheduler>) needs { transport.Transport, disk.Disk } {
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    d.begin(batch.now_ns)
+    while d.ended().is_none() {
+        transport.Transport.poll(50, mut batch)
+        for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        d.on_time(batch.now_ns)
+    }
+}
+
 /// Runs a download for about `ms` and leaves it like a crash: only what `checkpoint` returned survives.
 priv fn interrupted_run(ms: u64) -> Option<Saved>
     needs { transport.Transport, disk.Disk } {
@@ -229,6 +240,7 @@ priv fn interrupted_run(ms: u64) -> Option<Saved>
         d.on_time(batch.now_ns)
     }
     let saved = d.checkpoint()
+    assert d.ended().is_none()
     d.pause()
     assert d.ended() == .Some(.Paused)
     saved
@@ -305,6 +317,35 @@ test "a full drive stops the download before or during the transfer" {
         assert transport.scripted.Script.seen().len() == 1
         transport.scripted.Script.page(page("https://cdn.example/small", 9 * MIB))
         assert run(job("https://cdn.example/small"), fast()) == .DiskFull
+    }
+}
+
+test "an error end keeps every received byte, and a full disk claims none that it refused" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = page(CDN, 24 * MIB)
+        p.uses = 4
+        p.cut_after = MIB + 100
+        transport.scripted.Script.page(p)
+        let gone = page(CDN, 0)
+        gone.status = 404
+        transport.scripted.Script.page(gone)
+        let d = Download.new(job(CDN), fast(), 0)
+        drive(mut d)
+        assert d.ended() is .Some(.Failed { .. })
+        let .Some(saved) = d.checkpoint() else { fail std.NotFound {} }
+        assert saved.done.total() >= MIB + 100
+        let part = std.sys.Fs.read(saved.part_path)?
+        for span in saved.done.spans() {
+            for i in span.start..span.end { assert part[i] == transport.scripted.body_byte(1, i) }
+        }
+    }
+    provide { std.sys.MemFs, Tight, transport.scripted.Net } {
+        transport.scripted.Script.page(page(CDN, 9 * MIB))
+        let d = Download.new(job(CDN), fast(), 0)
+        drive(mut d)
+        assert d.ended() == .Some(.DiskFull)
+        assert d.checkpoint().is_none()
     }
 }
 

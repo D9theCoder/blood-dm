@@ -41,6 +41,8 @@ pub struct Download<P> {
     priv size: Option<u64> = .None
     priv validator: engine.Validator
     priv done: engine.SpanSet
+    /// What the disk held at the last successful flush.
+    priv saved: Option<Saved> = .None
     priv last_error: str = ""
     priv end: Option<End> = .None
 }
@@ -63,6 +65,7 @@ pub fn Download.new<P: engine.Policy>(move job: Job, move policy: P, lane: u32) 
         d.size = saved.size
         d.validator = saved.validator.clone()
         d.done = saved.done.clone()
+        d.saved = .Some(saved.clone())
     }
     d
 }
@@ -121,21 +124,14 @@ pub fn Download.on_event<P: engine.Policy>(mut d: Download<P>, now_ns: u64, ev: 
 }
 
 /// Writes everything received so far to disk and says what a restart needs to go on from there.
-/// `.None` while there is nothing to save yet, or when the disk refused, which ends the download.
+/// After the end it gives the last state that reached the disk. `.None` when there is none.
 pub fn Download.checkpoint<P: engine.Policy>(mut d: Download<P>) -> Option<Saved>
     needs { transport.Transport, disk.Disk } {
-    let .Some(name) = d.name.clone() else { return .None }
-    if d.file.is_some() && !sync(mut d) { return .None }
-    .Some(Saved {
-        name
-        part_path: d.part_path.clone()
-        size: d.size
-        validator: d.validator.clone()
-        done: d.done.clone()
-    })
+    if d.end.is_none() && d.file.is_some() { let _ = sync(mut d) }
+    d.saved.clone()
 }
 
-/// Stops all requests. Call `checkpoint` first to keep the bytes that are still in memory.
+/// Stops all requests. `checkpoint` then gives what a later run needs to go on.
 pub fn Download.pause<P: engine.Policy>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
     if d.end.is_none() { stop(mut d, .Paused) }
 }
@@ -420,19 +416,28 @@ priv fn store<P>(mut d: Download<P>, i: u64, at: u64, data: [u8]) -> bool
     true
 }
 
-/// Writes all buffers and flushes the file. `false` when the disk refused, which ends the download.
+/// Writes all buffers and flushes the file. Bytes count as saved only after that.
+priv fn flush<P>(mut d: Download<P>) needs { disk.Disk } fails { disk.Error } {
+    let .Some(file) = d.file else { return }
+    for i in 0..d.slots.len() {
+        d.slots[i].sink.flush() { from, block => disk.Disk.write(file, from, block)? }?
+    }
+    disk.Disk.flush(file)?
+    d.saved = .Some(Saved {
+        name: d.name.clone() ?? ""
+        part_path: d.part_path.clone()
+        size: d.size
+        validator: d.validator.clone()
+        done: d.done.clone()
+    })
+}
+
+/// `false` when the disk refused, which ends the download.
 priv fn sync<P>(mut d: Download<P>) -> bool needs { transport.Transport, disk.Disk } {
-    let .Some(file) = d.file else { return true }
-    try {
-        for i in 0..d.slots.len() {
-            d.slots[i].sink.flush() { from, block => disk.Disk.write(file, from, block)? }?
-        }
-        disk.Disk.flush(file)?
-    } catch {
-        e => {
-            stop(mut d, disk_end(e))
-            return false
-        }
+    let flushed = try flush(mut d)
+    if flushed is .Err(e) {
+        stop(mut d, disk_end(e))
+        return false
     }
     true
 }
@@ -440,6 +445,7 @@ priv fn sync<P>(mut d: Download<P>) -> bool needs { transport.Transport, disk.Di
 priv fn restart<P>(mut d: Download<P>) needs { disk.Disk } {
     d.slots.clear()
     d.done.clear()
+    d.saved = .None
     d.size = .None
     d.validator = engine.Validator { etag: .None, last_modified: .None }
     d.pinned = false
@@ -467,6 +473,7 @@ priv fn complete<P>(mut d: Download<P>) needs { transport.Transport, disk.Disk }
     let name = d.name.clone() ?? "download"
     try {
         let path = disk.Disk.commit(d.part_path, d.job.dir, name)?
+        d.saved = .None
         stop(mut d, .Complete { path })
     } catch {
         e => stop(mut d, disk_end(e))
@@ -480,6 +487,8 @@ priv fn close_file<P>(mut d: Download<P>) needs { disk.Disk } {
 
 priv fn stop<P>(mut d: Download<P>, move end: End) needs { transport.Transport, disk.Disk } {
     for i in 0..d.slots.len() { drop_request(mut d, i) }
+    // When this fails too, the last checkpoint stays the truth.
+    let _ = try flush(mut d)
     close_file(mut d)
     d.end = .Some(end)
 }
