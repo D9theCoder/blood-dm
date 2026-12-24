@@ -35,6 +35,8 @@ priv struct Conn {
     reset_at: u64 = std.u64.MAX
     first_byte_ms: u64 = 0
     warm: bool = false
+    /// Index into `Net.paths`.
+    path: u64 = 0
     /// How long the connection has been transferring; sets its slow-start window.
     ramp_ms: u64 = 0
     demand: u64 = 0
@@ -128,6 +130,7 @@ priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended
     } else if !net.ranges && span.start > 0 {
         refusal = .Some(.Changed)
     }
+    let path = if warm { sim.conns[w].path } else { sim.handshakes % net.paths.len() }
     sim.requests += 1
     if !warm { sim.handshakes += 1 }
     let resets = net.fail_every > 0 && sim.requests % net.fail_every == 0
@@ -141,6 +144,7 @@ priv fn start(mut sim: Sim, net: Net, worker: u32, span: engine.Span, open_ended
         // Rounded up, so that a retry loop always makes progress.
         reset_at: if resets { span.start + (end - span.start + 1) / 2 } else { std.u64.MAX }
         first_byte_ms: sim.now_ms + rtts * net.rtt_ms
+        path
         ramp_ms
     }
     sim.peak = std.num.max(sim.peak, in_flight(sim))
@@ -228,7 +232,7 @@ priv fn share_link(mut conns: Vec<Conn>, link: u64) {
 
 priv fn transfer(mut sim: Sim, net: Net) {
     for i in 0..sim.conns.len() {
-        let want = demand(sim.conns[i], net.paths[i % net.paths.len()], net, sim.now_ms)
+        let want = demand(sim.conns[i], net.paths[sim.conns[i].path], net, sim.now_ms)
         sim.conns[i].demand = want
     }
     share_link(mut sim.conns, net.link_bps.saturating_mul(TICK_MS))
@@ -274,8 +278,8 @@ priv fn deliver<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, w: u64)
     let pos = sim.conns[w].pos
     if pos >= sim.conns[w].end {
         let warm = pos == sim.conns[w].natural_end
-        let ramp_ms = sim.conns[w].ramp_ms
-        sim.conns[w] = Conn { warm, ramp_ms }
+        let Conn { path, ramp_ms, .. } = sim.conns[w]
+        sim.conns[w] = Conn { warm, path, ramp_ms }
         send(mut sim, net, mut policy, .Finished(worker))
     } else if pos >= sim.conns[w].reset_at {
         sim.conns[w] = Conn {}

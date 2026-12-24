@@ -3,7 +3,8 @@ namespace sim
 pub const MB: u64 = 1_000_000
 pub const MIB: u64 = 1_048_576
 
-/// Speed profile of the connection a worker slot gets (slot `i` uses `paths[i % paths.len()]`).
+/// Speed profile of a connection: the `k`th one of a run gets `paths[k % paths.len()]`, as when a
+/// host name spreads new connections over its servers.
 /// The times count from the start of the run; a `*_at_ms` of 0 means "never".
 @derive(Copy)
 pub struct Path {
@@ -40,7 +41,7 @@ pub fn Path.speed_at(p: Path, now_ms: u64) -> u64 {
     if p.change_at_ms > 0 && now_ms >= p.change_at_ms { p.change_bps } else { p.bps }
 }
 
-/// 16 slots of equal speed, except that slot `odd` gets its own profile.
+/// 16 connections of equal speed, except that number `odd` gets its own profile.
 priv fn all_but_one(bps: u64, odd: u64, profile: Path) -> Vec<Path> {
     let paths: Vec<Path> = []
     for i in 0u64..16 {
