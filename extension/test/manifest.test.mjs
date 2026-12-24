@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
@@ -19,4 +20,13 @@ test("the manifest asks for nothing more than it needs", () => {
   assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies"]);
   assert.deepEqual(host_permissions, ["<all_urls>"]);
   assert.equal(content_scripts, undefined);
+});
+
+test("the app and the native host accept the ids that the manifests give", () => {
+  const ipc = readFileSync(new URL("../../ipc/src/ipc.blood", import.meta.url), "utf8");
+  const id = (name) => ipc.match(new RegExp(`^pub const ${name}: str = "([^"]+)"$`, "m"))[1];
+  const digest = createHash("sha256").update(Buffer.from(read("manifest.json").key, "base64")).digest("hex");
+  const letters = [...digest.slice(0, 32)].map((digit) => String.fromCharCode(97 + parseInt(digit, 16)));
+  assert.equal(id("EXTENSION_ID"), letters.join(""));
+  assert.equal(id("FIREFOX_ID"), read("manifest.firefox.json").browser_specific_settings.gecko.id);
 });

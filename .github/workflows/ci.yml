@@ -93,6 +93,15 @@ jobs:
       - name: Install pinned libcurl
         run: pwsh -File tools/setup-curl.ps1
 
+      - name: Cache pinned Inno Setup
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/inno
+          key: inno-${{ hashFiles('tools/setup-inno.ps1') }}
+
+      - name: Install pinned Inno Setup
+        run: pwsh -File tools/setup-inno.ps1
+
       - name: Ensure ffmpeg-full (for HLS/DASH HEVC & AV1 remux tests)
         run: |
           if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
@@ -130,7 +139,11 @@ jobs:
 
       - name: Build & package release preview
         run: |
-          pwsh -File tools/package-release.ps1 -Version "ci-${{ github.run_number }}" -Out target/ci-dist
+          pwsh -File tools/package-release.ps1 -Version "v0.0.${{ github.run_number }}" -Out target/ci-dist
+
+      - name: Install, check & uninstall the setup program
+        run: |
+          pwsh -File tools/test-installer.ps1 -Setup "target/ci-dist/v0.0.${{ github.run_number }}/blood-dm-setup-x64.exe"
 
       - name: Verify extension build & tests on Windows
         run: |
@@ -142,6 +155,7 @@ jobs:
         with:
           name: blood-dm-windows-x64-ci-${{ github.run_number }}
           path: |
-            target/ci-dist/ci-${{ github.run_number }}/*.zip
-            target/ci-dist/ci-${{ github.run_number }}/SHA256SUMS.txt
+            target/ci-dist/v0.0.${{ github.run_number }}/*.exe
+            target/ci-dist/v0.0.${{ github.run_number }}/*.zip
+            target/ci-dist/v0.0.${{ github.run_number }}/SHA256SUMS.txt
           retention-days: 7

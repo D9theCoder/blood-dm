@@ -1,13 +1,13 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Builds release binaries and packages distributable Windows x64 + browser extension archives.
+    Builds release binaries and packages the setup program, the Windows x64 zip and the browser extensions.
 .PARAMETER Version
     Release version tag (e.g. v0.1.0).
 .PARAMETER Out
     Output directory for release archives and SHA256SUMS.txt (default: dist).
 .PARAMETER SkipBuild
-    Reuse existing binaries in <Out>/<Version>/staging if already built.
+    Reuse the programs that an earlier run left in <Out>/<Version>/blood-dm-<Version>-windows-x64.
 .EXAMPLE
     pwsh -File tools\package-release.ps1 -Version v0.1.0
 #>
@@ -57,12 +57,23 @@ if (-not (Test-Path -LiteralPath $curlDll -PathType Leaf)) {
     throw "Missing '$curlDll'. Run pwsh -File tools\setup-curl.ps1 first."
 }
 
-if (Test-Path -LiteralPath $bundleDir) { Remove-Item -Recurse -Force -LiteralPath $bundleDir }
-New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+$iscc = Join-Path $repoRoot "third_party\build\inno\ISCC.exe"
+if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+    throw "Missing '$iscc'. Run pwsh -File tools\setup-inno.ps1 first."
+}
+if ($Version -notmatch '^v?(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') { throw "'$Version' is not a version such as v0.4.0." }
+$number = $Matches[1]
 
 $appExe = Join-Path $bundleDir "blood-dm.exe"
 $cliExe = Join-Path $bundleDir "blood-dm-cli.exe"
 $hostExe = Join-Path $bundleDir "blood-dm-host.exe"
+
+New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+$keep = if ($SkipBuild) { $appExe, $cliExe, $hostExe } else { @() }
+foreach ($exe in $keep) {
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing '$exe'. Run this script once without -SkipBuild." }
+}
+Get-ChildItem -Force -LiteralPath $bundleDir | Where-Object FullName -NotIn $keep | Remove-Item -Recurse -Force
 
 if (-not $SkipBuild) {
     Push-Location $repoRoot
@@ -90,7 +101,7 @@ Copy-Item -Recurse -Force -LiteralPath (Join-Path $repoRoot "assets\fonts") -Des
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $bundleDir "LICENSE")
 
 $extOut = Join-Path $bundleDir "extension"
-& (Join-Path $PSScriptRoot "extension.ps1") -Out $extOut | Out-Null
+& (Join-Path $PSScriptRoot "extension.ps1") -Out $extOut -Version $Version | Out-Null
 
 # Standalone PowerShell 5.1+ installer that works directly from the unzipped release folder (no repo or compiler needed).
 $standaloneInstaller = @"
@@ -278,6 +289,28 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 [IO.File]::WriteAllText((Join-Path $bundleDir "install.ps1"), ($standaloneInstaller -replace "`r`n", "`n"), $utf8NoBom)
 [IO.File]::WriteAllText((Join-Path $bundleDir "README.txt"), ($readmeRelease -replace "`r`n", "`n"), $utf8NoBom)
 
+$manifests = Join-Path $releaseDir "manifests"
+if (Test-Path -LiteralPath $manifests) { Remove-Item -Recurse -Force -LiteralPath $manifests }
+New-Item -ItemType Directory -Path $manifests | Out-Null
+# On Windows, browsers read `path` relative to the manifest, so these work in any folder.
+function Write-HostManifest([string]$name, [string]$callers, [string]$caller) {
+    $manifest = [ordered]@{
+        name        = "com.blood_dm.host"
+        description = "Connects the browser with blood-dm"
+        path        = "blood-dm-host.exe"
+        type        = "stdio"
+        $callers    = @($caller)
+    }
+    [IO.File]::WriteAllText((Join-Path $manifests $name), (ConvertTo-Json $manifest), $utf8NoBom)
+}
+Write-HostManifest "com.blood_dm.host.json" "allowed_origins" "chrome-extension://$chromiumId/"
+Write-HostManifest "com.blood_dm.host.firefox.json" "allowed_extensions" $firefoxId
+
+$defines = @("/DVersion=$Version", "/DNumber=$number", "/DBundle=$bundleDir", "/DManifests=$manifests", "/DOut=$releaseDir")
+& $iscc /Qp @defines (Join-Path $repoRoot "installer\blood-dm.iss")
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (exit $LASTEXITCODE)." }
+$setupExe = Join-Path $releaseDir "blood-dm-setup-x64.exe"
+
 $tar = Join-Path $env:SystemRoot "System32\tar.exe"
 $mainZip = Join-Path $releaseDir "$bundleName.zip"
 $chromiumZip = Join-Path $releaseDir "blood-dm-extension-chromium-$Version.zip"
@@ -296,7 +329,7 @@ if ($LASTEXITCODE -ne 0) { throw "tar failed creating $chromiumZip (exit $LASTEX
 & $tar -a -c -f $firefoxZip -C (Join-Path $extOut "firefox") .
 if ($LASTEXITCODE -ne 0) { throw "tar failed creating $firefoxZip (exit $LASTEXITCODE)." }
 
-$artifacts = @($mainZip, $chromiumZip, $firefoxZip)
+$artifacts = @($setupExe, $mainZip, $chromiumZip, $firefoxZip)
 $sumLines = foreach ($file in $artifacts) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
     "$hash  $(Split-Path -Leaf $file)"

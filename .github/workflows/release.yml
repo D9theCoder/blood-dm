@@ -27,12 +27,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve release tag
         id: meta
         run: |
           $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          if (-not $tag.StartsWith("v")) { throw "Release tag must start with 'v', got '$tag'." }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "The release tag must look like v0.4.0 or v0.4.0-beta.1, got '$tag'." }
+          "prerelease=$($tag.Contains('-').ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Set up Node.js
@@ -88,6 +91,15 @@ jobs:
       - name: Install pinned libcurl
         run: pwsh -File tools/setup-curl.ps1
 
+      - name: Cache pinned Inno Setup
+        uses: actions/cache@v4
+        with:
+          path: third_party/build/inno
+          key: inno-${{ hashFiles('tools/setup-inno.ps1') }}
+
+      - name: Install pinned Inno Setup
+        run: pwsh -File tools/setup-inno.ps1
+
       - name: Ensure ffmpeg-full (for HLS/DASH HEVC & AV1 remux tests)
         run: |
           if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
@@ -125,22 +137,29 @@ jobs:
         run: |
           pwsh -File tools/package-release.ps1 -Version "${{ steps.meta.outputs.tag }}" -Out dist
 
+      - name: Install, check & uninstall the setup program
+        run: |
+          pwsh -File tools/test-installer.ps1 -Setup "dist/${{ steps.meta.outputs.tag }}/blood-dm-setup-x64.exe"
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $dir = "dist/$tag"
-          $assets = @(
-            "$dir/blood-dm-$tag-windows-x64.zip",
-            "$dir/blood-dm-extension-chromium-$tag.zip",
-            "$dir/blood-dm-extension-firefox-$tag.zip",
-            "$dir/SHA256SUMS.txt"
-          )
+          $assets = Get-ChildItem -File $dir | ForEach-Object FullName
           gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title "blood-dm $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            # The links to the latest release must not see it before its files are there.
+            gh release create $tag --draft --verify-tag --title "blood-dm $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag @assets --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # A draft can also be left from a run that failed here.
+          if ((gh release view $tag --json isDraft --jq .isDraft) -eq "true") {
+            $kind = if ("${{ steps.meta.outputs.prerelease }}" -eq "true") { "--prerelease" } else { "--latest" }
+            gh release edit $tag --draft=false $kind
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

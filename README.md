@@ -10,15 +10,12 @@ A native Windows 10/11 (x86-64), local-first, high-speed desktop download manage
 
 ## Quick Install (Windows x64)
 
-1. Download **`blood-dm-v0.1.0-windows-x64.zip`** from the [Releases](https://github.com/D9theCoder/blood-dm/releases) page and extract it.
-2. **Portable mode:** double-click `blood-dm.exe` (keep `libcurl-x64.dll` in the same folder).
-3. **Full per-user install + browser integration** (no admin rights needed):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1
-   ```
-   Then load the browser extension:
-   - **Chrome / Edge / Brave:** open Extensions, turn on **Developer mode**, click **Load unpacked**, and pick `%LOCALAPPDATA%\Programs\blood-dm\extension\chromium`.
-   - **Firefox (and forks like Zen/LibreWolf/Floorp):** open `about:debugging` → **This Firefox** → **Load Temporary Add-on** → pick `%LOCALAPPDATA%\Programs\blood-dm\extension\firefox\manifest.json`.
+1. **Desktop app:** [download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it. It needs no admin rights, connects the app to your browsers, and also installs updates.
+2. **Browser extension:** download the zip for your browser from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest), extract it and load the folder. The setup program also puts this folder on your PC, so you can skip the zip.
+   - **Chrome, Edge, Brave:** [steps](docs/install.md#chrome-edge-and-brave)
+   - **Firefox:** [steps](docs/install.md#firefox). Firefox removes the extension when it closes.
+
+See [docs/install.md](docs/install.md) for the portable version, other Firefox-based browsers, updates and uninstalling.
 
 Optional tools on `PATH`: `ffmpeg.exe` (lossless MP4/MKV remuxing for HLS/DASH streams) and `yt-dlp.exe` (optional fallback for manually pasted URLs).
 
@@ -44,6 +41,7 @@ See [PRODUCT.md](PRODUCT.md) for the full specification, architecture tradeoffs,
 ```powershell
 pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
 pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
+pwsh -File tools/setup-inno.ps1     # once, only to package a release (pinned Inno Setup 6.7.4)
 . .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl on PATH/INCLUDE/LIB
 
 blood pkg fetch                     # once per fresh clone
@@ -60,9 +58,12 @@ python tools/check-guardrails.py    # LF & architectural boundary checks
 # Build & install locally for the current user:
 pwsh -File tools/install.ps1 -Build
 
-# Or package release archives into dist/<version>/:
+# Or package the setup program and the release archives into dist/<version>/:
 pwsh -File tools/package-release.ps1 -Version v0.1.0
+pwsh -File tools/test-installer.ps1 -Setup dist/v0.1.0/blood-dm-setup-x64.exe  # Installs, checks and uninstalls it
 ```
+
+A tag such as `v0.5.0` makes a release. `v0.5.0-beta.1` makes a pre-release.
 
 ## Delivery Status
 
@@ -93,6 +94,8 @@ sim/ loopback/ bench/   # Deterministic network simulator & real-socket loopback
 extension/              # Shared Manifest V3 extension (Chromium + Firefox) + Node test suite
 smoke/                  # Phase 0 C FFI and D3D12 UI smoke packages
 assets/                 # App icon (from tools/make-icons.py) and bundled Inter + OpenMono fonts
+installer/              # Inno Setup script of blood-dm-setup-x64.exe
+docs/                   # Install guide, design references
 tools/                  # Toolchain setup, env, installer, release packager & guardrail scripts
 .github/workflows/      # Windows x64 CI & tagged release workflows
 AGENTS.md / PRODUCT.md  # Coding-agent rules & full product specification
