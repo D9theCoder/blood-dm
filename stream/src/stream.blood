@@ -152,6 +152,14 @@ pub fn Stream.size_guess(s: Stream) -> Option<u64> {
     .Some(sum)
 }
 
+/// How many part files each track has.
+pub fn Stream.part_counts(s: Stream) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in s.job.tracks { out.push(0) }
+    for p in s.parts { out[p.track] += 1 }
+    out
+}
+
 pub fn Stream.active_workers(s: Stream) -> u32 { s.slots.len().to_u32() }
 
 /// When `on_time` is needed next, if at all.
@@ -193,7 +201,7 @@ pub fn Stream.hold(mut s: Stream, now_ns: u64, on: bool) needs { transport.Trans
 }
 
 /// Changes how many connections may run at once, for a low bandwidth cap.
-pub fn Stream.use_workers(mut s: Stream, now_ns: u64, max: u32) needs { transport.Transport, disk.Disk } {
+pub fn Stream.use_workers(mut s: Stream, now_ns: u64, max: u32) needs { transport.Transport } {
     if s.end.is_some() { return }
     s.concurrency.set_max(max)
     while s.active_workers() > s.concurrency.target() { drop_slot(mut s, s.slots.len() - 1) }
@@ -316,8 +324,7 @@ priv fn plan_track(mut s: Stream, t: u64) -> Vec<Piece> {
 priv fn open_part(mut s: Stream, t: u64) {
     let number: u64 = 0
     for p in s.parts { if p.track.to_u64() == t { number += 1 } }
-    let name = "${engine.numbered_filename(s.job.name, s.job.id)}.$t.$number.bloodpart"
-    let part = PartFile { track: t.to_u32(), path: std.path.join(s.job.dir, name) }
+    let part = PartFile { track: t.to_u32(), path: part_path(s.job.id, s.job.dir, s.job.name, t, number) }
     if s.job.resume.find_index({ saved => saved.path == part.path }) is .Some(at) {
         part.done = s.job.resume[at].pieces
         part.len = s.job.resume[at].len

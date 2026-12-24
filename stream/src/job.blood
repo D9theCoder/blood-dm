@@ -24,8 +24,13 @@ pub struct Part {
     pub path: str
 }
 
+/// Where part file `number` of track `track` is.
+pub fn part_path(id: u64, dir: str, name: str, track: u64, number: u64) -> str {
+    std.path.join(dir, "${engine.numbered_filename(name, id)}.$track.$number.bloodpart")
+}
+
 /// What must survive a restart of the app to continue a part file.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct SavedPart {
     pub path: str
     /// How many pieces the file has, its header included, and their length in bytes.
