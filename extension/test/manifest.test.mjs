@@ -15,6 +15,12 @@ test("the manifests differ only where the browsers do", () => {
   assert.ok(key && minimum_chrome_version === "120");
 });
 
+test("the app and both manifests have one version", () => {
+  const app = readFileSync(new URL("../../engine/src/version.blood", import.meta.url), "utf8").match(/^pub const VERSION: str = "([^"]+)"$/m)[1];
+  assert.equal(read("manifest.json").version, app);
+  assert.equal(read("manifest.firefox.json").version, app);
+});
+
 test("the manifest asks for nothing more than it needs", () => {
   const { permissions, host_permissions, content_scripts } = read("manifest.json");
   assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"]);

@@ -1,6 +1,7 @@
 ; tools/package-release.ps1 compiles this. It gives Version, Number, Bundle, Manifests and Out.
 
 #define Host "com.blood_dm.host"
+#define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define Guide "https://github.com/D9theCoder/blood-dm/blob/main/docs/install.md"
 
 [Setup]
@@ -65,6 +66,16 @@ begin
     RegDeleteKeyIncludingSubkeys(HKCU, Key);
 end;
 
+{ The switch in the settings of the app writes this one. }
+procedure RemoveStartup;
+var
+  Value, Own: String;
+begin
+  Own := '"' + ExpandConstant('{app}\blood-dm.exe') + '"';
+  if RegQueryStringValue(HKCU, '{#RunKey}', 'blood-dm', Value) and (CompareText(Copy(Value, 1, Length(Own)), Own) = 0) then
+    RegDeleteValue(HKCU, '{#RunKey}', 'blood-dm');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usUninstall then Exit;
@@ -72,4 +83,5 @@ begin
   RemoveHost('Microsoft\Edge', '{#Host}.json');
   RemoveHost('BraveSoftware\Brave-Browser', '{#Host}.json');
   RemoveHost('Mozilla', '{#Host}.firefox.json');
+  RemoveStartup;
 end;

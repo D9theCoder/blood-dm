@@ -63,6 +63,13 @@ if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
 }
 if ($Version -notmatch '^v?(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') { throw "'$Version' is not a version such as v0.4.0." }
 $number = $Matches[1]
+$own = Select-String -LiteralPath (Join-Path $repoRoot "engine\src\version.blood") -Pattern '^pub const VERSION: str = "([^"]+)"$'
+if (-not $own) { throw "engine\src\version.blood has no VERSION." }
+$own = $own.Matches[0].Groups[1].Value
+# CI packs v0.0.<run> to try the setup program, and never publishes it.
+if ($number -ne $own -and $number -notlike "0.0.*") {
+    throw "The programs say version $own, not $number. Change engine\src\version.blood and both extension manifests first."
+}
 
 $appExe = Join-Path $bundleDir "blood-dm.exe"
 $cliExe = Join-Path $bundleDir "blood-dm-cli.exe"
@@ -146,6 +153,7 @@ function Get-FullPath([string]`$path) {
 `$chromiumManifest = Join-Path `$Target "`$hostName.json"
 `$firefoxManifest = Join-Path `$Target "`$hostName.firefox.json"
 `$shortcut = Join-Path `$StartMenu "blood-dm.lnk"
+`$runKey = "`$RegistryRoot\Microsoft\Windows\CurrentVersion\Run"
 `$browsers = [ordered]@{
     "Google\Chrome"               = `$chromiumManifest
     "Microsoft\Edge"              = `$chromiumManifest
@@ -157,7 +165,7 @@ function Get-HostKey([string]`$browser) { "`$RegistryRoot\`$browser\NativeMessag
 
 function Assert-NotRunning {
     foreach (`$process in Get-Process -Name "blood-dm", "blood-dm-host" -ErrorAction SilentlyContinue) {
-        if (`$process.Path -eq `$app) { throw "blood-dm is running. Close it, then run this script again." }
+        if (`$process.Path -eq `$app) { throw "blood-dm is running. Right-click its icon near the clock and choose Quit, then run this script again." }
         if (`$process.Path -eq `$hostExe) { throw "A browser is using blood-dm-host.exe. Close the browser, then run this script again." }
     }
 }
@@ -181,6 +189,10 @@ if (`$Uninstall) {
         if ((Test-Path -LiteralPath `$key) -and (Get-Item -LiteralPath `$key).GetValue("") -eq `$browsers[`$browser]) {
             Remove-Item -LiteralPath `$key
         }
+    }
+    # The switch "Start blood-dm when Windows starts" writes this one. Another copy of blood-dm can own it.
+    if ((Test-Path -LiteralPath `$runKey) -and "`$((Get-Item -LiteralPath `$runKey).GetValue("blood-dm"))".StartsWith("``"`$app``"", "OrdinalIgnoreCase")) {
+        Remove-ItemProperty -LiteralPath `$runKey -Name "blood-dm"
     }
     if ((Test-Path -LiteralPath `$shortcut) -and (Get-ShortcutTarget) -eq `$app) { Remove-Item -LiteralPath `$shortcut }
     Remove-Extension

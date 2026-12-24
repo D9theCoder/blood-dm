@@ -49,6 +49,7 @@ async function showSettings() {
   showAgain();
 }
 
+find("version").textContent = `blood-dm v${browser.runtime.getManifest().version}`;
 showState();
 showPages({ permission: find("permission"), pages: find("pages"), allow: find("allow") }, browser.permissions, showFound);
 showSettings();

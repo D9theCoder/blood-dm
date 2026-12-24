@@ -51,4 +51,4 @@ You can install or update both in one click inside **blood-dm** (from the Add Do
 
 ## Update and uninstall
 
-To update, close blood-dm and run the new setup program. To uninstall, open Windows **Settings**, then **Apps**, and remove blood-dm. Your downloads and `%LOCALAPPDATA%\blood-dm` with your settings stay. Remove the extension in the browser itself.
+The window hides near the clock when you close it. To update, right-click that icon and choose **Quit**, then run the new setup program. To uninstall, open Windows **Settings**, then **Apps**, and remove blood-dm. Your downloads and `%LOCALAPPDATA%\blood-dm` with your settings stay. Remove the extension in the browser itself.

@@ -18,6 +18,7 @@ $hostName = "com.blood_dm.host"
 $browsers = "Google\Chrome", "Microsoft\Edge", "BraveSoftware\Brave-Browser", "Mozilla"
 $keys = $browsers | ForEach-Object { "HKCU:\Software\$_\NativeMessagingHosts\$hostName" }
 $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "blood-dm.lnk"
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B8C0E-6C8B-4B1B-9D53-7A1F4A2B9C61}_is1"
 $default = Join-Path $env:LOCALAPPDATA "Programs\blood-dm"
 $target = Join-Path ([IO.Path]::GetTempPath()) "blood-dm setup test $PID"
@@ -25,6 +26,8 @@ $target = Join-Path ([IO.Path]::GetTempPath()) "blood-dm setup test $PID"
 foreach ($place in @($keys) + $shortcut + $uninstallKey + $default) {
     if (Test-Path -LiteralPath $place) { throw "blood-dm is already installed ('$place'). Uninstall it first." }
 }
+
+if ((Get-Item -LiteralPath $runKey).GetValue("blood-dm")) { throw "blood-dm already starts with Windows. Turn that off in its settings first." }
 
 function Invoke-Setup([string]$file, [string[]]$more) {
     $run = Start-Process -PassThru $file (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") + $more)
@@ -60,6 +63,7 @@ function Get-HostAnswer([string]$manifest, [string[]]$callers, [string]$message)
 try {
     Invoke-Setup (Resolve-Path -LiteralPath $Setup).Path "/DIR=`"$target`""
     $stale = New-Item -Path (Join-Path $target "extension\chromium\stale.js")
+    Assert-That (-not (Get-Item -LiteralPath $runKey).GetValue("blood-dm")) "the setup does not start blood-dm with Windows by itself"
     Invoke-Setup (Resolve-Path -LiteralPath $Setup).Path "/DIR=`"$target`""
     Assert-That (-not (Test-Path -LiteralPath $stale.FullName)) "an update removes old extension files"
 
@@ -85,6 +89,8 @@ try {
         # A copy that runs from another folder answers with its port.
         Assert-That ($answer -match '^\{"(error":"not_running"|port":)') "the host answers $($key.Split('\')[2])"
     }
+    # As the switch in the settings of the app does.
+    Set-ItemProperty -LiteralPath $runKey -Name "blood-dm" -Value "`"$target\blood-dm.exe`" --tray"
 } finally {
     $uninstaller = Join-Path $target "unins000.exe"
     if (Test-Path -LiteralPath $uninstaller) { Invoke-Setup $uninstaller }
@@ -95,4 +101,5 @@ for ($i = 0; $i -lt 50 -and (Test-Path -LiteralPath $target); $i++) { Start-Slee
 foreach ($place in @($keys) + $shortcut + $uninstallKey + $target) {
     Assert-That (-not (Test-Path -LiteralPath $place)) "uninstall removed $place"
 }
+Assert-That (-not (Get-Item -LiteralPath $runKey).GetValue("blood-dm")) "uninstall removed the start with Windows"
 Write-Host "The setup program works."

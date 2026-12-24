@@ -111,6 +111,7 @@ label[for="floating-button"], #floating-button { margin-top: 8px; }
 #show-again { grid-column: 1 / -1; width: fit-content; margin-top: 8px; padding: 4px 12px; }
 
 details { grid-column: 1 / -1; margin-top: 8px; }
+footer #version { grid-column: 1 / -1; margin-top: 8px; }
 summary { width: fit-content; border-radius: 4px; color: var(--quiet); font-size: 12px; cursor: pointer; }
 summary:hover { color: var(--text); }
 details label, details span { font-size: 13px; }

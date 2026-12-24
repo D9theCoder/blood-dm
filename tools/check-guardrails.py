@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Repository guardrails for blood-dm (LF endings + AGENTS.md architecture rules)."""
+"""Repository guardrails for blood-dm (LF endings, one version, AGENTS.md architecture rules)."""
 
+import json
 import os
 import re
 import subprocess
@@ -54,6 +55,21 @@ def pkg_of(path: str) -> str:
     return parts[0]
 
 
+VERSION_FILE = "engine/src/version.blood"
+
+
+def version_errors() -> list[str]:
+    found = re.search(r'^pub const VERSION: str = "(\d+\.\d+\.\d+)"$', open(VERSION_FILE, encoding="utf-8").read(), re.MULTILINE)
+    if not found:
+        return [f"No VERSION such as 0.6.0 in {VERSION_FILE}"]
+    errors = []
+    for path in ("extension/manifest.json", "extension/manifest.firefox.json"):
+        version = json.load(open(path, encoding="utf-8")).get("version")
+        if version != found[1]:
+            errors.append(f"Version {version} in {path} differs from {found[1]} in {VERSION_FILE}")
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     files = tracked_files()
@@ -105,6 +121,9 @@ def main() -> int:
         if os.path.basename(path) in ("package.json", "Cargo.toml"):
             if re.search(r"\b(electron|tauri|webview2)\b", text, re.IGNORECASE):
                 errors.append(f"Disallowed web-wrapper dependency in {path}")
+
+    # 5. The app, the CLI and the extension show one version.
+    errors += version_errors()
 
     if errors:
         print(f"Guardrail check FAILED ({len(errors)} issue(s)):", file=sys.stderr)

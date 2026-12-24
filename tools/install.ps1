@@ -65,6 +65,7 @@ $extension = Join-Path $Target "extension"
 $chromiumManifest = Join-Path $Target "$hostName.json"
 $firefoxManifest = Join-Path $Target "$hostName.firefox.json"
 $shortcut = Join-Path $StartMenu "blood-dm.lnk"
+$runKey = "$RegistryRoot\Microsoft\Windows\CurrentVersion\Run"
 $browsers = [ordered]@{
     "Google\Chrome"               = $chromiumManifest
     "Microsoft\Edge"              = $chromiumManifest
@@ -76,7 +77,7 @@ function Get-HostKey([string]$browser) { "$RegistryRoot\$browser\NativeMessaging
 
 function Assert-NotRunning {
     foreach ($process in Get-Process -Name "blood-dm", "blood-dm-host" -ErrorAction SilentlyContinue) {
-        if ($process.Path -eq $app) { throw "blood-dm is running. Close it, then start this script again." }
+        if ($process.Path -eq $app) { throw "blood-dm is running. Right-click its icon near the clock and choose Quit, then start this script again." }
         if ($process.Path -eq $hostExe) { throw "A browser uses blood-dm-host.exe. Close the browser, then start this script again." }
     }
 }
@@ -102,6 +103,10 @@ if ($Uninstall) {
         if ((Test-Path -LiteralPath $key) -and (Get-Item -LiteralPath $key).GetValue("") -eq $browsers[$browser]) {
             Remove-Item -LiteralPath $key
         }
+    }
+    # The switch "Start blood-dm when Windows starts" writes this one. Another copy of blood-dm can own it.
+    if ((Test-Path -LiteralPath $runKey) -and "$((Get-Item -LiteralPath $runKey).GetValue("blood-dm"))".StartsWith("`"$app`"", "OrdinalIgnoreCase")) {
+        Remove-ItemProperty -LiteralPath $runKey -Name "blood-dm"
     }
     if ((Test-Path -LiteralPath $shortcut) -and (Get-ShortcutTarget) -eq $app) { Remove-Item -LiteralPath $shortcut }
     Remove-Extension
