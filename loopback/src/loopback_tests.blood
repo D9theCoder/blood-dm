@@ -1,0 +1,399 @@
+namespace loopback
+
+const TEST_LIMIT_NS: u64 = 10_000_000_000
+
+priv struct TestReply {
+    priv status: u16 = 0
+    priv headers: Vec<engine.Header> = []
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv done: bool = false
+    priv failed: Option<transport.ErrorKind> = .None
+    priv events: u64 = 0
+}
+
+priv fn test_url(port: u16) -> str { "http://127.0.0.1:$port/file" }
+
+priv fn test_header(r: TestReply, name: str) -> str {
+    for h in r.headers {
+        if h.name.eq_ignore_ascii_case(name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// Polls until requests `0..count` have all ended, checking the event order on the way.
+priv fn test_collect(count: u64) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
+    let replies: Vec<TestReply> = []
+    for _ in 0..count { replies.push(TestReply {}) }
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    let open = count
+    while open > 0 {
+        assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+        transport.Transport.poll(100, mut batch)
+        assert batch.data.len() <= CLI_BATCH_BYTES
+        for ev in batch.events {
+            let id = cli_event_id(ev)
+            assert id < count && !replies[id].done && replies[id].failed.is_none()
+            replies[id].events += 1
+            match ev {
+                .Head { head, .. } => {
+                    assert replies[id].events == 1
+                    replies[id].status = head.status
+                    replies[id].headers = head.headers.clone()
+                },
+                .Body { from, len, .. } => {
+                    assert replies[id].events > 1 && len > 0
+                    replies[id].body.push_bytes(batch.data.view_range(from, from + len))
+                },
+                .Done(_) => {
+                    assert replies[id].events > 1
+                    replies[id].done = true
+                    open -= 1
+                },
+                .Failed { error, .. } => {
+                    replies[id].failed = .Some(error.kind)
+                    open -= 1
+                },
+            }
+        }
+    }
+    replies
+}
+
+priv fn assert_content(body: std.bytes.Bytes, from: u64, len: u64) {
+    assert body.len() == len
+    let bytes = body.view_of()
+    let wrong: u64 = 0
+    for i in 0..len {
+        if bytes[i] != body_byte(from + i) { wrong += 1 }
+    }
+    assert wrong == 0
+}
+
+test "the content does not repeat at 256 bytes or 64 KiB" {
+    for step in [256u64, 4096, 65_536, 1_048_576] {
+        let same: u64 = 0
+        for i in 0..4096 {
+            if body_byte(i) == body_byte(i + step) { same += 1 }
+        }
+        assert same < 200
+    }
+}
+
+test "a block filled from any offset matches body_byte" {
+    for from in 0..9 {
+        let tx = std.bytes.Bytes.new()
+        srv_fill(mut tx, from, from + 37)
+        assert_content(tx, from, 37)
+        let short = std.bytes.Bytes.new()
+        srv_fill(mut short, from, from + 3)
+        assert_content(short, from, 3)
+    }
+}
+
+test "a whole file arrives unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 5_000_003 }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            let r = test_collect(1)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert r[0].status == 200 && r[0].done
+            assert test_header(r[0], "content-range") == ""
+            assert_content(r[0].body, 0, 5_000_003)
+            assert stats.requests == 1 && stats.body_bytes == 5_000_003
+        }
+    }
+}
+
+test "parallel ranges share the file and idle connections are used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 1_000_000 }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 0, end: 400_001 }),
+                if_range: .Some("\"v1\""),
+            })
+            transport.Transport.start(1, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 400_001, end: engine.UNKNOWN_END }),
+            })
+            let first = test_collect(2)
+            transport.Transport.start(0, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 7, end: 1007 }),
+            })
+            let second = test_collect(1)
+            transport.Transport.start(0, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 1_000_000, end: 1_000_001 }),
+            })
+            let past_end = test_collect(1)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert first[0].status == 206 && first[1].status == 206
+            assert test_header(first[0], "content-range") == "bytes 0-400000/1000000"
+            assert test_header(first[1], "content-range") == "bytes 400001-999999/1000000"
+            assert test_header(first[0], "etag") == "\"v1\""
+            assert test_header(first[0], "accept-ranges") == "bytes"
+            assert_content(first[0].body, 0, 400_001)
+            assert_content(first[1].body, 400_001, 599_999)
+            assert_content(second[0].body, 7, 1000)
+            assert past_end[0].status == 416
+            assert stats.requests == 4 && stats.connections == 2
+            assert stats.peak_active >= 1 && stats.peak_active <= 2
+        }
+    }
+}
+
+priv fn test_timed(options: ServerOptions, count: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, transport.Transport }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    let (listener, port) = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let server = fork { serve(listener, options, stop)? }
+        let begun = std.sys.Clock.now()
+        for id in 0..count { transport.Transport.start(id, transport.Request { url: test_url(port) }) }
+        let replies = test_collect(count)
+        let took = (std.sys.Clock.now() - begun) / 1_000_000
+        stop.store(true, .Release)
+        let _ = server.join()?
+        for r in replies { assert r.done && r.body.len() == options.size }
+        took
+    }
+}
+
+test "a paced connection takes the time its rate needs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let took = test_timed(ServerOptions { size: 2_097_152, paces: [Pace { bps: 2_097_152 }] }, 1)?
+        assert took >= 800 && took <= 1500
+    }
+}
+
+test "the link limit covers all connections together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let took = test_timed(ServerOptions { size: 524_288, link_bps: 2_097_152 }, 4)?
+        assert took >= 800 && took <= 1500
+    }
+}
+
+test "a pace can change while the body is running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let pace = Pace { bps: 1_048_576, change_at_ms: 300, change_bps: 0 }
+        let took = test_timed(ServerOptions { size: 2_097_152, paces: [pace] }, 1)?
+        assert took >= 250 && took <= 900
+    }
+}
+
+test "the first response waits for the round trip and the handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let took = test_timed(ServerOptions { size: 100, first_byte_ms: 100, accept_ms: 150 }, 1)?
+        assert took >= 250 && took <= 600
+    }
+}
+
+test "requests above max_active get a 429 with Retry-After" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions {
+            size: 1_048_576,
+            paces: [Pace { bps: 2_097_152 }],
+            max_active: 2,
+            retry_after_s: .Some(3),
+        }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            for id in 0..3 { transport.Transport.start(id, transport.Request { url: test_url(port) }) }
+            let replies = test_collect(3)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            let busy: u64 = 0
+            for r in replies {
+                assert r.done
+                if r.status == 429 {
+                    busy += 1
+                    assert test_header(r, "retry-after") == "3"
+                } else {
+                    assert r.status == 200
+                    assert_content(r.body, 0, 1_048_576)
+                }
+            }
+            assert busy == 1 && stats.busy == 1 && stats.peak_active == 2
+        }
+    }
+}
+
+test "an old validator and a server without ranges both get the whole file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        for ranges in [true, false] {
+            let stop = std.sync.Atomic.new(false)
+            let (listener, port) = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = ServerOptions { size: 5000, etag: "\"v2\"", ranges }
+            scope {
+                let server = fork { serve(listener, options, stop)? }
+                transport.Transport.start(0, transport.Request {
+                    url: test_url(port),
+                    range: .Some(engine.Span { start: 100, end: 200 }),
+                    if_range: if ranges { .Some("\"v1\"") } else { .None },
+                })
+                let r = test_collect(1)
+                stop.store(true, .Release)
+                let _ = server.join()?
+                assert r[0].status == 200 && test_header(r[0], "etag") == "\"v2\""
+                assert_content(r[0].body, 0, 5000)
+            }
+        }
+    }
+}
+
+test "other paths answer without following redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 10 }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            for (id, path) in [(0u64, "redirect"), (1, "expired"), (2, "other")] {
+                transport.Transport.start(id, transport.Request { url: "http://127.0.0.1:$port/$path" })
+            }
+            let r = test_collect(3)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            assert r[0].status == 302 && test_header(r[0], "location") == "/file"
+            assert r[1].status == 403 && r[2].status == 404
+        }
+    }
+}
+
+test "after a cancel nothing more arrives and new requests work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ServerOptions { size: 50_000_000, paces: [Pace { bps: 10_000_000 }, Pace {}] }
+        scope {
+            let server = fork { serve(listener, options, stop)? }
+            transport.Transport.start(9, transport.Request { url: test_url(port) })
+            let batch = transport.Batch {}
+            let begun = std.sys.Clock.now()
+            let got: u64 = 0
+            while got == 0 {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                transport.Transport.poll(100, mut batch)
+                got = batch.data.len()
+            }
+            transport.Transport.cancel(9)
+            transport.Transport.poll(100, mut batch)
+            assert batch.events.is_empty()
+            transport.Transport.start(0, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 1000, end: 2_001_000 }),
+            })
+            let r = test_collect(1)
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert r[0].status == 206
+            assert_content(r[0].body, 1000, 2_000_000)
+            // The cancelled connection was closed, not kept for the next request.
+            assert stats.connections == 2 && stats.body_bytes < 20_000_000
+        }
+    }
+}
+
+test "a refused port fails with Connect" {
+    provide { std.sys.Host, Client } {
+        let (listener, port) = listen()?
+        std.sys.Net.close_quiet(move listener)
+        transport.Transport.start(0, transport.Request { url: test_url(port) })
+        let r = test_collect(1)
+        assert r[0].events == 1 && r[0].failed == .Some(.Connect)
+    }
+}
+
+test "only 127.0.0.1 over plain HTTP is a good URL" {
+    provide { std.sys.Host, Client } {
+        let urls = [
+            "http://example.com/file",
+            "https://127.0.0.1/file",
+            "http://127.0.0.1.example.com/file",
+            "http://127.0.0.1@example.com/file",
+            "http://192.168.0.1/file",
+            "http://127.0.0.1:0/file",
+            "http://127.0.0.1:70000/file",
+            "http://127.0.0.1:80/a b",
+        ]
+        for i in 0..urls.len() { transport.Transport.start(i, transport.Request { url: urls[i].clone() }) }
+        transport.Transport.start(urls.len(), transport.Request { url: "http://127.0.0.1:1/", edge_ip: .Some("10.0.0.1") })
+        for r in test_collect(urls.len() + 1) {
+            assert r.events == 1 && r.failed == .Some(.BadUrl)
+        }
+    }
+}
+
+test "a cancelled bad request reports nothing" {
+    provide { std.sys.Host, Client } {
+        transport.Transport.start(4, transport.Request { url: "nonsense" })
+        transport.Transport.cancel(4)
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        assert batch.events.is_empty()
+    }
+}
+
+/// Answers one request with `reply` and then closes the connection.
+priv fn test_answer_once(listener: std.os.Fd, reply: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 65_536)?
+    std.sys.Net.send(fd, std.bytes.of_str(reply))?
+}
+
+test "a body cut short fails with Reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { test_answer_once(listener, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcd")? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            let r = test_collect(1)
+            server.join()?
+            assert r[0].status == 200 && r[0].body.len() == 4
+            assert r[0].failed == .Some(.Reset)
+        }
+    }
+}
+
+test "an idle connection the server closed is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Client } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for _ in 0..2 {
+            scope {
+                let server = fork { test_answer_once(listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")? }
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                let r = test_collect(1)
+                server.join()?
+                assert r[0].done && r[0].body.len() == 2
+            }
+        }
+    }
+}

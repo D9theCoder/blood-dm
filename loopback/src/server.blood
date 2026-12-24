@@ -1,0 +1,498 @@
+namespace loopback
+
+const SRV_CHUNK: u64 = 262_144
+const SRV_MAX_WAIT_NS: u64 = 20_000_000
+const SRV_LISTENER: u64 = 0
+
+/// `bps` is bytes per second and 0 means unlimited. At `change_at_ms` after the server started
+/// (0 = never) the rate becomes `change_bps`.
+@derive(Copy)
+pub struct Pace {
+    pub bps: u64 = 0
+    pub change_at_ms: u64 = 0
+    pub change_bps: u64 = 0
+}
+
+pub struct ServerOptions {
+    pub size: u64
+    pub etag: str = "\"v1\""
+    /// `false` ignores `Range` and answers 200 with the whole body.
+    pub ranges: bool = true
+    /// Connection `k`, in accept order, gets `paces[k % len]`. Empty means unlimited.
+    pub paces: Vec<Pace> = []
+    /// Bytes per second over all connections. 0 means unlimited.
+    pub link_bps: u64 = 0
+    /// Delay before each response. Simulates the round trip.
+    pub first_byte_ms: u64 = 0
+    /// Extra delay before the first response on a new connection. Simulates handshakes.
+    pub accept_ms: u64 = 0
+    /// With this many responses running, the next request gets a 429. 0 means no limit.
+    pub max_active: u64 = 0
+    pub retry_after_s: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct ServerStats {
+    pub requests: u64 = 0
+    pub connections: u64 = 0
+    pub busy: u64 = 0
+    pub body_bytes: u64 = 0
+    pub peak_active: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum SrvPhase { Reading, Delay, Sending, Dead }
+
+@derive(Copy, Eq)
+priv enum SrvWatch { Nothing, Read, Write }
+
+@derive(Copy)
+priv struct SrvBucket {
+    priv tokens: f64 = 0.0
+    priv last_ns: u64 = 0
+}
+
+priv linear struct SrvConn {
+    priv fd: std.os.Fd
+    priv token: u64
+    priv phase: SrvPhase = .Reading
+    priv watch: SrvWatch = .Nothing
+    priv pace: Pace
+    priv bucket: SrvBucket
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scan_at: u64 = 0
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx_at: u64 = 0
+    /// Bytes of `tx` that are headers, so `body_bytes` counts only the body.
+    priv head_left: u64 = 0
+    priv body_at: u64 = 0
+    priv body_end: u64 = 0
+    priv due_ns: u64 = 0
+    priv blocked: bool = false
+    priv first: bool = true
+    priv keep: bool = true
+    /// Counts towards `max_active`.
+    priv active: bool = false
+}
+
+priv struct SrvState {
+    priv poller: std.sys.Poller
+    priv conns: Vec<SrvConn>
+    priv next_token: u64 = 1
+    priv turn: u64 = 0
+    priv active: u64 = 0
+    priv started_ns: u64
+    priv link: SrvBucket
+    priv stats: ServerStats = ServerStats {}
+}
+
+@overflow(wrap)
+priv fn srv_word(index: u64) -> u64 {
+    let x: u64 = (index + 1) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 32)
+}
+
+/// The byte of the served file at offset `at`.
+pub fn body_byte(at: u64) -> u8 {
+    ((srv_word(at >> 3) >> ((at & 7) * 8)) & 0xff).to_u8()
+}
+
+priv fn srv_fill(mut tx: std.bytes.Bytes, from: u64, to: u64) {
+    tx.reserve(to - from)
+    let at = from
+    while at < to && at & 7 != 0 {
+        tx.push_byte(body_byte(at))
+        at += 1
+    }
+    while to - at >= 8 {
+        tx.push_u64_le(srv_word(at >> 3))
+        at += 8
+    }
+    while at < to {
+        tx.push_byte(body_byte(at))
+        at += 1
+    }
+}
+
+/// Opens a listener on 127.0.0.1 with a port chosen by the OS. The caller closes it.
+pub fn listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let ready = try srv_prepare_listener(fd)
+    match ready {
+        .Ok(port) => (fd, port),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+priv fn srv_prepare_listener(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.local_port(fd)?
+}
+
+/// Serves until `stop` is true. Fails only when the poller fails.
+pub fn serve(listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>) -> ServerStats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let s = SrvState {
+        poller: std.sys.Poll.open()?,
+        conns: Vec.new_linear<SrvConn>(),
+        started_ns: now,
+        link: SrvBucket { last_ns: now },
+    }
+    let ended = try srv_loop(mut s, listener, options, stop)
+    let stats = s.stats
+    let SrvState { poller, conns, .. } = move s
+    for c in move conns { srv_close(move c) }
+    let closed = try std.sys.Poll.close(mut poller)
+    ended?
+    closed?
+    stats
+}
+
+priv fn srv_close(move c: SrvConn) needs { std.sys.Net } {
+    let SrvConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn srv_loop(mut s: SrvState, listener: std.os.Fd, options: ServerOptions, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(
+        mut s.poller,
+        listener.borrow(),
+        std.sys.Token { raw: SRV_LISTENER },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = []
+    while !stop.load(.Acquire) {
+        let wait_ns = srv_turn(mut s, options)?
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(wait_ns))?
+        for ev in events {
+            if ev.token.raw == SRV_LISTENER {
+                srv_accept(mut s, listener, options)
+                continue
+            }
+            for i in 0..s.conns.len() {
+                if s.conns[i].token != ev.token.raw { continue }
+                if s.conns[i].phase is .Reading {
+                    srv_receive(mut s.conns[i])
+                } else {
+                    s.conns[i].blocked = false
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn srv_accept(mut s: SrvState, listener: std.os.Fd, options: ServerOptions)
+    needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? return
+        let n = options.paces.len()
+        let pace = if n == 0 { Pace {} } else { options.paces[s.stats.connections % n] }
+        s.stats.connections += 1
+        s.conns.push(SrvConn {
+            fd,
+            token: s.next_token,
+            pace,
+            bucket: SrvBucket { last_ns: std.sys.Clock.now() },
+        })
+        s.next_token += 1
+    }
+}
+
+priv fn srv_receive(mut c: SrvConn) needs { std.sys.Net } {
+    try {
+        if std.sys.Net.recv_upto(c.fd, mut c.rx, 16_384)? == 0 { c.phase = .Dead }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { c.phase = .Dead }
+        },
+    }
+}
+
+priv fn srv_rate(p: Pace, elapsed_ns: u64) -> u64 {
+    if p.change_at_ms != 0 && elapsed_ns / 1_000_000 >= p.change_at_ms { p.change_bps } else { p.bps }
+}
+
+/// Up to 50 ms of tokens are kept, because a Windows wait can take 16 ms longer than asked.
+priv fn srv_refill(mut b: SrvBucket, rate: u64, now: u64) {
+    let dt = (now - std.num.min(now, b.last_ns)).to_f64() / 1_000_000_000.0
+    b.last_ns = now
+    b.tokens = std.num.min(b.tokens + rate.to_f64() * dt, std.num.max(rate.to_f64() * 0.05, 1.0))
+}
+
+priv fn srv_quantum(rate: u64) -> u64 { std.num.clamp(rate / 200, 1, 65_536) }
+
+priv fn srv_token_wait_ns(b: SrvBucket, rate: u64, want: u64) -> u64 {
+    let missing = want.to_f64() - b.tokens
+    if missing <= 0.0 { return 0 }
+    std.num.clamp((missing * 1_000_000_000.0 / rate.to_f64()).to_u64(), 1_000_000, SRV_MAX_WAIT_NS)
+}
+
+/// Advances every connection once and says how long the next poll may wait.
+priv fn srv_turn(mut s: SrvState, options: ServerOptions) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let elapsed = now - s.started_ns
+    let wait = SRV_MAX_WAIT_NS
+    if options.link_bps != 0 { srv_refill(mut s.link, options.link_bps, now) }
+    let n = s.conns.len()
+    let movers: u64 = 0
+    for i in 0..n {
+        let rate = srv_rate(s.conns[i].pace, elapsed)
+        if rate != 0 { srv_refill(mut s.conns[i].bucket, rate, now) }
+        if s.conns[i].phase is .Reading { srv_parse(mut s, i, options, now) }
+        if s.conns[i].phase is .Delay {
+            if s.conns[i].due_ns <= now {
+                s.conns[i].phase = .Sending
+            } else {
+                wait = std.num.min(wait, std.num.max(s.conns[i].due_ns - now, 1_000_000))
+            }
+        }
+        if s.conns[i].phase is .Sending && !s.conns[i].blocked { movers += 1 }
+    }
+    s.turn += 1
+    let share = if options.link_bps == 0 || movers == 0 {
+        SRV_CHUNK
+    } else {
+        s.link.tokens.to_u64() / movers
+    }
+    let link_wait = srv_link_wait(s.link, options.link_bps, movers)
+    for k in 0..n {
+        let i = (k + s.turn) % n
+        if s.conns[i].phase is .Sending && !s.conns[i].blocked {
+            let rate = srv_rate(s.conns[i].pace, elapsed)
+            let before = s.conns[i].body_at
+            let next = srv_send(mut s.conns[i], mut s.stats, rate, share, options.link_bps, link_wait)
+            wait = std.num.min(wait, next)
+            if options.link_bps != 0 { s.link.tokens -= (s.conns[i].body_at - before).to_f64() }
+        }
+        if s.conns[i].active && (s.conns[i].phase is .Reading | .Dead) {
+            s.conns[i].active = false
+            s.active -= 1
+        }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        srv_watch(mut s.poller, mut s.conns[i])?
+        if s.conns[i].phase is .Dead {
+            if (try s.conns.swap_remove(i)) is .Ok(c) { srv_close(move c) }
+        }
+    }
+    wait
+}
+
+priv fn srv_link_wait(link: SrvBucket, rate: u64, movers: u64) -> u64 {
+    if rate == 0 { return 0 }
+    srv_token_wait_ns(link, rate, srv_quantum(rate) + movers)
+}
+
+priv fn srv_watch(mut p: std.sys.Poller, mut c: SrvConn) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let want: SrvWatch = match c.phase {
+        .Reading => .Read,
+        .Sending => if c.blocked { .Write } else { .Nothing },
+        .Delay | .Dead => .Nothing,
+    }
+    if want == c.watch { return }
+    let had = c.watch
+    c.watch = want
+    let token = std.sys.Token { raw: c.token }
+    if want is .Nothing {
+        std.sys.Poll.deregister_fd(mut p, c.fd.borrow())?
+        return
+    }
+    let interest = std.sys.Interest.of(if want is .Read { .Readable } else { .Writable })
+    if had is .Nothing {
+        std.sys.Poll.register_fd(mut p, c.fd.borrow(), token, interest)?
+    } else {
+        std.sys.Poll.modify_fd(mut p, c.fd.borrow(), token, interest)?
+    }
+}
+
+/// Sends what the rates allow. Returns the longest wait before the next call.
+priv fn srv_send(mut c: SrvConn, mut stats: ServerStats, rate: u64, share: u64, link_bps: u64, link_wait: u64) -> u64
+    needs { std.sys.Net } {
+    if c.tx_at == c.tx.len() && c.body_at < c.body_end {
+        let left = c.body_end - c.body_at
+        let allowed = std.num.min(left, SRV_CHUNK)
+        if rate != 0 {
+            let want = std.num.min(srv_quantum(rate), left)
+            let wait = srv_token_wait_ns(c.bucket, rate, want)
+            if wait > 0 { return wait }
+            allowed = std.num.min(allowed, c.bucket.tokens.to_u64())
+        }
+        if link_bps != 0 {
+            allowed = std.num.min(allowed, share)
+            if allowed == 0 { return std.num.max(link_wait, 1_000_000) }
+        }
+        c.tx.clear()
+        c.tx_at = 0
+        srv_fill(mut c.tx, c.body_at, c.body_at + allowed)
+        c.body_at += allowed
+        if rate != 0 { c.bucket.tokens -= allowed.to_f64() }
+    }
+    if c.tx_at < c.tx.len() {
+        try {
+            let sent = std.sys.Net.send_from(c.fd, c.tx, c.tx_at)?
+            c.tx_at += sent
+            let head = std.num.min(sent, c.head_left)
+            c.head_left -= head
+            stats.body_bytes += sent - head
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { c.blocked = true } else { c.phase = .Dead }
+                return SRV_MAX_WAIT_NS
+            },
+        }
+    }
+    if c.tx_at == c.tx.len() && c.body_at == c.body_end {
+        c.phase = if c.keep { .Reading } else { .Dead }
+    }
+    0
+}
+
+priv fn srv_header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span = http.header(rx, head, name) ?? return .None
+    let from = span.off.to_u64()
+    let text = std.bytes.to_str(rx[from..from + span.len.to_u64()]) ?? return .None
+    .Some(text)
+}
+
+@derive(Copy)
+priv enum SrvRange { Whole, Part { from: u64, to: u64 }, Bad }
+
+/// Anything that is not one plain byte range is ignored, as RFC 9110 allows.
+priv fn srv_range(value: str, size: u64) -> SrvRange {
+    if !value.starts_with("bytes=") { return .Whole }
+    let spec = value[6..].trim()
+    let dash = spec.find("-") ?? return .Whole
+    let last_text = spec[dash + 1..].trim()
+    let last = if last_text.is_empty() { std.u64.MAX } else { std.num.parse_u64(last_text) ?? return .Whole }
+    if dash == 0 {
+        if last_text.is_empty() { return .Whole }
+        if last == 0 || size == 0 { return .Bad }
+        return .Part { from: size - std.num.min(last, size), to: size }
+    }
+    let from = std.num.parse_u64(spec[..dash].trim()) ?? return .Whole
+    if last < from { return .Whole }
+    if from >= size { return .Bad }
+    .Part { from, to: std.num.min(last, size - 1) + 1 }
+}
+
+priv fn srv_reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        302 => "Found",
+        403 => "Forbidden",
+        404 => "Not Found",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
+        _ => "Bad Request",
+    }
+}
+
+/// `extra` holds complete header lines.
+priv fn srv_reply(mut c: SrvConn, status: u16, extra: str, length: u64) {
+    c.tx.clear()
+    c.tx_at = 0
+    c.tx.push_str("HTTP/1.1 $status ${srv_reason(status)}\r\nContent-Length: $length\r\n$extra")
+    if !c.keep { c.tx.push_str("Connection: close\r\n") }
+    c.tx.push_str("\r\n")
+    c.head_left = c.tx.len()
+    c.body_at = 0
+    c.body_end = 0
+}
+
+priv fn srv_parse(mut s: SrvState, i: u64, options: ServerOptions, now: u64) {
+    let step = http.next_head(s.conns[i].rx.view_of(), mut s.conns[i].scan_at)
+    match step {
+        .More => return,
+        .Refused { status, .. } => {
+            s.conns[i].keep = false
+            srv_reply(mut s.conns[i], status, "", 0)
+        },
+        .Whole { head, end } => {
+            s.conns[i].keep = head.keep_alive && head.content_length == 0 && !head.chunked
+            srv_answer(mut s, i, head, options)
+            let left = s.conns[i].rx.len() - end
+            s.conns[i].rx.copy_within(0, end, left)
+            s.conns[i].rx.truncate(left)
+            s.conns[i].scan_at = 0
+        },
+    }
+    s.stats.requests += 1
+    let delay = options.first_byte_ms + if s.conns[i].first { options.accept_ms } else { 0 }
+    s.conns[i].first = false
+    s.conns[i].blocked = false
+    s.conns[i].due_ns = now + delay * 1_000_000
+    s.conns[i].phase = .Delay
+}
+
+priv fn srv_answer(mut s: SrvState, i: u64, head: http.RequestHead, options: ServerOptions) {
+    let path = http.path(s.conns[i].rx.view_of(), head)
+    if path == "/redirect" {
+        srv_reply(mut s.conns[i], 302, "Location: /file\r\n", 0)
+        return
+    }
+    if path == "/expired" {
+        srv_reply(mut s.conns[i], 403, "", 0)
+        return
+    }
+    if path != "/file" {
+        srv_reply(mut s.conns[i], 404, "", 0)
+        return
+    }
+    if options.max_active != 0 && s.active >= options.max_active {
+        s.stats.busy += 1
+        let extra = match options.retry_after_s {
+            .Some(seconds) => "Retry-After: $seconds\r\n",
+            .None => "",
+        }
+        srv_reply(mut s.conns[i], 429, extra, 0)
+        return
+    }
+    let range: SrvRange = .Whole
+    if options.ranges {
+        if srv_header(s.conns[i].rx.view_of(), head, "range") is .Some(value) {
+            let same = match srv_header(s.conns[i].rx.view_of(), head, "if-range") {
+                .Some(validator) => validator == options.etag,
+                .None => true,
+            }
+            if same { range = srv_range(value, options.size) }
+        }
+    }
+    let extra = "ETag: ${options.etag}\r\nContent-Type: application/octet-stream\r\n"
+    if options.ranges { extra.push("Accept-Ranges: bytes\r\n") }
+    let from: u64 = 0
+    let to = options.size
+    match range {
+        .Bad => {
+            extra.push("Content-Range: bytes */${options.size}\r\n")
+            srv_reply(mut s.conns[i], 416, extra, 0)
+            return
+        },
+        .Part { from: a, to: b } => {
+            from = a
+            to = b
+            extra.push("Content-Range: bytes $a-${b - 1}/${options.size}\r\n")
+            srv_reply(mut s.conns[i], 206, extra, b - a)
+        },
+        .Whole => srv_reply(mut s.conns[i], 200, extra, options.size),
+    }
+    if !(head.method is .Head) {
+        s.conns[i].body_at = from
+        s.conns[i].body_end = to
+    }
+    s.conns[i].active = true
+    s.active += 1
+    s.stats.peak_active = std.num.max(s.stats.peak_active, s.active)
+}

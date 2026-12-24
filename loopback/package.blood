@@ -1,0 +1,10 @@
+/// Plain-HTTP mock server and client for 127.0.0.1. Tests and benchmarks only.
+Package {
+    name: "loopback"
+    entry: "loopback.main"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "transport" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

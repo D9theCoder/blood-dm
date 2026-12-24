@@ -1,4 +1,10 @@
 Workspace {
-    members: ["disk", "disk/win32", "engine", "sim", "smoke/ffi", "smoke/ui", "store", "transport", "transport/scripted"]
+    members: ["disk", "disk/win32", "engine", "loopback", "sim", "smoke/ffi", "smoke/ui", "store", "transport", "transport/scripted"]
     toolchain: "0.0.21"
+    // `http` pulls these in. Nothing here uses its TLS: external HTTPS goes through libcurl only.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

@@ -1,0 +1,514 @@
+namespace loopback
+
+const CLI_BATCH_BYTES: u64 = 4_194_304
+const CLI_READ_BYTES: u64 = 262_144
+const CLI_MAX_HEAD: u64 = 65_536
+const CLI_MAX_IDLE: u64 = 64
+const CLI_MAX_WAIT_MS: u64 = 3_600_000
+
+@derive(Copy, Eq)
+priv enum CliPhase { Connecting, Sending, Head, Body, Idle }
+
+@derive(Copy, Eq)
+priv enum CliWatch { Nothing, Read, Write }
+
+priv linear struct CliConn {
+    priv id: u64
+    priv fd: std.os.Fd
+    priv port: u16
+    priv token: u64
+    priv phase: CliPhase
+    priv watch: CliWatch = .Nothing
+    priv tx: std.bytes.Bytes
+    priv tx_at: u64 = 0
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scan_at: u64 = 0
+    /// `.None` when the body ends with the connection.
+    priv remaining: Option<u64> = .Some(0)
+    priv keep: bool = false
+    /// Came from the idle list and has not answered yet, so the server may have closed it.
+    priv stale: bool = false
+}
+
+priv struct CliState {
+    priv pollers: Vec<std.sys.Poller> = []
+    priv conns: Vec<CliConn> = Vec.new_linear<CliConn>()
+    /// Failures found by `start`, delivered by the next `poll`.
+    priv pending: Vec<transport.Event> = []
+    priv ready: Vec<std.sys.PollEvent> = []
+    priv next_token: u64 = 1
+    priv turn: u64 = 0
+}
+
+/// Plain HTTP/1.1 to 127.0.0.1 for tests and benchmarks. Every request uses its own connection,
+/// also with `Pool.Multiplexed`.
+pub layer Client: transport.Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let store: std.sync.Mutex<CliState> = std.sync.Mutex.new(CliState {})
+    defer cli_shutdown(move store)
+
+    fn start(id: u64, req: transport.Request) -> () {
+        std.sync.Mutex.with(store, { mut s => cli_start(mut s, id, req) })
+    }
+    fn cancel(id: u64) -> () {
+        std.sync.Mutex.with(store, { mut s => cli_cancel(mut s, id) })
+    }
+    fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
+        std.sync.Mutex.with(store, { mut s => cli_poll(mut s, timeout_ms, mut out) })
+    }
+}
+
+priv fn cli_shutdown(move store: std.sync.Mutex<CliState>) needs { std.sys.Net, std.sys.Poll } {
+    let CliState { pollers, conns, .. } = std.sync.Mutex.into_inner(move store)
+    for c in move conns { cli_close(move c) }
+    for p in mut pollers { let _ = try std.sys.Poll.close(mut p) }
+}
+
+priv fn cli_close(move c: CliConn) needs { std.sys.Net } {
+    let CliConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv struct CliTarget {
+    priv port: u16
+    priv path: str
+}
+
+priv fn cli_target(url: str) -> Option<CliTarget> {
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) == 0x7f { return .None }
+    }
+    let prefix = "http://127.0.0.1"
+    if !url.starts_with(prefix) { return .None }
+    let after: view str = url[prefix.len()..]
+    let fragment = after.find("#") ?? after.len()
+    let rest: view str = after[..fragment]
+    let cut: u64 = 0
+    while cut < rest.len() && rest.byte(cut) != '/' && rest.byte(cut) != '?' { cut += 1 }
+    let port: u64 = 80
+    if cut > 0 {
+        if rest.byte(0) != ':' { return .None }
+        port = std.num.parse_u64(rest[1..cut]) ?? return .None
+        if port == 0 || port > 65_535 { return .None }
+    }
+    let tail: view str = rest[cut..]
+    let path = if tail.starts_with("/") { "$tail" } else { "/$tail" }
+    .Some(CliTarget { port: port.to_u16(), path })
+}
+
+priv fn cli_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' || text.byte(i) == '\n' || text.byte(i) == 0 { return false }
+    }
+    true
+}
+
+/// `.None` when a header would break the request apart.
+priv fn cli_request(target: CliTarget, req: transport.Request) -> Option<std.bytes.Bytes> {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET ${target.path} HTTP/1.1\r\nHost: 127.0.0.1:${target.port}\r\n")
+    for h in req.headers {
+        if !cli_safe(h.name) || !cli_safe(h.value) { return .None }
+        tx.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if req.range is .Some(span) {
+        if span.is_empty() { return .None }
+        if span.end == engine.UNKNOWN_END {
+            tx.push_str("Range: bytes=${span.start}-\r\n")
+        } else {
+            tx.push_str("Range: bytes=${span.start}-${span.end - 1}\r\n")
+        }
+    }
+    if req.if_range is .Some(validator) {
+        if !cli_safe(validator) { return .None }
+        tx.push_str("If-Range: $validator\r\n")
+    }
+    if !req.allow_compression { tx.push_str("Accept-Encoding: identity\r\n") }
+    tx.push_str("\r\n")
+    .Some(tx)
+}
+
+priv fn cli_failed(id: u64, kind: transport.ErrorKind, detail: str) -> transport.Event {
+    .Failed { id, error: transport.Error { kind, detail: detail.clone() } }
+}
+
+priv fn cli_start(mut s: CliState, id: u64, req: transport.Request) needs { std.sys.Net, std.sys.Poll } {
+    let events = std.mem.take(mut s.pending)
+    cli_begin(mut s, id, req, mut events)
+    s.pending = events
+}
+
+priv fn cli_begin(mut s: CliState, id: u64, req: transport.Request, mut events: Vec<transport.Event>)
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(target) = cli_target(req.url) else {
+        events.push(cli_failed(id, .BadUrl, "only http://127.0.0.1 is allowed"))
+        return
+    }
+    if req.edge_ip is .Some(ip) {
+        if ip != "127.0.0.1" {
+            events.push(cli_failed(id, .BadUrl, "edge_ip is not 127.0.0.1"))
+            return
+        }
+    }
+    let .Some(tx) = cli_request(target, req) else {
+        events.push(cli_failed(id, .Protocol, "bad request header or empty range"))
+        return
+    }
+    if s.pollers.is_empty() {
+        try {
+            s.pollers.push(std.sys.Poll.open()?)
+        } catch {
+            e => {
+                events.push(cli_failed(id, .Connect, "$e"))
+                return
+            },
+        }
+    }
+    for i in 0..s.conns.len() {
+        if s.conns[i].phase is .Idle && s.conns[i].port == target.port {
+            s.conns[i].id = id
+            s.conns[i].tx = tx
+            s.conns[i].tx_at = 0
+            s.conns[i].stale = true
+            s.conns[i].phase = .Sending
+            cli_send(mut s, i, mut events)
+            return
+        }
+    }
+    let dialed = try cli_dial(target.port)
+    match move dialed {
+        .Err(e) => events.push(cli_failed(id, .Connect, "$e")),
+        .Ok((fd, connected)) => {
+            s.conns.push(CliConn {
+                id,
+                fd,
+                port: target.port,
+                token: s.next_token,
+                phase: if connected { .Sending } else { .Connecting },
+                tx,
+            })
+            s.next_token += 1
+            let i = s.conns.len() - 1
+            if connected { cli_send(mut s, i, mut events) } else { cli_watch(mut s, i, .Write, mut events) }
+        },
+    }
+}
+
+/// Returns the socket and whether it is connected already.
+priv fn cli_dial(port: u16) -> (std.os.Fd, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port))?
+    match move started {
+        .Connected(fd) => (fd, true),
+        .InProgress(fd) => (fd, false),
+    }
+}
+
+priv fn cli_rewatch(mut p: std.sys.Poller, mut c: CliConn, want: CliWatch) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if c.watch == want { return }
+    let had = c.watch
+    c.watch = want
+    if want is .Nothing {
+        std.sys.Poll.deregister_fd(mut p, c.fd.borrow())?
+        return
+    }
+    let token = std.sys.Token { raw: c.token }
+    let interest = std.sys.Interest.of(if want is .Read { .Readable } else { .Writable })
+    if had is .Nothing {
+        std.sys.Poll.register_fd(mut p, c.fd.borrow(), token, interest)?
+    } else {
+        std.sys.Poll.modify_fd(mut p, c.fd.borrow(), token, interest)?
+    }
+}
+
+priv fn cli_watch(mut s: CliState, i: u64, want: CliWatch, mut events: Vec<transport.Event>)
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        cli_rewatch(mut s.pollers[0], mut s.conns[i], want)?
+    } catch {
+        e => {
+            s.conns[i].stale = false
+            cli_fail(mut s, i, .Reset, "$e", mut events)
+        },
+    }
+}
+
+/// Closes connection `i`. The last connection moves to its index.
+priv fn cli_drop(mut s: CliState, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try cli_rewatch(mut s.pollers[0], mut s.conns[i], .Nothing)
+    if (try s.conns.swap_remove(i)) is .Ok(c) { cli_close(move c) }
+}
+
+/// Ends the request, or repeats it on a new connection when an idle one turned out to be closed.
+priv fn cli_fail(mut s: CliState, i: u64, kind: transport.ErrorKind, detail: str, mut events: Vec<transport.Event>)
+    needs { std.sys.Net, std.sys.Poll } {
+    let id = s.conns[i].id
+    if !s.conns[i].stale {
+        cli_drop(mut s, i)
+        events.push(cli_failed(id, kind, detail))
+        return
+    }
+    let port = s.conns[i].port
+    let tx = std.mem.replace(mut s.conns[i].tx, std.bytes.Bytes.new())
+    cli_drop(mut s, i)
+    let dialed = try cli_dial(port)
+    match move dialed {
+        .Err(e) => events.push(cli_failed(id, .Connect, "$e")),
+        .Ok((fd, _)) => {
+            // A socket that is connected already is also writable, so one path is enough.
+            s.conns.push(CliConn { id, fd, port, token: s.next_token, phase: .Connecting, tx })
+            s.next_token += 1
+            cli_watch(mut s, s.conns.len() - 1, .Write, mut events)
+        },
+    }
+}
+
+priv fn cli_send(mut s: CliState, i: u64, mut events: Vec<transport.Event>) needs { std.sys.Net, std.sys.Poll } {
+    let problem: Option<str> = .None
+    while s.conns[i].tx_at < s.conns[i].tx.len() {
+        try {
+            s.conns[i].tx_at += std.sys.Net.send_from(s.conns[i].fd, s.conns[i].tx, s.conns[i].tx_at)?
+        } catch {
+            e => {
+                if e.kind is .WouldBlock {
+                    cli_watch(mut s, i, .Write, mut events)
+                    return
+                }
+                problem = .Some("$e")
+                break
+            },
+        }
+    }
+    if problem is .Some(detail) {
+        cli_fail(mut s, i, .Reset, detail, mut events)
+        return
+    }
+    s.conns[i].phase = .Head
+    s.conns[i].rx.clear()
+    s.conns[i].scan_at = 0
+    cli_watch(mut s, i, .Read, mut events)
+}
+
+priv fn cli_event_id(ev: transport.Event) -> u64 {
+    match ev {
+        .Head { id, .. } => id,
+        .Body { id, .. } => id,
+        .Done(id) => id,
+        .Failed { id, .. } => id,
+    }
+}
+
+priv fn cli_cancel(mut s: CliState, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    s.pending.retain({ ev => cli_event_id(ev) != id })
+    for i in 0..s.conns.len() {
+        if s.conns[i].id == id && !(s.conns[i].phase is .Idle) {
+            cli_drop(mut s, i)
+            return
+        }
+    }
+}
+
+priv fn cli_poll(mut s: CliState, timeout_ms: u64, mut out: transport.Batch)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    out.clear()
+    let now = std.sys.Clock.now()
+    let deadline = now + std.num.min(timeout_ms, CLI_MAX_WAIT_MS) * 1_000_000
+    let pending = std.mem.take(mut s.pending)
+    out.events.append_move(move pending)
+    let ready = std.mem.take(mut s.ready)
+    loop {
+        let wait = if out.events.is_empty() && deadline > now { deadline - now } else { 0 }
+        let polled = cli_wait(mut s, mut ready, wait)
+        let n = ready.len()
+        s.turn += 1
+        for k in 0..n {
+            // Rotating the start keeps one full batch from starving the later connections.
+            let ev = ready[(k + s.turn) % n]
+            for i in 0..s.conns.len() {
+                if s.conns[i].token == ev.token.raw {
+                    cli_ready(mut s, i, mut out)
+                    break
+                }
+            }
+        }
+        now = std.sys.Clock.now()
+        if !out.events.is_empty() || !polled || now >= deadline { break }
+    }
+    out.now_ns = now
+    s.ready = ready
+}
+
+/// `false` when nothing can happen before the timeout, which has then passed already.
+priv fn cli_wait(mut s: CliState, mut ready: Vec<std.sys.PollEvent>, wait_ns: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    ready.clear()
+    let watched = false
+    for i in 0..s.conns.len() {
+        if !(s.conns[i].watch is .Nothing) { watched = true }
+    }
+    if watched {
+        if (try std.sys.Poll.wait(mut s.pollers[0], mut ready, .Some(wait_ns))) is .Ok(_) { return true }
+        ready.clear()
+    }
+    if wait_ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() }) }
+    false
+}
+
+priv fn cli_ready(mut s: CliState, i: u64, mut out: transport.Batch) needs { std.sys.Net, std.sys.Poll } {
+    match s.conns[i].phase {
+        .Connecting => {
+            let finished = try std.sys.Net.connect_finish(s.conns[i].fd)
+            if finished is .Err(e) {
+                cli_fail(mut s, i, .Connect, "$e", mut out.events)
+                return
+            }
+            s.conns[i].phase = .Sending
+            cli_send(mut s, i, mut out.events)
+        },
+        .Sending => cli_send(mut s, i, mut out.events),
+        .Head => cli_read_head(mut s, i, mut out),
+        .Body => cli_read_body(mut s, i, mut out),
+        .Idle => (),
+    }
+}
+
+priv fn cli_receive_head(mut c: CliConn) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(c.fd, mut c.rx, 16_384)?
+}
+
+priv fn cli_read_head(mut s: CliState, i: u64, mut out: transport.Batch) needs { std.sys.Net, std.sys.Poll } {
+    let got = try cli_receive_head(mut s.conns[i])
+    match got {
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { cli_fail(mut s, i, .Reset, "$e", mut out.events) }
+            return
+        },
+        .Ok(n) => {
+            if n == 0 {
+                cli_fail(mut s, i, .Reset, "closed before the response", mut out.events)
+                return
+            }
+        },
+    }
+    s.conns[i].stale = false
+    loop {
+        let scanned = try http.scan_head(s.conns[i].rx.view_of(), mut s.conns[i].scan_at)
+        let .Ok(end) = scanned else {
+            if s.conns[i].rx.len() > CLI_MAX_HEAD {
+                cli_fail(mut s, i, .Protocol, "response head too large", mut out.events)
+            }
+            return
+        }
+        let .Some(reply) = cli_parse_reply(s.conns[i].rx.view_of()[..end]) else {
+            cli_fail(mut s, i, .Protocol, "bad response head", mut out.events)
+            return
+        }
+        let left = s.conns[i].rx.len() - end
+        s.conns[i].rx.copy_within(0, end, left)
+        s.conns[i].rx.truncate(left)
+        s.conns[i].scan_at = 0
+        if reply.head.status < 200 { continue }
+        cli_deliver_head(mut s, i, move reply, mut out)
+        return
+    }
+}
+
+priv struct CliReply {
+    priv head: transport.Head
+    priv length: Option<u64>
+    priv keep: bool
+}
+
+priv fn cli_parse_reply(bytes: [u8]) -> Option<CliReply> {
+    let text = std.bytes.to_str(bytes) ?? return .None
+    let lines = text.lines()
+    let first = lines[0].trim()
+    if first.len() < 12 || !first.starts_with("HTTP/1.") || first.byte(8) != ' ' { return .None }
+    let status = std.num.parse_u64(first[9..12]) ?? return .None
+    if status < 100 || status > 599 { return .None }
+    let head = transport.Head { status: status.to_u16(), peer_ip: "127.0.0.1" }
+    let length: Option<u64> = .None
+    let keep = first.starts_with("HTTP/1.1")
+    for k in 1..lines.len() {
+        let line: view str = lines[k].trim_view()
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .None
+        let name: view str = line[..colon]
+        let field: view str = line[colon + 1..]
+        let value = field.trim_view()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let n = std.num.parse_u64(value) ?? return .None
+            if length is .Some(other) && other != n { return .None }
+            length = .Some(n)
+        }
+        // The mock server never sends chunks, so the client does not decode them.
+        if std.text.eq_ignore_ascii_case(name, "transfer-encoding") { return .None }
+        if std.text.eq_ignore_ascii_case(name, "connection") && std.text.eq_ignore_ascii_case(value, "close") {
+            keep = false
+        }
+        head.headers.push(engine.Header { name: name.to_owned(), value: value.to_owned() })
+    }
+    if status < 200 || status == 204 || status == 304 { length = .Some(0) }
+    .Some(CliReply { head, length, keep })
+}
+
+priv fn cli_deliver_head(mut s: CliState, i: u64, move reply: CliReply, mut out: transport.Batch)
+    needs { std.sys.Net, std.sys.Poll } {
+    let CliReply { head, length, keep } = move reply
+    let id = s.conns[i].id
+    out.events.push(.Head { id, head })
+    let extra = s.conns[i].rx.len()
+    let take = if length is .Some(n) { std.num.min(n, extra) } else { extra }
+    s.conns[i].keep = keep && length.is_some() && take == extra
+    s.conns[i].remaining = length
+    s.conns[i].phase = .Body
+    if take > 0 {
+        let from = out.data.len()
+        out.data.push_bytes(s.conns[i].rx.view_range(0, take))
+        cli_body(mut s, i, from, take, mut out)
+    } else if length is .Some(0) {
+        cli_done(mut s, i, mut out)
+    }
+}
+
+/// Announces `len` new bytes at `out.data[from..]` and finishes a complete body.
+priv fn cli_body(mut s: CliState, i: u64, from: u64, len: u64, mut out: transport.Batch)
+    needs { std.sys.Net, std.sys.Poll } {
+    out.events.push(.Body { id: s.conns[i].id, from, len })
+    if s.conns[i].remaining is .Some(n) {
+        s.conns[i].remaining = .Some(n - len)
+        if n == len { cli_done(mut s, i, mut out) }
+    }
+}
+
+priv fn cli_done(mut s: CliState, i: u64, mut out: transport.Batch) needs { std.sys.Net, std.sys.Poll } {
+    out.events.push(.Done(s.conns[i].id))
+    let idle: u64 = 0
+    for k in 0..s.conns.len() {
+        if s.conns[k].phase is .Idle { idle += 1 }
+    }
+    s.conns[i].phase = .Idle
+    let quiet = (try cli_rewatch(mut s.pollers[0], mut s.conns[i], .Nothing)).is_ok()
+    if !s.conns[i].keep || !quiet || idle >= CLI_MAX_IDLE { cli_drop(mut s, i) }
+}
+
+priv fn cli_read_body(mut s: CliState, i: u64, mut out: transport.Batch) needs { std.sys.Net, std.sys.Poll } {
+    let from = out.data.len()
+    if from >= CLI_BATCH_BYTES { return }
+    let want = std.num.min(CLI_READ_BYTES, CLI_BATCH_BYTES - from)
+    if s.conns[i].remaining is .Some(n) { want = std.num.min(want, n) }
+    let got = try std.sys.Net.recv_upto(s.conns[i].fd, mut out.data, want)
+    match got {
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { cli_fail(mut s, i, .Reset, "$e", mut out.events) }
+        },
+        .Ok(n) => {
+            if n > 0 {
+                cli_body(mut s, i, from, n, mut out)
+            } else if s.conns[i].remaining is .None {
+                s.conns[i].keep = false
+                cli_done(mut s, i, mut out)
+            } else {
+                cli_fail(mut s, i, .Reset, "closed before the end of the body", mut out.events)
+            }
+        },
+    }
+}

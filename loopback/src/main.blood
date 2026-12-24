@@ -1,0 +1,44 @@
+namespace loopback
+
+priv const USAGE: str = "usage: loopback --size-mib N [--conn-mbps X] [--link-mbps Y] [--rtt-ms R]"
+
+/// `.None` when an option is unknown or has no whole number.
+priv fn srv_options(args: Vec<str>) -> Option<ServerOptions> {
+    let size: Option<u64> = .None
+    let o = ServerOptions { size: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { return .None }
+        let n = std.num.parse_u64(args[i + 1]) ?? return .None
+        if n > 1_000_000_000 { return .None }
+        match args[i] {
+            "--size-mib" => { size = .Some(n * 1_048_576) },
+            "--conn-mbps" => { o.paces = [Pace { bps: n * 125_000 }] },
+            "--link-mbps" => { o.link_bps = n * 125_000 },
+            "--rtt-ms" => {
+                o.first_byte_ms = n
+                o.accept_ms = n
+            },
+            _ => return .None,
+        }
+        i += 2
+    }
+    let .Some(bytes) = size else { return .None }
+    o.size = bytes
+    .Some(o)
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let .Some(options) = srv_options(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let (listener, port) = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("http://127.0.0.1:$port/file\n")?
+    let stop = std.sync.Atomic.new(false)
+    let _ = serve(listener, options, stop)?
+    0
+}
