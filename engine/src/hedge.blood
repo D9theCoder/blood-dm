@@ -32,26 +32,42 @@ priv const LATENCY_SAMPLES: u64 = 64
 /// The last 64 latency samples.
 pub struct LatencyWindow {
     priv samples: Vec<u64>
+    /// The same samples in order, so that a quantile costs nothing.
+    priv sorted: Vec<u64>
     priv next: u64
 }
 
-pub fn LatencyWindow.new() -> LatencyWindow { LatencyWindow { samples: [], next: 0 } }
+pub fn LatencyWindow.new() -> LatencyWindow { LatencyWindow { samples: [], sorted: [], next: 0 } }
+
+pub fn LatencyWindow.len(w: LatencyWindow) -> u64 { w.samples.len() }
 
 pub fn LatencyWindow.push(mut w: LatencyWindow, ns: u64) {
+    let hole = w.sorted.len()
     if w.samples.len() < LATENCY_SAMPLES {
         w.samples.push(ns)
+        w.sorted.push(ns)
     } else {
+        let old = w.samples[w.next]
         w.samples[w.next] = ns
         w.next = (w.next + 1) % LATENCY_SAMPLES
+        hole = w.sorted.find_index({ x => x == old }) ?? 0
     }
+    // The hole moves to the place of the new sample.
+    while hole > 0 && w.sorted[hole - 1] > ns {
+        w.sorted[hole] = w.sorted[hole - 1]
+        hole -= 1
+    }
+    while hole + 1 < w.sorted.len() && w.sorted[hole + 1] < ns {
+        w.sorted[hole] = w.sorted[hole + 1]
+        hole += 1
+    }
+    w.sorted[hole] = ns
 }
 
 /// The nearest-rank quantile. `percent` above 100 counts as 100.
 pub fn LatencyWindow.quantile(w: LatencyWindow, percent: u64) -> Option<u64> {
-    let count = w.samples.len()
+    let count = w.sorted.len()
     if count == 0 { return .None }
-    let sorted = w.samples.clone()
-    sorted.sort()
     let rank = (std.num.min(percent, 100) * count + 99) / 100
-    .Some(sorted[rank.saturating_sub(1)])
+    .Some(w.sorted[rank.saturating_sub(1)])
 }

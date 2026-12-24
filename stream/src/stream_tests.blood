@@ -90,7 +90,9 @@ test "two tracks arrive in order, one file each, over several connections" {
             Part { track: 1, path: paths[1].clone() },
         ] })
         assert holds(paths[0], 0, upto(40).view_of()) && holds(paths[1], 1, upto(25).view_of())
-        assert transport.scripted.Script.seen().len() == 65
+        // One request for each segment, and a few that race the slow ones at the end.
+        let asked = transport.scripted.Script.seen().len()
+        assert asked >= 65 && asked <= 75
         // 65 segments at about 2 MB/s and less need far longer one after the other.
         assert transport.scripted.Script.now_ns() < 12_000_000_000
     }
@@ -347,5 +349,200 @@ test "random faults, stops and crashes never damage a track" {
         let result = provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } { story(t.draw<u64>()) }
         t.show("result", result)
         result == ""
+    }
+}
+
+/// A page whose first answer is a straggler at `bps`, with every later one as fast as the rest.
+priv fn slow_once(name: str, size: u64, seed: u64, bps: u64) needs { transport.scripted.Script } {
+    let p = page(name, size, seed)
+    p.bps = bps
+    p.uses = 1
+    transport.scripted.Script.page(p)
+}
+
+test "a straggler at the end does not hold up the stream" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        slow_once("0-38.ts", size_of(0, 38), seed_of(0, 38), 6000)
+        let begun = transport.scripted.Script.now_ns()
+        let s = stream(job([serve_track(0, 40)]))
+        drive(mut s, std.u64.MAX)
+        assert s.ended() is .Some(.Complete { .. }) && holds("/dl/film (7).0.0.bloodpart", 0, upto(40).view_of())
+        // The slow answer alone would take 17 s.
+        assert transport.scripted.Script.now_ns() - begun < 3_000_000_000
+    }
+}
+
+test "a slow piece of a one-file track holds up neither the others nor the memory" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        slow_once("film.mp4", 200 * MIB, 42, 400_000)
+        let p = page("film.mp4", 200 * MIB, 42)
+        p.bps = 10_000_000
+        transport.scripted.Script.page(p)
+        let begun = transport.scripted.Script.now_ns()
+        let s = stream(job([whole()]))
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        s.begin(batch.now_ns)
+        let most: u64 = 0
+        while s.ended().is_none() {
+            transport.Transport.poll(50, mut batch)
+            for ev in batch.events { s.on_event(batch.now_ns, ev, batch.data.view_of()) }
+            s.on_time(batch.now_ns)
+            most = std.num.max(most, waiting_bytes(s))
+        }
+        assert s.ended() is .Some(.Complete { .. }) && holds_file(200 * MIB, 42)
+        // The slow piece alone would take 21 s.
+        assert transport.scripted.Script.now_ns() - begun < 4_000_000_000
+        assert most == 0
+        let asked: u64 = 0
+        for seen in transport.scripted.Script.seen() {
+            let .Some(range) = seen.request.range else { fail std.NotFound {} }
+            asked += std.num.min(range.end, 200 * MIB) - range.start
+        }
+        assert asked <= 200 * MIB + 200 * MIB / 20 + RACE_FLOOR
+    }
+}
+
+test "a one-file track without a version starts over instead of ending early" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = page("film.mp4", 20 * MIB, 42)
+        p.etag = .None
+        transport.scripted.Script.page(p)
+        let j = job([whole()])
+        j.resume = [SavedPart { path: "/dl/film (7).0.0.bloodpart", pieces: 1, len: 8 * MIB, size: .Some(20 * MIB) }]
+        let s = stream(j)
+        drive(mut s, std.u64.MAX)
+        assert s.ended() is .Some(.Complete { .. }) && holds_file(20 * MIB, 42)
+    }
+}
+
+test "a pause keeps the pieces that came before an earlier one" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        slow_once("film.mp4", 60 * MIB + 5, 42, 200_000)
+        let p = page("film.mp4", 60 * MIB + 5, 42)
+        p.bps = 10_000_000
+        transport.scripted.Script.page(p)
+        let s = Stream.new(job([whole()]), engine.ConcurrencyOptions { max: 4 }, 3)
+        drive(mut s, 1500)
+        s.pause()
+        let saved = s.checkpoint()
+        assert saved.len() == 1 && saved[0].pieces == 0 && saved[0].ahead == [SavedSpan { start: 8 * MIB, end: 32 * MIB }]
+
+        // A second stop, before the server has answered, forgets nothing.
+        let early = job([whole()])
+        early.resume = saved.clone()
+        let short = Stream.new(early, engine.ConcurrencyOptions {}, 4)
+        drive(mut short, 10)
+        short.pause()
+        assert short.checkpoint() == saved
+
+        let again = job([whole()])
+        again.resume = saved.clone()
+        let next = Stream.new(again, engine.ConcurrencyOptions {}, 5)
+        let before = transport.scripted.Script.seen().len()
+        drive(mut next, std.u64.MAX)
+        assert next.ended() is .Some(.Complete { .. }) && holds_file(60 * MIB + 5, 42)
+        assert next.received() == 60 * MIB + 5
+        let seen = transport.scripted.Script.seen()
+        for i in before..seen.len() {
+            let .Some(range) = seen[i].request.range else { fail std.NotFound {} }
+            assert range.start < 8 * MIB || range.start >= 32 * MIB
+        }
+    }
+}
+
+/// One file with random faults, as one piece or as many byte ranges, stopped and continued at random times.
+priv fn file_story(seed: u64) -> str
+    needs { transport.Transport, transport.scripted.Script, disk.Disk, system.Cipher, std.sys.Fs } {
+    let r = std.rand.seeded(seed)
+    std.sys.Fs.make_dir_all(DIR) ?? return "no folder"
+    let ranged = r.below(2) == 0
+    let size = if ranged { MIB + r.below(3 * MIB) } else { 9 * MIB + r.below(30 * MIB) }
+    for _ in 0..r.below(6) {
+        let bad = page("film.mp4", size, 42)
+        bad.uses = 1 + r.below(2)
+        bad.bps = 5_000_000
+        match r.below(4) {
+            0 => bad.cut_after = 1 + r.below(300_000)
+            1 => bad.status = 503
+            2 => bad.first_byte_ms = 11_000
+            _ => bad.bps = 20_000 + r.below(200_000)
+        }
+        transport.scripted.Script.page(bad)
+    }
+    let good = page("film.mp4", size, 42)
+    good.bps = 5_000_000
+    transport.scripted.Script.page(good)
+    let track = whole()
+    if ranged {
+        track.segments.clear()
+        let from: u64 = 0
+        while from < size {
+            let to = std.num.min(from + 100_000 + r.below(300_000), size)
+            track.segments.push(media.Segment { data: media.Resource { url: url_of("film.mp4"), range: .Some(engine.Span { start: from, end: to }) } })
+            from = to
+        }
+    }
+    let saved: Vec<SavedPart> = []
+    for turn in 0u64..40 {
+        let j = job([track.clone()])
+        j.resume = saved.clone()
+        let s = Stream.new(move j, engine.ConcurrencyOptions {}, turn.to_u32() + 1)
+        drive(mut s, if turn < 30 { 1 + r.below(2500) } else { std.u64.MAX })
+        if s.ended().is_none() {
+            saved = s.checkpoint()
+            if r.below(2) == 0 { s.pause() } else { drive(mut s, 300) }
+            continue
+        }
+        if !(s.ended() is .Some(.Complete { .. })) { return "${s.ended()}" }
+        if s.received() != size { return "counted ${s.received()} of $size bytes" }
+        return if holds_file(size, 42) { "" } else { "the file is wrong" }
+    }
+    "no end"
+}
+
+test "random faults, stops and crashes never damage a file whose pieces are written out of order" {
+    verify.property(seed: 12, trials: 25) { mut t =>
+        let result = provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } { file_story(t.draw<u64>()) }
+        t.show("result", result)
+        result == ""
+    }
+}
+
+test "a one-file track comes over real sockets, one of them very slow" {
+    let dir = "target/stream_test"
+    provide { std.sys.Host, std.tasks.PoolTasks, disk.Disk.Portable, loopback.Client, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(dir)?
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let size = 64 * MIB + 7
+        // The first piece decides how the file is split, and the second connection is the slow one.
+        let paces: Vec<loopback.Pace> = [loopback.Pace { bps: 40_000_000 }, loopback.Pace { bps: 300_000 }]
+        for _ in 0u64..30 { paces.push(loopback.Pace { bps: 40_000_000 }) }
+        let options = loopback.ServerOptions { size, paces }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let track = media.Track { kind: .Video, id: "v", segments: [media.Segment { data: media.Resource { url: "http://127.0.0.1:$port/file" } }] }
+            let s = stream(Job { url: "http://127.0.0.1:$port/", dir, name: "real", tracks: [track] })
+            let begun = std.sys.Clock.now()
+            drive(mut s, 30_000)
+            let took = std.sys.Clock.now() - begun
+            stop.store(true, .Release)
+            let _ = server.join()?
+            let .Some(.Complete { parts }) = s.ended() else { fail std.NotFound {} }
+            let bytes = std.sys.Fs.read(parts[0].path)?
+            std.sys.Fs.remove(parts[0].path)?
+            assert bytes.len() == size
+            let wrong: u64 = 0
+            for i in 0..size { if bytes[i] != loopback.body_byte(i) { wrong += 1 } }
+            assert wrong == 0
+            // The slow connection alone would need 28 s for its piece.
+            assert took < 15_000_000_000
+        }
     }
 }

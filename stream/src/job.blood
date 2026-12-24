@@ -29,6 +29,13 @@ pub fn part_path(id: u64, dir: str, name: str, track: u64, number: u64) -> str {
     std.path.join(dir, "${engine.numbered_filename(name, id)}.$track.$number.bloodpart")
 }
 
+/// Bytes `[start, end)` of a part file.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedSpan {
+    pub start: u64
+    pub end: u64
+}
+
 /// What must survive a restart of the app to continue a part file.
 @derive(Eq, Show, std.Json)
 pub struct SavedPart {
@@ -39,6 +46,8 @@ pub struct SavedPart {
     /// Only for a track that is one file: its size on the server and the version of its bytes.
     pub size: Option<u64> = .None
     pub if_range: Option<str> = .None
+    /// Whole pieces that are in the file behind `len`.
+    pub ahead: Vec<SavedSpan> = []
 }
 
 @derive(Eq, Show)

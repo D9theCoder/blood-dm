@@ -1,0 +1,47 @@
+namespace engine
+
+priv const BENCH_WORKERS: u64 = 16
+priv const BENCH_CHUNK: u64 = 16_384
+priv const BENCH_SPAN: u64 = 16_777_216
+
+/// 16 workers that each append to a span of their own, as during a download.
+pub fn bench_span_set_add(mut b: std.perf.Bencher) -> u64 {
+    let set = SpanSet.new()
+    let i: u64 = 0
+    while b.step() {
+        let at = (i % BENCH_WORKERS) * BENCH_SPAN + i / BENCH_WORKERS * BENCH_CHUNK % (BENCH_SPAN / 2)
+        let _ = set.add(Span { start: at, end: at + BENCH_CHUNK })
+        i += 1
+    }
+    set.total()
+}
+
+/// One `Received` event with 16 running workers.
+pub fn bench_scheduler_received(mut b: std.perf.Bencher) -> u64 {
+    // So large that no lease ends, because the bench never sends `Finished`.
+    let lease = 1u64 << 50
+    let options = SchedulerOptions { concurrency: ConcurrencyOptions { start: 16, max: 16 }, min_lease: lease, max_lease: lease }
+    let s = Scheduler.new(options)
+    let out: Vec<Command> = []
+    s.on(0, .Begin, mut out)
+    for w in 0u32..16 { s.on(1_000_000, .Opened { worker: w, size: .Some(1u64 << 60), ranges: true }, mut out) }
+    let i: u64 = 0
+    while b.step() {
+        out.clear()
+        s.on(2_000_000 + i * 100_000, .Received { worker: (i % BENCH_WORKERS).to_u32(), len: BENCH_CHUNK }, mut out)
+        i += 1
+    }
+    s.done().total()
+}
+
+pub fn bench_latency_push_and_p95(mut b: std.perf.Bencher) -> u64 {
+    let w = LatencyWindow.new()
+    let sum: u64 = 0
+    let i: u64 = 0
+    while b.step() {
+        w.push(i * 7919 % 1009)
+        sum = sum.wrapping_add(w.quantile(95) ?? 0)
+        i += 1
+    }
+    sum
+}

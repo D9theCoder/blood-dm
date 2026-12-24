@@ -1,0 +1,14 @@
+namespace disk
+
+/// One chunk of 16 KiB on its way through a block of 512 KiB.
+pub fn bench_coalescer_push(mut b: std.perf.Bencher) -> u64 {
+    let c = Coalescer.new(524_288)
+    let chunk = std.bytes.Bytes.zeroed(16_384)
+    let at: u64 = 0
+    let written: u64 = 0
+    while b.step() {
+        c.push(at, chunk.view_of()) { _, block => written += block.len() }
+        at += chunk.len()
+    }
+    written
+}

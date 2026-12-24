@@ -73,3 +73,18 @@ test "latency: only the last 64 samples count" {
     assert w.quantile(100) == .Some(63)
     assert w.quantile(0) == .Some(0)
 }
+
+test "latency: the ordered copy always holds the last 64 samples" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let w = LatencyWindow.new()
+        let all: Vec<u64> = []
+        for _ in 0..t.uint_span(1, 150) {
+            let ns = t.uint_span(0, 40)
+            w.push(ns)
+            all.push(ns)
+        }
+        let last = all.slice(all.len().saturating_sub(64), all.len())
+        last.sort()
+        w.sorted == last && w.len() == last.len()
+    }
+}

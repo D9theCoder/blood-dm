@@ -39,6 +39,8 @@ Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download 
 - Supports segmented streaming formats: HLS (`.m3u8`), DASH (`.mpd`), and split audio/video streams using concurrent segment downloads orchestrated by Blood.
   - Handle modern HLS/DASH features: fMP4 initialization segments (`#EXT-X-MAP`), byte-range segments (`#EXT-X-BYTERANGE`), and master/manifest variant selection (resolution, bitrate, codec, and separate audio/subtitle tracks surfaced in the UI before download).
   - Clearly separate non-DRM transport encryption (unencrypted streams and standard HLS `AES-128` when the key URI is openly served to the browser) from out-of-scope DRM (`Widevine`, `PlayReady`, `FairPlay`, `SAMPLE-AES` DRM).
+  - A piece whose place in the part file is known in advance (a piece of a one-file track, or a byte-range segment without encryption) goes straight there, and the file is sparse. Only other segments wait in memory for an earlier one, up to 64 MiB.
+  - When no new work can start, a second request races a segment that is later than the p95 of those before it, for the missing rest if its place is known. These requests take at most 5 % of the bytes plus 4 MiB.
 - Lossless remuxing into final containers via external `ffmpeg.exe`.
 - Supports `yt-dlp.exe` strictly as an optional fallback for URLs pasted manually into the desktop app without an open browser tab.
 

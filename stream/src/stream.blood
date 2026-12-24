@@ -11,6 +11,12 @@ priv const MAX_TRIES: u32 = 6
 priv const TICK_NS: u64 = 100_000_000
 /// A connection without new bytes for this long is given up.
 priv const STALL_NS: u64 = 10_000_000_000
+/// Bytes of second requests, in percent of all bytes, and what they may take before anything has arrived.
+priv const RACE_PERCENT: u64 = 5
+priv const RACE_FLOOR: u64 = 4_194_304
+/// A request can count as late only after this many pieces have shown how long one takes, and never sooner than this.
+priv const RACE_SAMPLES: u64 = 4
+priv const RACE_AFTER_NS: u64 = 500_000_000
 /// How far ahead the search for startable work looks.
 priv const LOOK_AHEAD: u64 = 512
 
@@ -26,6 +32,8 @@ priv struct Piece {
     /// Its place in the part file.
     order: u64
     duration_ms: u64 = 0
+    /// Where it begins in the part file, when that is known before the pieces in front of it have arrived.
+    at: Option<u64> = .None
     /// The track is this one file, whose size is not known yet.
     whole: bool = false
     /// Too large to wait in memory, so it starts only when the file has reached it.
@@ -53,6 +61,12 @@ priv struct PartFile {
     /// Only for a track that is one file.
     size: Option<u64> = .None
     if_range: Option<str> = .None
+    /// Where the next planned piece begins, while all pieces so far say how long they are.
+    next_at: Option<u64> = .Some(0)
+    /// The size of the finished file, when it is known before its last piece.
+    total: Option<u64> = .None
+    /// The bytes of whole pieces that were written before the file reached them.
+    ahead: engine.SpanSet
 }
 
 @derive(Copy)
@@ -76,8 +90,13 @@ priv struct Slot {
     headers: Vec<engine.Header>
     hops: u32 = 0
     open: bool = false
-    /// Its bytes go straight to the file, because everything before them is there.
+    /// Its bytes go straight to the file, because their place there is known.
     direct: bool = false
+    /// It races an older request for the same piece.
+    racer: bool = false
+    /// Bytes at the start of the piece that the older request had brought when this one started.
+    skip: u64 = 0
+    started_ns: u64
     got: u64 = 0
     want: Option<u64> = .None
     body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -88,7 +107,9 @@ priv struct Slot {
 /// A finished piece that waits for an earlier one.
 priv struct Waiting {
     piece: u64
-    body: std.bytes.Bytes
+    len: u64
+    /// `.None` when its bytes are in the file already.
+    body: Option<std.bytes.Bytes>
 }
 
 /// A running stream download. The owner passes in the transport's events and the time, as with
@@ -108,6 +129,9 @@ pub struct Stream {
     priv waiting: Vec<Waiting> = []
     priv concurrency: engine.Concurrency
     priv received: u64 = 0
+    /// How long finished pieces took.
+    priv times: engine.LatencyWindow
+    priv budget: engine.HedgeBudget
     priv next_tick_ns: u64 = 0
     priv held_ns: Option<u64> = .None
     priv skipped_ns: u64 = 0
@@ -117,7 +141,7 @@ pub struct Stream {
 
 /// `lane` makes the request numbers differ from those of other downloads on the same transport.
 pub fn Stream.new(move job: Job, options: engine.ConcurrencyOptions, lane: u32) -> Stream {
-    let s = Stream { job: move job, lane: lane.to_u64(), concurrency: engine.Concurrency.new(options) }
+    let s = Stream { job: move job, lane: lane.to_u64(), concurrency: engine.Concurrency.new(options), times: engine.LatencyWindow.new(), budget: engine.HedgeBudget.new(RACE_PERCENT, RACE_FLOOR) }
     plan(mut s)
     s
 }
@@ -130,8 +154,26 @@ pub fn Stream.ended(s: Stream) -> Option<End> { s.end.clone() }
 pub fn Stream.received(s: Stream) -> u64 {
     let n: u64 = 0
     for t in s.sizes { n += t.bytes }
-    for slot in s.slots { if slot.work is .Piece(_) { n += slot.got } }
+    for w in s.waiting { n += w.len }
+    for i in 0..s.slots.len() {
+        if !(s.slots[i].work is .Piece(_)) { continue }
+        // Of two requests for one piece, the one that is further counts.
+        let mine = s.slots[i].skip + s.slots[i].got
+        if rival(s, i) is .Some(other) {
+            let theirs = s.slots[other].skip + s.slots[other].got
+            if theirs > mine || (theirs == mine && other < i) { continue }
+        }
+        n += mine
+    }
     n
+}
+
+/// The other request for the piece of slot `i`.
+priv fn rival(s: Stream, i: u64) -> Option<u64> {
+    for k in 0..s.slots.len() {
+        if k != i && s.slots[k].work == s.slots[i].work { return .Some(k) }
+    }
+    .None
 }
 
 /// The size of all tracks together. Manifests do not say it, so this is a guess that gets better
@@ -191,6 +233,7 @@ pub fn Stream.on_time(mut s: Stream, now_ns: u64) needs { transport.Transport, d
     let active = s.active_workers()
     s.concurrency.sample(now, active, active, s.received)
     fill(mut s, now_ns)
+    race(mut s, now_ns)
 }
 
 /// `true` stops the arrival of new bytes until `false`, for a bandwidth cap. Connections stay open.
@@ -276,17 +319,40 @@ priv fn plan(mut s: Stream) {
     }
     for p in mut s.parts {
         // Saved from another version of the manifest, or from a file that cannot go on.
-        if p.done > p.pieces {
-            p.done = 0
-            p.len = 0
-        }
+        let ended = p.done == p.pieces && (p.total ?? p.len) != p.len
+        if p.done > p.pieces || ended { forget_part(mut p) }
+    }
+    for piece in s.pieces {
+        let part = piece.part
+        if piece.order == s.parts[part].done && piece.at is .Some(at) && at != s.parts[part].len { forget_part(mut s.parts[part]) }
     }
     for i in 0..s.pieces.len() {
-        if s.pieces[i].order < s.parts[s.pieces[i].part].done { note_written(mut s, i) }
+        if s.pieces[i].order < s.parts[s.pieces[i].part].done { note_written(mut s, i) } else { find_ahead(mut s, i) }
     }
     // Their exact bytes are in the files.
     for t in mut s.sizes { t.bytes = 0 }
     for p in s.parts { s.sizes[p.track].bytes += p.len }
+}
+
+priv fn forget_part(mut p: PartFile) {
+    p.done = 0
+    p.len = 0
+    p.ahead.clear()
+}
+
+/// Notes that piece `i` came in an earlier run, when its bytes are in the file already.
+priv fn find_ahead(mut s: Stream, i: u64) {
+    let .Some(span) = place(s.pieces[i]) else { return }
+    if span.is_empty() || !s.parts[s.pieces[i].part].ahead.contains(span) { return }
+    s.pieces[i].phase = .Here
+    s.waiting.push(Waiting { piece: i, len: span.len(), body: .None })
+}
+
+/// The bytes of the part file that a piece fills, when they are known before it arrives.
+priv fn place(p: Piece) -> Option<engine.Span> {
+    let .Some(at) = p.at else { return .None }
+    let .Some(range) = p.data.range else { return .None }
+    .Some(engine.Span { start: at, end: at + range.len() })
 }
 
 priv fn plan_track(mut s: Stream, t: u64) -> Vec<Piece> {
@@ -312,11 +378,19 @@ priv fn plan_track(mut s: Stream, t: u64) -> Vec<Piece> {
             size.known = s.parts[part].size
             // The next piece starts where the file ends, however many there were.
             piece.order = s.parts[part].done
+            piece.at = .Some(s.parts[part].len)
+            s.parts[part].total = size.known
             s.parts[part].pieces = piece.order
             if size.known == .Some(s.parts[part].len) { continue }
             s.parts[part].pieces += 1
+        } else if piece.whole && s.parts[part].size.is_some() {
+            // Without a version, nothing says that the saved bytes still belong to this file.
+            forget_part(mut s.parts[part])
         }
         out.push(piece)
+    }
+    for p in mut s.parts {
+        if p.track.to_u64() == t && p.next_at is .Some(end) && end > 0 { p.total = .Some(end) }
     }
     s.sizes.push(size)
     out
@@ -325,12 +399,13 @@ priv fn plan_track(mut s: Stream, t: u64) -> Vec<Piece> {
 priv fn open_part(mut s: Stream, t: u64) {
     let number: u64 = 0
     for p in s.parts { if p.track.to_u64() == t { number += 1 } }
-    let part = PartFile { track: t.to_u32(), path: part_path(s.job.id, s.job.dir, s.job.name, t, number) }
+    let part = PartFile { track: t.to_u32(), path: part_path(s.job.id, s.job.dir, s.job.name, t, number), ahead: engine.SpanSet.new() }
     if s.job.resume.find_index({ saved => saved.path == part.path }) is .Some(at) {
         part.done = s.job.resume[at].pieces
         part.len = s.job.resume[at].len
         part.size = s.job.resume[at].size
         part.if_range = s.job.resume[at].if_range.clone()
+        for span in s.job.resume[at].ahead { let _ = part.ahead.add(engine.Span { start: span.start, end: span.end }) }
     }
     s.parts.push(part)
 }
@@ -345,7 +420,11 @@ priv fn plan_piece(mut s: Stream, data: media.Resource, key: Option<media.Key>, 
         let known = s.keys.find_index({ slot => slot.url == k.url })
         if known.is_none() { s.keys.push(KeySlot { url: k.url.clone() }) }
         piece.key = .Some(known ?? s.keys.len() - 1)
+    } else {
+        piece.at = s.parts[part].next_at
     }
+    // Decrypted bytes are fewer than the ones that arrive.
+    s.parts[part].next_at = if place(piece) is .Some(span) { .Some(span.end) } else { .None }
     piece
 }
 
@@ -362,7 +441,7 @@ priv fn is_next(s: Stream, i: u64) -> bool { s.pieces[i].order == s.parts[s.piec
 
 priv fn waiting_bytes(s: Stream) -> u64 {
     let n: u64 = 0
-    for w in s.waiting { n += w.body.len() }
+    for w in s.waiting { if w.body.is_some() { n += w.len } }
     for slot in s.slots {
         if slot.work is .Piece(_) && !slot.direct { n += std.num.max(slot.want ?? 0, slot.got) }
     }
@@ -375,7 +454,7 @@ priv fn next_work(s: Stream, now: u64) -> Option<Work> {
     let end = std.num.min(s.first + LOOK_AHEAD, s.pieces.len())
     for i in s.first..end {
         if s.pieces[i].phase != .Open || now < s.pieces[i].not_before_ns { continue }
-        if !is_next(s, i) && (!room || s.pieces[i].large) { continue }
+        if s.pieces[i].at.is_none() && !is_next(s, i) && (!room || s.pieces[i].large) { continue }
         if s.pieces[i].key is .Some(k) && s.keys[k].bytes.is_none() {
             if s.keys[k].loading || now < s.keys[k].not_before_ns { continue }
             return .Some(.Key(k))
@@ -400,12 +479,13 @@ priv fn fill(mut s: Stream, now_ns: u64) needs { transport.Transport } {
             url
             headers: engine.redirect_headers(s.job.headers, s.job.url, url)
             sink: disk.Coalescer.new(WRITE_BLOCK)
+            started_ns: now
             last_ns: now
         }
         match work {
             .Piece(i) => {
                 s.pieces[i].phase = .Running
-                slot.direct = s.pieces[i].key.is_none() && is_next(s, i)
+                slot.direct = s.pieces[i].key.is_none() && (s.pieces[i].at.is_some() || is_next(s, i))
             }
             .Key(k) => s.keys[k].loading = true
         }
@@ -414,10 +494,83 @@ priv fn fill(mut s: Stream, now_ns: u64) needs { transport.Transport } {
     }
 }
 
+/// Sends a second request for the piece that holds up the end, once no new work can use the free connections.
+/// Whichever brings the piece first ends the other one.
+priv fn race(mut s: Stream, now_ns: u64) needs { transport.Transport, disk.Disk } {
+    let now = stream_ns(s, now_ns)
+    if s.end.is_some() || s.held_ns.is_some() || now < s.concurrency.blocked_until_ns() { return }
+    while s.active_workers() < s.concurrency.target() && next_work(s, now).is_none() {
+        let .Some(i) = straggler(s, now) else { return }
+        let .Piece(p) = s.slots[i].work else { return }
+        // Of a piece with a place in the file, only the rest is missing.
+        let placed = place(s.pieces[p]).is_some()
+        let got = if placed { s.slots[i].got } else { 0 }
+        let cost = if s.slots[i].want is .Some(want) { want - got } else { s.received / std.num.max(s.written, 1) }
+        if !s.budget.try_spend(cost) { return }
+        if placed {
+            // The racer counts on these bytes, also when the older request fails.
+            let stored = try {
+                let file = open_file(mut s, s.pieces[p].part)?
+                s.slots[i].sink.flush() { to, block => disk.Disk.write(file, to, block)? }?
+            }
+            if stored is .Err(e) {
+                stop(mut s, disk_end(e))
+                return
+            }
+        }
+        let url = s.pieces[p].data.url.clone()
+        s.slots.push(Slot {
+            request: 0
+            work: .Piece(p)
+            url
+            headers: engine.redirect_headers(s.job.headers, s.job.url, url)
+            // Both may write the same byte range of one file. Two answers for a whole segment could differ, so there
+            // the racer waits in memory and replaces everything when it wins.
+            direct: placed
+            racer: true
+            skip: if placed { s.slots[i].skip + got } else { 0 }
+            sink: disk.Coalescer.new(WRITE_BLOCK)
+            started_ns: now
+            last_ns: now
+        })
+        request(mut s, s.slots.len() - 1)
+    }
+}
+
+/// The request that is later than nearly all before it and would end last, when a new one is expected to win.
+priv fn straggler(s: Stream, now: u64) -> Option<u64> {
+    if s.times.len() < RACE_SAMPLES { return .None }
+    let late = std.num.max(s.times.quantile(95) ?? 0, RACE_AFTER_NS)
+    let usual = (s.times.quantile(50) ?? 0).to_f64()
+    let found: Option<u64> = .None
+    let worst = 0.0
+    for i in 0..s.slots.len() {
+        let .Piece(p) = s.slots[i].work else { continue }
+        let waited = now.saturating_sub(s.slots[i].started_ns)
+        if waited <= late || s.pieces[p].whole || s.pieces[p].large || rival(s, i).is_some() { continue }
+        let left = 1.0
+        // Without a byte so far, it is likely to take as long again as it has taken.
+        let eta = waited.to_f64()
+        if s.slots[i].want is .Some(want) && s.slots[i].got > 0 {
+            left = (want - s.slots[i].got).to_f64() / want.to_f64()
+            eta = eta * left / (1.0 - left)
+        }
+        let again = if place(s.pieces[p]).is_some() { usual * left } else { usual }
+        if eta > again * 1.25 && eta > worst {
+            found = .Some(i)
+            worst = eta
+        }
+    }
+    found
+}
+
 /// The bytes to ask for in the request of slot `i`.
 priv fn range_of(s: Stream, i: u64) -> Option<engine.Span> {
     let .Piece(p) = s.slots[i].work else { return .None }
-    if !s.pieces[p].whole { return s.pieces[p].data.range }
+    if !s.pieces[p].whole {
+        let .Some(range) = s.pieces[p].data.range else { return .None }
+        return .Some(engine.Span { start: range.start + s.slots[i].skip, end: range.end })
+    }
     let from = s.parts[s.pieces[p].part].len
     .Some(engine.Span { start: from, end: from + SPLIT })
 }
@@ -438,14 +591,18 @@ priv fn request(mut s: Stream, i: u64) needs { transport.Transport } {
     if s.held_ns.is_some() { transport.Transport.hold(id, true) }
 }
 
-/// Ends slot `i` and gives its work back.
+/// Ends slot `i` and gives its work back, unless another request goes on with it.
 priv fn drop_slot(mut s: Stream, i: u64) needs { transport.Transport } {
     transport.Transport.cancel(s.slots[i].request)
+    if rival(s, i).is_none() { give_back(mut s, i) }
+    let _ = take_slot(mut s, i)
+}
+
+priv fn give_back(mut s: Stream, i: u64) {
     match s.slots[i].work {
         .Piece(p) => s.pieces[p].phase = .Open
         .Key(k) => s.keys[k].loading = false
     }
-    let _ = take_slot(mut s, i)
 }
 
 priv fn take_slot(mut s: Stream, i: u64) -> Option<Slot> { (try s.slots.swap_remove(i)).ok() }
@@ -455,7 +612,13 @@ priv fn lose(mut s: Stream, i: u64, now_ns: u64, cause: engine.Failure) needs { 
     let now = stream_ns(s, now_ns)
     let work = s.slots[i].work
     let active = s.active_workers()
+    let raced = rival(s, i).is_some()
     drop_slot(mut s, i)
+    if raced {
+        // The other request can still bring the piece, and says itself when it cannot.
+        if cause is .Busy { retry_after_ms } { s.concurrency.on_busy(now, active, retry_after_ms) }
+        return
+    }
     match cause {
         .Expired => {
             stop(mut s, .NeedsRefresh)
@@ -546,11 +709,12 @@ priv fn single_stream(mut s: Stream, p: u64) {
     let part = s.pieces[p].part
     s.pieces[p].whole = false
     s.pieces[p].order = 0
+    s.pieces[p].at = .Some(0)
     s.sizes[s.parts[part].track].bytes -= s.parts[part].len
     s.sizes[s.parts[part].track].known = .None
     s.parts[part].pieces = 1
-    s.parts[part].done = 0
-    s.parts[part].len = 0
+    forget_part(mut s.parts[part])
+    s.parts[part].total = .None
     s.parts[part].size = .None
     s.parts[part].if_range = .None
 }
@@ -566,6 +730,8 @@ priv fn split_file(mut s: Stream, p: u64, got: engine.ContentRange, head: transp
     s.parts[part].size = got.size
     let .Some(total) = got.size else { return }
     s.sizes[s.parts[part].track].known = .Some(total)
+    s.pieces[p].at = .Some(got.start)
+    s.parts[part].total = .Some(total)
     let from = got.end
     while from < total {
         let to = std.num.min(from + SPLIT, total)
@@ -573,8 +739,10 @@ priv fn split_file(mut s: Stream, p: u64, got: engine.ContentRange, head: transp
             data: media.Resource { url: url.clone(), range: .Some(engine.Span { start: from, end: to }) }
             part
             order: s.parts[part].pieces
+            at: .Some(from)
         })
         s.parts[part].pieces += 1
+        find_ahead(mut s, s.pieces.len() - 1)
         from = to
     }
 }
@@ -600,6 +768,7 @@ priv fn on_body(mut s: Stream, i: u64, now_ns: u64, data: [u8]) needs { transpor
     let at = s.slots[i].got
     s.slots[i].got += data.len()
     s.received += data.len()
+    s.budget.earn(data.len())
     if s.slots[i].want is .Some(want) && s.slots[i].got > want {
         s.last_error = "the server sent more than it announced"
         lose(mut s, i, now_ns, .Reset)
@@ -609,7 +778,7 @@ priv fn on_body(mut s: Stream, i: u64, now_ns: u64, data: [u8]) needs { transpor
         let part = s.pieces[p].part
         let stored = try {
             let file = open_file(mut s, part)?
-            let from = s.parts[part].len + at
+            let from = (s.pieces[p].at ?? s.parts[part].len) + s.slots[i].skip + at
             s.slots[i].sink.push(from, data) { to, block => disk.Disk.write(file, to, block)? }?
         }
         if stored is .Err(e) { stop(mut s, disk_end(e)) }
@@ -617,6 +786,10 @@ priv fn on_body(mut s: Stream, i: u64, now_ns: u64, data: [u8]) needs { transpor
     }
     s.slots[i].body.push_bytes(data)
     if s.slots[i].body.len() > WAITING_CAP && s.slots[i].work is .Piece(p) {
+        if s.slots[i].racer && rival(s, i).is_some() {
+            drop_slot(mut s, i)
+            return
+        }
         if s.pieces[p].key.is_some() {
             stop(mut s, .Failed { reason: "an encrypted segment is larger than ${WAITING_CAP / 1_048_576} MiB" })
             return
@@ -646,9 +819,19 @@ priv fn on_done(mut s: Stream, i: u64, now_ns: u64) needs { transport.Transport,
         }
         .Piece(p) => {
             let .Some(slot) = take_slot(mut s, i) else { return }
+            if s.slots.find_index({ other => other.work == slot.work }) is .Some(loser) { drop_slot(mut s, loser) }
+            s.times.push(stream_ns(s, now_ns).saturating_sub(slot.started_ns))
             let part = s.pieces[p].part
-            let stored: Result<(), disk.Error> = if slot.direct {
-                try finish_direct(mut s, part, mut slot)
+            let len = slot.skip + slot.got
+            s.pieces[p].phase = .Here
+            if slot.direct {
+                let stored = try finish_direct(mut s, part, mut slot)
+                if stored is .Err(e) {
+                    stop(mut s, disk_end(e))
+                    return
+                }
+                if place(s.pieces[p]) is .Some(span) { let _ = s.parts[part].ahead.add(span) }
+                s.waiting.push(Waiting { piece: p, len, body: .None })
             } else {
                 if s.pieces[p].key is .Some(k) {
                     if !system.Cipher.decrypt_cbc(s.keys[k].bytes ?? [0; 16], s.pieces[p].iv, mut slot.body) {
@@ -656,14 +839,7 @@ priv fn on_done(mut s: Stream, i: u64, now_ns: u64) needs { transport.Transport,
                         return
                     }
                 }
-                s.waiting.push(Waiting { piece: p, body: move slot.body })
-                .Ok(())
-            }
-            s.pieces[p].phase = .Here
-            if slot.direct { book(mut s, p, slot.got) }
-            if stored is .Err(e) {
-                stop(mut s, disk_end(e))
-                return
+                s.waiting.push(Waiting { piece: p, len: slot.body.len(), body: .Some(move slot.body) })
             }
             let written = try write_waiting(mut s, part)
             if written is .Err(e) {
@@ -689,13 +865,14 @@ priv fn book(mut s: Stream, p: u64, len: u64) {
     note_written(mut s, p)
 }
 
-/// Writes the finished pieces that the file has reached.
+/// Counts the finished pieces that the file has reached, and writes those that waited in memory.
 priv fn write_waiting(mut s: Stream, part: u64) needs { disk.Disk } fails { disk.Error } {
     while s.waiting.find_index({ w => s.pieces[w.piece].part == part && is_next(s, w.piece) }) is .Some(at) {
-        let file = open_file(mut s, part)?
-        disk.Disk.write(file, s.parts[part].len, s.waiting[at].body.view_of())?
-        let p = s.waiting[at].piece
-        book(mut s, p, s.waiting[at].body.len())
+        if s.waiting[at].body is .Some(body) {
+            let file = open_file(mut s, part)?
+            disk.Disk.write(file, s.parts[part].len, body)?
+        }
+        book(mut s, s.waiting[at].piece, s.waiting[at].len)
         let _ = (try s.waiting.swap_remove(at)).ok()
     }
 }
@@ -704,6 +881,8 @@ priv fn open_file(mut s: Stream, part: u64) -> u64 needs { disk.Disk } fails { d
     if s.parts[part].file is .Some(file) { return file }
     let file = disk.Disk.open(s.parts[part].path)?
     s.parts[part].file = .Some(file)
+    // This also makes the file sparse, or a piece far ahead would fill everything before it with zeros.
+    if s.parts[part].total is .Some(total) { disk.Disk.reserve(file, total)? }
     file
 }
 
@@ -723,13 +902,18 @@ priv fn flush(mut s: Stream) needs { disk.Disk } fails { disk.Error } {
     }
     let saved: Vec<SavedPart> = []
     for p in s.parts {
-        if p.done == 0 { continue }
+        let ahead: Vec<SavedSpan> = []
+        for span in p.ahead.spans() {
+            if span.end > p.len { ahead.push(SavedSpan { start: std.num.max(span.start, p.len), end: span.end }) }
+        }
+        if p.done == 0 && ahead.is_empty() { continue }
         saved.push(SavedPart {
             path: p.path.clone()
             pieces: p.done
             len: p.len
             size: p.size
             if_range: p.if_range.clone()
+            ahead
         })
     }
     s.job.resume = saved
