@@ -47,8 +47,8 @@ export function kindWords({ kind, size }) {
 }
 
 /** The last part of an address without an ending, such as "videoplayback", is no name of a file. */
-function ownName({ kind, url }) {
-  const name = fileName(url);
+function ownName({ kind, url, name: given }) {
+  const name = given ?? fileName(url);
   return kind !== "playlist" && kind !== "page" && /.\.\w{1,5}$/.test(name) ? name : null;
 }
 

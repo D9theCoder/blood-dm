@@ -1,6 +1,6 @@
 import { headersFor } from "./headers.js";
 import { OFTEN } from "./refresh.js";
-import { isWeb } from "./rules.js";
+import { isWeb, postOnX, wholeAddress, withoutFragment } from "./rules.js";
 import { isHidden, readSettings, withSite } from "./settings.js";
 import { kindWords, nameForApp, nameWords, reasonWords } from "./words.js";
 
@@ -8,12 +8,24 @@ const MOST_SOURCES = 20;
 const LONGEST_ADDRESS = 8192;
 
 /** The addresses in a message from a page. Nothing in it can be trusted. */
-function sourcesIn(message) {
-  if (!Array.isArray(message.sources)) return [];
-  return message.sources
+function sourcesIn(sources) {
+  if (!Array.isArray(sources)) return [];
+  return sources
     .slice(0, MOST_SOURCES)
     .filter((one) => typeof one?.url === "string" && one.url.length <= LONGEST_ADDRESS && isWeb(one.url))
-    .map(({ url, isAudio }) => ({ url, isAudio: isAudio === true }));
+    .map(({ url, isAudio, isPlaylist }) => ({ url, isAudio: isAudio === true, isPlaylist: isPlaylist === true }));
+}
+
+/** The entries with those of the video under the button first, and only behind the page that is about that video. */
+function focusOn(entries, { focus, post }, { frameId, tab }) {
+  const urls = new Set(sourcesIn(focus).map(({ url }) => wholeAddress(url)));
+  const wanted = typeof post === "string" ? postOnX(post, tab.url)?.url : undefined;
+  const isShown = ({ url, extra }) => !extra && (urls.has(url) || url === wanted);
+  // The address of a player that a script feeds says nothing, but its frame does.
+  const isNear = entries.some(isShown) ? isShown : ({ frame, extra }) => frameId !== 0 && frame === frameId && !extra;
+  const isOwnPage = ({ kind, frame, post: author }) => kind === "page" && frame === frameId && !author;
+  const rank = (entry) => (isOwnPage(entry) ? 0 : isNear(entry) ? 1 : 2);
+  return entries.toSorted((a, b) => rank(a) - rank(b));
 }
 
 /** Answers the messages of the popup and of the button on videos. */
@@ -36,6 +48,7 @@ export class Requests {
     if (type === "state") return this.#state();
     if (type === "list") return this.#list(tabId);
     if (type === "download") return this.#download(tabId, url);
+    if (type === "check") return this.#check(tabId);
     return Promise.resolve(null);
   }
 
@@ -49,12 +62,12 @@ export class Requests {
     const tabId = sender.tab.id;
     if (type === "overlay-state") return { show: await this.#showsButton(sender) };
     if (type === "overlay-seen") {
-      await this.#sniffer.reported(sender, sourcesIn(message), typeof message.post === "string" ? message.post : "");
+      await this.#sniffer.reported(sender, sourcesIn(message.sources), typeof message.post === "string" ? message.post : "");
       return {};
     }
     if (type === "overlay-list") {
       const { title } = await this.#tab(tabId);
-      return (await this.#sniffer.entries(tabId)).map((entry) => ({
+      return focusOn(await this.#sniffer.entries(tabId), message, sender).map((entry) => ({
         url: entry.url,
         isPage: entry.kind === "page",
         extra: entry.extra,
@@ -122,6 +135,13 @@ export class Requests {
     }
     await this.#refresh.handedOver(tab.url ?? "");
     return {};
+  }
+
+  /** Nothing was found in this page, so the app looks at it with its own means and with yt-dlp. */
+  async #check(tabId) {
+    const tab = await this.#tab(tabId);
+    if (!isWeb(tab.url ?? "")) return { error: "bad_address" };
+    return this.#openPage({ kind: "page", url: withoutFragment(tab.url), frame: 0 }, tabId, tab);
   }
 
   async #openPage(entry, tabId, tab) {

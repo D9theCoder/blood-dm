@@ -49,6 +49,24 @@ export async function showPages({ permission, pages, allow }, permissions, showF
   if (allowed) await showFound();
 }
 
+/** The way for a page without a known video: the app can look at it. */
+export function showCheck({ check, reason }, isPossible, onCheck) {
+  check.hidden = !isPossible;
+  reason.textContent = "";
+  check.onclick = async () => {
+    if (check.getAttribute("aria-disabled") === "true") return;
+    check.setAttribute("aria-disabled", "true");
+    reason.textContent = "";
+    const answer = await onCheck().catch(() => null);
+    if (answer && !answer.error) {
+      check.textContent = "Sent to blood-dm";
+      return;
+    }
+    reason.textContent = reasonWords(answer?.error);
+    check.setAttribute("aria-disabled", "false");
+  };
+}
+
 /** Shows the found videos in `list`. The parts of a playlist wait behind the button `more`. */
 export function showEntries(document, { list, more, empty }, entries, onDownload) {
   const shown = entries.filter((entry) => !entry.extra);

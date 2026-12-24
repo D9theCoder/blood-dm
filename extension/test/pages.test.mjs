@@ -97,6 +97,37 @@ test("files with a plain type are known by their ending", () => {
   assert.equal(classify(response("https://a.test/a.mp4", { "Content-Type": "text/html" })), null);
 });
 
+test("a name from the server tells what a plain file is", () => {
+  const named = (disposition, url = "https://a.test/get?id=5", more = {}) =>
+    classify(response(url, { "Content-Type": "application/octet-stream", "Content-Length": 9e6, "Content-Disposition": disposition, ...more }));
+  assert.deepEqual(named('attachment; filename="My clip.MP4"'), { url: "https://a.test/get?id=5", kind: "video", type: "video/mp4", size: 9e6, name: "My clip.MP4" });
+  assert.equal(named("inline; filename=song.mp3").kind, "audio");
+  assert.equal(named("attachment; filename=\"x.bin\"; filename*=UTF-8''f%C3%AFlm.webm").name, "fïlm.webm");
+  assert.equal(named("attachment; filename=a.mp4; filename*=UTF-8''%ff").name, "a.mp4");
+  assert.equal(named('attachment; filename="list.m3u8"').kind, "playlist");
+  for (const none of ["attachment", "", 'attachment; filename="setup.exe"', 'attachment; filename="part.ts"', 'attachment; x="a.mp4"']) assert.equal(named(none), null, none);
+  assert.equal(named('attachment; filename="a.mp4"', undefined, { "Content-Type": "text/html" }), null);
+  const entry = named('attachment; filename="My clip.mp4"');
+  assert.deepEqual([nameWords(entry, "Page"), nameForApp(entry, "Page")], ["My clip.mp4", "My clip.mp4"]);
+});
+
+test("an address can say that it is a playlist, and a slash after the file changes nothing", () => {
+  const kind = (url, type, length = 900) => classify(response(url, { "Content-Type": type, "Content-Length": length }))?.kind;
+  for (const query of ["format=m3u8", "type=hls", "a=1&Format=MPD", "output=dash"]) {
+    for (const type of ["text/plain", "application/octet-stream", ""]) assert.equal(kind(`https://a.test/play?${query}`, type), "playlist", query);
+    assert.equal(kind(`https://a.test/play?${query}`, "text/html"), undefined);
+  }
+  assert.equal(kind("https://a.test/play?type=hls&part=5", "application/octet-stream", 5e6), undefined);
+  assert.equal(kind("https://a.test/seg.ts?type=hls", "application/octet-stream"), undefined);
+  assert.equal(kind("https://a.test/play?format=mp4", "text/plain"), undefined);
+  assert.equal(kind("https://a.test/live/index.m3u8/", "text/plain"), "playlist");
+  assert.equal(kind("https://a.test/get_file/1/ab/123.MP4/?br=5", "application/octet-stream", 9e6), "video");
+  assert.equal(kind("https://a.test/1.m4s/", "video/mp4", 9e6), undefined);
+  assert.equal(classifySource("https://a.test/get_file/1/123.m3u8/", false).kind, "playlist");
+  assert.equal(classifySource("https://a.test/play?format=m3u8", false).kind, "playlist");
+  assert.equal(nameForApp({ kind: "video", type: "video/mp4", url: "https://a.test/get_file/123.mp4/" }, "Film"), "123.mp4");
+});
+
 test("the address of a player gives its kind", () => {
   assert.deepEqual(classifySource("https://a.test/a.mp4#t=1", false), { url: "https://a.test/a.mp4", kind: "video", type: "video/mp4", size: null });
   assert.equal(classifySource("https://a.test/stream", true).kind, "audio");
@@ -328,8 +359,8 @@ test("the button comes to tabs that were open before the extension, once", async
   browser.openTabs.set(4, { url: "https://a.test/" });
   await placeInOpenTabs(browser);
   await placeInOpenTabs(browser);
-  const placed = (tabId) => [{ tabId, allFrames: true }, ["src/overlay.js"]];
-  assert.deepEqual(browser.placed, [placed(1), placed(4)]);
+  const placed = (tabId) => [["src/watcher.js", "MAIN"], ["src/overlay.js", "ISOLATED"]].map(([file, world]) => [{ tabId, allFrames: true }, [file], world]);
+  assert.deepEqual(browser.placed, [...placed(1), ...placed(4)]);
 });
 
 test("on a timeline of X the post with the video in view comes first, and its playlists wait behind", async (t) => {

@@ -27,8 +27,12 @@ test("the manifest asks for nothing more than it needs", () => {
   assert.deepEqual(host_permissions, ["<all_urls>"]);
   assert.deepEqual(content_scripts, [
     { matches: ["<all_urls>"], js: ["src/overlay.js"], all_frames: true, run_at: "document_idle" },
+    { matches: ["<all_urls>"], js: ["src/watcher.js"], all_frames: true, run_at: "document_start", world: "MAIN" },
   ]);
-  assert.doesNotMatch(readFileSync(new URL("../src/overlay.js", import.meta.url), "utf8"), /^\s*(import|export)\b|innerHTML/m);
+  for (const name of ["overlay", "watcher"]) {
+    assert.doesNotMatch(readFileSync(new URL(`../src/${name}.js`, import.meta.url), "utf8"), /^\s*(import|export)\b|innerHTML/m);
+  }
+  assert.doesNotMatch(readFileSync(new URL("../src/watcher.js", import.meta.url), "utf8"), /chrome\.|browser\.|mediaKeys|EME/);
 });
 
 test("the app and the native host accept the ids that the manifests give", () => {

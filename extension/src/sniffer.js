@@ -129,9 +129,10 @@ export class Sniffer {
     const tab = this.#tab(tabId);
     if (frameId !== 0) tab.framePages[frameId] = withoutFragment(frameUrl);
     this.#addPage(tab, frameId, true);
-    for (const { url, isAudio } of sources) {
-      const found = this.#isToApp(url) ? null : classifySource(url, isAudio);
-      if (found) this.#add(tab, frameId, found, null);
+    for (const { url, isAudio, isPlaylist } of sources) {
+      const found = this.#isToApp(url) ? null : classifySource(url, isAudio, isPlaylist);
+      const request = this.#requests.get(withoutFragment(url));
+      if (found) this.#add(tab, frameId, found, request?.plain ? request.headers : null);
     }
     const found = postOnX(post, tabUrl);
     if (found) this.#addPost(tab, found);

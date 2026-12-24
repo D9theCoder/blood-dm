@@ -9,6 +9,7 @@
   globalThis[NAME]?.stop();
   const SMALLEST = { width: 200, height: 120 };
   const SCAN_EVERY = 500;
+  const FOLLOW_AFTER = 80;
   const LOOK_EVERY = 1000;
   const MOST_ELEMENTS = 5000;
   const MOST_SOURCES = 20;
@@ -16,6 +17,16 @@
   const SHORTEST_SOUND = 30;
   const GAP = 12;
   const MENU = { width: 300, height: 200 };
+  // Players that load late keep the address here until somebody presses Play.
+  const LATE = ["data-src", "data-hls", "data-video-src", "data-file"];
+  const FILM_TAGS = new Set(["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]);
+  const FILE_PATH = /\.(m3u8|mpd|mp4|webm|mkv|mov|m4a|mp3|ogg|flac)\/*$/i;
+  const LONGEST_DATA = 256 * 1024;
+  const MOST_VALUES = 2000;
+  // `watcher.js` says these words, and any other script of the page can say them too.
+  const LIST_FOUND = "blood-dm-playlist";
+  const LISTS_WANTED = "blood-dm-playlists-wanted";
+  const BEFORE_MOVE = 3000;
 
   const STYLE = `
     * { box-sizing: border-box; }
@@ -98,10 +109,56 @@
     const sources = new Map();
     for (const element of media) {
       const isAudio = element.localName === "audio";
-      const addresses = [element.currentSrc || element.src, ...[...element.querySelectorAll("source")].map(({ src }) => src)];
-      for (const url of addresses) if (url && isWeb(url)) sources.set(url, { url, isAudio });
+      const late = (one) => LATE.map((name) => whole(one.getAttribute(name)));
+      const inside = [...element.querySelectorAll("source")].flatMap((one) => [one.src, ...late(one)]);
+      for (const url of [element.currentSrc || element.src, ...late(element), ...inside]) if (url && isWeb(url)) sources.set(url, { url, isAudio });
     }
     return [...sources.values()].slice(0, MOST_SOURCES);
+  }
+
+  function whole(address) {
+    if (!address) return "";
+    try {
+      return new URL(address, document.baseURI).href;
+    } catch {
+      return "";
+    }
+  }
+
+  /** The addresses of the files in the structured data of a page. */
+  function filmsIn(text) {
+    const found = [];
+    if (text.length > LONGEST_DATA || !text.includes("contentUrl")) return found;
+    let waiting;
+    try {
+      waiting = [JSON.parse(text)];
+    } catch {
+      return found;
+    }
+    for (let left = MOST_VALUES; left > 0 && waiting.length > 0; left--) {
+      const value = waiting.pop();
+      if (value === null || typeof value !== "object") continue;
+      if ([value["@type"]].flat().includes("VideoObject") && typeof value.contentUrl === "string") found.push(value.contentUrl);
+      waiting.push(...Object.values(value).slice(0, MOST_VALUES));
+    }
+    return found;
+  }
+
+  const readData = new WeakMap();
+
+  /** What the page says about its video to search engines and to other sites. A player page there is no file. */
+  function sourcesInHead() {
+    const addresses = [];
+    for (const one of document.querySelectorAll('meta, script[type="application/ld+json"]')) {
+      if (one.localName === "meta") {
+        if (FILM_TAGS.has((one.getAttribute("property") ?? one.getAttribute("name") ?? "").toLowerCase())) addresses.push(one.getAttribute("content"));
+        continue;
+      }
+      if (!readData.has(one)) readData.set(one, filmsIn(one.textContent));
+      addresses.push(...readData.get(one));
+    }
+    const files = addresses.map(whole).filter((url) => isWeb(url) && FILE_PATH.test(new URL(url).pathname));
+    return [...new Set(files)].map((url) => ({ url, isAudio: false }));
   }
 
   /** On a timeline of X the address of the page says nothing about the video, but the post around it has a link. */
@@ -115,13 +172,16 @@
     return "";
   }
 
-  function biggest(videos) {
+  /** The video that the pointer was on last, while the window still shows it. Else a large one, sooner when it plays. */
+  function choose(videos, hasSources) {
     let best = null;
     let most = 0;
     for (const video of videos) {
-      if (video.readyState < 1) continue;
+      // A player that loads nothing before Play is ready when its address is known.
+      if (video.readyState < 1 && !hasSources && sourcesOf([video]).length === 0) continue;
       const { width, height } = seenPart(video.getBoundingClientRect());
-      const weight = width * height * (video.paused ? 1 : 2);
+      if (video === pointed && width >= SMALLEST.width / 2 && height >= SMALLEST.height / 2) return video;
+      const weight = width * height * (video.paused ? 1 : video.muted ? 2 : 4);
       if (weight > most) [best, most] = [video, weight];
     }
     return best;
@@ -152,6 +212,8 @@
 
   /** The button on the video, with its list. */
   class Pill {
+    /** What the list is about: the sources of the video under the button, and its post. */
+    subject = () => ({});
     #host = document.createElement("div");
     #box = element("div", "box");
     #button = element("button", "pill", "Download this video");
@@ -210,6 +272,14 @@
       this.#host.remove();
     }
 
+    has(target) {
+      return target === this.#host;
+    }
+
+    get isOpen() {
+      return !this.#menu.hidden;
+    }
+
     close() {
       this.#opening++;
       this.#menu.hidden = true;
@@ -257,7 +327,7 @@
       this.#menu.hidden = false;
       this.#button.setAttribute("aria-expanded", "true");
 
-      const entries = (await ask({ type: "overlay-list" })) ?? [];
+      const entries = (await ask({ type: "overlay-list", ...this.subject() })) ?? [];
       if (opening !== this.#opening) return;
       status.textContent = entries.length > 0 ? "" : "No videos found yet. Play the video, then try again.";
       const row = (entry) => this.#row(entry, status);
@@ -301,6 +371,11 @@
 
   let pill = null;
   let target = null;
+  let players = [];
+  let pointed = null;
+  let pointer = null;
+  let lists = [];
+  let hasOthers = false;
   let allowed = false;
   let dismissedOn = null;
   let lastReport = "";
@@ -309,6 +384,24 @@
   let frame = 0;
 
   const page = () => location.href.split("#")[0];
+  const firstPage = page();
+  let listsOf = firstPage;
+
+  /** Playlists that came shortly before the address changed belong to the next video. */
+  function listsHere() {
+    if (listsOf !== page()) {
+      lists = lists.filter(({ time }) => time > performance.now() - BEFORE_MOVE);
+      listsOf = page();
+    }
+    return lists.map(({ url }) => ({ url, isAudio: false, isPlaylist: true }));
+  }
+
+  function listFound({ detail }) {
+    if (typeof detail !== "string" || !isWeb(detail) || lists.some(({ url }) => url === detail)) return;
+    listsHere();
+    lists = [...lists, { url: detail, time: performance.now() }].slice(-MOST_SOURCES);
+    scanSoon();
+  }
 
   function place() {
     frame = 0;
@@ -323,6 +416,7 @@
       dismissedOn = page();
       pill.hide();
     });
+    pill.subject = () => ({ focus: sourcesOf([target].filter(Boolean)), post: postOf(target) });
     pill.show(box);
   }
 
@@ -330,9 +424,10 @@
     if (target && !frame) frame = requestAnimationFrame(place);
   }
 
-  async function report(media, post) {
-    if (media.length === 0) return;
-    const sources = sourcesOf(media);
+  async function report(media, others, post) {
+    if (media.length === 0 && others.length === 0) return;
+    const known = sourcesOf(media);
+    const sources = [...known, ...others.filter(({ url }) => !known.some((one) => one.url === url))].slice(0, MOST_SOURCES);
     const key = JSON.stringify([page(), sources, post]);
     if (key === lastReport) return;
     lastReport = key;
@@ -350,14 +445,44 @@
     lastScan = performance.now();
     const media = findMedia();
     const videos = media.filter(isPlayer);
-    const next = biggest(videos);
-    void report([...videos, ...media.filter(isSoundPlayer)], postOf(next));
+    // A page that changes its address without a new document mostly leaves the old words in its head.
+    const others = [...listsHere(), ...(page() === firstPage ? sourcesInHead() : [])];
+    players = videos;
+    hasOthers = others.length > 0;
+    // An open list stays with its video.
+    const next = pill?.isOpen && videos.includes(target) ? target : choose(videos, hasOthers);
+    void report([...videos, ...media.filter(isSoundPlayer)], others, postOf(next));
+    aim(next);
+  }
+
+  function aim(next) {
     if (next !== target) {
       resized.disconnect();
       if (next) resized.observe(next);
+      pill?.close();
       target = next;
     }
     place();
+  }
+
+  /** Pages lay their own controls over a video, so its place counts and not the element under the pointer. */
+  function followPointer() {
+    const { x, y } = pointer;
+    pointer = null;
+    const under = players.filter((video) => {
+      const { left, top, right, bottom } = video.getBoundingClientRect();
+      return video.isConnected && x >= left && x < right && y >= top && y < bottom;
+    });
+    if (under.length === 0 || under.includes(pointed) || pill?.isOpen) return;
+    const stack = under.length > 1 ? (document.elementsFromPoint?.(x, y) ?? []) : [];
+    pointed = under.find((video) => stack.includes(video)) ?? under.at(-1);
+    aim(choose(players, hasOthers));
+  }
+
+  function pointerMoved({ isTrusted, target: under, clientX: x, clientY: y }) {
+    if (!isTrusted || players.length < 2 || pill?.has(under)) return;
+    if (!pointer) setTimeout(followPointer, FOLLOW_AFTER);
+    pointer = { x, y };
   }
 
   function scanSoon() {
@@ -381,17 +506,21 @@
     changed.disconnect();
     resized.disconnect();
     target = null;
+    players = [];
+    document.removeEventListener(LIST_FOUND, listFound);
     pill?.remove();
   }
 
   const resized = new ResizeObserver(placeSoon);
   const changed = new MutationObserver(scanSoon);
-  changed.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+  changed.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", ...LATE] });
   // Shadow roots and moves of the layout tell nobody. Frames without a player do not need this.
   const looking = setInterval(() => (target || window === window.top) && scanSoon(), LOOK_EVERY);
 
   for (const type of ["play", "pause", "loadedmetadata", "emptied"]) document.addEventListener(type, scanSoon, true);
   document.addEventListener("visibilitychange", scanSoon);
+  document.addEventListener("pointermove", pointerMoved, { capture: true, passive: true });
+  document.addEventListener(LIST_FOUND, listFound);
   document.addEventListener("fullscreenchange", placeSoon);
   window.addEventListener("scroll", placeSoon, { capture: true, passive: true });
   window.addEventListener("resize", placeSoon, { passive: true });
@@ -399,5 +528,6 @@
 
   globalThis[NAME] = { isAlive: () => Boolean(api.runtime?.id), stop };
   void readState();
+  document.dispatchEvent(new CustomEvent(LISTS_WANTED));
   scanSoon();
 })();

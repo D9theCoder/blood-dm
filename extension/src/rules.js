@@ -25,8 +25,12 @@ const TYPES_BY_ENDING = {
   flac: "audio/flac",
 };
 const SEGMENT_TYPES = new Set(["video/mp2t", "video/iso.segment"]);
-const SEGMENT_PATH = /\.(ts|m4s|cmfv|cmfa)$/i;
-const PLAYLIST_PATH = /\.(m3u8|mpd)$/i;
+// Some servers write a slash after the file.
+const SEGMENT_PATH = /\.(ts|m4s|cmfv|cmfa)\/*$/i;
+const PLAYLIST_PATH = /\.(m3u8|mpd)\/*$/i;
+const HINT_NAMES = new Set(["format", "type", "ext", "protocol", "output", "mime"]);
+const HINTS = new Set(["m3u8", "hls", "mpd", "dash"]);
+const LARGEST_PLAYLIST = 1024 * 1024;
 const PLAYBACK_ONLY = ["range", "rn", "rbuf", "ump", "srfvp"];
 const PASSED_ON = new Set(["cookie", "referer", "user-agent", "origin", "authorization", "accept", "accept-language"]);
 const PAGE_TYPE = /^(text|video|audio|image)\/|^application\/(xhtml\+xml|xml|json|pdf)$/;
@@ -108,8 +112,28 @@ function totalSize(status, headers) {
   return status === 200 && /^\d+$/.test(length) ? Number(length) : null;
 }
 
-function typeByEnding({ pathname }) {
-  return TYPES_BY_ENDING[/\.(\w+)$/.exec(pathname)?.[1].toLowerCase()] ?? "";
+function typeByEnding(path) {
+  return TYPES_BY_ENDING[/\.(\w+)\/*$/.exec(path)?.[1].toLowerCase()] ?? "";
+}
+
+/** `?format=m3u8` and the like. */
+function hintsPlaylist({ searchParams }) {
+  return [...searchParams].some(([name, value]) => HINT_NAMES.has(name.toLowerCase()) && HINTS.has(value.toLowerCase()));
+}
+
+/** The name that the server gives the file, or "". */
+function givenName(headers) {
+  const text = headerValue(headers, "content-disposition");
+  const coded = /;\s*filename\*\s*=\s*[\w-]+'[\w-]*'([^;\s]+)/i.exec(text)?.[1];
+  if (coded) {
+    try {
+      return decodeURIComponent(coded);
+    } catch {
+      // The plain name is there for this case.
+    }
+  }
+  const [, quoted, bare] = /;\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(text) ?? [];
+  return quoted?.replace(/\\(.)/g, "$1") ?? bare ?? "";
 }
 
 function kindOf(type) {
@@ -127,6 +151,7 @@ export function classify({ url: address, method, statusCode, responseHeaders }) 
   if (!url) return null;
   let type = contentType(responseHeaders);
   let size = totalSize(statusCode, responseHeaders);
+  let name = "";
 
   if (isPlayback(url)) {
     const whole = positive(url.searchParams.get("clen") ?? "");
@@ -135,24 +160,32 @@ export function classify({ url: address, method, statusCode, responseHeaders }) 
     type = (url.searchParams.get("mime") ?? type).split(";")[0].trim().toLowerCase();
     size = whole ?? size;
   } else {
-    if (PLAYLIST_TYPES.has(type) || (GENERIC_TYPES.has(type) && PLAYLIST_PATH.test(url.pathname))) {
+    if (isSegment(url, type) && !PLAYLIST_TYPES.has(type)) return null;
+    const given = givenName(responseHeaders);
+    const isList = PLAYLIST_PATH.test(url.pathname) || PLAYLIST_PATH.test(given) || (hintsPlaylist(url) && !(size > LARGEST_PLAYLIST));
+    if (PLAYLIST_TYPES.has(type) || (GENERIC_TYPES.has(type) && isList)) {
       return { url: wholeAddress(address), kind: "playlist", type, size: null };
     }
-    if (isSegment(url, type)) return null;
-    if (FILE_TYPES.has(type)) type = typeByEnding(url);
+    if (FILE_TYPES.has(type)) {
+      type = typeByEnding(url.pathname);
+      if (!type && !SEGMENT_PATH.test(given)) {
+        type = typeByEnding(given);
+        name = type && given;
+      }
+    }
   }
 
   const kind = kindOf(type);
   if (!kind || (size !== null && size < SMALLEST_MEDIA)) return null;
-  return { url: wholeAddress(address), kind, type, size };
+  return { url: wholeAddress(address), kind, type, size, ...(name && { name }) };
 }
 
 /** What the address of a player in a page offers, in the form of `classify`, or null. */
-export function classifySource(address, isAudio) {
+export function classifySource(address, isAudio, isPlaylist = false) {
   const url = parse(address);
   if (!url || !isWeb(address) || isSegment(url, "")) return null;
-  if (PLAYLIST_PATH.test(url.pathname)) return { url: wholeAddress(address), kind: "playlist", type: "", size: null };
-  const type = isPlayback(url) ? (url.searchParams.get("mime") ?? "") : typeByEnding(url);
+  if (isPlaylist || PLAYLIST_PATH.test(url.pathname) || hintsPlaylist(url)) return { url: wholeAddress(address), kind: "playlist", type: "", size: null };
+  const type = isPlayback(url) ? (url.searchParams.get("mime") ?? "") : typeByEnding(url.pathname);
   return { url: wholeAddress(address), kind: kindOf(type) ?? (isAudio ? "audio" : "video"), type, size: null };
 }
 
@@ -286,7 +319,7 @@ export function samePage(one, other) {
 }
 
 export function fileName(address) {
-  const last = parse(address)?.pathname.split("/").pop() ?? "";
+  const last = parse(address)?.pathname.replace(/\/+$/, "").split("/").pop() ?? "";
   try {
     return decodeURIComponent(last);
   } catch {

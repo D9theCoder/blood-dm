@@ -71,7 +71,7 @@ button {
 }
 button:hover { background: var(--line); }
 
-.download, #allow {
+.download, #allow, #check {
   flex: none;
   min-width: 92px;
   padding: 5px 12px;
@@ -79,9 +79,9 @@ button:hover { background: var(--line); }
   background: var(--red);
   font-weight: 600;
 }
-.download:hover, #allow:hover { background: var(--red-hover); }
-.download:active, #allow:active { background: var(--red-pressed); }
-.download[aria-disabled="true"] {
+.download:hover, #allow:hover, #check:hover { background: var(--red-hover); }
+.download:active, #allow:active, #check:active { background: var(--red-pressed); }
+.download[aria-disabled="true"], #check[aria-disabled="true"] {
   border-color: var(--line);
   background: var(--raised);
   color: var(--quiet);
@@ -90,6 +90,8 @@ button:hover { background: var(--line); }
 
 #permission { padding: 4px 16px; }
 #allow { margin-top: 10px; }
+#check { margin: 8px 16px 0; }
+#check-reason { padding: 4px 16px 0; }
 #more { margin: 8px 16px 0; padding: 4px 12px; }
 
 :focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }

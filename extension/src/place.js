@@ -1,5 +1,5 @@
 const DONE = "placed";
-const SCRIPT = "src/overlay.js";
+const SCRIPTS = [{ files: ["src/watcher.js"], world: "MAIN" }, { files: ["src/overlay.js"] }];
 
 /**
  * Browsers give a content script only to pages that open later. Without this, a tab that was open before the extension
@@ -11,7 +11,7 @@ export async function placeInOpenTabs(browser) {
   if ((await session.get(DONE))[DONE]) return;
   await session.set({ [DONE]: true });
   const tabs = await browser.tabs.query({ url: ["http://*/*", "https://*/*"] });
-  const place = ({ id }) => browser.scripting.executeScript({ target: { tabId: id, allFrames: true }, files: [SCRIPT] });
+  const place = ({ id }) => SCRIPTS.map((script) => browser.scripting.executeScript({ target: { tabId: id, allFrames: true }, ...script }));
   // Some pages belong to the browser, such as its store, and refuse every script.
-  await Promise.allSettled(tabs.filter(({ discarded }) => !discarded).map(place));
+  await Promise.allSettled(tabs.filter(({ discarded }) => !discarded).flatMap(place));
 }

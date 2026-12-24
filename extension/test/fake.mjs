@@ -79,9 +79,9 @@ export function fakeBrowser() {
     },
     placed: [],
     scripting: {
-      async executeScript({ target, files }) {
+      async executeScript({ target, files, world = "ISOLATED" }) {
         if (browser.openTabs.get(target.tabId).url.startsWith("https://store.test")) throw new Error("Cannot access contents of the page");
-        browser.placed.push([target, files]);
+        browser.placed.push([target, files, world]);
       },
     },
     action: { setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text) },

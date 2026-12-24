@@ -1,5 +1,6 @@
 import { browser } from "./src/browser.js";
-import { showEntries, showPages } from "./src/popup-view.js";
+import { showCheck, showEntries, showPages } from "./src/popup-view.js";
+import { isWeb } from "./src/rules.js";
 import { isHidden, readSettings, withoutSite } from "./src/settings.js";
 import { APP_WORDS } from "./src/words.js";
 
@@ -19,6 +20,8 @@ async function showFound() {
   const entries = tab ? await ask({ type: "list", tabId: tab.id }) : [];
   const parts = { list: find("list"), more: find("more"), empty: find("empty") };
   showEntries(document, parts, entries ?? [], ({ url }) => ask({ type: "download", tabId: tab.id, url }));
+  const isPossible = !entries?.length && isWeb(tab?.url ?? "");
+  showCheck({ check: find("check"), reason: find("check-reason") }, isPossible, () => ask({ type: "check", tabId: tab.id }));
 }
 
 async function showSettings() {

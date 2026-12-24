@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { showEntries } from "../src/popup-view.js";
+import { showCheck, showEntries } from "../src/popup-view.js";
 import { kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "../src/words.js";
 import { connected, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
 
@@ -86,6 +86,36 @@ test("the button says what happened and sends once", async () => {
   assert.equal(button.textContent, "Sent");
   assert.equal(reason.textContent, "");
   assert.equal(asked, 2);
+});
+
+test("a page without a known video can be checked by the app", async (t) => {
+  const shown = { check: new Element("button"), reason: new Element("p") };
+  const answers = [{ error: "busy" }, {}];
+  let asked = 0;
+  showCheck(shown, false, async () => ({}));
+  assert.ok(shown.check.hidden);
+  showCheck(shown, true, async () => (asked++, answers.shift()));
+  assert.ok(!shown.check.hidden);
+  await shown.check.onclick();
+  assert.equal(shown.reason.textContent, reasonWords("busy"));
+  await shown.check.onclick();
+  await shown.check.onclick();
+  assert.deepEqual([asked, shown.check.textContent, shown.reason.textContent], [2, "Sent to blood-dm", ""]);
+
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  browser.jar = [{ name: "s", value: "1", path: "/" }];
+  browser.openTabs.set(1, { url: "https://a.test/videos/5/#top", title: "Film" });
+  const { requests } = wake(browser);
+  assert.deepEqual(await requests.answer({ type: "check", tabId: 1 }), {});
+  const url = "https://a.test/videos/5/";
+  const headers = [{ name: "User-Agent", value: "Fake/1.0" }, { name: "Referer", value: url }, { name: "Cookie", value: "s=1" }];
+  assert.deepEqual(app.pages, [{ url, page_url: url, file_name: "Film", headers, stream: false }]);
+  browser.openTabs.set(2, { url: "chrome://settings/" });
+  for (const tabId of [2, 3]) assert.deepEqual(await requests.answer({ type: "check", tabId }), { error: "bad_address" });
+  assert.equal(await requests.answer({ type: "check", tabId: 1 }, { tab: { id: 1, url }, url, frameId: 0 }), null);
+  assert.equal(app.pages.length, 1);
 });
 
 test("words", () => {
