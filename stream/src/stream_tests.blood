@@ -256,6 +256,23 @@ test "refusals: busy waits, expired asks for a fresh manifest, gone fails" {
     }
 }
 
+test "a server that refuses a part without a page gets the page, for that part and for the next ones" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for i in 0..8 {
+            let p = page("0-$i.ts", 0, 1)
+            p.status = 403
+            p.uses = 1
+            transport.scripted.Script.page(p)
+        }
+        let s = stream(job([serve_track(0, 8)]))
+        drive(mut s, std.u64.MAX)
+        assert s.ended() is .Some(.Complete { .. }) && holds("/dl/film (7).0.0.bloodpart", 0, upto(8).view_of())
+        let lent = transport.scripted.Script.seen().count({ r => r.request.headers.any({ h => h.name == "Referer" }) })
+        assert lent >= 8
+    }
+}
+
 test "secrets go to the manifest's origin only, also after a redirect" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
         std.sys.Fs.make_dir_all(DIR)?

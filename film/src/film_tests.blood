@@ -277,6 +277,35 @@ test "an address that the server always refuses is not asked for forever" {
     }
 }
 
+/// Like `serve`, on a server that gives its files only to its own pages.
+priv fn serve_guarded(name: str, kind: str, text: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: "$SITE$name"
+        body: bytes_of(text)
+        headers: [engine.Header { name: "Content-Type", value: kind.clone() }]
+        ranges: false
+        wants_referer: true
+    })
+}
+
+test "a server that wants to see a page gives the playlist and every part, and is asked twice only for the first" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_guarded("v.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nv-0.ts\n#EXTINF:4,\nv-1.ts\n#EXTINF:4,\nv-2.ts\n#EXT-X-ENDLIST\n")
+        for i in 0..3 { serve_guarded("v-$i.ts", "video/mp2t", "<v $i>") }
+        let look = Film.look(9, "${SITE}v.m3u8", [], 4)
+        drive(mut look, std.u64.MAX)
+        assert look.offer() is .Some(.Film { .. })
+        let before = transport.scripted.Script.seen().len()
+        let f = film(job("v.m3u8", Plan {}))
+        drive(mut f, std.u64.MAX)
+        assert f.ended() is .Some(.Complete { .. })
+        assert transport.scripted.Script.seen().len() == before + 5
+    }
+}
+
 test "what cannot be downloaded says why" {
     let m = std.sync.Mutex.new(Memory { refuse: .Some(.Failed { detail: "bad data" }) })
     defer test_drop(move m)
