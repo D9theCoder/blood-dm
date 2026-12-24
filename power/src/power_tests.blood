@@ -1,0 +1,169 @@
+namespace power
+
+priv const PBT_SUSPEND: u32 = 4
+priv const PBT_RESUME_SUSPEND: u32 = 7
+priv const PBT_RESUME_AUTOMATIC: u32 = 18
+priv const TEST_MS: u64 = 1000000
+
+/// How long the callback kept Windows waiting, in nanoseconds.
+priv fn test_notify(power: u64, code: u32) -> u64 needs { Native, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    Native.notify(power, code)
+    std.sys.Clock.now() - started
+}
+
+/// Waits up to one second for the callback on the other thread.
+priv fn test_await_suspending() -> bool needs { Power, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while !Power.suspending() {
+        if std.sys.Clock.now() - started > 1000 * TEST_MS { return false }
+    }
+    true
+}
+
+priv fn test_cycle() needs { Native } {
+    provide { Win32 } {
+        Power.hold()
+        assert Native.is_set(Native.latest()) == 1
+    }
+}
+
+test "nested holds set the request once and clear it once" {
+    provide { Native, Win32 } {
+        let power = Native.latest()
+        assert power != 0
+        assert Native.is_registered(power) == 1
+        assert Native.is_set(power) == 0
+        Power.hold()
+        assert Native.is_set(power) == 1
+        Power.hold()
+        Power.release()
+        assert Native.is_set(power) == 1
+        Power.release()
+        assert Native.is_set(power) == 0
+        Power.release()
+        assert Native.is_set(power) == 0
+        // The extra release must not eat the next hold.
+        Power.hold()
+        assert Native.is_set(power) == 1
+        Power.release()
+        assert Native.is_set(power) == 0
+    }
+}
+
+test "a suspend waits for the answer and no longer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Win32 } {
+        let power = Native.latest()
+        Power.hold()
+        for _ in 0u64..2 {
+            scope {
+                let windows = fork { test_notify(power, PBT_SUSPEND) }
+                let seen = test_await_suspending()
+                Power.suspend_done()
+                let after = Power.suspending()
+                let spent = std.tasks.Task.join_ok(move windows)
+                std.sys.Stdio.eprintln("suspend: answered after ${spent / TEST_MS} ms")
+                assert seen
+                assert !after
+                assert spent < 1000 * TEST_MS
+            }
+        }
+        Power.release()
+    }
+}
+
+test "a suspend without an answer goes on before two seconds" {
+    provide { std.sys.Host, Native, Win32 } {
+        let power = Native.latest()
+        Power.hold()
+        // An answer from before the suspend must not count.
+        Power.suspend_done()
+        let spent = test_notify(power, PBT_SUSPEND)
+        std.sys.Stdio.eprintln("suspend: no answer, went on after ${spent / TEST_MS} ms")
+        assert spent >= 1850 * TEST_MS
+        assert spent <= 2000 * TEST_MS
+        assert Power.suspending()
+        Native.notify(power, PBT_RESUME_AUTOMATIC)
+        assert !Power.suspending()
+    }
+}
+
+test "a suspend without a hold is not delayed" {
+    provide { std.sys.Host, Native, Win32 } {
+        let power = Native.latest()
+        assert test_notify(power, PBT_SUSPEND) < 100 * TEST_MS
+        assert !Power.suspending()
+        Power.hold()
+        Power.release()
+        assert test_notify(power, PBT_SUSPEND) < 100 * TEST_MS
+        assert !Power.suspending()
+    }
+}
+
+test "a resume clears the flag and frees the callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Win32 } {
+        let power = Native.latest()
+        Power.hold()
+        let codes: Vec<u32> = [PBT_RESUME_SUSPEND, PBT_RESUME_AUTOMATIC]
+        for code in codes {
+            scope {
+                let windows = fork { test_notify(power, PBT_SUSPEND) }
+                let seen = test_await_suspending()
+                Native.notify(power, code)
+                let after = Power.suspending()
+                let spent = std.tasks.Task.join_ok(move windows)
+                assert seen
+                assert !after
+                assert spent < 1000 * TEST_MS
+            }
+        }
+    }
+}
+
+test "closing with an active hold leaves no handle behind" {
+    provide { std.sys.Host, Native } {
+        // The first rounds let Windows load what it keeps for the whole process.
+        for _ in 0u64..10 { test_cycle() }
+        let before = Native.handle_count()
+        for _ in 0u64..1000 { test_cycle() }
+        let after = Native.handle_count()
+        std.sys.Stdio.eprintln("handles: $before before, $after after 1000 rounds")
+        assert before > 0
+        assert after <= before
+    }
+}
+
+test "without a context every call does nothing" {
+    provide { Native } {
+        Native.hold(0)
+        Native.release(0)
+        Native.suspend_done(0)
+        Native.notify(0, PBT_SUSPEND)
+        assert Native.suspending(0) == 0
+        assert Native.is_set(0) == 0
+        Native.close(0)
+    }
+}
+
+test "Memory counts holds and never suspends" {
+    let holds: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer mem_close(move holds)
+    mem_hold(holds)
+    mem_hold(holds)
+    assert holds.with_mutex() { mut n => n } == 2
+    mem_release(holds)
+    assert holds.with_mutex() { mut n => n } == 1
+    mem_release(holds)
+    mem_release(holds)
+    assert holds.with_mutex() { mut n => n } == 0
+    mem_hold(holds)
+    assert holds.with_mutex() { mut n => n } == 1
+    provide { Memory } {
+        Power.hold()
+        assert !Power.suspending()
+        Power.suspend_done()
+        Power.release()
+        Power.release()
+        assert !Power.suspending()
+    }
+}

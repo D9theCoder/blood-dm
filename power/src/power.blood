@@ -1,0 +1,71 @@
+namespace power
+
+/// Keeps the PC awake during downloads and reports a coming suspend.
+pub service Power {
+    /// Keeps the system (not the display) awake until as many `release` calls. Calls count.
+    fn hold() -> ();
+    fn release() -> ();
+    /// Whether Windows announced a suspend that `suspend_done` has not answered yet.
+    fn suspending() -> bool;
+    /// The checkpoints are on disk: Windows may go on.
+    fn suspend_done() -> ();
+}
+
+/// `open` answers 0 when Windows is out of resources. The other calls then do nothing.
+/// A lock in the C code makes the calls thread-safe; only `close` must come last.
+pub shareable extern service Native {
+    fn open() -> u64 = "bdm_power_open";
+    fn hold(power: u64) -> () = "bdm_power_hold";
+    fn release(power: u64) -> () = "bdm_power_release";
+    fn suspending(power: u64) -> u32 = "bdm_power_suspending";
+    fn suspend_done(power: u64) -> () = "bdm_power_suspend_done";
+    fn close(power: u64) -> () = "bdm_power_close";
+    /// For tests: what the latest `open` on this thread answered, to look inside a `Win32` layer.
+    fn latest() -> u64 = "bdm_power_latest";
+    /// For tests: whether the power request is set at the moment.
+    fn is_set(power: u64) -> u32 = "bdm_power_is_set";
+    /// For tests: whether Windows accepted the suspend callback.
+    fn is_registered(power: u64) -> u32 = "bdm_power_is_registered";
+    /// For tests: runs the suspend callback with a `PBT_*` code on this thread, as Windows would.
+    fn notify(power: u64, code: u32) -> () = "bdm_power_notify";
+    /// For tests: the open handles of this process.
+    fn handle_count() -> u32 = "bdm_power_handle_count";
+}
+
+/// `Power` on Windows. When Windows refuses a request, downloads go on without it.
+pub layer Win32: Power needs { Native } {
+    let power: u64 = w32_open()
+    defer w32_close(power)
+
+    fn hold() -> () { Native.hold(power) }
+    fn release() -> () { Native.release(power) }
+    fn suspending() -> bool { Native.suspending(power) != 0 }
+    fn suspend_done() -> () { Native.suspend_done(power) }
+}
+
+priv fn w32_open() -> u64 needs { Native } { Native.open() }
+
+priv fn w32_close(power: u64) needs { Native } { Native.close(power) }
+
+/// `Power` for tests on any machine: it counts holds and never suspends.
+pub layer Memory: Power {
+    let holds: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer mem_close(move holds)
+
+    fn hold() -> () { mem_hold(holds) }
+    fn release() -> () { mem_release(holds) }
+    fn suspending() -> bool { false }
+    fn suspend_done() -> () {}
+}
+
+priv fn mem_close(move holds: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move holds)
+}
+
+priv fn mem_hold(holds: view std.sync.Shared<std.sync.Mutex<u64>>) {
+    holds.with_mutex() { mut n => n += 1 }
+}
+
+priv fn mem_release(holds: view std.sync.Shared<std.sync.Mutex<u64>>) {
+    holds.with_mutex() { mut n => if n > 0 { n -= 1 } }
+}

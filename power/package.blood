@@ -1,0 +1,12 @@
+/// The `Power` service: keeps the PC awake during downloads and reports a coming suspend.
+Package {
+    name: "power"
+    ffi: Ffi {
+        symbols: ["bdm_power_*"]
+        windows: Link {
+            c_sources: ["c/power_win32.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["kernel32", "powrprof"]
+        }
+    }
+}
