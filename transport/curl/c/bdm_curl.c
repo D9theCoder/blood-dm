@@ -53,6 +53,8 @@ typedef struct transfer {
 } transfer;
 
 struct context {
+    /* NULL: no proxy of our own. */
+    char *proxy;
     CURLM *multi[2];
     uint32_t running[2];
     transfer *first;
@@ -80,6 +82,7 @@ static uint32_t error_kind(CURLcode code) {
         return BDM_CURL_BAD_URL;
     case CURLE_COULDNT_RESOLVE_HOST:
         return BDM_CURL_RESOLVE;
+    case CURLE_COULDNT_RESOLVE_PROXY:
     case CURLE_COULDNT_CONNECT:
         return BDM_CURL_CONNECT;
     case CURLE_SSL_CONNECT_ERROR:
@@ -336,6 +339,7 @@ void bdm_curl_close(uint64_t handle) {
     for (int i = 0; i < 2; i++) {
         if (ctx->multi[i]) curl_multi_cleanup(ctx->multi[i]);
     }
+    free(ctx->proxy);
     free(ctx);
 }
 
@@ -369,7 +373,13 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
     int ok = t->easy && url_text && header_text && if_range_text && ip_text &&
              set_options(t, url_text, (int)allow_compression) &&
              set_headers(t, header_text, if_range_text, (int)allow_compression);
-    if (ok && *ip_text) ok = set_address(t, url_text, ip_text);
+    if (ok && ctx->proxy) {
+        /* Requests to this PC itself never leave it. */
+        ok = curl_easy_setopt(t->easy, CURLOPT_PROXY, ctx->proxy) == CURLE_OK &&
+             curl_easy_setopt(t->easy, CURLOPT_NOPROXY, "localhost,127.0.0.1,::1") == CURLE_OK;
+    } else if (ok && *ip_text) {
+        ok = set_address(t, url_text, ip_text);
+    }
     if (ok && has_range) {
         char range[48];
         if (end == UINT64_MAX) snprintf(range, sizeof(range), "%llu-", (unsigned long long)start);
@@ -391,6 +401,18 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
     transfer **last = &ctx->first;
     while (*last) last = &(*last)->next;
     *last = t;
+    return BDM_CURL_OK;
+}
+
+uint32_t bdm_curl_set_proxy(uint64_t handle, const uint8_t *proxy, size_t len) {
+    context *ctx = from_handle(handle);
+    char *text = NULL;
+    if (len > 0) {
+        text = copy_text(proxy, len);
+        if (!text) return BDM_CURL_PROTOCOL;
+    }
+    free(ctx->proxy);
+    ctx->proxy = text;
     return BDM_CURL_OK;
 }
 

@@ -18,7 +18,7 @@ pub struct Request {
     /// Text manifests may arrive compressed. Everything else asks for `identity`.
     pub allow_compression: bool = false
     pub pool: Pool = .Dedicated
-    /// Connect to this address instead of asking DNS.
+    /// Connect to this address instead of asking DNS. Does not count behind a proxy.
     pub edge_ip: Option<str> = .None
 }
 
@@ -76,6 +76,8 @@ pub service Transport {
     /// `true` stops the delivery of a request's body, `false` lets it go on. The connection stays
     /// open, and the server has to slow down once the small buffers are full. Unknown ids are ignored.
     fn hold(id: u64, on: bool) -> ();
+    /// Requests that start after this go through the proxy `url`, which can be HTTP, HTTPS or SOCKS. Empty: directly.
+    fn use_proxy(url: str) -> ();
     /// Waits up to `timeout_ms` for something to happen, then fills `out`.
     fn poll(timeout_ms: u64, mut out: Batch) -> ();
 }

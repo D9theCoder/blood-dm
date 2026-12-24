@@ -56,6 +56,7 @@ pub layer Client: transport.Transport needs { std.sys.Net, std.sys.Poll, std.sys
     fn hold(id: u64, on: bool) -> () {
         std.sync.Mutex.with(store, { mut s => cli_hold(mut s, id, on) })
     }
+    fn use_proxy(_url: str) -> () { }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
         std.sync.Mutex.with(store, { mut s => cli_poll(mut s, timeout_ms, mut out) })
     }

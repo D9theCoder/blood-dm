@@ -51,6 +51,9 @@ pub service Script {
     /// Every valid request so far in start order, also those to unknown URLs.
     fn seen() -> Vec<Seen>;
     fn now_ns() -> u64;
+    /// The proxy for new requests.
+    fn proxy() -> str;
+    priv fn use_proxy(url: str) -> ();
     priv fn start(id: u64, req: transport.Request) -> ();
     priv fn cancel(id: u64) -> ();
     priv fn hold(id: u64, on: bool) -> ();
@@ -72,6 +75,8 @@ pub layer Script.Memory: Script {
     fn now_ns() -> u64 {
         std.sync.Mutex.with(store, { mut s => s.now_ns })
     }
+    fn proxy() -> str { std.sync.Mutex.with(store, { mut s => s.proxy.clone() }) }
+    fn use_proxy(url: str) -> () { std.sync.Mutex.with(store, { mut s => s.proxy = url.clone() }) }
     fn start(id: u64, req: transport.Request) -> () {
         std.sync.Mutex.with(store, { mut s => net_start(mut s, id, req) })
     }
@@ -90,6 +95,7 @@ pub layer Client: transport.Transport needs { Script } {
     fn start(id: u64, req: transport.Request) -> () { Script.start(id, req) }
     fn cancel(id: u64) -> () { Script.cancel(id) }
     fn hold(id: u64, on: bool) -> () { Script.hold(id, on) }
+    fn use_proxy(url: str) -> () { Script.use_proxy(url) }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () { Script.poll(timeout_ms, mut out) }
 }
 
@@ -137,6 +143,7 @@ priv struct NetState {
     priv seen: Vec<Seen> = []
     priv conns: Vec<NetConn> = []
     priv now_ns: u64 = NET_START_NS
+    priv proxy: str = ""
 }
 
 @overflow(wrap)

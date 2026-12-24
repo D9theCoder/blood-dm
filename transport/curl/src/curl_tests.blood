@@ -224,6 +224,36 @@ test "each edge address has its own connections" {
         }
     }
 }
+test "a proxy gets every request, except those to this PC, until it is taken away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 100 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            // Only the proxy can answer for this host.
+            let far = transport.Request { url: "http://files.invalid/file", edge_ip: .Some("127.0.0.3") }
+            transport.Transport.use_proxy("http://127.0.0.1:$port")
+            transport.Transport.start(0, far)
+            transport.Transport.start(1, transport.Request { url: test_url(port) })
+            let through = test_collect([0, 0])
+            transport.Transport.use_proxy("socks9://127.0.0.1:$port")
+            transport.Transport.start(0, far)
+            let bad = test_collect([0])
+            transport.Transport.use_proxy("")
+            transport.Transport.start(0, transport.Request { url: "http://files.invalid/file" })
+            let without = test_collect([0])
+            stop.store(true, .Release)
+            let _ = server.join()?
+            assert through[0].status == 200 && through[0].body_len == 100 && through[0].peer_ip == "127.0.0.1"
+            assert through[1].status == 200
+            assert bad[0].failed.is_some()
+            assert without[0].failed == .Some(.Resolve)
+        }
+    }
+}
+
 test "redirects are not followed and an old validator gets the whole file" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
         let stop = std.sync.Atomic.new(false)

@@ -42,6 +42,8 @@ pub shareable extern service Native {
         edge_ip: [u8],
         allow_compression: u32,
     ) -> u32 = "bdm_curl_start";
+    /// Counts for the requests that start after it. Answers 0 or an error kind.
+    fn set_proxy(ctx: u64, proxy: [u8]) -> u32 = "bdm_curl_set_proxy";
     fn cancel(ctx: u64, id: u64) -> () = "bdm_curl_cancel";
     fn hold(ctx: u64, id: u64, on: u32) -> () = "bdm_curl_hold";
     fn poll(
@@ -59,6 +61,9 @@ priv struct CurlState {
     /// The C context, or 0 before the first request.
     priv ctx: u64 = 0
     priv workers: u32 = 0
+    priv proxy: str = ""
+    /// The C context does not have the current proxy yet.
+    priv proxy_new: bool = false
     /// Failures found by `start`, delivered by the next `poll`.
     priv pending: Vec<transport.Event> = []
     priv raw: Vec<CurlEvent> = []
@@ -80,6 +85,12 @@ pub layer Client: transport.Transport needs { Native, std.sys.Clock } {
     }
     fn hold(id: u64, on: bool) -> () {
         std.sync.Mutex.with(store, { mut s => curl_hold(mut s, id, on) })
+    }
+    fn use_proxy(url: str) -> () {
+        std.sync.Mutex.with(store, { mut s =>
+            s.proxy = url.trim()
+            s.proxy_new = true
+        })
     }
     fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
         std.sync.Mutex.with(store, { mut s => curl_poll(mut s, timeout_ms, mut out) })
@@ -142,6 +153,14 @@ priv fn curl_start(mut s: CurlState, id: u64, req: transport.Request) needs { Na
     if s.ctx == 0 {
         s.pending.push(curl_failed(id, .Protocol, "libcurl did not start"))
         return
+    }
+    if s.proxy_new {
+        // A request past a proxy that the user wants would show their address.
+        if !curl_safe(s.proxy) || Native.set_proxy(s.ctx, s.proxy) != 0 {
+            s.pending.push(curl_failed(id, .Connect, "the proxy address cannot be used"))
+            return
+        }
+        s.proxy_new = false
     }
     let pool: u32 = if req.pool is .Dedicated { 0 } else { 1 }
     let code = Native.start(
