@@ -1,0 +1,365 @@
+namespace media
+
+/// Far more than a day of 1 s segments. A longer list is an attack or a mistake.
+priv const HLS_MAX_SEGMENTS: u64 = 200_000
+priv const HLS_MAX_SECONDS: f64 = 1.0e6
+
+priv struct HlsAttr {
+    name: str
+    value: str
+}
+
+/// The `AES-128` key that counts for the next segments. Without `iv`, the segment number is used.
+priv struct HlsKey {
+    url: str
+    iv: Option<[u8; 16]>
+}
+
+/// What a media playlist has said so far about the next segment.
+priv struct HlsState {
+    line: u64 = 0
+    key: Option<HlsKey> = .None
+    /// A protection that blood-dm cannot remove, unless `key` is there as another way.
+    drm: str = ""
+    init: Option<u32> = .None
+    number: u64 = 0
+    seconds: Option<f64> = .None
+    range: Option<HlsRange> = .None
+    gap: bool = false
+    discontinuity: bool = false
+    ended: bool = false
+}
+
+@derive(Copy)
+priv struct HlsRange {
+    len: u64
+    from: Option<u64>
+}
+
+/// Reads an HLS playlist from `url`. A master playlist gives tracks without segments: load their
+/// `playlist` and call `read_hls_segments`. A media playlist gives one complete track.
+pub fn parse_hls(text: str, url: str) -> Manifest fails { Error } {
+    let lines = hls_lines(text)?
+    for line in lines {
+        if hls_tag(line, "#EXT-X-STREAM-INF").is_some() { return hls_master(lines, url)? }
+    }
+    let m = Manifest { tracks: [Track { kind: .Video, id: "v0" }] }
+    m.duration_ms = hls_media(mut m.tracks[0], lines, url)?
+    m
+}
+
+/// Fills `t.segments` and `t.inits` from the media playlist `text` that was loaded from `url`.
+/// Returns the length of the track in milliseconds.
+pub fn read_hls_segments(mut t: Track, text: str, url: str) -> u64 fails { Error } {
+    hls_media(mut t, hls_lines(text)?, url)?
+}
+
+priv fn hls_lines(text: str) -> Vec<str> fails { Error } {
+    let lines = text.lines()
+    for i in 0..lines.len() { lines[i] = lines[i].trim() }
+    if lines.is_empty() || (lines[0] != "#EXTM3U" && lines[0] != "\u{feff}#EXTM3U") { fail Error.NotAManifest }
+    lines[0] = "#EXTM3U"
+    lines
+}
+
+/// The text after `tag:`, empty for a tag without a value, `.None` for another line.
+priv fn hls_tag(line: str, tag: str) -> Option<str> {
+    if !line.starts_with(tag) { return .None }
+    if line.len() == tag.len() { return .Some("") }
+    if line.byte(tag.len()) != ':' { return .None }
+    .Some(line[tag.len() + 1..].trim())
+}
+
+priv fn hls_bad(line: u64, what: str) -> Error { .Malformed { line, what: what.clone() } }
+
+/// Splits `A=1,B="x,y"`.
+priv fn hls_attrs(list: str, line: u64) -> Vec<HlsAttr> fails { Error } {
+    let out: Vec<HlsAttr> = []
+    let at: u64 = 0
+    while at < list.len() {
+        let equals = std.text.find_byte_in(list, at, list.len(), '=')
+        if equals == list.len() { fail hls_bad(line, "an attribute without a value") }
+        let name = list[at..equals].trim()
+        let from = equals + 1
+        let end = std.text.find_byte_in(list, from, list.len(), ',')
+        let value = list[from..end].trim()
+        if from < list.len() && list.byte(from) == '"' {
+            let close = std.text.find_byte_in(list, from + 1, list.len(), '"')
+            if close == list.len() { fail hls_bad(line, "a quote that does not end") }
+            value = list[from + 1..close].clone()
+            end = std.text.find_byte_in(list, close, list.len(), ',')
+        }
+        out.push(HlsAttr { name, value })
+        at = end + 1
+    }
+    out
+}
+
+priv fn hls_get(attrs: Vec<HlsAttr>, name: str) -> str {
+    for a in attrs {
+        if a.name == name { return a.value.clone() }
+    }
+    ""
+}
+
+priv fn hls_number(text: str, line: u64) -> u64 fails { Error } {
+    let n = (try std.num.parse_u64(text.trim())).ok()
+    n ?? fail hls_bad(line, "a number is expected")
+}
+
+priv fn hls_url(base: str, text: str, line: u64) -> str fails { Error } {
+    if text.is_empty() { fail hls_bad(line, "an address is missing") }
+    engine.resolve_redirect(base, text) ?? fail Error.Unsupported { what: "an address that is not HTTP, in line $line" }
+}
+
+/// `length[@offset]`
+priv fn hls_range(text: str, line: u64) -> HlsRange fails { Error } {
+    let at = std.text.find_byte_in(text, 0, text.len(), '@')
+    let len = hls_number(text[..at], line)?
+    if len == 0 { fail hls_bad(line, "an empty byte range") }
+    let from: Option<u64> = if at < text.len() { .Some(hls_number(text[at + 1..], line)?) } else { .None }
+    HlsRange { len, from }
+}
+
+priv fn hls_span(from: u64, len: u64, line: u64) -> engine.Span fails { Error } {
+    if len > std.i64.MAX.to_u64() || from > std.i64.MAX.to_u64() { fail hls_bad(line, "a byte range that is too large") }
+    engine.Span { start: from, end: from + len }
+}
+
+priv fn hls_iv(text: str, line: u64) -> [u8; 16] fails { Error } {
+    let digits: str = if text.starts_with("0x") || text.starts_with("0X") { text[2..].clone() } else { "" }
+    let iv: [u8; 16] = [0; 16]
+    if digits.is_empty() || digits.len() > 32 { fail hls_bad(line, "a wrong IV") }
+    for i in 0..digits.len() {
+        let .Some(nibble) = std.enc.hex_nibble(digits.byte(digits.len() - 1 - i)) else { fail hls_bad(line, "a wrong IV") }
+        let at = 15 - i / 2
+        iv[at] = iv[at] | (if i % 2 == 0 { nibble } else { nibble << 4 })
+    }
+    iv
+}
+
+priv fn hls_iv_of_number(number: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0u64..8 { iv[15 - i] = ((number >> (i * 8)) & 0xff).to_u8() }
+    iv
+}
+
+/// The name of the DRM system behind a `KEYFORMAT`.
+priv fn hls_drm(format: str, method: str) -> str {
+    let id = std.text.ascii_lower_str(format)
+    if id.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") { return "Widevine" }
+    if id.contains("9a04f079-9840-4286-ab92-e65be0885f95") || id.contains("playready") { return "PlayReady" }
+    if id.contains("streamingkeydelivery") { return "FairPlay" }
+    if format.is_empty() || id == "identity" { method.clone() } else { format.clone() }
+}
+
+priv fn hls_read_key(mut s: HlsState, attrs: Vec<HlsAttr>, url: str) fails { Error } {
+    let method = hls_get(attrs, "METHOD")
+    let format = hls_get(attrs, "KEYFORMAT")
+    if method == "NONE" {
+        s.key = .None
+        s.drm = ""
+        return
+    }
+    if method != "AES-128" || !(format.is_empty() || format == "identity") {
+        s.drm = hls_drm(format, method)
+        // `SAMPLE-AES` in the open format takes the place of an earlier open key.
+        if format.is_empty() || format == "identity" { s.key = .None }
+        return
+    }
+    let iv = hls_get(attrs, "IV")
+    s.key = .Some(HlsKey {
+        url: hls_url(url, hls_get(attrs, "URI"), s.line)?
+        iv: if iv.is_empty() { .None } else { .Some(hls_iv(iv, s.line)?) }
+    })
+}
+
+/// The key for the next bytes. Fails when they are protected in a way that has no open key.
+priv fn hls_key(s: HlsState) -> Option<HlsKey> fails { Error } {
+    if s.key.is_none() && !s.drm.is_empty() { fail Error.Drm { system: s.drm.clone() } }
+    s.key.clone()
+}
+
+priv fn hls_read_map(mut s: HlsState, mut t: Track, attrs: Vec<HlsAttr>, url: str) fails { Error } {
+    let init = Init { data: Resource { url: hls_url(url, hls_get(attrs, "URI"), s.line)? } }
+    let range = hls_get(attrs, "BYTERANGE")
+    if !range.is_empty() {
+        let r = hls_range(range, s.line)?
+        init.data.range = .Some(hls_span(r.from ?? 0, r.len, s.line)?)
+    }
+    if hls_key(s)? is .Some(k) {
+        // A header has no segment number, so its IV must be given.
+        let .Some(iv) = k.iv else { fail hls_bad(s.line, "an encrypted header without an IV") }
+        init.key = .Some(Key { url: k.url.clone(), iv })
+    }
+    let at = t.inits.find_index({ known => known == init })
+    if at.is_none() { t.inits.push(init) }
+    s.init = .Some((at ?? t.inits.len() - 1).to_u32())
+}
+
+priv fn hls_media(mut t: Track, lines: Vec<str>, url: str) -> u64 fails { Error } {
+    let s = HlsState {}
+    t.segments.clear()
+    t.inits.clear()
+    let total = 0.0
+    for i in 0..lines.len() {
+        s.line = i + 1
+        let line: str = lines[i]
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            total += hls_segment(mut s, mut t, line, url)?
+        } else if hls_tag(line, "#EXTINF") is .Some(value) {
+            let digits = value[..std.text.find_byte_in(value, 0, value.len(), ',')].trim()
+            let seconds = (try std.num.parse_f64(digits)).ok() ?? -1.0
+            if !(seconds >= 0.0 && seconds <= HLS_MAX_SECONDS) { fail hls_bad(s.line, "a wrong segment length") }
+            s.seconds = .Some(seconds)
+        } else if hls_tag(line, "#EXT-X-BYTERANGE") is .Some(value) {
+            s.range = .Some(hls_range(value, s.line)?)
+        } else if hls_tag(line, "#EXT-X-KEY") is .Some(value) {
+            hls_read_key(mut s, hls_attrs(value, s.line)?, url)?
+        } else if hls_tag(line, "#EXT-X-MAP") is .Some(value) {
+            hls_read_map(mut s, mut t, hls_attrs(value, s.line)?, url)?
+        } else if hls_tag(line, "#EXT-X-MEDIA-SEQUENCE") is .Some(value) {
+            s.number = hls_number(value, s.line)?
+        } else if hls_tag(line, "#EXT-X-DISCONTINUITY").is_some() {
+            s.discontinuity = true
+        } else if hls_tag(line, "#EXT-X-GAP").is_some() {
+            s.gap = true
+        } else if hls_tag(line, "#EXT-X-ENDLIST").is_some() || hls_tag(line, "#EXT-X-PLAYLIST-TYPE") == .Some("VOD") {
+            s.ended = true
+        } else if hls_tag(line, "#EXT-X-DEFINE").is_some() || hls_tag(line, "#EXT-X-SKIP").is_some() {
+            fail Error.Unsupported { what: "$line" }
+        }
+    }
+    if !s.ended { fail Error.Live }
+    if t.segments.is_empty() { fail hls_bad(0, "a playlist without segments") }
+    (total * 1000.0).to_u64()
+}
+
+/// Adds the segment at `address` and returns its length in seconds.
+priv fn hls_segment(mut s: HlsState, mut t: Track, address: str, url: str) -> f64 fails { Error } {
+    let .Some(seconds) = s.seconds else { fail hls_bad(s.line, "a segment without a length") }
+    if t.segments.len() == HLS_MAX_SEGMENTS { fail Error.Unsupported { what: "more than $HLS_MAX_SEGMENTS segments" } }
+    let number = s.number
+    let given = s.range
+    let gap = s.gap
+    s.number = number.saturating_add(1)
+    s.seconds = .None
+    s.range = .None
+    s.gap = false
+    // The server says that it does not have this one.
+    if gap { return 0.0 }
+
+    let data = Resource { url: hls_url(url, address, s.line)? }
+    if given is .Some(r) {
+        let from = r.from ?? 0
+        if r.from.is_none() {
+            // Without an offset the range goes on where the one before it ended.
+            let last = t.segments.len()
+            let before: Option<engine.Span> = if last > 0 && t.segments[last - 1].data.url == data.url { t.segments[last - 1].data.range } else { .None }
+            let .Some(span) = before else { fail hls_bad(s.line, "a byte range without a start") }
+            from = span.end
+        }
+        data.range = .Some(hls_span(from, r.len, s.line)?)
+    }
+    let key: Option<Key> = .None
+    if hls_key(s)? is .Some(k) { key = .Some(Key { url: k.url.clone(), iv: k.iv ?? hls_iv_of_number(number) }) }
+    t.segments.push(Segment {
+        data
+        key
+        init: s.init
+        duration_ms: (seconds * 1000.0).to_u64()
+        discontinuity: s.discontinuity
+    })
+    s.discontinuity = false
+    seconds
+}
+
+priv fn hls_master(lines: Vec<str>, url: str) -> Manifest fails { Error } {
+    let m = Manifest {}
+    let videos: u64 = 0
+    let others: u64 = 0
+    let waiting: Option<Track> = .None
+    for i in 0..lines.len() {
+        let line: str = lines[i]
+        let no = i + 1
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            let .Some(t) = waiting.clone() else { fail hls_bad(no, "an address that no tag announces") }
+            waiting = .None
+            t.playlist = .Some(hls_url(url, line, no)?)
+            m.tracks.push(t)
+        } else if hls_tag(line, "#EXT-X-STREAM-INF") is .Some(value) {
+            waiting = .Some(hls_variant(hls_attrs(value, no)?, "v$videos", no)?)
+            videos += 1
+        } else if hls_tag(line, "#EXT-X-MEDIA") is .Some(value) {
+            let attrs = hls_attrs(value, no)?
+            let kind: Kind = match hls_get(attrs, "TYPE") {
+                "AUDIO" => .Audio
+                "SUBTITLES" => .Subtitle
+                // Closed captions are inside the video, and other video angles are variants too.
+                _ => continue
+            }
+            let address = hls_get(attrs, "URI")
+            // Without an address the sound is inside the video segments.
+            if address.is_empty() { continue }
+            m.tracks.push(Track {
+                kind
+                id: if kind == .Audio { "a$others" } else { "s$others" }
+                name: hls_get(attrs, "NAME")
+                language: hls_get(attrs, "LANGUAGE")
+                is_default: hls_get(attrs, "DEFAULT") == "YES"
+                audio_group: if kind == .Audio { hls_get(attrs, "GROUP-ID") } else { "" }
+                subtitle_group: if kind == .Subtitle { hls_get(attrs, "GROUP-ID") } else { "" }
+                playlist: .Some(hls_url(url, address, no)?)
+            })
+            others += 1
+        } else if hls_tag(line, "#EXT-X-DEFINE").is_some() {
+            fail Error.Unsupported { what: "$line" }
+        }
+    }
+    // A group whose tracks are all inside the video is no choice.
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].kind != .Video { continue }
+        if !hls_has_group(m, .Audio, m.tracks[i].audio_group) { m.tracks[i].audio_group = "" }
+        if !hls_has_group(m, .Subtitle, m.tracks[i].subtitle_group) { m.tracks[i].subtitle_group = "" }
+    }
+    m
+}
+
+priv fn hls_has_group(m: Manifest, kind: Kind, group: str) -> bool {
+    for t in m.tracks {
+        if t.kind == kind && (if kind == .Audio { t.audio_group == group } else { t.subtitle_group == group }) { return true }
+    }
+    false
+}
+
+priv fn hls_variant(attrs: Vec<HlsAttr>, id: str, line: u64) -> Track fails { Error } {
+    let t = Track {
+        kind: .Video
+        id: id.clone()
+        name: hls_get(attrs, "NAME")
+        codecs: hls_get(attrs, "CODECS")
+        audio_group: hls_get(attrs, "AUDIO")
+        subtitle_group: hls_get(attrs, "SUBTITLES")
+        bandwidth: hls_number(hls_get(attrs, "BANDWIDTH"), line)?
+        frame_rate: (try std.num.parse_f64(hls_get(attrs, "FRAME-RATE"))).ok() ?? 0.0
+    }
+    let size = hls_get(attrs, "RESOLUTION")
+    if (try size.split_once("x")).ok() is .Some(pair) {
+        t.width = (try std.num.parse_u32(pair.before)).ok() ?? 0
+        t.height = (try std.num.parse_u32(pair.after)).ok() ?? 0
+    } else if !t.codecs.is_empty() && !hls_has_video(t.codecs) {
+        t.kind = .Audio
+    }
+    t
+}
+
+priv fn hls_has_video(codecs: str) -> bool {
+    for codec in codecs.split(",") {
+        for start in ["avc", "hvc", "hev", "dvh", "dva", "vp0", "vp8", "vp9", "av01", "mp4v"] {
+            if codec.trim().starts_with(start) { return true }
+        }
+    }
+    false
+}

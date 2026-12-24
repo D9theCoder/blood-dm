@@ -1,0 +1,88 @@
+namespace media
+
+/// A part of a file on the server, or the whole file without `range`.
+@derive(Eq, Show)
+pub struct Resource {
+    pub url: str
+    pub range: Option<engine.Span> = .None
+}
+
+/// HLS `AES-128`: the whole segment is AES-128-CBC with PKCS#7 padding, and the server gives the
+/// 16-byte key openly at `url`. No other encryption is supported.
+@derive(Eq, Show)
+pub struct Key {
+    pub url: str
+    pub iv: [u8; 16]
+}
+
+/// The header of an fMP4 stream (`EXT-X-MAP`, DASH `Initialization`). It goes in front of the
+/// segments that name it.
+@derive(Eq, Show)
+pub struct Init {
+    pub data: Resource
+    pub key: Option<Key> = .None
+}
+
+@derive(Eq, Show)
+pub struct Segment {
+    pub data: Resource
+    pub key: Option<Key> = .None
+    /// Place in `Track.inits` of the header that this segment needs.
+    pub init: Option<u32> = .None
+    pub duration_ms: u64 = 0
+    /// The timestamps start again here, so the remuxer has to join two parts.
+    pub discontinuity: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Video, with or without its sound in the same segments.
+    Video
+    Audio
+    Subtitle
+}
+
+/// One stream that the user can choose.
+@derive(Eq, Show)
+pub struct Track {
+    pub kind: Kind
+    /// Unique in its manifest.
+    pub id: str
+    pub name: str = ""
+    pub language: str = ""
+    /// Bits per second. 0 when the manifest does not say.
+    pub bandwidth: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub frame_rate: f64 = 0.0
+    pub codecs: str = ""
+    /// What the manifest marks for players without a choice of their own.
+    pub is_default: bool = false
+    /// For a video track: the group of audio tracks that belongs to it. For an audio or subtitle
+    /// track: its group. Empty when the video has its own sound, or nothing belongs together.
+    pub audio_group: str = ""
+    pub subtitle_group: str = ""
+    /// HLS only: the playlist with the segments, when they are not here yet.
+    pub playlist: Option<str> = .None
+    pub inits: Vec<Init> = []
+    pub segments: Vec<Segment> = []
+}
+
+@derive(Eq, Show)
+pub struct Manifest {
+    pub tracks: Vec<Track> = []
+    pub duration_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Neither an HLS playlist nor a DASH manifest.
+    NotAManifest
+    /// The manifest is broken. `line` counts from 1; 0 when no line can be named.
+    Malformed { line: u64, what: str }
+    /// Protected by a DRM system, which blood-dm does not touch.
+    Drm { system: str }
+    /// The stream is still running, so it has no end to download to.
+    Live
+    Unsupported { what: str }
+}

@@ -1,0 +1,10 @@
+/// Reads HLS and DASH manifests: pure text in, segment lists out. No I/O.
+Package {
+    name: "media"
+    caps: []
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "xml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
