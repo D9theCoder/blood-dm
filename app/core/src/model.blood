@@ -156,6 +156,8 @@ pub struct Model {
     pub glides: Glides = Glides {}
     /// The width of the window in pixels of the screen.
     pub pixels: f32 = 1100.0
+    /// The window is minimized, so nobody sees what moves.
+    pub away: bool = false
     /// Windows runs without animations.
     pub still: bool = false
 }
@@ -171,6 +173,8 @@ pub enum Msg {
     /// The width of the window in pixels of the screen.
     Sized(f32)
     Arrived(queue.Snapshot)
+    /// The downloads that run, from `Queue.running`.
+    Moved(queue.Snapshot)
     /// The stored settings, once at the start.
     Stored(Vec<str>)
     Trouble(str)
@@ -395,21 +399,31 @@ priv fn select(mut m: Model, id: i64) {
 }
 
 priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
-    let old_limit = m.saved[LIMIT_ROW].clone()
-    let new_limit = limit_text(snapshot.limit_bps)
-    if m.drafts[LIMIT_ROW] == old_limit { m.drafts[LIMIT_ROW] = new_limit.clone() }
-    m.saved[LIMIT_ROW] = new_limit
     m.snapshot = snapshot
     refilter(mut m)
-    remember_speeds(mut m)
-    m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still { 0.0 } else { m.pixels })
-    take_answer(mut m)
+    use_news(mut m)
     match m.dialog {
         .Remove { id } => if find(m, id).is_none() { m.dialog = .None }
         // The browser can bring the new link first.
         .Relink { id } => if m.snapshot.items.find_index({ it => it.id == id && it.status == .NeedsRefresh }).is_none() { m.dialog = .None }
         _ => {}
     }
+}
+
+/// Between two whole snapshots. No download comes, goes or gets another status here.
+priv fn move_on(mut m: Model, move part: queue.Snapshot) {
+    if m.snapshot.update(move part) && !m.search.is_empty() { refilter(mut m) }
+    use_news(mut m)
+}
+
+priv fn use_news(mut m: Model) {
+    let old_limit = m.saved[LIMIT_ROW].clone()
+    let new_limit = limit_text(m.snapshot.limit_bps)
+    if m.drafts[LIMIT_ROW] == old_limit { m.drafts[LIMIT_ROW] = new_limit.clone() }
+    m.saved[LIMIT_ROW] = new_limit
+    remember_speeds(mut m)
+    m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still || m.away { 0.0 } else { m.pixels })
+    take_answer(mut m)
 }
 
 priv fn find(m: Model, id: i64) -> Option<u64> { m.snapshot.items.find_index({ item => item.id == id }) }
@@ -537,6 +551,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Beat => m.glides.step()
         .Sized(pixels) => m.pixels = pixels
         .Arrived(snapshot) => arrive(mut m, move snapshot)
+        .Moved(part) => move_on(mut m, move part)
         .Stored(values) => {
             m.use_settings(values)
             // A link from the start of the program can be here before the settings.

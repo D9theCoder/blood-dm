@@ -36,7 +36,7 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
     f
 }
 
-priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { system.Shell } {
     let was = d.model.dialog
     on(mut d.model, move msg, mut d.orders)
@@ -45,12 +45,14 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut
         cmds.focus(focus_id(d.model))
     }
     for ask in std.mem.replace(mut d.model.asks, []) { answer(mut d, ask) }
-    send_orders(mut d, mail)
+    send_orders(mut d, mail, bells)
 }
 
-priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) {
+priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>) {
+    if d.orders.is_empty() { return }
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
     d.orders.clear()
+    ring(bells, .Worker)
 }
 
 priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
@@ -97,7 +99,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
         }
     }
-    let News { snapshot, settings, trouble } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, trouble } = mail.with({ mut m => m.take_news() })
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)
         changed = true
@@ -111,6 +113,13 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
         if s != d.model.snapshot || s.items.any({ item => item.status == .Active }) { changed = true }
         on(mut d.model, .Arrived(s), mut d.orders)
     }
+    if move running is .Some(part) {
+        let old = d.model.snapshot
+        if !part.items.is_empty() || part.answer != old.answer || part.limit_bps != old.limit_bps || part.on_battery != old.on_battery {
+            changed = true
+        }
+        on(mut d.model, .Moved(part), mut d.orders)
+    }
     on(mut d.model, .Tick, mut d.orders)
     if d.model.dialog != dialog { d.refocus = true }
     changed || d.refocus || !d.orders.is_empty() || d.model.notice.is_empty() != silent
@@ -118,7 +127,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
-pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
+pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags) -> u8
     needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
     desktop.model.still = system.Look.reduced_motion()
@@ -137,8 +146,8 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
         })
         sh.on_change({ info => .Sized(info.w * info.scale) })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
-        if d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
-    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
+        if !d.model.away && d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
+    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
             // Windows 10 has no Variable faces.
@@ -163,14 +172,24 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
         let now = std.sys.Clock.now()
         if now >= due {
             due = now + TICK_MS.to_u64() * 1_000_000
-            if tick(mut desktop, mail) { r.invalidate(ui.app.MAIN) }
+            let was_away = desktop.model.away
+            let corner: Option<(f32, f32)> = .None
+            let _ = r.with_window(ui.app.MAIN, { mut w => corner = w.panel_origin() })
+            desktop.model.away = is_minimized(corner)
+            // Drawing is most of what the window costs, and the model stays new without it.
+            let new = tick(mut desktop, mail) && (!desktop.model.away || desktop.refocus)
+            if new || (was_away && !desktop.model.away) { r.invalidate(ui.app.MAIN) }
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
-        send_orders(mut desktop, mail)
+        send_orders(mut desktop, mail, bells)
         r.set_idle_wait_ms((due - now) / 1_000_000 + 1)
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }
+
+/// Windows moves a minimized window to -32000 in both directions. Here that is divided by the scale, 5 at most.
+priv fn is_minimized(corner: Option<(f32, f32)>) -> bool { corner is .Some((x, y)) && x <= -6400.0 && y <= -6400.0 }
+
 /// A folder that Windows does not know stays empty, and its use then fails with a text in the window.
 pub fn places_of(data: str) -> Places needs { system.Folders } {
     let own = if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }

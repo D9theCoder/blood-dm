@@ -2,6 +2,8 @@ namespace app.core
 
 const PUBLISH_NS: u64 = 250_000_000
 const STEP_MS: u64 = 100
+/// The longest sleep while there is nothing to do. The battery has no bell.
+const REST_NS: u64 = 1_000_000_000
 
 /// The folders the worker uses.
 pub struct Places {
@@ -18,6 +20,13 @@ priv struct Worker {
     folder: str
     now: u64 = 0
     published: Option<u64> = .None
+    /// `Queue.changes` of the last whole snapshot.
+    changes: Option<u64> = .None
+    /// The last snapshot shows a queue that has nothing to do, so it stays true.
+    settled: bool = false
+    /// The worker has just slept instead of the transport.
+    rested: bool = false
+    battery: bool = false
     /// The PC is kept awake.
     awake: bool = false
     /// Expired downloads that the browser started again, and what they had by then.
@@ -29,22 +38,22 @@ priv struct Worker {
 pub fn give_way() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
 
 /// Runs the queue until `stop`, and beside it the slow programs that it needs. The only code that touches the
-/// database and the files.
-pub fn work(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+/// database and the files. Ring for the worker after `stop`.
+pub fn work(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places)
     needs {
         transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark,
         std.sys.Fs, std.sys.Clock, std.tasks.Tasks
     } {
     let bench = std.sync.Mutex.new(film.Bench.new())
     let signals = film.Signals.new()
-    let idle = std.sync.Atomic.new<bool>(false)
+    let shifts = Shifts {}
     scope {
-        let joins = fork { film.join_parts(bench, signals, idle) }
-        let pages = fork { film.read_pages(bench, signals, idle) }
-        let hashes = fork { film.hash_files(bench, signals, idle) }
+        let joins = fork { while shift_next(shifts, bells, .Joins) { film.join_parts(bench, signals, shifts.joins) } }
+        let pages = fork { while shift_next(shifts, bells, .Pages) { film.read_pages(bench, signals, shifts.pages) } }
+        let hashes = fork { while shift_next(shifts, bells, .Hashes) { film.hash_files(bench, signals, shifts.hashes) } }
         give_way()
-        provide { film.Helper.Programs(bench, signals) } { work_with(mail, stop, places) }
-        idle.store(true, .Release)
+        provide { film.Helper.Programs(bench, signals), Called(shifts, bells) } { work_with(mail, bells, stop, places, shifts) }
+        shifts_close(shifts, bells)
         std.tasks.Task.join_ok(move joins)
         std.tasks.Task.join_ok(move pages)
         std.tasks.Task.join_ok(move hashes)
@@ -52,10 +61,10 @@ pub fn work(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: 
     let _ = std.sync.Mutex.into_inner(move bench)
 }
 
-priv fn work_with(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+priv fn work_with(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places, shifts: Shifts)
     needs { queue.Services, power.Power } {
     let trouble = try {
-        work_on(mail, stop, places)?
+        work_on(mail, bells, stop, places, shifts)?
         ""
     } catch {
         std.sys.IoError { path, kind } => "Cannot use the data folder $path: ${kind.message()}"
@@ -66,16 +75,24 @@ priv fn work_with(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, pl
         let _ = m.close()
         m.refuse_waiting()
     })
+    ring(bells, .Listener)
 }
 
-priv fn work_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+priv fn work_on(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places, shifts: Shifts)
     needs { queue.Services, power.Power } fails { bsqlite.Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(places.data)?
     let s = store.Store.open(std.path.join(places.data, "blood-dm.db"))?
     defer store.Store.close(move s)
     let w = worker_open(mail, mut s, places)?
-    while !stop.load(.Acquire) { worker_turn(mut w, mut s, mail) }
-    worker_end(mut w, mut s, mail)?
+    while !stop.load(.Acquire) {
+        worker_turn(mut w, mut s, mail, bells)
+        w.rested = w.q.idle()
+        if w.rested {
+            shifts_end(shifts)
+            let _ = await_ring(bells, .Worker, REST_NS)
+        }
+    }
+    worker_end(mut w, mut s, mail, bells)?
 }
 
 priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: Places) -> Worker
@@ -84,17 +101,18 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
-    q.power(power.Power.on_battery())
+    let battery = power.Power.on_battery()
+    q.power(battery)
     mail.with({ mut m => m.show_settings(settings.clone()) })
-    Worker { q: move q, places: places.clone(), folder }
+    Worker { q: move q, places: places.clone(), folder, battery }
 }
 
-priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
+priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
     needs { queue.Services, power.Power } {
     let work = mail.with({ mut m => m.take_work() })
     let changed = !work.orders.is_empty() || !work.calls.is_empty()
-    let failure = carry_out(mut w, mut s, mail, work)
-    let stepped = try w.q.step(mut s, STEP_MS)
+    let failure = carry_out(mut w, mut s, mail, bells, work)
+    let stepped = try w.q.step(mut s, if w.rested { 0 } else { STEP_MS })
     match stepped {
         .Ok(at) => w.now = at
         .Err(e) => failure = .Some("$e")
@@ -110,17 +128,22 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
     }
     let trouble = if failure is .Some(text) { "The download list is not saved: $text" } else { "" }
     mail.with({ mut m => m.set_store_trouble(trouble) })
-    if changed || w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS {
-        w.q.power(power.Power.on_battery())
-        publish(mut w, mail)
+    let still = w.q.idle()
+    let due = w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS
+    if due || changed || w.rested {
+        let battery = power.Power.on_battery()
+        if battery != w.battery { w.settled = false }
+        w.battery = battery
+        w.q.power(battery)
     }
+    if changed || (still && !w.settled) || (!still && due) { publish(mut w, mail) }
 }
 
 /// What the user asked for just before the window closed still counts.
-priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
+priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
     needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let last = mail.with({ mut m => m.close() })
-    let _ = carry_out(mut w, mut s, mail, last)
+    let _ = carry_out(mut w, mut s, mail, bells, last)
     let ended = try w.q.shutdown(mut s)
     if w.awake { power.Power.release() }
     w.awake = false
@@ -130,13 +153,21 @@ priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailb
 
 priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
     w.published = .Some(w.now)
+    w.settled = w.q.idle()
+    let changes = w.q.changes()
+    if w.changes == .Some(changes) {
+        let part = w.q.running(w.now)
+        mail.with({ mut m => m.publish_running(std.mem.replace(mut part, queue.Snapshot {})) })
+        return
+    }
+    w.changes = .Some(changes)
     let snapshot = w.q.snapshot(w.now)
     let refreshes = w.q.waiting_for_refresh()
-    mail.with({ mut m => m.publish(snapshot.clone(), refreshes.clone()) })
+    mail.with({ mut m => m.publish(std.mem.replace(mut snapshot, queue.Snapshot {}), std.mem.replace(mut refreshes, [])) })
 }
 
 /// Returns the text of the last store error.
-priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, work: Work) -> Option<str>
+priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, work: Work) -> Option<str>
     needs { queue.Services } {
     let failure: Option<str> = .None
     for o in work.orders {
@@ -160,6 +191,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
         if done is .Err(e) { failure = .Some("$e") }
         let reply = done.ok() ?? .Refused
         mail.with({ mut m => m.answer(c.no, reply) })
+        ring(bells, .Listener)
     }
     failure
 }

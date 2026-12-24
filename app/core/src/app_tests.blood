@@ -466,6 +466,8 @@ test "a tick takes links from other starts, but only when the guard is on" {
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
     provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         let cmds = ui.Cmds.new<Msg>()
         let alone = Desktop {}
         let _ = tick(mut alone, mail)
@@ -473,7 +475,7 @@ test "a tick takes links from other starts, but only when the guard is on" {
         let d = Desktop { guarded: true, refocus: false }
         assert tick(mut d, mail) && d.refocus
         assert d.model.dialog == .Add && d.model.add_url == "https://h/a" && d.model.offered.is_empty()
-        update(mut d, mail, .ConfirmAdd, mut cmds)
+        update(mut d, mail, bells, .ConfirmAdd, mut cmds)
         assert mail.with({ mut m => m.take_work() }).orders == [
             .Ask { url: "https://h/a" }
             .Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: "" }
@@ -492,15 +494,17 @@ test "the first focus goes to the add dialog when a link is there, else to the l
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
     provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         for (link, want) in [("https://h/a", dialog_id().child("form").child("url")), ("", list_id())] {
             let d = Desktop {}
             if link != "" { on(mut d.model, .Offer(link.clone()), mut d.orders) }
             let cmds = ui.Cmds.new<Msg>()
-            update(mut d, mail, .Settle, mut cmds)
+            update(mut d, mail, bells, .Settle, mut cmds)
             let effect = cmds.pop()
             assert effect is .Some(.Focus { key }) && key == want
             assert cmds.is_empty()
-            update(mut d, mail, .Settle, mut cmds)
+            update(mut d, mail, bells, .Settle, mut cmds)
             assert cmds.is_empty()
         }
         let _ = std.sync.Mutex.into_inner(move mail)
@@ -523,13 +527,15 @@ test "a tick brings the answers of Windows, and a button reaches Windows" {
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([.FolderNotChosen, .Missing { path: "x" }])
     provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(true), std.sys.Clock.Fixed } {
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         let cmds = ui.Cmds.new<Msg>()
         let d = Desktop { model: with(6) }
         assert tick(mut d, mail)
         assert d.model.still && d.model.notice == "The file is no longer there. It was moved or deleted."
-        update(mut d, mail, .Activate, mut cmds)
-        update(mut d, mail, .Do { id: 6, deed: .OpenFolder }, mut cmds)
-        update(mut d, mail, .PickFolder(.Settings), mut cmds)
+        update(mut d, mail, bells, .Activate, mut cmds)
+        update(mut d, mail, bells, .Do { id: 6, deed: .OpenFolder }, mut cmds)
+        update(mut d, mail, bells, .PickFolder(.Settings), mut cmds)
         let path = std.path.join("D:\\d", "zeta.pdf")
         assert calls.with({ mut c => c.clone() }) == [
             .OpenFile { path: path.clone() }
@@ -537,7 +543,7 @@ test "a tick brings the answers of Windows, and a button reaches Windows" {
             .ChooseFolder { title: "Choose a folder for downloads", start: "" }
         ]
         assert d.model.asks.is_empty() && !d.wants_clipboard
-        update(mut d, mail, .Paste, mut cmds)
+        update(mut d, mail, bells, .Paste, mut cmds)
         assert d.wants_clipboard
         let _ = std.sync.Mutex.into_inner(move mail)
     }
@@ -587,6 +593,14 @@ test "a tick asks for a new picture only when there is something new" {
             assert tick(mut d, mail)
         }
 
+        mail.with({ mut m => m.publish_running(running.clone()) })
+        assert tick(mut d, mail)
+        for (part, new) in [(queue.Snapshot { on_battery: true }, true), (queue.Snapshot { on_battery: true }, false)] {
+            mail.with({ mut m => m.publish_running(part.clone()) })
+            assert tick(mut d, mail) == new
+        }
+        assert d.model.snapshot.items.len() == 1
+
         mail.with({ mut m => m.set_store_trouble("no") })
         assert tick(mut d, mail) && !tick(mut d, mail)
         events.with({ mut e => e.push(.Missing { path: "x" }) })
@@ -598,4 +612,19 @@ test "a tick asks for a new picture only when there is something new" {
     let _ = std.sync.Mutex.into_inner(move messages)
     let _ = std.sync.Mutex.into_inner(move calls)
     let _ = std.sync.Mutex.into_inner(move events)
+}
+
+test "what runs changes its rows only, and a new name can end a match" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "a.bin", .Complete), item(2, "b.bin", .Active)] }))
+    let _ = send(mut m, .Search("b.b"))
+    assert m.shown == [1] && m.counts == [2, 1, 1]
+    let moved = item(2, "b.bin", .Active)
+    moved.done += 1
+    let _ = send(mut m, .Moved(queue.Snapshot { items: [moved.clone()], bps: 7.0 }))
+    assert m.snapshot.items[1] == moved && m.snapshot.items[0].name == "a.bin" && m.snapshot.bps == 7.0 && m.shown == [1]
+    moved.name = "c.bin"
+    moved.url = "https://h.example/c.bin"
+    let _ = send(mut m, .Moved(queue.Snapshot { items: [moved.clone(), item(9, "gone", .Active)] }))
+    assert m.shown.is_empty() && m.snapshot.items.len() == 2
 }

@@ -60,8 +60,21 @@ priv fn test_fault(q: Queue) -> str {
 
 priv fn test_step(mut q: Queue, mut s: store.Store, ms: u64)
     needs { Services } fails { bsqlite.Error } {
+    let last = q.snapshot(q.now_ns)
+    let changes = q.changes()
     let _ = q.step(mut s, ms)?
-    assert test_fault(q) == ""
+    assert test_fault(q) == "" && test_kept_up(q, move last, changes)
+}
+
+/// Whether `last` with what runs now is as good as a whole new snapshot, or the queue says that it is not.
+priv fn test_kept_up(q: Queue, move last: Snapshot, changes: u64) -> bool {
+    if q.changes() != changes { return true }
+    let _ = last.update(q.running(q.now_ns))
+    let whole = q.snapshot(q.now_ns)
+    // The sum depends on the order.
+    if std.f64.abs(last.bps - whole.bps) > 1.0 { return false }
+    last.bps = whole.bps
+    last == whole
 }
 
 priv fn test_run_ms(mut q: Queue, mut s: store.Store, ms: u64)
@@ -252,6 +265,32 @@ priv fn test_crash() -> engine.SpanSet
     let done = s.ranges(id)?
     assert done.total() > MIB && done.total() < test_item(q, id)?.done
     done
+}
+
+test "a fast download waits longer between two saves, but never more than 10 seconds" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = test_page("a", 1, 64 * MIB)
+        p.bps = MIB / 4
+        transport.scripted.Script.page(p)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = q.add(mut s, 0, test_add("a"))?
+        test_run_ms(mut q, mut s, 1000)?
+        let saved = q.runs[0].saved_ns
+        // As if this much had come since the last save.
+        q.runs[0].seen_total = q.runs[0].saved_total + CHECKPOINT_BIG
+        save_most_due(mut q, mut s, saved + CHECKPOINT_NS)
+        assert q.runs[0].saved_ns == saved
+        save_most_due(mut q, mut s, saved + CHECKPOINT_BIG_NS)
+        assert q.runs[0].saved_ns == saved + CHECKPOINT_BIG_NS
+        q.runs[0].seen_total += 1
+        save_most_due(mut q, mut s, saved + CHECKPOINT_BIG_NS + CHECKPOINT_NS)
+        assert q.runs[0].saved_ns == saved + CHECKPOINT_BIG_NS + CHECKPOINT_NS
+        q.shutdown(mut s)?
+    }
 }
 
 test "after a crash only the missing bytes are fetched" {
@@ -712,6 +751,9 @@ priv fn test_story(seed: u64) -> str
     defer store.Store.close(move s)
     let q = Queue.load(mut s)?
     let added: u64 = 0
+    // What a window would show that takes the whole list only when it has to.
+    let shown = q.snapshot(q.now_ns)
+    let changes = q.changes()
     for _ in 0u64..60 {
         if added < STORY_FILES && test_draw(mut rng, 4) == 0 {
             let _ = q.add(mut s, q.now_ns, test_add("f$added"))?
@@ -722,6 +764,9 @@ priv fn test_story(seed: u64) -> str
             let _ = q.step(mut s, test_draw(mut rng, 300))?
             let fault = test_fault(q)
             if !fault.is_empty() { return fault }
+            if !test_kept_up(q, shown.clone(), changes) { return "a change is missing in the list" }
+            shown = q.snapshot(q.now_ns)
+            changes = q.changes()
         }
     }
     q.order(mut s, q.now_ns, .Limit { id: .None, bps: 0 })?

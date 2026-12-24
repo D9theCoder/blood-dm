@@ -6,6 +6,7 @@ pub fn main() -> u8
     let ids: Vec<str> = [ipc.EXTENSION_ID.clone()]
     let stop = std.sync.Atomic.new<bool>(false)
     let mail = std.sync.Mutex.new(app.core.Mailbox.new())
+    let bells = app.core.Bells.new()
     let status: u8 = 0
     // Blood takes foreign layers only here, so the worker and the listener borrow theirs.
     provide {
@@ -33,18 +34,20 @@ pub fn main() -> u8
         if !flags.data.is_empty() || system.Instance.claim() {
             let places = app.core.places_of(flags.data)
             scope {
-                let worker = fork { app.core.work(mail, stop, places) }
-                let listener = fork { app.core.listen(mail, stop, places.data, ids) }
+                let worker = fork { app.core.work(mail, bells, stop, places) }
+                let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
                 app.core.give_way()
-                provide { ui.WindowHost } { status = app.core.show(mail, flags) }
+                provide { ui.WindowHost } { status = app.core.show(mail, bells, flags) }
                 stop.store(true, .Release)
+                app.core.ring(bells, .Worker)
+                std.tasks.Task.cancel(move listener)
                 std.tasks.Task.join_ok(move worker)
-                std.tasks.Task.join_ok(move listener)
             }
         } else {
             let _ = system.Instance.forward(flags.link)
         }
     }
+    app.core.close_bells(move bells)
     let _ = std.sync.Mutex.into_inner(move mail)
     status
 }

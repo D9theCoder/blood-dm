@@ -16,7 +16,10 @@ priv fn exact(path: str) -> bool needs { std.sys.Fs } {
 priv fn wait_for(mail: std.sync.Mutex<app.core.Mailbox>, wanted: (queue.Item) -> bool) -> bool needs { std.sys.Clock } {
     let seen = "nothing"
     for _ in 0..500 {
-        if mail.with({ mut m => m.take_news() }).snapshot is .Some(s) {
+        let app.core.News { snapshot, running, .. } = mail.with({ mut m => m.take_news() })
+        // There is only one download, so what runs is the whole list too.
+        let list = if snapshot.is_some() { move snapshot } else { move running }
+        if list is .Some(s) {
             if s.items.len() > 0 {
                 if wanted(s.items[0]) { return true }
                 seen = "${s.items[0].status} ${s.items[0].done} of ${s.items[0].size}, ${s.items[0].lanes.len()} lanes, ${s.items[0].error}"
@@ -28,7 +31,10 @@ priv fn wait_for(mail: std.sync.Mutex<app.core.Mailbox>, wanted: (queue.Item) ->
     false
 }
 
-priv fn put(mail: std.sync.Mutex<app.core.Mailbox>, o: queue.Order) { mail.with({ mut m => m.order(o.clone()) }) }
+priv fn put(mail: std.sync.Mutex<app.core.Mailbox>, bells: std.sync.Mutex<app.core.Bells>, o: queue.Order) {
+    mail.with({ mut m => m.order(o.clone()) })
+    app.core.ring(bells, .Worker)
+}
 
 priv fn close_mail(move mail: std.sync.Mutex<app.core.Mailbox>) { let _ = std.sync.Mutex.into_inner(move mail) }
 
@@ -55,6 +61,8 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
         let (socket, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move socket)
         let options = loopback.ServerOptions { size: SIZE, link_bps: 4_000_000 }
+        let bells = app.core.Bells.new()
+        defer app.core.close_bells(move bells)
         let server_stop = std.sync.Atomic.new<bool>(false)
         let first_stop = std.sync.Atomic.new<bool>(false)
         let second_stop = std.sync.Atomic.new<bool>(false)
@@ -64,21 +72,23 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
         defer close_mail(move second)
         scope {
             let server = fork { loopback.serve(socket, options, server_stop)? }
-            let one = fork { app.core.work(first, first_stop, places) }
-            put(first, .Add { url: "http://127.0.0.1:$port/file", dir: "", name: .Some("f.bin"), film: .None, sha256: "" })
+            let one = fork { app.core.work(first, bells, first_stop, places) }
+            put(first, bells, .Add { url: "http://127.0.0.1:$port/file", dir: "", name: .Some("f.bin"), film: .None, sha256: "" })
             let started = wait_for(first, { i => i.done > 500_000 })
-            put(first, .Pause { id: 1 })
+            put(first, bells, .Pause { id: 1 })
             let paused = wait_for(first, { i => i.status == .Paused && i.lanes.is_empty() })
-            put(first, .Resume { id: 1 })
+            put(first, bells, .Resume { id: 1 })
             let resumed = wait_for(first, { i => i.status == .Active && i.done > 1_500_000 })
             first_stop.store(true, .Release)
+            app.core.ring(bells, .Worker)
             std.tasks.Task.join_ok(move one)
 
-            let two = fork { app.core.work(second, second_stop, places) }
+            let two = fork { app.core.work(second, bells, second_stop, places) }
             // The first snapshot after a restart already has the saved bytes.
             let kept = wait_for(second, { i => i.done > 1_000_000 })
             let complete = wait_for(second, { i => i.status == .Complete })
             second_stop.store(true, .Release)
+            app.core.ring(bells, .Worker)
             std.tasks.Task.join_ok(move two)
             server_stop.store(true, .Release)
             let stats = std.tasks.Task.join(move server)?
@@ -136,14 +146,16 @@ test "a handoff from the extension becomes a download, and another caller gets n
         defer std.r#test.TempDir.close_quiet(move dir)
         let places = app.core.Places { data: std.path.join(dir.path(), "data"), downloads: dir.path() }
         let stop = std.sync.Atomic.new<bool>(false)
+        let bells = app.core.Bells.new()
+        defer app.core.close_bells(move bells)
         let mail = std.sync.Mutex.new(app.core.Mailbox.new())
         defer close_mail(move mail)
         let ids: Vec<str> = [EXTENSION.clone()]
         let answers: Vec<str> = []
         let arrived = false
         scope {
-            let worker = fork { app.core.work(mail, stop, places) }
-            let listener = fork { app.core.listen(mail, stop, places.data, ids) }
+            let worker = fork { app.core.work(mail, bells, stop, places) }
+            let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
             let port = listener_port(places.data)
             let token = std.sys.Fs.read_text(std.path.join(places.data, "token")) ?? ""
             // Port 9 of this PC refuses the connection: only the handoff matters here.
@@ -153,8 +165,9 @@ test "a handoff from the extension becomes a download, and another caller gets n
             answers.push(post(port, token, EXTENSION, body) ?? "")
             arrived = wait_for(mail, { i => i.id == 1 && i.name == "movie.mkv" && i.url == "http://127.0.0.1:9/movie.mkv" })
             stop.store(true, .Release)
+            app.core.ring(bells, .Worker)
+            std.tasks.Task.cancel(move listener)
             std.tasks.Task.join_ok(move worker)
-            std.tasks.Task.join_ok(move listener)
         }
         assert answers[0].starts_with("HTTP/1.1 403") && answers[1].starts_with("HTTP/1.1 401")
         assert answers[2].starts_with("HTTP/1.1 201") && answers[2].ends_with("{\"id\":1}")

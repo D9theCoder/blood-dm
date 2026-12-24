@@ -88,3 +88,19 @@ test "each frame moves the picture by half a pixel or more" {
         assert (beats == 0) == (pixels < 1.0)
     }
 }
+
+test "a minimized window does not move, and shows the right place when it comes back" {
+    assert is_minimized(.Some((-32000.0, -32000.0))) && is_minimized(.Some((-6400.0, -6400.0)))
+    assert !is_minimized(.None) && !is_minimized(.Some((-8.0, -8.0))) && !is_minimized(.Some((-7680.0, 0.0)))
+    let m = Model {}
+    let orders: Vec<queue.Order> = []
+    let start = queue.Snapshot { items: [sample(1, "a", .Active, 100, 10)] }
+    let later = queue.Snapshot { items: [sample(1, "a", .Active, 100, 60)] }
+    on(mut m, .Arrived(start.clone()), mut orders)
+    m.away = true
+    on(mut m, .Moved(later.clone()), mut orders)
+    assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, 0.6) == part_of(later.items[0])
+    m.away = false
+    on(mut m, .Moved(start), mut orders)
+    assert m.glides.wait_ms().is_some()
+}

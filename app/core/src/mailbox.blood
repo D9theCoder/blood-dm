@@ -31,6 +31,8 @@ pub struct Work {
 /// What the window takes on a tick.
 pub struct News {
     pub snapshot: Option<queue.Snapshot> = .None
+    /// From `Queue.running`, for the last snapshot. Never together with a new one.
+    pub running: Option<queue.Snapshot> = .None
     pub settings: Option<Vec<str>> = .None
     pub trouble: str = ""
 }
@@ -45,6 +47,7 @@ pub struct Mailbox {
     priv waiting: Vec<u64> = []
     priv replies: Vec<(u64, Reply)> = []
     priv newest: Option<queue.Snapshot> = .None
+    priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
     priv settings: Option<Vec<str>> = .None
     priv store_trouble: str = ""
@@ -112,7 +115,24 @@ pub fn Mailbox.answer(mut m: Mailbox, no: u64, reply: Reply) {
 /// Replaces a snapshot that the window has not taken.
 pub fn Mailbox.publish(mut m: Mailbox, move snapshot: queue.Snapshot, move refreshes: Vec<queue.Stale>) {
     m.newest = .Some(move snapshot)
+    m.running = .None
     m.refreshes = move refreshes
+    call_window(mut m)
+}
+
+/// Only the downloads that run, while nothing else in the last snapshot has changed. See `Queue.running`.
+pub fn Mailbox.publish_running(mut m: Mailbox, move part: queue.Snapshot) {
+    let waiting = std.mem.replace(mut m.newest, .None)
+    if move waiting is .Some(whole) {
+        let _ = whole.update(move part)
+        m.newest = .Some(move whole)
+    } else {
+        m.running = .Some(move part)
+    }
+    call_window(mut m)
+}
+
+priv fn call_window(mut m: Mailbox) {
     if m.ticket is .Some(t) {
         let _ = m.tickets.finish(t, .Ready { tag: 0, payload_id: 0 })
         m.ticket = .None
@@ -128,6 +148,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
     let finished: Vec<ui.inbox.Completed> = []
     if m.tickets.drain(mut finished, 1) > 0 {
         news.snapshot = std.mem.replace(mut m.newest, .None)
+        news.running = std.mem.replace(mut m.running, .None)
         reserve(mut m)
     }
     news

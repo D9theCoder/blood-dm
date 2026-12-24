@@ -1,21 +1,20 @@
 namespace app.core
 
 /// How long the browser waits for the worker.
-const ANSWER_MS: u64 = 2000
-const ASK_AGAIN_MS: u64 = 10
+const ANSWER_NS: u64 = 2_000_000_000
 
 /// Hands what the browser sends to the worker.
-priv layer Desk(mail: view std.sync.Mutex<Mailbox>): ipc.Inbox needs { std.sys.Clock } {
+priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<Bells>): ipc.Inbox {
     fn add(h: ipc.Handoff) -> u64 {
-        if ask(mail, .Add { what: addition(h) }) is .Done { id } { id.to_u64() } else { 0 }
+        if ask(mail, bells, .Add { what: addition(h) }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
     }
     fn state(id: u64) -> Option<ipc.State> {
         let known = known_id(id)?
-        if ask(mail, .State { id: known }) is .State { state } { .Some(state) } else { .None }
+        if ask(mail, bells, .State { id: known }, ANSWER_NS) is .State { state } { .Some(state) } else { .None }
     }
     fn give_back(id: u64) -> bool {
         let known = known_id(id) ?? return false
-        ask(mail, .GiveBack { id: known }) is .Done { .. }
+        ask(mail, bells, .GiveBack { id: known }, ANSWER_NS) is .Done { .. }
     }
     fn refreshes() -> Vec<ipc.Refresh> {
         let list = mail.with({ mut m => m.waiting_for_refresh() })
@@ -27,7 +26,7 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>): ipc.Inbox needs { std.sys.C
     }
     fn refreshed(id: u64, h: ipc.Handoff) -> bool {
         let known = known_id(id) ?? return false
-        ask(mail, .Refresh { id: known, what: addition(h) }) is .Done { .. }
+        ask(mail, bells, .Refresh { id: known, what: addition(h) }, ANSWER_NS) is .Done { .. }
     }
 }
 
@@ -45,26 +44,28 @@ priv fn addition(h: ipc.Handoff) -> queue.Addition {
     }
 }
 
-/// Waits for the worker's answer. No answer in time is a refusal.
-priv fn ask(mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { std.sys.Clock } {
+/// Waits for the worker's answer. None within `patience_ns` is a refusal. Only one task may ask at a time.
+priv fn ask(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, wish: Wish, patience_ns: u64) -> Reply {
     let called = mail.with({ mut m => m.call(wish.clone()) })
     let .Some(no) = called else { return .Refused }
-    for _ in 0..ANSWER_MS / ASK_AGAIN_MS {
+    ring(bells, .Worker)
+    let end = std.sync.wait_clock_ns() + patience_ns
+    loop {
+        // The answer to an earlier call that was given up rings too.
+        let rang = await_ring(bells, .Listener, end.saturating_sub(std.sync.wait_clock_ns()))
         if mail.with({ mut m => m.collect(no) }) is .Some(reply) { return reply }
-        std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS.to_i64()))
+        if !rang { break }
     }
-    mail.with({ mut m =>
-        let late = m.collect(no) ?? .Refused
-        m.abandon(no)
-        late
-    })
+    mail.with({ mut m => m.abandon(no) })
+    .Refused
 }
 
-/// Takes downloads from the browser until `stop`. The app works without it.
-pub fn listen(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
+/// Takes downloads from the browser until `stop`; cancel its task to end the wait for the next one. The app works
+/// without it.
+pub fn listen(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
     needs { ipc.Vault, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let trouble = try {
-        listen_on(mail, stop, data, extension_ids)?
+        listen_on(mail, bells, stop, data, extension_ids)?
         ""
     } catch {
         std.sys.IoError { path, kind } => "The browser cannot send downloads: $path ${kind.message()}"
@@ -75,7 +76,7 @@ pub fn listen(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, data: 
     if !trouble.is_empty() { mail.with({ mut m => m.set_listener_trouble(trouble) }) }
 }
 
-priv fn listen_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
+priv fn listen_on(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
     needs { ipc.Vault, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { ipc.VaultError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(data)?
@@ -84,5 +85,5 @@ priv fn listen_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, da
     defer std.sys.Net.close_quiet(move socket)
     ipc.save_port(data, port)?
     let options = ipc.Options { token, extension_ids: extension_ids.clone() }
-    provide { Desk(mail) } { ipc.serve(socket, port, options, stop)? }
+    provide { Desk(mail, bells) } { ipc.serve(socket, port, options, stop)? }
 }
