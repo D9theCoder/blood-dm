@@ -11,6 +11,7 @@
 #define BDM_TRAY_ICON 1u
 #define BDM_TRAY_CALL (WM_APP + 1)
 #define BDM_TRAY_UPDATE (WM_APP + 2)
+#define BDM_TRAY_SAY (WM_APP + 3)
 #define BDM_TRAY_EVENTS 16u
 #define BDM_TRAY_WAIT_MS 5000
 
@@ -31,6 +32,9 @@ typedef struct {
     uint32_t count;
     uint32_t events[BDM_TRAY_EVENTS];
     wchar_t tip[128];
+    /* The next notification. */
+    wchar_t title[64];
+    wchar_t text[256];
     /* For the thread only. */
     wchar_t shown[128];
 } bdm_tray;
@@ -91,6 +95,20 @@ static void bdm_tray_update(bdm_tray *t, HWND window) {
     bdm_tray_set_there(t, there);
 }
 
+/* Windows plays the sound of notifications with it, and shows nothing while the user does not want to be disturbed. */
+static void bdm_tray_tell(bdm_tray *t, HWND window) {
+    NOTIFYICONDATAW data = bdm_tray_data(window);
+    AcquireSRWLockShared(&t->lock);
+    uint32_t there = t->there;
+    memcpy(data.szInfoTitle, t->title, sizeof(t->title));
+    memcpy(data.szInfo, t->text, sizeof(t->text));
+    ReleaseSRWLockShared(&t->lock);
+    if (!there) return;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
 static void bdm_tray_menu(bdm_tray *t, HWND window, int x, int y) {
     AcquireSRWLockShared(&t->lock);
     uint32_t offers = t->offers;
@@ -130,12 +148,14 @@ static LRESULT CALLBACK bdm_tray_proc(HWND window, UINT message, WPARAM wide, LP
             switch (LOWORD(low)) {
                 case NIN_SELECT:
                 case NIN_KEYSELECT:
+                case NIN_BALLOONUSERCLICK:
                 case WM_LBUTTONDBLCLK: bdm_tray_push(t, BDM_TRAY_OPEN); break;
                 case WM_CONTEXTMENU: bdm_tray_menu(t, window, (short)LOWORD(wide), (short)HIWORD(wide)); break;
                 default: break;
             }
             return 0;
         case BDM_TRAY_UPDATE: bdm_tray_update(t, window); return 0;
+        case BDM_TRAY_SAY: bdm_tray_tell(t, window); return 0;
         case WM_COMMAND:
             if (LOWORD(wide) >= BDM_TRAY_OPEN && LOWORD(wide) <= BDM_TRAY_QUIT) bdm_tray_push(t, LOWORD(wide));
             return 0;
@@ -210,6 +230,23 @@ void bdm_system_tray_show(uint64_t tray, const uint8_t *tip, size_t len, uint32_
     if (t->window != NULL) PostMessageW(t->window, BDM_TRAY_UPDATE, 0, 0);
 }
 
+/* Shows a notification beside the icon. Without the icon nothing happens. */
+void bdm_system_tray_say(uint64_t tray, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len) {
+    bdm_tray *t = bdm_tray_of(tray);
+    wchar_t *wide_title = NULL;
+    wchar_t *wide_text = NULL;
+    if (t == NULL || t->window == NULL) return;
+    if (bdm_wide(title, title_len, &wide_title) == 0 && bdm_wide(text, text_len, &wide_text) == 0) {
+        AcquireSRWLockExclusive(&t->lock);
+        wcsncpy_s(t->title, 64, wide_title, _TRUNCATE);
+        wcsncpy_s(t->text, 256, wide_text, _TRUNCATE);
+        ReleaseSRWLockExclusive(&t->lock);
+        PostMessageW(t->window, BDM_TRAY_SAY, 0, 0);
+    }
+    free(wide_title);
+    free(wide_text);
+}
+
 uint32_t bdm_system_tray_there(uint64_t tray) {
     bdm_tray *t = bdm_tray_of(tray);
     if (t == NULL) return 0;
@@ -249,7 +286,8 @@ void bdm_system_tray_close(uint64_t tray) {
     free(t);
 }
 
-/* For tests: what Windows sends for a click (0), for a new taskbar (1) and for a choice in the menu (10 and more).
+/* For tests: what Windows sends for a click (0), for a new taskbar (1), for a click on a notification (3) and for a
+   choice in the menu (10 and more).
    2 returns when the icon is up to date: a sent message overtakes the one that bdm_system_tray_show has posted. */
 void bdm_system_test_tray(uint64_t tray, uint32_t what) {
     bdm_tray *t = bdm_tray_of(tray);
@@ -257,5 +295,6 @@ void bdm_system_test_tray(uint64_t tray, uint32_t what) {
     if (what == 0) SendMessageW(t->window, BDM_TRAY_CALL, 0, MAKELPARAM(NIN_SELECT, BDM_TRAY_ICON));
     if (what == 1) SendMessageW(t->window, t->created, 0, 0);
     if (what == 2) SendMessageW(t->window, BDM_TRAY_UPDATE, 0, 0);
+    if (what == 3) SendMessageW(t->window, BDM_TRAY_CALL, 0, MAKELPARAM(NIN_BALLOONUSERCLICK, BDM_TRAY_ICON));
     if (what >= 10) SendMessageW(t->window, WM_COMMAND, what - 10, 0);
 }

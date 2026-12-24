@@ -56,6 +56,7 @@ pub shareable extern service Native {
     fn tray_open() -> u64 = "bdm_system_tray_open";
     /// `offers` is 1 for "Pause all" plus 2 for "Resume all".
     fn tray_show(tray: u64, tip: [u8], offers: u32) -> () = "bdm_system_tray_show";
+    fn tray_say(tray: u64, title: [u8], text: [u8]) -> () = "bdm_system_tray_say";
     fn tray_there(tray: u64) -> u32 = "bdm_system_tray_there";
     /// Takes the oldest event: 1 open, 2 pause all, 3 resume all, 4 quit, 0 none.
     fn tray_event(tray: u64) -> u32 = "bdm_system_tray_event";
@@ -179,6 +180,7 @@ pub layer Tray: system.Tray needs { Native } {
     fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
         Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
     }
+    fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
     fn is_there() -> bool { Native.tray_there(tray) != 0 }
     fn event() -> Option<system.TrayEvent> { w32_tray_event(tray) }
 }
