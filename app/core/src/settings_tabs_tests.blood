@@ -93,3 +93,13 @@ test "new downloads for the usual folder are sorted, and the settings come back 
         worker_end(mut again, mut s, next, bells)?
     }
 }
+
+test "a long folder still shows the subfolders for the kinds of files" {
+    let b = open_bench(1100.0, 900.0, samples())
+    on(mut b.rig.model, .OpenTab(.Files), mut b.rig.orders)
+    for (dir, shown) in [("D:\\Files\\", "D:\\Files\\Videos"), ("D:\\${"a long name of a folder\\".repeat(6)}Films", "…\\Films\\Videos")] {
+        b.rig.model.saved[0] = dir.clone()
+        settle(mut b)
+        assert shows(b, shown)
+    }
+}

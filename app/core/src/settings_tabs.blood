@@ -91,16 +91,24 @@ priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     switch(p, mut v, "auto-sort", "Sort new downloads into folders by file type",
         "Files in a folder that you choose for one download stay there.", switch_on(m, AUTO_SORT_ROW), w, .Flip(AUTO_SORT_ROW))
     let on = switch_on(m, AUTO_SORT_ROW)
-    let base = if m.saved[0].is_empty() { "Downloads" } else { m.saved[0].clone() }
+    let base = without_stroke(if m.saved[0].is_empty() { "Downloads" } else { m.saved[0].clone() })
+    // The end of the path says what the switch does, so a long one loses its start.
+    if v.measure_text("$base\\${engine.Category.Document.folder()}", font(p, WORDS, 13.0)) > w - 160.0 { base = "…\\${last_folder(base)}" }
     v.col("preview", ui.Box { w: .Fixed { pt: w }, gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
         for kind in engine.CATEGORIES {
             v.row(kind.folder(), ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
                 icon(mut v, "icon", "folder", 14.0, if on { p.lit } else { p.disabled })
-                line(mut v, "path", "${without_stroke(base)}\\${kind.folder()}", w - 160.0, font(p, WORDS, 13.0), if on { p.text } else { p.disabled })
+                line(mut v, "path", "$base\\${kind.folder()}", w - 160.0, font(p, WORDS, 13.0), if on { p.text } else { p.disabled })
                 line(mut v, "example", kind_examples(kind), 120.0, font(p, WORDS, 13.0), if on { p.quiet } else { p.disabled })
             }
         }
     }
+}
+
+priv fn last_folder(dir: str) -> str {
+    let from = dir.len()
+    while from > 0 && dir.byte(from - 1) != '/' && dir.byte(from - 1) != '\\' { from -= 1 }
+    dir[from..].clone()
 }
 
 priv fn kind_examples(kind: engine.Category) -> str {
