@@ -16,7 +16,11 @@ priv fn w32_rights(path: str) -> Vec<str> needs { std.sys.Process } fails { std.
 
 priv fn w32_only_mine(path: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let lines = w32_rights(path)?
-    lines.len() == 2 && lines[0] == "O:${lines[1]}D:P(A;;FA;;;${lines[1]})"
+    if lines.len() != 2 { return false }
+    let sid = lines[1]
+    // Windows SDDL abbreviates the built-in local Administrator SID (*-500) to "LA".
+    let sddl_me = if sid.ends_with("-500") { "LA" } else { sid }
+    lines[0] == "O:${sddl_me}D:P(A;;FA;;;${sddl_me})"
 }
 
 priv fn w32_grant(path: str, who: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {

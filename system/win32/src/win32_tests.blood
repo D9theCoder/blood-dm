@@ -116,7 +116,8 @@ test "another process can send, and only this user has access to the pipe" {
                 $rights = $client.GetAccessControl().GetSecurityDescriptorSddlForm('Access')
                 $client.Dispose()
                 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-                "$taken $($rights -eq "D:P(A;;FA;;;$me)")"
+                $sddlMe = if ($me -like '*-500') { 'LA' } else { $me }
+                "$taken $($rights -eq "D:P(A;;FA;;;$sddlMe)")"
             "#)?
             assert answer == "1 True"
             assert system.Instance.received() == ["ü from outside"]

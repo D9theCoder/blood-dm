@@ -93,6 +93,14 @@ jobs:
       - name: Install pinned libcurl
         run: pwsh -File tools/setup-curl.ps1
 
+      - name: Ensure ffmpeg (for HLS/DASH remux tests)
+        run: |
+          if (-not (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install ffmpeg (exit $LASTEXITCODE)." }
+          }
+          ffmpeg -version | Select-Object -First 1
+
       - name: Cache Blood workspace store
         uses: actions/cache@v4
         with:

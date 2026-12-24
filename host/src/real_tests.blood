@@ -16,11 +16,18 @@ class Real {
   [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr a, IntPtr n);
   [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, int[] i, int n);
   [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetLongPathNameW(string s, StringBuilder b, uint n);
+
+  static string LongPath(string p) {
+    var b = new StringBuilder(1024);
+    uint got = GetLongPathNameW(p, b, (uint)b.Capacity);
+    return (got > 0 && got < b.Capacity ? b.ToString() : p).TrimEnd((char)92);
+  }
 
   static int Main(string[] args) {
     string dir = AppDomain.CurrentDomain.BaseDirectory;
     if (Process.GetCurrentProcess().ProcessName == "browser") { return Browser(args); }
-    bool own = Environment.CurrentDirectory.TrimEnd((char)92) == dir.TrimEnd((char)92);
+    bool own = string.Equals(LongPath(Environment.CurrentDirectory), LongPath(dir), StringComparison.OrdinalIgnoreCase);
     File.WriteAllText(dir + "started.tmp", Process.GetCurrentProcess().Id + "|" + args.Length + "|" + own);
     File.Move(dir + "started.tmp", dir + "started.txt");
     System.Threading.Thread.Sleep(60000);
