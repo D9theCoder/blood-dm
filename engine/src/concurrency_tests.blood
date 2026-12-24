@@ -208,6 +208,27 @@ test "concurrency: backoff doubles up to 30 s and resets after a good window" {
     assert c.blocked_until_ns() == link.now + 500_000_000
 }
 
+test "concurrency: a lower maximum acts at once and a higher one starts a new climb" {
+    let c = Concurrency.new(ConcurrencyOptions {})
+    let link = Link.new(100)
+    run(mut link, mut c, 100)
+    // It can be one lower during a probe.
+    assert c.target() >= 31
+    c.set_max(2)
+    assert c.target() == 2
+    run(mut link, mut c, 200)
+    assert c.target() <= 2
+    c.set_max(16)
+    run(mut link, mut c, 100)
+    assert c.target() >= 15
+
+    let wide = Concurrency.new(ConcurrencyOptions { min: 6, start: 6 })
+    wide.set_max(2)
+    assert wide.target() == 2
+    wide.set_max(32)
+    assert wide.target() == 6
+}
+
 test "concurrency: one burst of refusals backs off once" {
     let c = Concurrency.new(ConcurrencyOptions {})
     c.on_busy(0, 4, .None)

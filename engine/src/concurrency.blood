@@ -36,6 +36,8 @@ priv enum Phase {
 /// and later moves in small steps.
 pub struct Concurrency {
     priv options: ConcurrencyOptions
+    /// The wanted minimum. A lower maximum can push `options.min` below it for a while.
+    priv floor: u32
     priv target: u32
     priv phase: Phase
     priv next_up: bool
@@ -63,6 +65,7 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
     let window_ms = std.num.max(options.window_ms, 1)
     Concurrency {
         options: ConcurrencyOptions { min: low, start, max: high, window_ms, gain: options.gain },
+        floor: low,
         target: start,
         phase: .Hold { left: 1 },
         next_up: true,
@@ -82,6 +85,22 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
 }
 
 pub fn Concurrency.target(c: Concurrency) -> u32 { c.target }
+
+/// Changes the highest count. More room starts a new climb from the present count.
+pub fn Concurrency.set_max(mut c: Concurrency, max: u32) {
+    let high = std.num.max(max, 1)
+    if high == c.options.max { return }
+    let more = high > c.options.max
+    c.options.max = high
+    c.options.min = std.num.min(c.floor, high)
+    c.ceiling = std.num.min(c.ceiling, high)
+    if more {
+        concurrency_hold(mut c, std.num.max(c.target, c.options.min), true)
+        c.startup = true
+    } else if c.target > high {
+        concurrency_hold(mut c, high, true)
+    }
+}
 
 /// Takes the running count of delivered bytes. Call it often: it acts once per window.
 /// `opened` workers have their connection, and `settled` of them are past slow start.

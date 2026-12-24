@@ -205,6 +205,19 @@ test "a warm connection that DNS placed is used again after the addresses are kn
     assert s.workers[1].role == .Owner && s.workers[1].warm && s.edge(1) is .None
 }
 
+test "a lower maximum stops surplus workers at once and loses no byte range" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 400 * SCHED_MIB))
+    assert s.active_workers() == 4
+    let cmds: Vec<Command> = []
+    s.use_workers(200 * NS_PER_MS, 1, mut cmds)
+    assert cmds == [.Cancel { worker: 3 }, .Cancel { worker: 2 }, .Cancel { worker: 1 }]
+    let more: Vec<Command> = []
+    s.use_workers(300 * NS_PER_MS, 8, mut more)
+    assert s.active_workers() == 1 && more.is_empty()
+}
+
 test "fair shares let both workers finish together" {
     // 9 MiB left, 1 and 2 MiB/s: the thief takes 6 MiB and both need 3 s.
     let share = fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 0.0)
@@ -293,6 +306,13 @@ priv fn lab_run(size: u64, seed: u64) -> Lab {
         now += rng.below(120)
         let ev = if lab_pick(lab, mut rng) is .Some(worker) { lab_event(mut lab, worker, mut rng) } else { now += 100; Event.Tick }
         lab_apply(mut lab, send(mut s, now, ev))
+        if rng.below(100) == 0 {
+            let max = 1 + rng.below(16).to_u32()
+            let cmds: Vec<Command> = []
+            s.use_workers(now * NS_PER_MS, max, mut cmds)
+            lab_apply(mut lab, cmds)
+            if s.active_workers() > max { lab.broken = "more workers than allowed" }
+        }
         if (s.deadline_ns() ?? UNKNOWN_END) <= now * NS_PER_MS { lab_apply(mut lab, send(mut s, now, .Tick)) }
     }
     lab.broken = "no end after 20000 events"

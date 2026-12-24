@@ -72,4 +72,6 @@ pub trait Policy {
     fn use_edges(mut p: Self, count: u32) -> () {}
     /// The address for a worker's current request, or `.None` to leave the choice to DNS.
     fn edge(p: Self, worker: u32) -> Option<u32> { .None }
+    /// Changes how many workers may run at once. Surplus ones stop, and others take over their work.
+    fn use_workers(mut p: Self, now_ns: u64, max: u32, mut out: Vec<Command>) -> () {}
 }

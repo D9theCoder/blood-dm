@@ -622,4 +622,17 @@ impl Policy for Scheduler {
     fn edge(p: Scheduler, worker: u32) -> Option<u32> {
         if worker.to_u64() < p.workers.len() { p.workers[worker].edge } else { .None }
     }
+
+    fn use_workers(mut p: Scheduler, now_ns: u64, max: u32, mut out: Vec<Command>) -> () {
+        p.concurrency.set_max(max)
+        if p.stage != .Running { return }
+        let i = p.workers.len()
+        // From the back, because worker 0 streams from the start of the file.
+        while i > 0 && p.active_workers() > p.concurrency.target() {
+            i -= 1
+            if p.workers[i].role != .Idle { cancel(mut p, i, now_ns, .Cut, mut out) }
+        }
+        promote_hedges(mut p)
+        fill(mut p, now_ns, mut out)
+    }
 }
