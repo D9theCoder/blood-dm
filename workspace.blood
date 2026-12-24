@@ -1,5 +1,5 @@
 Workspace {
-    members: ["bench", "cli", "disk", "disk/win32", "download", "engine", "ipc", "ipc/win32", "loopback", "power", "sim", "smoke/ffi", "smoke/ui", "store", "transport", "transport/curl", "transport/scripted"]
+    members: ["bench", "cli", "disk", "disk/win32", "download", "engine", "ipc", "ipc/win32", "loopback", "power", "queue", "sim", "smoke/ffi", "smoke/ui", "store", "transport", "transport/curl", "transport/scripted"]
     toolchain: "0.0.21"
     // `http` pulls these in. Nothing here uses its TLS: external HTTPS goes through libcurl only.
     grants: [

@@ -1,0 +1,81 @@
+namespace queue
+
+priv const NS_PER_S: f64 = 1.0e9
+/// Unused allowance that a bucket may keep, in seconds. It covers the gap after a pause.
+priv const BUCKET_KEEP_S: f64 = 0.25
+/// A held download goes on once this much allowance is there, in seconds.
+priv const BUCKET_RELEASE_S: f64 = 0.02
+/// More of it for every download that runs on the same bucket already. Downloads that go on
+/// together would add up their bursts, but a slow one must not keep the others waiting.
+priv const BUCKET_SHARE_S: f64 = 0.1
+priv const SPEED_WINDOW_NS: u64 = 2_000_000_000
+priv const SPEED_MARK_NS: u64 = 50_000_000
+
+/// A token bucket that is charged after the bytes have arrived, so it can go below zero.
+/// The debt is what keeps the average exact when bytes come in large batches.
+@derive(Copy)
+priv struct Bucket {
+    /// Bytes per second. 0 means no limit.
+    priv rate: u64 = 0
+    priv tokens: f64 = 0.0
+    priv at_ns: u64 = 0
+}
+
+priv fn bucket_new(rate: u64, now_ns: u64) -> Bucket { Bucket { rate, at_ns: now_ns } }
+
+priv fn bucket_fill(mut b: Bucket, now_ns: u64) {
+    if now_ns <= b.at_ns { return }
+    let rate = b.rate.to_f64()
+    let more = rate * ((now_ns - b.at_ns).to_f64() / NS_PER_S)
+    b.tokens = std.num.min(b.tokens + more, rate * BUCKET_KEEP_S)
+    b.at_ns = now_ns
+}
+
+priv fn bucket_charge(mut b: Bucket, now_ns: u64, len: u64) {
+    if b.rate == 0 { return }
+    bucket_fill(mut b, now_ns)
+    b.tokens -= len.to_f64()
+}
+
+priv fn bucket_overdrawn(b: Bucket) -> bool { b.rate > 0 && b.tokens < 0.0 }
+
+/// When a held download may go on, while `running` others use the bucket.
+priv fn bucket_ready_ns(b: Bucket, running: u64) -> u64 {
+    if b.rate == 0 { return b.at_ns }
+    let wanted_s = std.num.min(BUCKET_RELEASE_S + BUCKET_SHARE_S * running.to_f64(), BUCKET_KEEP_S * 0.9)
+    let missing_s = wanted_s - b.tokens / b.rate.to_f64()
+    if missing_s <= 1.0e-6 { return b.at_ns }
+    // Rounded up, so that a wake-up never comes just before the time.
+    b.at_ns.saturating_add((missing_s * NS_PER_S).to_u64() + 1)
+}
+
+@derive(Copy)
+priv struct Mark {
+    priv at_ns: u64
+    priv len: u64
+}
+
+/// Received bytes over the last two seconds.
+priv struct Speed {
+    priv since_ns: u64
+    priv marks: Vec<Mark> = []
+}
+
+priv fn speed_add(mut s: Speed, now_ns: u64, len: u64) {
+    s.marks.retain({ m => m.at_ns + SPEED_WINDOW_NS > now_ns })
+    let n = s.marks.len()
+    if n > 0 && now_ns - s.marks[n - 1].at_ns < SPEED_MARK_NS {
+        s.marks[n - 1].len += len
+    } else {
+        s.marks.push(Mark { at_ns: now_ns, len })
+    }
+}
+
+priv fn speed_bps(s: Speed, now_ns: u64) -> f64 {
+    let bytes: u64 = 0
+    for m in s.marks {
+        if m.at_ns + SPEED_WINDOW_NS > now_ns { bytes += m.len }
+    }
+    let span_ns = std.num.clamp(now_ns.saturating_sub(s.since_ns), SPEED_MARK_NS * 2, SPEED_WINDOW_NS)
+    bytes.to_f64() / (span_ns.to_f64() / NS_PER_S)
+}

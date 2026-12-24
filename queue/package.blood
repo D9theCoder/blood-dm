@@ -1,0 +1,13 @@
+/// The download queue: runs many downloads over one transport and keeps them in the store.
+Package {
+    name: "queue"
+    deps: [
+        Dep { name: "disk" }
+        Dep { name: "download" }
+        Dep { name: "engine" }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "transport" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "transport.scripted" }, Dep { name: "verify", source: .Blood }]
+}

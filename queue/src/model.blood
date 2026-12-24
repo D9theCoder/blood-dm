@@ -1,0 +1,56 @@
+namespace queue
+
+/// What one worker still has to fetch, for the chunk map.
+@derive(Copy, Eq, Show)
+pub struct Lane {
+    pub start: u64
+    pub end: u64
+    pub bps: f64
+}
+
+/// One download as the user sees it.
+@derive(Eq, Show)
+pub struct Item {
+    pub id: i64
+    pub name: str
+    pub url: str
+    pub dir: str
+    pub status: store.Status
+    pub priority: i64 = 0
+    pub size: Option<u64> = .None
+    pub done: u64 = 0
+    /// The parts that have arrived, in file order.
+    pub spans: Vec<engine.Span> = []
+    pub lanes: Vec<Lane> = []
+    pub bps: f64 = 0.0
+    /// Bytes per second this download may use. 0 means no limit.
+    pub limit_bps: u64 = 0
+    pub error: str = ""
+    pub created_ms: i64 = 0
+    pub finished_ms: i64 = 0
+}
+
+/// The whole queue at one moment. The queue publishes these, and the UI only reads them.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub items: Vec<Item> = []
+    pub bps: f64 = 0.0
+    pub limit_bps: u64 = 0
+}
+
+/// What the user asks the queue to do.
+@derive(Eq, Show)
+pub enum Order {
+    Add { url: str, dir: str, name: Option<str> }
+    Pause { id: i64 }
+    Resume { id: i64 }
+    /// Forgets the download. `delete_file` also deletes what is on disk.
+    Remove { id: i64, delete_file: bool }
+    /// Higher numbers start first.
+    Prioritize { id: i64, priority: i64 }
+    /// `.None` limits all downloads together. 0 bytes per second removes the limit.
+    Limit { id: Option<i64>, bps: u64 }
+    /// A fresh link for a download that waits for one.
+    Refresh { id: i64, url: str }
+    Setting { key: str, value: str }
+}

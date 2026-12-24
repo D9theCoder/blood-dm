@@ -1,0 +1,744 @@
+namespace queue
+
+priv const MIB: u64 = 1_048_576
+priv const SECOND: u64 = 1_000_000_000
+priv const DIR: str = "/dl"
+priv const DB: str = "/data/dm.db"
+
+priv fn test_url(name: str) -> str { "https://cdn.example/$name" }
+
+priv fn test_page(name: str, seed: u64, size: u64) -> transport.scripted.Page {
+    transport.scripted.Page { url: test_url(name), size, seed, bps: MIB, first_byte_ms: 20 }
+}
+
+priv fn test_add(name: str) -> Addition { Addition { url: test_url(name), dir: DIR } }
+
+priv fn test_item(q: Queue, id: i64) -> Item fails { std.NotFound } {
+    for item in q.snapshot(q.now_ns).items {
+        if item.id == id { return item.clone() }
+    }
+    fail std.NotFound {}
+}
+
+priv fn test_status(q: Queue, id: i64) -> Option<store.Status> {
+    if entry_of(q, id) is .Some(i) { .Some(q.entries[i].record.status) } else { .None }
+}
+
+/// Empty when the snapshot is consistent.
+priv fn test_fault(q: Queue) -> str {
+    let snap = q.snapshot(q.now_ns)
+    let running: u64 = 0
+    let bps = 0.0
+    for item in snap.items {
+        if item.status == .Active { running += 1 }
+        bps += item.bps
+        let done: u64 = 0
+        for span in item.spans { done += span.len() }
+        if done != item.done { return "download ${item.id}: spans hold $done of ${item.done} bytes" }
+        if item.done > (item.size ?? std.u64.MAX) { return "download ${item.id}: more bytes than the file has" }
+        let lanes = 0.0
+        for lane in item.lanes {
+            if lane.end <= lane.start || lane.end > (item.size ?? std.u64.MAX) { return "download ${item.id}: bad lane" }
+            lanes += lane.bps
+        }
+        if lanes > item.bps * 1.001 + 1.0 { return "download ${item.id}: lanes are faster than the download" }
+        if lanes > 0.0 && lanes < item.bps * 0.999 - 1.0 { return "download ${item.id}: lanes are too slow" }
+        if item.status != .Active && (item.bps > 0.0 || !item.lanes.is_empty()) { return "download ${item.id}: idle but fast" }
+    }
+    if running > 3 { return "$running downloads run" }
+    if running != q.runs.len() { return "$running active, ${q.runs.len()} running" }
+    if std.f64.abs(bps - snap.bps) > 1.0 { return "the total speed is wrong" }
+    ""
+}
+
+priv fn test_step(mut q: Queue, mut s: store.Store, ms: u64)
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = q.step(mut s, ms)?
+    assert test_fault(q) == ""
+}
+
+priv fn test_run_ms(mut q: Queue, mut s: store.Store, ms: u64)
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    test_step(mut q, mut s, 0)?
+    let until = q.now_ns + ms * 1_000_000
+    while q.now_ns < until { test_step(mut q, mut s, std.num.min((until - q.now_ns + 999_999) / 1_000_000, 50))? }
+}
+
+/// Runs until nothing runs or waits.
+priv fn test_drain(mut q: Queue, mut s: store.Store)
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let until = q.now_ns + 1000 * SECOND
+    while q.busy() || next_waiting(q).is_some() {
+        test_step(mut q, mut s, 200)?
+        assert q.now_ns < until
+    }
+}
+
+/// Runs until download `id` has at least `bytes`.
+priv fn test_until(mut q: Queue, mut s: store.Store, id: i64, bytes: u64)
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.NotFound } {
+    while test_item(q, id)?.done < bytes {
+        assert test_status(q, id) == .Some(.Active) || test_status(q, id) == .Some(.Queued)
+        test_step(mut q, mut s, 50)?
+    }
+}
+
+priv fn test_holds(path: str, seed: u64, size: u64) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { return false }
+    if bytes.len() != size { return false }
+    for i in 0..size {
+        if bytes[i] != transport.scripted.body_byte(seed, i) { return false }
+    }
+    true
+}
+
+priv fn test_file_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(DIR)?.len() }
+
+priv fn test_has(hay: [u8], needle: str) -> bool {
+    if hay.len() < needle.len() { return false }
+    for i in 0..=hay.len() - needle.len() {
+        if hay[i] != needle.byte(0) { continue }
+        let same = true
+        for k in 0..needle.len() {
+            if hay[i + k] != needle.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Whether any request since number `from` asked for a byte that `done` has.
+priv fn test_asked_again(from: u64, done: engine.SpanSet) -> bool needs { transport.scripted.Script } {
+    let seen = transport.scripted.Script.seen()
+    for i in from..seen.len() {
+        let .Some(range) = seen[i].request.range else { return true }
+        if done.contains(engine.Span { start: range.start, end: range.start + 1 }) { return true }
+    }
+    false
+}
+
+priv fn test_no_hosts() -> Vec<str> { [] }
+
+test "five downloads share three places, and the highest priority goes first" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let ids: Vec<i64> = []
+        for i in 1u64..=5 {
+            transport.scripted.Script.page(test_page("f$i", i, (i + 2) * MIB))
+            ids.push(q.add(mut s, 0, test_add("f$i"))?)
+        }
+        q.order(mut s, 0, .Prioritize { id: ids[4], priority: 7 })?
+        assert !q.busy()
+        test_run_ms(mut q, mut s, 300)?
+        assert q.busy()
+        assert test_status(q, ids[0]) == .Some(.Active)
+        assert test_status(q, ids[1]) == .Some(.Active)
+        assert test_status(q, ids[2]) == .Some(.Queued)
+        assert test_status(q, ids[3]) == .Some(.Queued)
+        assert test_status(q, ids[4]) == .Some(.Active)
+        // A higher priority does not push a running download out, but it goes first at the next free place.
+        q.order(mut s, q.now_ns, .Prioritize { id: ids[3], priority: 9 })?
+        test_step(mut q, mut s, 0)?
+        assert test_status(q, ids[3]) == .Some(.Queued)
+        q.order(mut s, q.now_ns, .Pause { id: ids[0] })?
+        test_step(mut q, mut s, 0)?
+        assert test_status(q, ids[3]) == .Some(.Active)
+        assert test_status(q, ids[2]) == .Some(.Queued)
+        q.order(mut s, q.now_ns, .Resume { id: ids[0] })?
+        test_drain(mut q, mut s)?
+        for i in 1u64..=5 { assert test_holds("/dl/f$i", i, (i + 2) * MIB) }
+        assert test_file_count()? == 5
+        for r in s.list()? { assert r.status == .Complete }
+    }
+}
+
+test "pause and resume go on from the saved bytes, and no old event reaches the new driver" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 24 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let id = q.add(mut s, 0, test_add("a"))?
+        for round in 1u64..=3 {
+            test_until(mut q, mut s, id, round * 5 * MIB)?
+            let old_lane = q.lane
+            q.order(mut s, q.now_ns, .Pause { id })?
+            assert !q.busy()
+            let item = test_item(q, id)?
+            assert item.status == .Paused && item.error == "" && item.done >= round * 5 * MIB
+            let done = s.ranges(id)?
+            assert done.total() == item.done
+            let before = transport.scripted.Script.seen().len()
+            q.order(mut s, q.now_ns, .Resume { id })?
+            test_step(mut q, mut s, 0)?
+            assert test_status(q, id) == .Some(.Active)
+            assert q.lane == old_lane + 1
+            for ev in q.batch.events {
+                let old = match ev {
+                    .Head { id: n, .. } | .Body { id: n, .. } | .Done { id: n } | .Failed { id: n, .. } => n >> 32 <= old_lane.to_u64()
+                }
+                assert !old
+            }
+            test_run_ms(mut q, mut s, 200)?
+            assert transport.scripted.Script.seen().len() > before
+            assert !test_asked_again(before, done)
+        }
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a", 1, 24 * MIB)
+    }
+}
+
+test "remove deletes the file only when asked" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for name in ["a", "b", "c", "d"] { transport.scripted.Script.page(test_page(name, 1, if name == "a" || name == "b" { MIB } else { 40 * MIB })) }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        let b = q.add(mut s, 0, test_add("b"))?
+        test_drain(mut q, mut s)?
+        let c = q.add(mut s, 0, test_add("c"))?
+        let d = q.add(mut s, 0, test_add("d"))?
+        test_until(mut q, mut s, c, 2 * MIB)?
+        test_until(mut q, mut s, d, 2 * MIB)?
+        assert test_file_count()? == 4
+        q.order(mut s, q.now_ns, .Remove { id: a, delete_file: true })?
+        assert !std.sys.Fs.exists("/dl/a")?
+        q.order(mut s, q.now_ns, .Remove { id: b, delete_file: false })?
+        assert std.sys.Fs.exists("/dl/b")?
+        q.order(mut s, q.now_ns, .Remove { id: c, delete_file: true })?
+        assert test_file_count()? == 2
+        q.order(mut s, q.now_ns, .Remove { id: d, delete_file: false })?
+        assert test_file_count()? == 2
+        assert !q.busy()
+        assert q.snapshot(q.now_ns).items.is_empty()
+        assert s.list()?.is_empty()
+    }
+}
+
+/// Downloads some seconds, then stops without a goodbye. Returns the bytes that the store knows.
+priv fn test_crash() -> engine.SpanSet
+    needs { transport.Transport, transport.Resolver, transport.scripted.Script, disk.Disk, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.NotFound } {
+    let p = test_page("a", 1, 64 * MIB)
+    p.bps = MIB / 4
+    transport.scripted.Script.page(p)
+    let s = store.Store.open(DB)?
+    defer store.Store.close(move s)
+    let q = Queue.load(mut s)?
+    let id = q.add(mut s, 0, test_add("a"))?
+    test_run_ms(mut q, mut s, 7000)?
+    assert test_status(q, id) == .Some(.Active)
+    let done = s.ranges(id)?
+    assert done.total() > MIB && done.total() < test_item(q, id)?.done
+    done
+}
+
+test "after a crash only the missing bytes are fetched" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let hosts = test_no_hosts()
+        let done = provide { disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } { test_crash()? }
+        provide { disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+            transport.scripted.Script.page(test_page("a", 1, 64 * MIB))
+            let s = store.Store.open(DB)?
+            defer store.Store.close(move s)
+            let q = Queue.load(mut s)?
+            assert q.snapshot(0).items[0].done == done.total()
+            test_drain(mut q, mut s)?
+            assert !test_asked_again(0, done)
+            assert test_holds("/dl/a", 1, 64 * MIB)
+        }
+    }
+}
+
+test "shutdown saves everything, and only what ran goes on" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for name in ["a", "b"] { transport.scripted.Script.page(test_page(name, 1, 24 * MIB)) }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        let b = q.add(mut s, 0, test_add("b"))?
+        test_until(mut q, mut s, a, 3 * MIB)?
+        q.order(mut s, q.now_ns, .Pause { id: b })?
+        q.checkpoint(mut s)?
+        assert q.busy()
+        assert s.ranges(a)?.total() == test_item(q, a)?.done
+        test_run_ms(mut q, mut s, 300)?
+        let done = test_item(q, a)?.done
+        q.shutdown(mut s)?
+        assert !q.busy()
+        assert s.ranges(a)?.total() == done
+        assert s.begin_session()?
+        let next = Queue.load(mut s)?
+        assert test_status(next, a) == .Some(.Queued)
+        assert test_status(next, b) == .Some(.Paused)
+    }
+}
+
+test "a refused address waits for a fresh one, and cookies never reach the database" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let old = test_page("a?sig=1", 1, 24 * MIB)
+        old.uses = 4
+        old.cut_after = 2 * MIB
+        transport.scripted.Script.page(old)
+        let gone = test_page("a?sig=1", 1, 0)
+        gone.status = 403
+        transport.scripted.Script.page(gone)
+        transport.scripted.Script.page(test_page("a?sig=2", 1, 24 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = test_add("a?sig=1")
+        a.page_url = "https://site.example/page"
+        a.headers.push(engine.Header { name: "Cookie", value: "first-secret" })
+        let id = q.add(mut s, 0, a)?
+        assert !q.refresh(mut s, 0, id, test_url("x"), [])?
+        test_drain(mut q, mut s)?
+        assert test_status(q, id) == .Some(.NeedsRefresh)
+        assert q.waiting_for_refresh() == [(id, "https://site.example/page")]
+        let done = s.ranges(id)?
+        assert done.total() > 0 && done.total() == test_item(q, id)?.done
+        assert !q.refresh(mut s, q.now_ns, id + 1, test_url("x"), [])?
+        let before = transport.scripted.Script.seen().len()
+        assert q.refresh(mut s, q.now_ns, id, test_url("a?sig=2"), [engine.Header { name: "Cookie", value: "second-secret" }])?
+        assert q.waiting_for_refresh().is_empty()
+        test_drain(mut q, mut s)?
+        assert test_status(q, id) == .Some(.Complete)
+        assert test_holds("/dl/a", 1, 24 * MIB)
+        assert !test_asked_again(before, done)
+        let seen = transport.scripted.Script.seen()
+        for i in 0..seen.len() {
+            assert seen[i].request.headers == [engine.Header { name: "Cookie", value: if i < before { "first-secret" } else { "second-secret" } }]
+        }
+        for file in std.sys.Fs.list("/data")? {
+            let bytes = std.sys.Fs.read("/data/${file.name}")?
+            assert !test_has(bytes, "secret")
+            if file.name == "dm.db" { assert test_has(bytes, "sig=2") }
+        }
+    }
+}
+
+test "equal names in one folder become two files" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("x/f.bin", 1, 5 * MIB))
+        transport.scripted.Script.page(test_page("y/f.bin", 2, 6 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let x = q.add(mut s, 0, test_add("x/f.bin"))?
+        let y = q.add(mut s, 0, test_add("y/f.bin"))?
+        test_drain(mut q, mut s)?
+        let names = [test_item(q, x)?.name, test_item(q, y)?.name]
+        assert names[0] != names[1]
+        assert test_holds("/dl/${names[0]}", 1, 5 * MIB)
+        assert test_holds("/dl/${names[1]}", 2, 6 * MIB)
+        q.order(mut s, q.now_ns, .Remove { id: y, delete_file: true })?
+        assert test_file_count()? == 1
+        assert test_holds("/dl/${names[0]}", 1, 5 * MIB)
+    }
+}
+
+test "a file that changes starts over, and the store forgets the old bytes at once" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let old = test_page("a", 1, 24 * MIB)
+        old.uses = 4
+        old.cut_after = 5 * MIB
+        transport.scripted.Script.page(old)
+        let new = test_page("a", 2, 9 * MIB + 5)
+        new.etag = .Some("\"v2\"")
+        transport.scripted.Script.page(new)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let id = q.add(mut s, 0, test_add("a"))?
+        test_until(mut q, mut s, id, 5 * MIB)?
+        q.checkpoint(mut s)?
+        while q.runs.len() > 0 && !q.runs[0].restarted { test_step(mut q, mut s, 50)? }
+        assert q.busy()
+        assert s.ranges(id)?.total() <= q.runs[0].seen_total
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a", 2, 9 * MIB + 5)
+        assert s.get(id)? is .Some(r) && r.size == .Some(9 * MIB + 5)
+    }
+}
+
+/// Bytes per second over 5 s, of `count` downloads together, with a limit of `bps` for one or for all.
+priv fn test_limited(bps: u64, count: u64, all: bool, windows: u64) -> f64
+    needs { transport.Transport, transport.Resolver, transport.scripted.Script, disk.Disk, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DIR)?
+    let s = store.Store.open(DB)?
+    defer store.Store.close(move s)
+    let q = Queue.load(mut s)?
+    for i in 0..count {
+        let p = test_page("f$i", 1, 400 * MIB)
+        p.bps = bps
+        transport.scripted.Script.page(p)
+        let id = q.add(mut s, 0, test_add("f$i"))?
+        if !all { q.order(mut s, 0, .Limit { id: .Some(id), bps })? }
+    }
+    if all { q.order(mut s, 0, .Limit { id: .None, bps })? }
+    test_run_ms(mut q, mut s, 1000)?
+    let worst = bps.to_f64()
+    for _ in 0..windows {
+        let before: u64 = 0
+        for r in q.runs { before += r.seen_total }
+        let from_ns = q.now_ns
+        test_run_ms(mut q, mut s, 5000)?
+        let after: u64 = 0
+        for r in q.runs { after += r.seen_total }
+        let got = (after - before).to_f64() / ((q.now_ns - from_ns).to_f64() / 1.0e9)
+        if std.f64.abs(got - bps.to_f64()) > std.f64.abs(worst - bps.to_f64()) { worst = got }
+    }
+    worst
+}
+
+/// Empty when `got` is within 10% of `want`.
+priv fn test_off(got: f64, want: u64) -> str {
+    if std.f64.abs(got - want.to_f64()) <= want.to_f64() * 0.1 { "" } else { "$got instead of $want" }
+}
+
+test "a limit for one download holds within 10%" {
+    for bps in [100_000u64, 3_000_000] {
+        let hosts = test_no_hosts()
+        let got = provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } { test_limited(bps, 1, false, 3)? }
+        assert test_off(got, bps) == ""
+    }
+}
+
+test "a limit for all downloads holds within 10%" {
+    for bps in [100_000u64, 3_000_000] {
+        let hosts = test_no_hosts()
+        let got = provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } { test_limited(bps, 3, true, 3)? }
+        assert test_off(got, bps) == ""
+    }
+}
+
+test "a limit of 50 MB/s holds within 10%" {
+    let hosts = test_no_hosts()
+    let got = provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } { test_limited(50_000_000, 1, false, 1)? }
+    assert test_off(got, 50_000_000) == ""
+}
+
+test "a removed limit frees the download, and limits survive a restart" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 24 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let id = q.add(mut s, 0, test_add("a"))?
+        q.order(mut s, 0, .Limit { id: .Some(id), bps: 50_000 })?
+        q.order(mut s, 0, .Limit { id: .None, bps: 60_000 })?
+        let next = Queue.load(mut s)?
+        assert next.snapshot(0).limit_bps == 60_000 && next.snapshot(0).items[0].limit_bps == 50_000
+        test_run_ms(mut q, mut s, 4000)?
+        assert test_item(q, id)?.done < 2 * MIB
+        q.order(mut s, q.now_ns, .Limit { id: .Some(id), bps: 0 })?
+        q.order(mut s, q.now_ns, .Limit { id: .None, bps: 0 })?
+        test_run_ms(mut q, mut s, 4000)?
+        assert test_item(q, id)?.done > 8 * MIB
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a", 1, 24 * MIB)
+    }
+}
+
+test "a changed limit fits the number of connections, except for a server without parts" {
+    let hosts = test_no_hosts()
+    for ranges in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = test_page("a", 1, 40 * MIB)
+            p.ranges = ranges
+            transport.scripted.Script.page(p)
+            let s = store.Store.open(DB)?
+            defer store.Store.close(move s)
+            let q = Queue.load(mut s)?
+            let id = q.add(mut s, 0, test_add("a"))?
+            q.order(mut s, 0, .Limit { id: .Some(id), bps: 200_000 })?
+            test_run_ms(mut q, mut s, 6000)?
+            assert q.runs[0].workers == 2
+            let done = test_item(q, id)?.done
+            q.order(mut s, q.now_ns, .Limit { id: .Some(id), bps: 0 })?
+            test_run_ms(mut q, mut s, 2000)?
+            assert q.runs[0].workers == 32
+            assert (q.runs[0].d.policy().active_workers() > 2) == ranges
+            assert test_item(q, id)?.done > done
+            q.order(mut s, q.now_ns, .Limit { id: .Some(id), bps: 1_000_000 })?
+            test_run_ms(mut q, mut s, 100)?
+            assert q.runs[0].d.policy().active_workers() <= 2
+            q.order(mut s, q.now_ns, .Limit { id: .Some(id), bps: 0 })?
+            test_drain(mut q, mut s)?
+            assert test_holds("/dl/a", 1, 40 * MIB)
+            if !ranges { assert transport.scripted.Script.seen().len() == 1 }
+        }
+    }
+}
+
+test "settings count for later downloads, and bad values are ignored" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 12 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        for value in ["1", "0", "x", "99", "-3"] {
+            for key in ["workers.start", "workers.max"] {
+                q.order(mut s, 0, .Setting { key: key.clone(), value: value.clone() })?
+            }
+        }
+        q.order(mut s, 0, .Setting { key: "limit", value: "fast" })?
+        q.order(mut s, 0, .Setting { key: "headers", value: "User-Agent: x\nnonsense\nreferer: general" })?
+        let good = s.get_setting("headers")?
+        assert good.is_some()
+        for bad in ["Cookie: a=b", "User-Agent: y\n cookie : a=b", "authorization: Basic x"] {
+            q.order(mut s, 0, .Setting { key: "headers", value: bad.clone() })?
+            assert s.get_setting("headers")? == good
+        }
+        q.order(mut s, 0, .Setting { key: "proxy", value: "http://proxy:1" })?
+        assert s.get_setting("workers.max")? == .Some("1")
+        assert s.get_setting("limit")?.is_none()
+        assert s.get_setting("proxy")? == .Some("http://proxy:1")
+        let next = Queue.load(mut s)?
+        let a = test_add("a")
+        a.headers.push(engine.Header { name: "Referer", value: "own" })
+        let _ = next.add(mut s, 0, a)?
+        test_run_ms(mut next, mut s, 3000)?
+        assert next.snapshot(next.now_ns).items[0].lanes.len() == 1
+        test_drain(mut next, mut s)?
+        for r in transport.scripted.Script.seen() {
+            assert r.request.headers == [
+                engine.Header { name: "Referer", value: "own" },
+                engine.Header { name: "User-Agent", value: "x" },
+            ]
+        }
+    }
+}
+
+test "a host with three addresses gets connections to all of them" {
+    let hosts: Vec<str> = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 32 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = q.add(mut s, 0, test_add("a"))?
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a", 1, 32 * MIB)
+        let seen = transport.scripted.Script.seen()
+        for host in hosts {
+            let used = false
+            for r in seen {
+                if r.request.edge_ip == .Some(host.clone()) { used = true }
+            }
+            assert used
+        }
+    }
+}
+
+test "orders for unknown downloads do nothing" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Pause { id: 9 })?
+        q.order(mut s, 0, .Resume { id: 9 })?
+        q.order(mut s, 0, .Remove { id: 9, delete_file: true })?
+        q.order(mut s, 0, .Prioritize { id: 9, priority: 1 })?
+        q.order(mut s, 0, .Limit { id: .Some(9), bps: 1 })?
+        q.order(mut s, 0, .Refresh { id: 9, url: "https://a.example/" })?
+        assert q.snapshot(0) == Snapshot {}
+        assert s.get_setting("limit.9")?.is_none()
+    }
+}
+
+test "a store that fails reports it, and the transfers go on" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 24 * MIB))
+        transport.scripted.Script.page(test_page("b", 2, 5 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        let b = q.add(mut s, 0, test_add("b"))?
+        // The store refuses every later update of a record that it does not have.
+        s.remove(a)?
+        let errors: u64 = 0
+        let turns: u64 = 0
+        while (q.busy() || next_waiting(q).is_some()) && turns < 5000 {
+            let result = try q.step(mut s, 100)
+            if result is .Err(e) {
+                assert e == .NotFound
+                errors += 1
+            }
+            assert test_fault(q) == ""
+            turns += 1
+        }
+        assert errors > 0 && errors < 20
+        assert test_status(q, a) == .Some(.Complete) && test_status(q, b) == .Some(.Complete)
+        assert test_holds("/dl/a", 1, 24 * MIB) && test_holds("/dl/b", 2, 5 * MIB)
+        assert s.get(b)? is .Some(r) && r.status == .Complete
+    }
+}
+
+priv layer Tight: disk.Disk {
+    fn open(_path: str) -> u64 fails { disk.Error } { 1 }
+    fn reserve(_file: u64, _size: u64) -> () fails { disk.Error } {}
+    fn write(_file: u64, _at: u64, _data: [u8]) -> () fails { disk.Error } { fail disk.Error.Full }
+    fn read(_file: u64, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { disk.Error } { 0 }
+    fn flush(_file: u64) -> () fails { disk.Error } {}
+    fn close(_file: u64) -> () {}
+    fn commit(_path: str, _dir: str, _name: str) -> str fails { disk.Error } { fail disk.Error.Full }
+    fn remove(_path: str) -> () fails { disk.Error } {}
+    fn free_space(_dir: str) -> Option<u64> { .None }
+}
+
+test "a full disk pauses the download with a reason and claims no bytes" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Tight, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        transport.scripted.Script.page(test_page("a", 1, 9 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let id = q.add(mut s, 0, test_add("a"))?
+        test_drain(mut q, mut s)?
+        let item = test_item(q, id)?
+        assert item.status == .Paused && item.error == "the disk is full"
+        assert s.ranges(id)?.total() == 0
+    }
+}
+
+priv const STORY_FILES: u64 = 6
+
+@overflow(wrap)
+priv fn test_draw(mut state: u64, below: u64) -> u64 {
+    state = state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (state >> 33) % below
+}
+
+priv fn test_random_order(mut rng: u64, count: u64) -> Order {
+    // One more than there are, for unknown ids.
+    let id = (test_draw(mut rng, count + 1) + 1).to_i64()
+    match test_draw(mut rng, 7) {
+        0 | 1 => .Pause { id }
+        2 | 3 => .Resume { id }
+        4 => .Prioritize { id, priority: test_draw(mut rng, 5).to_i64() - 2 }
+        5 => {
+            let bps = test_draw(mut rng, 3) * 700_000
+            if test_draw(mut rng, 2) == 0 { .Limit { id: .None, bps } } else { .Limit { id: .Some(id), bps } }
+        }
+        _ => .Refresh { id, url: test_url("f${id - 1}?new") }
+    }
+}
+
+/// Random orders and time steps. The answer is empty when every file is right in the end.
+priv fn test_story(seed: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, disk.Disk, transport.Transport, transport.Resolver, transport.scripted.Script }
+    fails { bsqlite.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DIR)?
+    let rng = seed
+    let sizes: Vec<u64> = []
+    for i in 0..STORY_FILES {
+        let size = test_draw(mut rng, 6 * MIB)
+        sizes.push(size)
+        let p = test_page("f$i", i, size)
+        p.bps = (1 + test_draw(mut rng, 8)) * 400_000
+        if test_draw(mut rng, 3) == 0 {
+            p.uses = 1 + test_draw(mut rng, 5)
+            p.cut_after = 1 + test_draw(mut rng, MIB)
+        }
+        transport.scripted.Script.page(p)
+        if p.uses > 0 {
+            let gone = test_page("f$i", i, 0)
+            gone.status = 403
+            transport.scripted.Script.page(gone)
+        }
+        transport.scripted.Script.page(test_page("f$i?new", i, size))
+    }
+    let s = store.Store.open(DB)?
+    defer store.Store.close(move s)
+    let q = Queue.load(mut s)?
+    let added: u64 = 0
+    for _ in 0u64..60 {
+        if added < STORY_FILES && test_draw(mut rng, 4) == 0 {
+            let _ = q.add(mut s, q.now_ns, test_add("f$added"))?
+            added += 1
+        }
+        if test_draw(mut rng, 3) == 0 { q.order(mut s, q.now_ns, test_random_order(mut rng, added))? }
+        for _ in 0..test_draw(mut rng, 12) {
+            let _ = q.step(mut s, test_draw(mut rng, 300))?
+            let fault = test_fault(q)
+            if !fault.is_empty() { return fault }
+        }
+    }
+    q.order(mut s, q.now_ns, .Limit { id: .None, bps: 0 })?
+    while added < STORY_FILES {
+        let _ = q.add(mut s, q.now_ns, test_add("f$added"))?
+        added += 1
+    }
+    for i in 0..STORY_FILES {
+        q.order(mut s, q.now_ns, .Limit { id: .Some(i.to_i64() + 1), bps: 0 })?
+        q.order(mut s, q.now_ns, .Resume { id: i.to_i64() + 1 })?
+    }
+    let turns: u64 = 0
+    while q.busy() || next_waiting(q).is_some() {
+        let _ = q.step(mut s, 200)?
+        let fault = test_fault(q)
+        if !fault.is_empty() { return fault }
+        for i in 0..STORY_FILES {
+            let _ = q.refresh(mut s, q.now_ns, i.to_i64() + 1, test_url("f$i?new"), [])?
+        }
+        turns += 1
+        if turns > 20_000 { return "the downloads never end" }
+    }
+    for i in 0..STORY_FILES {
+        let e = q.entries[i].record
+        if e.status != .Complete { return "f$i ended as ${e.status}: ${e.error}" }
+        if !test_holds("/dl/f$i", i, sizes[i]) { return "f$i has wrong bytes" }
+    }
+    if test_file_count()? != STORY_FILES { return "files are left over" }
+    ""
+}
+
+test "random orders and time steps never damage a file" {
+    verify.property(seed: 77, trials: 25) { mut t =>
+        let hosts = test_no_hosts()
+        let result = provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+            try { test_story(t.draw<u64>())? } catch {
+                std.sys.IoError { path, .. } => "file error: $path"
+                e => "store error: $e"
+            }
+        }
+        t.show("result", result)
+        result == ""
+    }
+}
