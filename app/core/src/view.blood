@@ -268,7 +268,7 @@ priv fn row(m: Model, item: queue.Item, i: u64, mut v: ui.View<Msg>) {
         v.col("mid", ui.Box { w: .Fixed { pt: mid }, gap: 3.0 }) { mut v =>
             line(mut v, "name", title_text(item), mid, font(STRONG, 14.0), Ink.text())
             facts_line(m, item, mid, mut v)
-            progress(item, mid, mut v)
+            progress(m, item, mid, mut v)
         }
         deeds(item, mut v)
     }
@@ -319,20 +319,16 @@ priv fn facts_line(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
                 line(mut v, "word", if when.is_empty() { status_text(item.status) } else { when }, rest - 20.0, small, quiet)
             }
             .Paused => line(mut v, "word", status_text(item.status), rest, font(SMALL, 12.0), Ink.wait())
-            _ => line(mut v, "word", status_text(item.status), rest, font(SMALL, 12.0), quiet)
+            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(SMALL, 12.0), quiet)
         }
         number(mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else { done_text(item.done, item.size) }, 160.0, 12.0, quiet)
     }
 }
 
-/// A smaller step is not visible, and each step of a spring draws the window for a quarter of a second.
-priv fn to_half_point(x: f32) -> f32 { (x * 2.0).to_u64().to_f64().to_f32() / 2.0 }
-
 /// The bar eases between two snapshots. When a download completes it fills, turns green and goes.
-priv fn progress(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
-    let part = if item.size is .Some(size) && size > 0 { (item.done.to_f64() / size.to_f64()).to_f32() } else { 0.0 }
+priv fn progress(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let complete = item.status == .Complete
-    let shown = v.spring("part", if complete { 1.0 } else { to_half_point(std.num.clamp(part, 0.0, 1.0) * w) / w }, ui.motion.GLIDE)
+    let shown = m.glides.at(item.id, .None, part_of(item))
     let ended = v.spring("ended", if complete { 1.0 } else { 0.0 }, ui.motion.DRIFT)
     if item.status == .Failed || ended >= 1.0 { return }
     let ink = match item.status {

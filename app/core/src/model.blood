@@ -79,8 +79,11 @@ pub struct History {
 }
 
 /// The settings page has one text per row, in this order. The last row is the total speed limit.
-pub const SETTINGS: u64 = 9
-pub const LIMIT_ROW: u64 = 8
+pub const SETTINGS: u64 = 11
+pub const LIMIT_ROW: u64 = 10
+/// These two rows are switches, and a click saves them.
+pub const MARK_ROW: u64 = 8
+pub const BATTERY_ROW: u64 = 9
 
 pub fn setting_key(row: u64) -> str {
     match row {
@@ -92,13 +95,15 @@ pub fn setting_key(row: u64) -> str {
         5 => "headers"
         6 => "ffmpeg"
         7 => "ytdlp"
+        8 => "mark"
+        9 => "battery"
         _ => ""
     }
 }
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", ""]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", ""]
 }
 
 pub struct Model {
@@ -139,11 +144,20 @@ pub struct Model {
     pub picking: Option<Place> = .None
     pub asks: Vec<Ask> = []
     pub now: Now = Now {}
+    pub glides: Glides = Glides {}
+    /// The width of the window in pixels of the screen.
+    pub pixels: f32 = 1100.0
+    /// Windows runs without animations.
+    pub still: bool = false
 }
 
 @derive(Eq, Show)
 pub enum Msg {
     Tick
+    /// The next frame of what moves with the downloads.
+    Beat
+    /// The width of the window in pixels of the screen.
+    Sized(f32)
     Arrived(queue.Snapshot)
     /// The stored settings, once at the start.
     Stored(Vec<str>)
@@ -194,6 +208,8 @@ pub enum Msg {
     ApplyFresh
     SettingText { row: u64, text: str }
     ApplySetting(u64)
+    /// A click on a switch.
+    Flip(u64)
 }
 
 /// What the user can do with a download now.
@@ -288,6 +304,16 @@ priv fn whole(text: str) -> Option<u64> {
 
 pub const HEADERS_ROW: u64 = 5
 
+/// Whether a switch is on, as the queue reads the stored text.
+pub fn switch_on(m: Model, row: u64) -> bool {
+    if row == BATTERY_ROW { m.saved[row].trim() == "pause" } else { m.saved[row].trim() != "off" }
+}
+
+/// What the store keeps for a switch. The battery setting names what downloads do, so `on` is its off.
+priv fn switch_value(row: u64, on: bool) -> str {
+    if row == BATTERY_ROW { if on { "pause" } else { "on" } } else if on { "on" } else { "off" }
+}
+
 /// Why the text in `row` cannot be saved. Empty when it can.
 pub fn setting_problem(m: Model, row: u64) -> str {
     let text = m.drafts[row].trim()
@@ -364,6 +390,7 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
     m.snapshot = snapshot
     refilter(mut m)
     remember_speeds(mut m)
+    m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still { 0.0 } else { m.pixels })
     take_answer(mut m)
     match m.dialog {
         .Remove { id } => if find(m, id).is_none() { m.dialog = .None }
@@ -494,6 +521,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             if m.notice_ticks == 0 { m.notice = "" }
             look_behind(mut m, mut orders)
         }
+        .Beat => m.glides.step()
+        .Sized(pixels) => m.pixels = pixels
         .Arrived(snapshot) => arrive(mut m, move snapshot)
         .Stored(values) => {
             m.use_settings(values)
@@ -587,5 +616,9 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .SettingText { row, text } => if row < SETTINGS { m.drafts[row] = text }
         .ApplySetting(row) => save(mut m, row, mut orders)
+        .Flip(row) => if row == MARK_ROW || row == BATTERY_ROW {
+            m.drafts[row] = switch_value(row, !switch_on(m, row))
+            save(mut m, row, mut orders)
+        }
     }
 }

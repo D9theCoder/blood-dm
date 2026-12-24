@@ -229,3 +229,40 @@ priv fn drop_point(part: f32, mid: f32, r: f32) -> (f32, f32) {
     let round = std.f32.pow(std.num.max(std.f32.sin(t / 2.0), 0.0), 1.4)
     (mid + std.f32.sin(t) * round * r * 0.86, r - std.f32.cos(t) * r)
 }
+
+/// A switch with its words. The whole row takes the click, and the switch is drawn in the style of
+/// the browser extension.
+priv fn switch(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w: f32, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 44.0 } }) { mut v =>
+        let owner = v.scope_id().child("press")
+        let style = v.style(ui.Style { font: font(WORDS, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+        v.button_box("press", "$name. $hint", .Fill, .Fill, style, move msg)
+        v.describe_switch(on)
+        takes_paste(mut v)
+        v.row("over", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.col("words", ui.Box { w: .Fixed { pt: w - 52.0 }, gap: 2.0 }) { mut v =>
+                line(mut v, "name", name, w - 52.0, font(WORDS, 14.0), Ink.text())
+                line(mut v, "hint", hint, w - 52.0, font(SMALL, 12.0), Ink.quiet())
+            }
+            switch_track(owner, on, mut v)
+        }
+    }
+}
+
+priv fn switch_track(owner: ui.Id, on: bool, mut v: ui.View<Msg>) {
+    let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, ui.motion.SNAP)
+    let track = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.mix_srgb(Ink.raised(), Ink.blood(), lit))
+        border_w: 1.0
+        border: .Some(ui.Color.mix_srgb(Ink.quiet(), Ink.blood(), lit))
+        focus_for: owner
+    })
+    v.stack("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: track }) { mut v =>
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 + 16.0 * lit } }) { mut v =>
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.mix_srgb(Ink.quiet(), Ink.text(), lit)) })
+            v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
+        }
+    }
+}

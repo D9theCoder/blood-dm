@@ -119,3 +119,11 @@ test "completed downloads say when, on the user's clock" {
     assert when_text(at, Now { ms: at + 300 * day, zone: 0 }) == "3 May 2026"
     assert when_text(0, Now {}) == "" && when_text(std.i64.MAX, Now {}) == "" && when_text(-5, Now {}) == ""
 }
+
+test "a waiting download says when it waits for power" {
+    assert waiting_text(.Queued, true) == "Waits until the PC is plugged in"
+    assert waiting_text(.Queued, false) == status_text(.Queued)
+    for status in [store.Status.Active, .Paused, .NeedsRefresh, .Failed, .Complete] {
+        assert waiting_text(status, true) == status_text(status)
+    }
+}

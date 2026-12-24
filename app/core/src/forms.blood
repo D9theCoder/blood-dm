@@ -204,8 +204,14 @@ priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
         }
         group(mut v, "folder", "Folder", "", w)
         setting(m, 0, w, mut v)
+        group(mut v, "safety", "Safety", "", w)
+        switch(mut v, "mark", "Warn before opening files from the internet",
+            "Windows asks you first when you open a downloaded file that could harm your PC.", switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
         group(mut v, "speed", "Speed", "", w)
         setting(m, LIMIT_ROW, w, mut v)
+        group(mut v, "battery", "Battery", "", w)
+        switch(mut v, "power", "Pause downloads on battery power",
+            "Downloads wait until the PC is plugged in, and the PC can go to sleep.", switch_on(m, BATTERY_ROW), w, .Flip(BATTERY_ROW))
         group(mut v, "connections", "Connections", "blood-dm opens several connections for one file and finds the best number itself.", w)
         for i in 1..5 { setting(m, i, w, mut v) }
         group(mut v, "browser", "Browser", "One line that every request sends, for example Referer: https://example.com", w)

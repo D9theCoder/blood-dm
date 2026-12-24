@@ -1,0 +1,90 @@
+namespace app.core
+
+priv fn moving(done: u64) -> queue.Snapshot {
+    queue.Snapshot {
+        items: [queue.Item {
+            id: 1
+            name: "a.bin"
+            url: "https://h.example/a.bin"
+            dir: "D:\\d"
+            status: .Active
+            size: .Some(1000)
+            done
+            lanes: [queue.Lane { start: done, end: 1000, bps: 10.0 }]
+        }]
+    }
+}
+
+test "a bar goes to its new length in even steps and then stops the clock" {
+    let m = Model { pixels: 1000.0 }
+    let _ = send(mut m, .Arrived(moving(100)))
+    assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, 0.1) == 0.1
+    let _ = send(mut m, .Arrived(moving(103)))
+    // Three pixels in four frames.
+    assert m.glides.wait_ms() == .Some(TICK_MS / 4)
+    let last: f32 = 0.0
+    for i in 0..4 {
+        let now = m.glides.at(1, .None, 0.103)
+        assert now > last && std.f32.abs(now - (0.1 + 0.003 * i.to_f64().to_f32() / 4.0)) < 0.0001
+        last = now
+        let _ = send(mut m, .Beat)
+    }
+    assert m.glides.at(1, .None, 0.103) == 0.103 && m.glides.wait_ms().is_none()
+    let _ = send(mut m, .Beat)
+    assert m.glides.wait_ms().is_none()
+}
+
+test "a new snapshot goes on from the place that the user sees" {
+    let m = Model { pixels: 1000.0 }
+    let _ = send(mut m, .Arrived(moving(100)))
+    let _ = send(mut m, .Arrived(moving(200)))
+    for _ in 0..8 { let _ = send(mut m, .Beat) }
+    let seen = m.glides.at(1, .None, 0.2)
+    assert seen > 0.14 && seen < 0.16
+    let _ = send(mut m, .Arrived(moving(300)))
+    assert m.glides.at(1, .None, 0.3) == seen
+}
+
+test "no clock runs for less than a pixel, for no news and without animations" {
+    for (first, then, still) in [(500u64, 500u64, false), (500, 501, false), (100, 900, true)] {
+        let m = Model { pixels: 900.0, still }
+        let _ = send(mut m, .Arrived(moving(first)))
+        let _ = send(mut m, .Arrived(moving(then)))
+        let to = then.to_f64().to_f32() / 1000.0
+        assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, to) == to
+    }
+}
+
+test "strands glide only while their panel is open" {
+    let m = Model { pixels: 1000.0 }
+    let _ = send(mut m, .Arrived(moving(100)))
+    let _ = send(mut m, .Arrived(moving(200)))
+    assert m.glides.at(1, .Some(0), 0.2) == 0.2
+    let _ = send(mut m, .Select { row: 0, view_h: 400.0 })
+    assert m.panel
+    let _ = send(mut m, .Arrived(moving(300)))
+    let _ = send(mut m, .Arrived(moving(400)))
+    assert std.f32.abs(m.glides.at(1, .Some(0), 0.4) - 0.3) < 0.001
+}
+
+test "a download that ends still fills its bar" {
+    let m = Model { pixels: 1000.0 }
+    let _ = send(mut m, .Arrived(moving(500)))
+    let end = moving(1000)
+    end.items[0].status = .Complete
+    end.items[0].lanes = []
+    let _ = send(mut m, .Arrived(end.clone()))
+    assert m.glides.at(1, .None, 1.0) == 0.5 && m.glides.wait_ms().is_some()
+    for _ in 0..16 { let _ = send(mut m, .Beat) }
+    assert m.glides.at(1, .None, 1.0) == 1.0
+    let _ = send(mut m, .Arrived(move end))
+    assert m.glides == Glides {}
+}
+
+test "each frame moves the picture by half a pixel or more" {
+    for pixels in [0.0f32, 0.9, 1.0, 1.9, 2.0, 3.9, 4.0, 15.9, 16.0, 800.0] {
+        let beats = beats_for(pixels)
+        assert beats == 0 || pixels / beats.to_f64().to_f32() >= 0.5
+        assert (beats == 0) == (pixels < 1.0)
+    }
+}

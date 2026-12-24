@@ -75,7 +75,7 @@ test "an order downloads into the default folder, and a call gets the new id" {
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
-        assert news(mail).settings == .Some(["", "", "", "", "", "", "", ""])
+        assert news(mail).settings == .Some(["", "", "", "", "", "", "", "", "", ""])
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
         let nobody = mail.with({ mut m => m.call(.Refresh { id: 99, what: wish("https://cdn.example/b.bin") }) }) ?? 0

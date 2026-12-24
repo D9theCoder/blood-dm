@@ -20,7 +20,7 @@ priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Ms
         v.row("pictures", ui.Box { gap: 32.0 }) { mut v =>
             v.col("map", ui.Box { w: .Fixed { pt: left }, gap: 4.0 }) { mut v =>
                 caption(item, left, mut v)
-                strand_map(mut v, item, left, picture)
+                strand_map(m, item, left, picture, mut v)
             }
             if history is .Some(at) && !wide {
                 let right = inner - 32.0 - left

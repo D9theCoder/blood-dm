@@ -318,7 +318,7 @@ test "stored settings fill the page, and an empty text keeps the default" {
     let m = Model {}
     m.use_settings(["E:\\Files", "", "6", "", "http://p:1", "A: b", "", "C:\\y.exe"])
     let top = "${engine.ConcurrencyOptions {}.max}"
-    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", ""]
+    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", "on", "on", ""]
     assert m.saved == want && m.drafts == want
     for row in 0..SETTINGS { assert !can_save(m, row) }
     let _ = send(mut m, .AskAdd)
@@ -526,7 +526,7 @@ test "a tick brings the answers of Windows, and a button reaches Windows" {
         let cmds = ui.Cmds.new<Msg>()
         let d = Desktop { model: with(6) }
         update(mut d, mail, .Tick, mut cmds)
-        assert d.still && d.model.notice == "The file is no longer there. It was moved or deleted."
+        assert d.model.still && d.model.notice == "The file is no longer there. It was moved or deleted."
         update(mut d, mail, .Activate, mut cmds)
         update(mut d, mail, .Do { id: 6, deed: .OpenFolder }, mut cmds)
         update(mut d, mail, .PickFolder(.Settings), mut cmds)
@@ -544,4 +544,24 @@ test "a tick brings the answers of Windows, and a button reaches Windows" {
     let _ = std.sync.Mutex.into_inner(move messages)
     let _ = std.sync.Mutex.into_inner(move calls)
     let _ = std.sync.Mutex.into_inner(move events)
+}
+
+test "a click on a switch saves at once" {
+    let m = Model {}
+    m.use_settings([])
+    assert switch_on(m, MARK_ROW) && !switch_on(m, BATTERY_ROW)
+    assert send(mut m, .Flip(MARK_ROW)) == [.Setting { key: "mark", value: "off" }] && !switch_on(m, MARK_ROW)
+    assert send(mut m, .Flip(MARK_ROW)) == [.Setting { key: "mark", value: "on" }] && switch_on(m, MARK_ROW)
+    assert send(mut m, .Flip(BATTERY_ROW)) == [.Setting { key: "battery", value: "pause" }] && switch_on(m, BATTERY_ROW)
+    assert send(mut m, .Flip(BATTERY_ROW)) == [.Setting { key: "battery", value: "on" }] && !switch_on(m, BATTERY_ROW)
+    for row in 0..SETTINGS {
+        if row != MARK_ROW && row != BATTERY_ROW { assert send(mut m, .Flip(row)).is_empty() }
+    }
+}
+
+test "the switches show what the store has" {
+    let m = Model {}
+    m.use_settings(["", "", "", "", "", "", "", "", "off", "pause"])
+    assert !switch_on(m, MARK_ROW) && switch_on(m, BATTERY_ROW)
+    assert setting_key(MARK_ROW) == "mark" && setting_key(BATTERY_ROW) == "battery" && setting_key(LIMIT_ROW) == ""
 }

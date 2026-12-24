@@ -95,3 +95,8 @@ pub fn sentence(item: queue.Item) -> str {
         _ => ""
     }
 }
+
+/// `on_battery`: the user wants no downloads until the PC is plugged in.
+pub fn waiting_text(status: store.Status, on_battery: bool) -> str {
+    if status == .Queued && on_battery { "Waits until the PC is plugged in" } else { status_text(status) }
+}

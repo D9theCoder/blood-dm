@@ -30,7 +30,7 @@ pub fn strands(lanes: [queue.Lane], size: Option<u64>, w: f32) -> Vec<Strand> {
         let x = (lane.start.to_f64() / total.to_f64()).to_f32() * w
         out.push(Strand { x, y: 0.0, thick: 0.0, pace: bps.to_f32() })
     }
-    out.sort_by_key({ s => (s.x * 64.0).to_u64() })
+    out.sort_by_key({ s => (s.x * 16_777_216.0).to_u64() })
     let n = out.len()
     if n == 0 { return out }
     let pitch = std.num.min(BUNDLE / n.to_f64().to_f32(), 7.0)
@@ -45,13 +45,13 @@ pub fn strands(lanes: [queue.Lane], size: Option<u64>, w: f32) -> Vec<Strand> {
 }
 
 /// The file as one bar, and over it a strand for each connection.
-priv fn strand_map(mut v: ui.View<Msg>, item: queue.Item, w: f32, h: f32) {
+priv fn strand_map(m: Model, item: queue.Item, w: f32, h: f32, mut v: ui.View<Msg>) {
     let room = std.num.max(h - MAP_H, 0.0)
     let found = if item.status == .Active { strands(item.lanes.view_of(), item.size, w) } else { [] }
     v.stack("strands", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         file_map(item, w, room, mut v)
         if !found.is_empty() {
-            for i in 0..found.len() { found[i].x = v.spring("x$i", to_half_point(found[i].x), ui.motion.GLIDE) }
+            for i in 0..found.len() { found[i].x = m.glides.at(item.id, .Some(i), found[i].x / w) * w }
             v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(s, room + 1.0, mut c) } }
         }
         v.decorative()

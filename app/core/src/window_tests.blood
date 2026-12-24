@@ -265,3 +265,35 @@ test "only visible rows are built, wherever a list of 1000 is scrolled" {
     click_row(mut b, 0)
     assert b.rig.model.selected == .Some(195)
 }
+
+priv fn switch_id(key: str) -> ui.Id { main_id().child("settings").child(key).child("press") }
+
+test "a switch works with the mouse and the keyboard, and a screen reader hears its state" {
+    let b = open_bench(1100.0, 680.0, queue.Snapshot {})
+    on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+    redraw(mut b)
+    let mark = b.scene.a11y.speak(switch_id("mark"))
+    assert mark.contains("Warn before opening files from the internet") && mark.contains("checked")
+    click(mut b, switch_id("mark"))
+    assert b.rig.orders == [.Setting { key: "mark", value: "off" }]
+    assert !b.scene.a11y.speak(switch_id("mark")).contains(", checked")
+    for _ in 0..60 {
+        if b.scene.focused() == switch_id("power") { break }
+        input(mut b, .Key { key: .Tab })
+    }
+    assert b.scene.focused() == switch_id("power") && b.scene.focus_visible()
+    input(mut b, .Key { key: .Space })
+    assert b.rig.orders.len() == 2 && b.rig.orders[1] == .Setting { key: "battery", value: "pause" }
+    input(mut b, .Key { key: .Enter })
+    assert b.rig.orders.len() == 3 && b.rig.orders[2] == .Setting { key: "battery", value: "on" }
+}
+
+test "both switches fit into the smallest window" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+    redraw(mut b)
+    for key in ["mark", "power"] {
+        let r = rect(b, switch_id(key))
+        assert r.x >= 0.0 && r.right() <= 820.0 && r.h >= 40.0
+    }
+}

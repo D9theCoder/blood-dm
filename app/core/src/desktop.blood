@@ -12,8 +12,6 @@ priv struct Desktop {
     guarded: bool = false
     /// Quit after this many ticks. 0 keeps the window open.
     auto_close: u64 = 0
-    /// Windows runs without animations.
-    still: bool = false
     wants_clipboard: bool = false
     /// A dialog opened outside of `update`, so the next tick moves the focus.
     refocus: bool = false
@@ -73,7 +71,7 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
 priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Msg>)
     needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
     if d.ticks % 4 == 0 {
-        d.still = system.Look.reduced_motion()
+        d.model.still = system.Look.reduced_motion()
         let wall = std.sys.Clock.wall()
         // Without a time zone the times are in UTC.
         d.model.now = Now { ms: wall.ns / 1_000_000, zone: std.sys.Clock.zone_offset(wall) ?? 0 }
@@ -98,7 +96,8 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Ms
 /// close, `2` when no window opened.
 pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
     needs { ui.WindowHost, system.Instance, system.Shell, system.Look, std.sys.Clock } {
-    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), still: system.Look.reduced_motion() }
+    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
+    desktop.model.still = system.Look.reduced_motion()
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -107,9 +106,11 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
-            motion: if d.still { .Instant } else { .Full }
+            motion: if d.model.still { .Instant } else { .Full }
         })
+        sh.on_change({ info => .Sized(info.w * info.scale) })
         sh.every("tick", std.time.millis(TICK_MS), .Tick)
+        if d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
