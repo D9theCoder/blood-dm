@@ -82,3 +82,34 @@ priv fn mem_mask(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) {
         data.set(i, data.byte(i) ^ mask.to_u8())
     }
 }
+
+@derive(Eq, Show)
+pub enum ShellCall {
+    OpenFile { path: str }
+    ShowInFolder { path: str }
+    ChooseFolder { title: str, start: str }
+}
+
+/// `Shell` for tests: writes each call to `calls` and answers with `events`, oldest first.
+pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view std.sync.Mutex<Vec<ShellEvent>>): Shell {
+    fn open_file(path: str) -> bool {
+        calls.with { mut c => c.push(ShellCall.OpenFile { path: path.clone() }) }
+        true
+    }
+    fn show_in_folder(path: str) -> bool {
+        calls.with { mut c => c.push(ShellCall.ShowInFolder { path: path.clone() }) }
+        true
+    }
+    fn choose_folder(title: str, start: str) -> bool {
+        calls.with { mut c => c.push(ShellCall.ChooseFolder { title: title.clone(), start: start.clone() }) }
+        true
+    }
+    fn event() -> Option<ShellEvent> {
+        events.with { mut e => try { .Some(e.remove(0)?) } catch { std.NotFound { .. } => .None } }
+    }
+}
+
+/// `Look` for tests, with a fixed answer.
+pub layer Look.Memory(reduced: bool): Look {
+    fn reduced_motion() -> bool { reduced }
+}

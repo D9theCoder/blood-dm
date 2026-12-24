@@ -131,3 +131,20 @@ test "Cipher.Memory undoes memory_encrypt with the same key and IV only" {
         assert !Cipher.decrypt_cbc(key, iv, mut empty)
     }
 }
+
+test "the shell in memory notes its calls and gives its events in order" {
+    let calls: std.sync.Mutex<Vec<ShellCall>> = std.sync.Mutex.new([])
+    defer test_drop(move calls)
+    let events: std.sync.Mutex<Vec<ShellEvent>> = std.sync.Mutex.new([ShellEvent.FolderChosen { path: "D:\\x" }, ShellEvent.FolderNotChosen])
+    defer test_drop(move events)
+    provide { Shell.Memory(calls, events) } {
+        assert Shell.choose_folder("Save to", "C:\\")
+        assert Shell.open_file("a")
+        assert Shell.show_in_folder("b")
+        assert Shell.event() == .Some(ShellEvent.FolderChosen { path: "D:\\x" })
+        assert Shell.event() == .Some(ShellEvent.FolderNotChosen)
+        assert Shell.event() == .None
+    }
+    let noted = calls.with { mut c => std.mem.take(mut c) }
+    assert noted == [ShellCall.ChooseFolder { title: "Save to", start: "C:\\" }, ShellCall.OpenFile { path: "a" }, ShellCall.ShowInFolder { path: "b" }]
+}

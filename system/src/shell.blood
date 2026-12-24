@@ -1,0 +1,33 @@
+namespace system
+
+@derive(Eq, Show)
+pub enum ShellEvent {
+    FolderChosen { path: str }
+    /// The user closed the folder dialog, or Windows could not show it.
+    FolderNotChosen
+    /// The file to open or to show is no longer there.
+    Missing { path: str }
+    /// Windows could not open or show the file.
+    Failed { path: str }
+}
+
+/// Files and folders in Explorer and in other programs. Windows can take seconds for each of these, so they run
+/// on threads of their own: no function blocks, and what went wrong comes later from `event`.
+pub service Shell {
+    /// Opens a file as a double click in Explorer does, with the warning for a file from the internet.
+    /// `false` when too many of these actions still run.
+    fn open_file(path: str) -> bool;
+    /// Opens the folder of a file or folder and selects it there. `false` as for `open_file`.
+    fn show_in_folder(path: str) -> bool;
+    /// Shows the folder dialog of Windows in front of the program's window, at the folder `start`. The answer is
+    /// `.FolderChosen` or `.FolderNotChosen`. `false` when a dialog is already open.
+    fn choose_folder(title: str, start: str) -> bool;
+    /// The next event, oldest first.
+    fn event() -> Option<ShellEvent>;
+}
+
+/// The settings of the user for how programs behave on screen. Cheap enough to ask again each second.
+pub service Look {
+    /// The user turned the animations of Windows off.
+    fn reduced_motion() -> bool;
+}

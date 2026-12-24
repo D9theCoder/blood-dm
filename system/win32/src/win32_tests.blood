@@ -436,3 +436,62 @@ test "10 MiB from .NET come back unchanged" {
         assert data.view_of() == std.sys.Fs.read(plain)?.view_of()
     }
 }
+
+priv const TEST_HIDDEN: u32 = 0
+
+/// Waits up to 10 s until the file has text.
+priv fn test_wait_text(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !text.is_empty() { return text }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+test "a file opens with the program for its type" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let script = dir.join("öffne mich.cmd")?
+        let proof = dir.join("proof.txt")?
+        std.sys.write_text(script, "@echo opened> \"%~dp0proof.txt\"\r\n")?
+        let shell = w32_shell()
+        defer w32_shell_close(shell)
+        assert Native.shell_file(shell, 0, TEST_HIDDEN, script) == 1
+        assert test_wait_text(proof).trim() == "opened"
+        assert w32_shell_event(shell) == .None
+    }
+}
+
+test "a file that is gone gives an event for opening and for showing" {
+    provide { std.sys.Host, Native, Shell } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("gone.bin")?
+        assert system.Shell.event() == .None
+        assert system.Shell.open_file(path)
+        assert test_shell_event() == .Some(system.ShellEvent.Missing { path: path.clone() })
+        assert system.Shell.show_in_folder(path)
+        assert test_shell_event() == .Some(system.ShellEvent.Missing { path: path.clone() })
+        assert !system.Shell.open_file("bad\0name")
+        assert !system.Shell.open_file("")
+    }
+}
+
+/// Waits up to 10 s for an event.
+priv fn test_shell_event() -> Option<system.ShellEvent> needs { system.Shell, std.sys.Clock } {
+    for _ in 0..1000 {
+        let event = system.Shell.event()
+        if event.is_some() { return event }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+test "reduced motion is what Windows says" {
+    provide { std.sys.Host, Native, Look } {
+        let code = "Add-Type -Name Spi -Namespace T -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SystemParametersInfo(uint a, uint b, ref int c, uint d);'; $$on = 1; [void][T.Spi]::SystemParametersInfo(0x1042, 0, [ref]$$on, 0); $$on"
+        assert system.Look.reduced_motion() == (test_script("x", code)? == "0")
+    }
+}
