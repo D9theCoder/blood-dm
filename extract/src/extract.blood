@@ -31,34 +31,62 @@ pub struct Found {
 /// of a browser. `headers` are those that the page itself may see. Its cookies go through a file in `private_dir`,
 /// because other programs can read a command line. `proxy` is a checked address such as `socks5h://host:port`; when it
 /// is empty, yt-dlp decides itself.
+///
+/// Cookies can take formats away: for a login, YouTube wants a script to run and yt-dlp asks it in another way. So
+/// YouTube sees them only when it is not enough to be a stranger, and other sites are asked again without them.
 pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir: str, proxy: str, stop: std.sync.Atomic<bool>) -> Found
     needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
     let page = ext_url(url, url) ?? fail ext_failed("the address is not HTTP or HTTPS")
     if webpage.is_playlist(page) { fail .Playlist }
-    let args: Vec<str> = [
+    let plain: Vec<str> = [
         "-J", "--no-playlist", "--ignore-config", "--no-warnings",
         // A channel can have thousands of films. Two are enough to see that it is not one film.
         "--playlist-items", "1:2",
     ]
     if !proxy.is_empty() {
-        args.push("--proxy")
-        args.push(proxy.clone())
+        plain.push("--proxy")
+        plain.push(proxy.clone())
     }
-    for (name, option) in [("user-agent", "--user-agent"), ("referer", "--referer")] {
-        let value = ext_header(headers, name)
-        if value.is_empty() || ext_breaks_line(value) { continue }
-        args.push(option.clone())
-        args.push(value)
+    ext_option(mut plain, "--referer", ext_header(headers, "referer"))
+    let as_browser = plain.clone()
+    ext_option(mut as_browser, "--user-agent", ext_header(headers, "user-agent"))
+    let cookies = ext_header(headers, "cookie")
+
+    if !webpage.is_youtube_page(page) {
+        let first = try ext_ask_with(program, as_browser, page, private_dir, cookies, stop)
+        if cookies.is_empty() || !(first is .Err(.NoFormats)) { return first? }
+        return ext_ask(program, plain, page, stop) catch { Error.Stopped => fail .Stopped, _ => fail .NoFormats }
     }
-    let jar = jar_write(private_dir, page, ext_header(headers, "cookie")) ?? ""
-    // yt-dlp writes the file again when it ends, and `run_text` returns after that.
+    let first = try ext_ask(program, plain, page, stop)
+    let may_help = first is .Err(.NeedsLogin) || first is .Err(.NoFormats) || first is .Err(.NotFound)
+    if cookies.is_empty() || !may_help { return first? }
+    let node = system.Program.find("node") ?? return ext_ask_with(program, as_browser, page, private_dir, cookies, stop)?
+    // yt-dlp looks for Deno itself, but not for Node.
+    let scripted = as_browser.clone()
+    ext_option(mut scripted, "--js-runtimes", "node:$node")
+    ext_ask_with(program, scripted, page, private_dir, cookies, stop) catch {
+        // A yt-dlp from before the end of 2025.
+        Error.Failed { detail } if detail.contains("no such option") => ext_ask_with(program, as_browser, page, private_dir, cookies, stop)?
+        e => fail e
+    }
+}
+
+/// Like `ext_ask`, with the cookies in a file that lives as long as the call. Without the file when there are no
+/// cookies, or when it cannot be written.
+priv fn ext_ask_with(program: str, options: Vec<str>, page: str, private_dir: str, cookies: str, stop: std.sync.Atomic<bool>) -> Found
+    needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
+    let jar = jar_write(private_dir, page, cookies) ?? ""
+    // yt-dlp writes the file again when it ends, and `ext_ask` returns after that.
     defer jar_remove(jar)
-    if !jar.is_empty() {
-        args.push("--cookies")
-        args.push(jar.clone())
-    }
+    let all = options.clone()
+    ext_option(mut all, "--cookies", jar)
+    ext_ask(program, all, page, stop)?
+}
+
+priv fn ext_ask(program: str, options: Vec<str>, page: str, stop: std.sync.Atomic<bool>) -> Found needs { system.Program } fails { Error } {
+    let args = options.clone()
     args.push("--")
-    args.push(page)
+    args.push(page.clone())
     let out = system.run_text(program, args, stop, EXT_MAX_JSON) catch {
         system.ProgramError.Stopped => fail .Stopped,
         system.ProgramError.NotStarted { detail } => fail ext_failed("yt-dlp did not start: $detail"),
@@ -66,6 +94,13 @@ pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir:
     }
     if out.ran.code != 0 { fail ext_ended(out.ran) }
     parse_info(out.text)?
+}
+
+/// Nothing for a value that is empty or could end the argument.
+priv fn ext_option(mut args: Vec<str>, name: str, value: str) {
+    if value.is_empty() || ext_breaks_line(value) { return }
+    args.push(name.clone())
+    args.push(value.clone())
 }
 
 priv fn ext_header(headers: Vec<engine.Header>, name: str) -> str {
@@ -93,7 +128,7 @@ priv fn ext_ended(ran: system.Ran) -> Error {
     if text.starts_with("Requested format is not available") { return .NoFormats }
     let low = std.text.ascii_lower_str(text)
     // The sentence of yt-dlp can go on with the place of a cookie file, so none of it is kept.
-    for login in ["sign in to confirm", "private video", "cookies"] { if low.contains(login) { return .NeedsLogin } }
+    for login in ["sign in to confirm", "private video", "cookies", "members-only", "channel's members"] { if low.contains(login) { return .NeedsLogin } }
     ext_failed(ext_cut(text, EXT_MAX_DETAIL))
 }
 

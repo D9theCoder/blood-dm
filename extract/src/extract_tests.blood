@@ -181,7 +181,7 @@ test "cookies go through a file that is gone afterwards, and nowhere else" {
         let jar = all[all.len() - 1].clone()
         assert jar == "# Netscape HTTP Cookie File\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\tsid\tsecret1\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\tempty\t\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\t__Secure-a\tb=c\n"
         let line = std.text.join(all.slice(0, all.len() - 1), " ")
-        assert !line.contains("secret") && line.contains("--user-agent Browser 1 --referer https://www.site.example/ --cookies /private")
+        assert !line.contains("secret") && line.contains("--referer https://www.site.example/ --user-agent Browser 1 --cookies /private")
     }
 }
 
@@ -206,6 +206,60 @@ test "a cookie file that cannot be written, or a stop, leaves nothing behind" {
     }
     assert (jar_text("http://127.0.0.1:80/x", "a=b") ?? "").ends_with("\n127.0.0.1\tFALSE\t/\tFALSE\t$JAR_EXPIRY\ta\tb\n")
     assert jar_text("https://a.b/", "x; =y").is_none()
+}
+
+priv fn test_error(text: str) -> system.Output {
+    system.Output { ran: system.Ran { code: 1, errors: "ERROR: [youtube] a: $text" }, text: "" }
+}
+
+/// What each try had: `B` the name of the browser, `C` the cookies, `J` Node.
+priv fn test_tries(url: str, cookies: str, move answers: Vec<system.Output>) -> (Result<Found, Error>, str) {
+    let headers: Vec<engine.Header> = [engine.Header { name: "User-Agent", value: "Browser 1" }]
+    if !cookies.is_empty() { headers.push(engine.Header { name: "Cookie", value: cookies.clone() }) }
+    let calls = std.sync.Shared.new_mutex<Vec<system.ProgramCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let r = provide { std.sys.MemFs, std.sys.Random.Fixed, system.Program.Memory(calls.share(), move answers) } {
+        let r = try look_up("y.exe", url, headers, "/private", "", std.sync.Atomic.new(false))
+        assert (std.sys.Fs.list("/private") ?? []).is_empty()
+        r
+    }
+    let made: Vec<system.ProgramCall> = calls.with_mutex() { mut c => c.clone() }
+    let tries: Vec<str> = []
+    for call in made {
+        let mark = "-"
+        for (name, letter) in [("--user-agent", "B"), ("--cookies", "C"), ("--js-runtimes", "J")] {
+            if call.args.contains(name) { mark.push(letter) }
+        }
+        tries.push(mark)
+    }
+    (r, std.text.join(tries, " "))
+}
+
+test "YouTube sees cookies only when it wants a login or gives no formats, and other sites see them first" {
+    let good = system.Output { ran: system.Ran {}, text: TEST_FILM }
+    let formats = test_error("Requested format is not available. Use --list-formats")
+    let login = test_error("Sign in to confirm your age")
+    let gone = test_error("Video unavailable")
+    let film: Result<Found, Error> = .Ok(parse_info(TEST_FILM)?)
+    let tube = "https://www.youtube.com/watch?v=jXTFfPodjfE"
+    let site = "https://site.example/v"
+
+    assert test_tries(tube, "a=b", [good.clone()]) == (film.clone(), "-")
+    assert test_tries("https://youtu.be/jXTFfPodjfE", "a=b", [good.clone()]) == (film.clone(), "-")
+    for closed in [login.clone(), formats.clone(), test_error("No video formats found!"), test_error("Join this channel to get access to members-only content")] {
+        assert test_tries(tube, "a=b", [closed.clone(), good.clone()]) == (film.clone(), "- -BCJ")
+    }
+    assert test_tries(tube, "a=b", [login.clone(), login.clone()]) == (.Err(Error.NeedsLogin), "- -BCJ")
+    assert test_tries(tube, "a=b", [gone.clone()]) == (.Err(ext_failed("Video unavailable")), "-")
+    assert test_tries(tube, "", [login.clone()]) == (.Err(Error.NeedsLogin), "-")
+    let old = system.Output { ran: system.Ran { code: 2, errors: "yt-dlp.exe: error: no such option: --js-runtimes" }, text: "" }
+    assert test_tries(tube, "a=b", [login.clone(), old, good.clone()]) == (film.clone(), "- -BCJ -BC")
+
+    assert test_tries(site, "a=b", [good.clone()]) == (film.clone(), "-BC")
+    assert test_tries(site, "a=b", [formats.clone(), good.clone()]) == (film.clone(), "-BC -")
+    assert test_tries(site, "a=b", [formats.clone(), login.clone()]) == (.Err(Error.NoFormats), "-BC -")
+    assert test_tries(site, "a=b", [login.clone()]) == (.Err(Error.NeedsLogin), "-BC")
+    assert test_tries(site, "", [formats.clone()]) == (.Err(Error.NoFormats), "-B")
 }
 
 test "a whole playlist is refused before yt-dlp starts" {

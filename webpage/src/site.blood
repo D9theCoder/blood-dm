@@ -36,6 +36,8 @@ priv fn is_id(text: str) -> bool {
 
 priv fn is_youtube(host: str) -> bool { belongs_to(host, "youtube.com") || host == "youtu.be" || belongs_to(host, "youtube-nocookie.com") }
 
+pub fn is_youtube_page(url: str) -> bool { is_youtube(host_of(url)) }
+
 /// Whether yt-dlp gives far more than the text of the page, which has one small version of the video at best.
 pub fn is_video_site(url: str) -> bool {
     let host = host_of(url)
