@@ -1,0 +1,292 @@
+namespace remux
+
+// Tests without ffmpeg: arguments, lists, subtitles and errors.
+
+priv const TEST_TS: str = "Input #0, mpegts, from 'file:C:\\p\\a.ts':\n  Duration: 00:00:02.02, start: 11.376778, bitrate: 166 kb/s\n  Program 1\n  Stream #0:0[0x100]: Video: h264 (High), 25 fps, start 11.400000\n  Stream #0:1[0x101](eng): Audio: aac (LC), 44100 Hz, start 11.376778\n  Stream #0:2[0x102]: Data: timed_id3\nAt least one output file must be specified\n"
+priv const TEST_MOV_VIDEO: str = "  Duration: 00:01:48.00, start: 100.000000, bitrate: 3 kb/s\n  Stream #0:1[0x1](und): Video: hevc (Main) (default)\n  Stream #0:2: Video: mjpeg (attached pic)\n"
+priv const TEST_MOV_AUDIO: str = "  Duration: 00:01:48.00, start: 99.976009, bitrate: 3 kb/s\n  Stream #0:0[0x1](und): Audio: aac (LC)\n"
+priv const TEST_DONE: str = "total_size=500\nprogress=continue\ntotal_size=900\nprogress=end\n"
+
+priv fn test_said(errors: str) -> system.Output { system.Output { ran: system.Ran { code: 1, errors: errors.clone() }, text: "" } }
+
+priv fn test_wrote(text: str) -> system.Output { system.Output { ran: system.Ran {}, text: text.clone() } }
+
+priv fn test_put(path: str, head: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = head.to_vec()
+    // The second byte that starts a packet of MPEG-TS.
+    while bytes.len() < 1000 { bytes.push(if bytes.len() == 188 { 'G' } else { 0 }) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn test_order(inputs: Vec<Input>) -> Order {
+    Order { ffmpeg: "C:\\tools\\ffmpeg.exe", inputs: inputs.clone(), out: "/out/film (7).remux.bloodpart", work: "/work" }
+}
+
+priv fn test_input(kind: media.Kind, parts: Vec<str>) -> Input { Input { kind, parts: parts.clone() } }
+
+/// Runs `order` with the given answers of ffmpeg. Gives the result and the arguments of each start.
+priv fn test_remux(order: Order, move answers: Vec<system.Output>) -> (Result<Done, Error>, Vec<Vec<str>>, u64) needs { std.sys.Fs } {
+    let calls = std.sync.Shared.new_mutex<Vec<system.ProgramCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let stop = std.sync.Atomic.new(false)
+    let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let r = provide { system.Program.Memory(calls.share(), move answers) } { try remux(order, stop, progress) }
+    let args: Vec<Vec<str>> = []
+    let made: Vec<system.ProgramCall> = calls.with_mutex() { mut c => c.clone() }
+    for c in made {
+        assert c.path == order.ffmpeg
+        args.push(c.args.clone())
+    }
+    (r, args, progress.load(.Acquire))
+}
+
+priv fn test_folders() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/work", "/out", "/p"] { std.sys.Fs.make_dir_all(dir)? }
+}
+
+test "one file with picture and sound becomes an MP4 with exactly these arguments" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        test_put("/p/a.ts", b"G")?
+        let input = test_input(.Video, ["/p/a.ts"])
+        input.name = "Main\npicture"
+        input.language = "de-AT"
+        let (r, args, progress) = test_remux(test_order([input]), [test_said(TEST_TS), test_wrote(TEST_DONE)])
+        assert r == .Ok(Done { container: .Mp4 }) && progress == 1000
+        assert args == [
+            ["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-f", "mpegts", "-i", "file:/p/a.ts"],
+            [
+                "-nostdin", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
+                "-protocol_whitelist", "file", "-f", "mpegts", "-i", "file:/p/a.ts", "-map", "0:0", "-map", "0:1",
+                "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+                "-metadata:s:v:0", "title=Main picture", "-disposition:v:0", "default",
+                "-metadata:s:a:0", "language=deu", "-disposition:a:0", "default",
+                "-f", "mp4", "file:/out/film (7).remux.bloodpart",
+            ],
+        ]
+        assert std.sys.Fs.list("/work")?.is_empty()
+    }
+}
+
+test "separate tracks keep their distance, their marks and their subtitles" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        test_put("/p/v.mp4", b"\0\0\0\x18ftyp")?
+        test_put("/p/a.mp4", b"\0\0\0\x18styp")?
+        test_put("/p/b.mp4", b"\0\0\0\x18moof")?
+        test_put("/p/t.mp4", b"\0\0\0\x18ftyp")?
+        std.sys.write_text("/p/s.vtt", "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n")?
+        std.sys.write_text("/p/none.vtt", "WEBVTT\n\n")?
+        let main = test_input(.Audio, ["/p/b.mp4"])
+        main.is_default = true
+        main.language = "en"
+        let order = test_order([
+            test_input(.Subtitle, ["/p/t.mp4"]), test_input(.Video, ["/p/v.mp4"]), test_input(.Audio, ["/p/a.mp4"]), main,
+            test_input(.Subtitle, ["/p/s.vtt"]), test_input(.Subtitle, ["/p/none.vtt"]),
+        ])
+        let (r, args, _) = test_remux(order, [test_said(TEST_MOV_VIDEO), test_said(TEST_MOV_AUDIO), test_said(TEST_MOV_AUDIO), test_wrote(TEST_DONE)])
+        assert r == .Ok(Done { container: .Mkv, left_out: [0, 5] })
+        let line = std.text.join(args[3], " ")
+        assert line.contains("-y -itsoffset 0.023991 -protocol_whitelist file -f mov -i file:/p/v.mp4 -protocol_whitelist file -f mov -i file:/p/a.mp4 ")
+        assert line.contains("-f webvtt -i file:/work/film (7).remux.bloodpart.text5.vtt -map 0:1 -map 1:0 -map 2:0 -map 3:0 -c copy")
+        assert line.contains("-disposition:v:0 default -disposition:a:0 0 -metadata:s:a:1 language=eng -disposition:a:1 default -disposition:s:0 0 -f matroska ")
+        assert std.sys.Fs.list("/work")?.is_empty()
+    }
+}
+
+/// The answer of ffmpeg to a measurement: a first packet at 0 and a last one that ends at `end_ms`.
+priv fn test_measured(start: str, video: bool, end_ms: u64) -> system.Output {
+    let kind = if video { "Video: h264" } else { "Audio: aac" }
+    system.Output {
+        ran: system.Ran { errors: "  Duration: 00:01:48.00, start: $start, bitrate: 3 kb/s\n  Stream #0:0: $kind\nOutput #0, framecrc, to 'pipe:1':\n  Stream #0:7: Audio: aac\n" }
+        text: "#software: x\n#tb 0: 1/1000\n#codec_id 0: x\n0, 0, 0, 40, 100, 0x1\n0, 1, NOPTS, 40, 100, 0x1\n0, 2, ${end_ms - 40}, 40, 9, 0x2\nbroken\n"
+    }
+}
+
+test "several parts are joined with a list that keeps the tracks together" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        for name in ["v1", "v'2", "a1", "a2"] { test_put("/p/$name.ts", b"G")? }
+        let order = test_order([test_input(.Video, ["/p/v1.ts", "/p/v'2.ts"]), test_input(.Audio, ["/p/a1.ts", "/p/a2.ts"])])
+        let answers: Vec<system.Output> = [
+            test_measured("10.5", true, 2000), test_measured("500.0", true, 1000),
+            test_measured("10.2", false, 2100), test_measured("500.1", false, 1000),
+            test_said("  Duration: N/A, start: 0.000000, bitrate: 3 kb/s\n"), test_said("  Duration: N/A, start: -0.021333, bitrate: 3 kb/s\n"), test_wrote(TEST_DONE),
+        ]
+        let (r, args, _) = test_remux(order, move answers)
+        assert r == .Ok(Done { container: .Mp4 }) && args.len() == 7
+        assert std.text.join(args[0], " ") == "-nostdin -hide_banner -protocol_whitelist file -f mpegts -i file:/p/v1.ts -nostats -map 0:v? -map 0:a? -c copy -f framecrc pipe:1"
+        assert std.text.join(args[4], " ") == "-nostdin -hide_banner -itsoffset 0.300000 -protocol_whitelist file -format_whitelist concat,mpegts -f concat -safe 0 -i file:/work/film (7).remux.bloodpart.parts1.txt"
+        let line = std.text.join(args[6], " ")
+        // The picture starts 0.3 s after the sound. The sound has a silent packet at the start.
+        assert line.contains("-y -itsoffset 0.300000 -protocol_whitelist file -format_whitelist concat,mpegts -f concat -safe 0 -i file:/work/film (7).remux.bloodpart.parts1.txt -itsoffset -0.021333 -protocol_whitelist file -format_whitelist concat,mpegts -f concat -safe 0 -i file:/work/film (7).remux.bloodpart.parts2.txt ")
+        assert std.sys.Fs.list("/work")?.is_empty()
+    }
+}
+
+test "the plan of several parts" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        let order = test_order([test_input(.Video, ["/p/v1", "/p/v'2"]), test_input(.Audio, ["/p/a1", "/p/a2"])])
+        let video = RmxTrack { input: 0, kind: .MpegTs, parts: [
+            RmxPart { start_us: .Some(10_500_000), length_us: 2_000_000, video: .Some(0) }
+            RmxPart { start_us: .Some(500_000_000), length_us: 1_000_000, video: .Some(0) }
+        ] }
+        let sound = RmxTrack { input: 1, kind: .MpegTs, parts: [
+            RmxPart { start_us: .Some(10_200_000), length_us: 2_100_000, audios: [0] }
+            RmxPart { start_us: .Some(500_100_000), length_us: 1_000_000, audios: [0] }
+        ] }
+        let plan = RmxPlan {}
+        let spans = rmx_plan(order, [video.clone(), sound.clone()], mut plan)?
+        assert spans == [
+            VttSpan { at_ms: 0, length_ms: 2300, clock_ms: .Some(10_200) }
+            VttSpan { at_ms: 2300, length_ms: 1100, clock_ms: .Some(500_000) }
+        ]
+        // Part 2 starts at 2.3 s. The picture starts at 0.3 s and the sound at 0 s, so they wait 2.0 s and 2.4 s.
+        assert std.sys.Fs.read_text(plan.temps[0])? == "ffconcat version 1.0\nfile 'file:/p/v1'\noption format_whitelist mpegts\nduration 2.000000\nfile 'file:/p/v'\\''2'\noption format_whitelist mpegts\nduration 1.000000\n"
+        assert std.sys.Fs.read_text(plan.temps[1])? == "ffconcat version 1.0\nfile 'file:/p/a1'\noption format_whitelist mpegts\nduration 2.400000\nfile 'file:/p/a2'\noption format_whitelist mpegts\nduration 1.000000\n"
+
+        // When only the header changes, the clock runs on and says exactly where the next part starts.
+        video.parts[1].start_us = .Some(12_480_000)
+        sound.parts[1].start_us = .Some(12_290_000)
+        let again = RmxPlan {}
+        assert rmx_plan(order, [video.clone(), sound.clone()], mut again)?[1] == VttSpan { at_ms: 2090, length_ms: 1190, clock_ms: .Some(12_290) }
+        // Raw sound without times starts with the picture.
+        sound.parts[0].start_us = .None
+        sound.parts[1].start_us = .None
+        let raw = RmxPlan {}
+        let _ = rmx_plan(order, [video, sound], mut raw)?
+        assert raw.sources[0].delay_us == 0 && raw.sources[1].delay_us == 0
+    }
+}
+
+test "when MP4 fails, MKV gets one try, and errors have a name" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        test_put("/p/a.webm", b"\x1a\x45\xdf\xa3")?
+        let order = test_order([test_input(.Video, ["/p/a.webm"])])
+        let refused = test_said("[mp4 @ 1] Could not find tag for codec vp8 in stream #0\nfile:/p/a.webm, /out/film: bad\n\n")
+        let (r, args, _) = test_remux(order, [test_said(TEST_TS), refused.clone(), test_wrote(TEST_DONE)])
+        assert r == .Ok(Done { container: .Mkv }) && args.len() == 3
+        assert args[1].contains("mp4") && args[2].contains("matroska")
+
+        std.sys.write_text(order.out, "half")?
+        let (bad, both, _) = test_remux(order, [test_said(TEST_TS), refused.clone(), refused.clone()])
+        assert bad == .Err(Error.Failed { detail: "ffmpeg ended with code 1\n[mp4 @ 1] Could not find tag for codec vp8 in stream #0\nfile:/p/a.webm, film: bad" })
+        assert both.len() == 3 && !std.sys.Fs.exists(order.out)?
+
+        // An end without `progress=end`, or without a byte, is no success.
+        for text in ["", "total_size=9\nprogress=continue\n", "total_size=0\nprogress=end\n"] {
+            let (r, _, _) = test_remux(order, [test_said(TEST_TS), test_wrote(text), test_wrote(text)])
+            assert r is .Err(.Failed { .. })
+        }
+        let short = test_wrote(TEST_DONE)
+        short.ran.errors = "[in#0/concat @ 1] Error during demuxing: Invalid data found when processing input\n"
+        assert test_remux(order, [test_said(TEST_TS), short.clone(), short.clone()]).0 is .Err(.Failed { .. })
+        let full = test_said("av_interleaved_write_frame(): No space left on device\n")
+        let (none, calls, _) = test_remux(order, [test_said(TEST_TS), full.clone()])
+        assert none == .Err(Error.DiskFull) && calls.len() == 2
+        let coded = system.Output { ran: system.Ran { code: RMX_NO_SPACE }, text: "" }
+        assert test_remux(order, [test_said(TEST_TS), coded]).0 == .Err(Error.DiskFull)
+        assert test_remux(order, [test_said("nothing")]).0 is .Err(.Failed { .. })
+    }
+}
+
+test "names and folders in Windows paths" {
+    for path in ["C:\\my films\\a.mp4", "C:\\my films/a.mp4", "a.mp4", "\\\\?\\C:\\x\\a.mp4"] {
+        assert rmx_name(path) == "a.mp4" && "${rmx_folder(path)}a.mp4" == path
+    }
+    let order = Order {
+        ffmpeg: "D:\\tools\\ffmpeg.exe"
+        inputs: [test_input(.Video, ["C:\\Users\\me\\parts\\v.ts"])]
+        out: "C:\\Users\\me\\films\\a.mp4"
+        work: "C:\\Users\\me\\work"
+    }
+    let said = "file:C:\\Users\\me\\parts\\v.ts C:/Users/me/films/a.mp4 C:\\Users\\me\\work/x.txt C:\\Users\\me\\work\\y.txt"
+    assert rmx_ended(order, system.Ran { code: 1, errors: said }) == Error.Failed { detail: "ffmpeg ended with code 1\nfile:v.ts a.mp4 x.txt y.txt" }
+}
+
+test "files in unknown or mixed formats never reach ffmpeg" {
+    provide { std.sys.MemFs } {
+        test_folders()?
+        test_put("/p/list.ts", std.bytes.of_str("#EXTM3U\n#EXTINF:1,\nfile:///C:/secret\n"))?
+        test_put("/p/concat.ts", std.bytes.of_str("ffconcat version 1.0\nfile secret\n"))?
+        test_put("/p/a.ts", b"G")?
+        test_put("/p/b.mp4", b"\0\0\0\x18ftyp")?
+        std.sys.write_text("/p/s.vtt", "WEBVTT\n\n")?
+        std.sys.write_text("/p/empty.ts", "")?
+        let bad: Vec<Vec<str>> = [["/p/list.ts"], ["/p/concat.ts"], ["/p/a.ts", "/p/list.ts"], ["/p/a.ts", "/p/b.mp4"], ["/p/s.vtt"], ["/p/empty.ts"], ["/p/missing"], []]
+        for parts in bad {
+            for kind in [media.Kind.Video, media.Kind.Audio] {
+                let (r, args, _) = test_remux(test_order([test_input(kind, parts)]), [])
+                assert r is .Err(.Failed { .. }) && args.is_empty()
+            }
+        }
+        assert test_remux(test_order([]), []).0 is .Err(.Failed { .. })
+    }
+}
+
+test "formats by their first bytes" {
+    let cases: Vec<(Vec<u8>, Option<FmtKind>)> = [
+        (b"GAAAAAAA".to_vec(), .Some(.MpegTs)), (b"\xff\xf1\x50\x80\x01\x02".to_vec(), .Some(.Aac)), (b"\xff\xf9\x50\x80\x01\x02".to_vec(), .Some(.Aac)),
+        (b"\xff\xfb\x90\x64\x01\x02".to_vec(), .Some(.Mp3)), (b"\x0b\x77\x11\x22\x33\x40".to_vec(), .Some(.Ac3)), (b"\x0b\x77\x11\x22\x33\x80".to_vec(), .Some(.Eac3)),
+        (b"WEBVTT\n".to_vec(), .Some(.WebVtt)), (b"\xef\xbb\xbfWEBVTT".to_vec(), .Some(.WebVtt)),
+        (b"<tt xmlns=".to_vec(), .None), (b"#EXTM3U\n".to_vec(), .None), (b"ffconcat version".to_vec(), .None), (b"G".to_vec(), .None), ([], .None),
+    ]
+    for (head, kind) in cases {
+        let got: Option<FmtKind> = if fmt_guess(head, .None) is .Some(h) { .Some(h.kind) } else { .None }
+        assert got == kind
+    }
+    let no_second_packet = Vec.with_capacity<u8>(200)
+    for i in 0u64..200 { no_second_packet.push(if i == 0 { 'G' } else { '#' }) }
+    assert fmt_guess(no_second_packet, .None) is .None
+
+    // An ID3 tag with the time 900,000 = 10 s, then AAC.
+    let owner = std.bytes.of_str("com.apple.streaming.transportStreamTimestamp\0")
+    let tag = b"ID3\x04\0\0\0\0\0\x3f".to_vec()
+    for b in b"PRIV\0\0\0\x35\0\0" { tag.push(b) }
+    for b in owner { tag.push(b) }
+    for b in b"\0\0\0\0\0\x0d\xbb\xa0" { tag.push(b) }
+    assert tag.len() == 73 && fmt_id3_end(tag) == 73
+    for b in b"\xff\xf1\x50\x80\x01\x02" { tag.push(b) }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.aac", tag)?
+        assert fmt_read("/a.aac")? == .Some(FmtHead { kind: .Aac, start_us: .Some(10_000_000) })
+    }
+}
+
+test "times, languages and titles for ffmpeg" {
+    assert arg_seconds(0) == "0.000000" && arg_seconds(1_234_567) == "1.234567" && arg_seconds(-76_599) == "-0.076599"
+    let tags = [("de", "deu"), ("en-US", "eng"), ("pt_BR", "por"), ("GER", "ger"), ("zh-Hans", "zho"), ("", ""), ("x", ""), ("qq", ""), ("e:", ""), ("d1", ""), ("english", "")]
+    for (tag, code) in tags { assert arg_language(tag) == code }
+    assert arg_one_line(" a\r\nb\0c\u{7f}ü ") == "a  b c ü"
+}
+
+test "WebVTT segments become one file" {
+    let one = "\u{feff}WEBVTT\r\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\r\n\r\nSTYLE\r\n::cue { color: red }\r\n\r\nNOTE a --> b\r\nmore\r\n\r\n1\r\n00:00:00.500 --> 00:00:01.000 line:0 align:left\r\nHi\r\n<i>you</i>\r\n\r\n00:01.900 --> 00:02.500\r\nOver the borderWEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:02.000,MPEGTS:1080000\n\n00:01.900 --> 00:02.500\nOver the border\n\n00:03.000 --> 00:02.000\nbackwards\n\n00:03.000 --> 00:04.000\nLast"
+    let clocked: Vec<VttSpan> = [VttSpan { at_ms: 0, length_ms: 60_000, clock_ms: .Some(9_900) }]
+    assert vtt_join([one], clocked) == "WEBVTT\n\n1\n00:00:00.600 --> 00:00:01.100 line:0 align:left\nHi\n<i>you</i>\n\n00:00:02.000 --> 00:00:02.600\nOver the border\n\n00:00:03.100 --> 00:00:04.100\nLast\n\n"
+    // Without a clock, each part counts from its own start.
+    let plain = "WEBVTT\n\n01:00:00.000 --> 01:00:01.000\nA"
+    let two: Vec<VttSpan> = [VttSpan { at_ms: 0, length_ms: 5000 }, VttSpan { at_ms: 5000, length_ms: 5000, clock_ms: .Some(0) }]
+    assert vtt_join([plain.clone(), plain], two) == "WEBVTT\n\n01:00:00.000 --> 01:00:01.000\nA\n\n01:00:05.000 --> 01:00:06.000\nA\n\n"
+    for empty in ["", "WEBVTT", "WEBVTT\n\nNOTE x", "WEBVTT\n\n00:01.000 --> 00:02.000\n\n", "\n\n\n", "-->", "WEBVTT\n\nx --> y\ntext"] {
+        assert vtt_join([empty.clone()], clocked) == ""
+    }
+}
+
+test "a subtitle clock finds its place in the film" {
+    let wrap = (FMT_TS_WRAP / 90).to_i64()
+    let spans: Vec<VttSpan> = [
+        VttSpan { at_ms: 0, length_ms: 30_000, clock_ms: .Some(wrap - 1000) }
+        VttSpan { at_ms: 30_000, length_ms: 60_000, clock_ms: .Some(500_000) }
+    ]
+    // The clock started again at 0 after the first second.
+    assert vtt_offset(.Some(VttMap { clock_ms: 0, local_ms: 0 }), 2_000, spans, 0) == 1000
+    // The clock belongs to the second part, whatever file the cue is in.
+    assert vtt_offset(.Some(VttMap { clock_ms: 501_000, local_ms: 100 }), 100, spans, 0) == 30_900
+    // A clock that fits nowhere does not count.
+    assert vtt_offset(.Some(VttMap { clock_ms: 9_000_000, local_ms: 0 }), 100, spans, 1) == 30_000
+    assert vtt_map("X-TIMESTAMP-MAP=MPEGTS:x,LOCAL:00:00.000") is .None
+    assert vtt_map("X-TIMESTAMP-MAP=MPEGTS:1") is .None
+}

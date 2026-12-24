@@ -113,3 +113,29 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
 pub layer Look.Memory(reduced: bool): Look {
     fn reduced_motion() -> bool { reduced }
 }
+
+/// What `Program.Memory` was asked to run.
+@derive(Eq, Show)
+pub struct ProgramCall {
+    pub path: str
+    pub args: Vec<str>
+}
+
+/// `Program` for tests: writes each start to `calls`, and the program ends at once with the next of `answers`.
+/// Without an answer it writes nothing and ends with code 0. `find` knows every name, in the folder `C:\tools`.
+pub layer Program.Memory(move calls: std.sync.Shared<std.sync.Mutex<Vec<ProgramCall>>>, move answers: Vec<Output>): Program {
+    let state: std.sync.Mutex<Vec<Output>> = std.sync.Mutex.new(move answers)
+
+    fn find(name: str) -> Option<str> { .Some("C:\\tools\\$name.exe") }
+    fn start(path: str, args: Vec<str>) -> u64 fails { ProgramError } {
+        calls.with_mutex() { mut c =>
+            c.push(ProgramCall { path: path.clone(), args: args.clone() })
+            c.len() - 1
+        }
+    }
+    fn read(run: u64, _wait_ms: u32, mut out: std.bytes.Bytes) -> bool {
+        state.with { mut s => if run < s.len() { out.push_str(s[run].text) } }
+        false
+    }
+    fn close(run: u64) -> Ran { state.with { mut s => if run < s.len() { s[run].ran.clone() } else { Ran {} } } }
+}

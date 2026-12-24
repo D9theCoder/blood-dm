@@ -1,0 +1,103 @@
+namespace system
+
+/// Most bytes of stderr that `Ran.errors` keeps, from the end.
+pub const MAX_ERRORS: u64 = 16_384
+
+priv const PROGRAM_WAIT_MS: u32 = 50
+/// A longer line of stdout is cut, or a broken program could fill the memory.
+priv const PROGRAM_MAX_LINE: u64 = 65_536
+
+@derive(Eq, Show)
+pub enum ProgramError {
+    /// Windows could not start it, or it is not the full path of an `.exe` file.
+    NotStarted { detail: str }
+    Stopped
+    /// It wrote more to stdout than the caller wants.
+    TooMuchOutput
+}
+
+/// How a program ended.
+@derive(Eq, Show)
+pub struct Ran {
+    pub code: u32 = 0
+    /// The last part of stderr.
+    pub errors: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Output {
+    pub ran: Ran
+    pub text: str
+}
+
+/// Other programs, without a window and without input. A program and everything that it starts die with `close`
+/// and with our own process. Use `run_lines` and `run_text` instead of `start`, `read` and `close`.
+pub shareable service Program {
+    /// The full path of `name.exe`: beside our own program, or else in an absolute folder of the PATH. Never in the
+    /// current folder.
+    fn find(name: str) -> Option<str>;
+    /// Starts the `.exe` file `path`, always a full path. Every start needs a `close`.
+    fn start(path: str, args: Vec<str>) -> u64 fails { ProgramError };
+    /// Adds what stdout has by now to `out`, and waits up to `wait_ms` when there is nothing. `false` when the
+    /// program has ended and `out` has everything.
+    fn read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool;
+    /// Kills what still runs and waits until it is gone.
+    fn close(run: u64) -> Ran;
+}
+
+/// Runs a program and gives each line of its stdout to `on_line`, without the line break.
+pub fn run_lines(path: str, args: Vec<str>, stop: std.sync.Atomic<bool>, on_line: (str) -> ()) -> Ran
+    needs { Program } fails { ProgramError } {
+    if stop.load(.Acquire) { fail .Stopped }
+    let run = Program.start(path, args)?
+    let data = std.bytes.Bytes.new()
+    // Inside a line that was too long, after its first part went out.
+    let cut = false
+    while true {
+        if stop.load(.Acquire) {
+            let _ = Program.close(run)
+            fail .Stopped
+        }
+        let more = Program.read(run, PROGRAM_WAIT_MS, mut data)
+        let from: u64 = 0
+        for at in 0..data.len() {
+            if data.byte(at) != '\n' { continue }
+            if !cut { on_line(program_line(data.view_range(from, std.num.min(at, from + PROGRAM_MAX_LINE)))) }
+            cut = false
+            from = at + 1
+        }
+        data.consume(from)
+        if data.len() > PROGRAM_MAX_LINE {
+            if !cut { on_line(program_line(data.view_range(0, PROGRAM_MAX_LINE))) }
+            cut = true
+        }
+        if cut { data.clear() }
+        if !more { break }
+    }
+    if !data.is_empty() { on_line(program_line(data.view_of())) }
+    Program.close(run)
+}
+
+priv fn program_line(bytes: [u8]) -> str {
+    let end = if bytes.len() > 0 && bytes[bytes.len() - 1] == '\r' { bytes.len() - 1 } else { bytes.len() }
+    std.text.from_utf8_lossy(bytes[0..end])
+}
+
+/// Runs a program and gives its whole stdout, at most `max` bytes.
+pub fn run_text(path: str, args: Vec<str>, stop: std.sync.Atomic<bool>, max: u64) -> Output
+    needs { Program } fails { ProgramError } {
+    if stop.load(.Acquire) { fail .Stopped }
+    let run = Program.start(path, args)?
+    let data = std.bytes.Bytes.new()
+    while true {
+        let more = Program.read(run, PROGRAM_WAIT_MS, mut data)
+        let stopped = stop.load(.Acquire)
+        if stopped || data.len() > max {
+            let _ = Program.close(run)
+            if stopped { fail .Stopped }
+            fail .TooMuchOutput
+        }
+        if !more { break }
+    }
+    Output { ran: Program.close(run), text: std.bytes.Bytes.into_str_lossy(move data) }
+}

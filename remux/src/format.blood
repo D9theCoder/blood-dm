@@ -1,0 +1,102 @@
+namespace remux
+
+/// The formats that ffmpeg may read. It never guesses one: a downloaded "segment" can be a playlist that names
+/// files of this PC or addresses in the local network, and ffmpeg would open them.
+@derive(Copy, Eq, Show)
+priv enum FmtKind { MpegTs, Mov, Matroska, Aac, Mp3, Ac3, Eac3, WebVtt }
+
+priv const FMT_HEAD: u64 = 4_096
+/// The clock of MPEG-TS counts 90,000 per second and starts again after 33 bits.
+priv const FMT_TS_WRAP: u64 = 8_589_934_592
+
+/// What the first bytes of a file say.
+@derive(Copy, Eq, Show)
+priv struct FmtHead {
+    kind: FmtKind
+    /// The time of the first sample, for formats without times of their own.
+    start_us: Option<i64> = .None
+}
+
+priv fn fmt_name(kind: FmtKind) -> str {
+    match kind {
+        .MpegTs => "mpegts"
+        .Mov => "mov"
+        .Matroska => "matroska"
+        .Aac => "aac"
+        .Mp3 => "mp3"
+        .Ac3 => "ac3"
+        .Eac3 => "eac3"
+        .WebVtt => "webvtt"
+    }
+}
+
+/// Whether ffmpeg finds times in the file itself.
+priv fn fmt_has_clock(kind: FmtKind) -> bool { kind == .MpegTs || kind == .Mov || kind == .Matroska }
+
+/// `.None` for a file in no known format.
+priv fn fmt_read(path: str) -> Option<FmtHead> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, FMT_HEAD, mut head)?
+    // Raw audio in HLS starts with an ID3 tag that can be longer than this.
+    let skip = fmt_id3_end(head.view_of())
+    if skip == 0 { return fmt_guess(head.view_of(), .None) }
+    let start = fmt_id3_time(head.view_of())
+    head.clear()
+    let _ = std.sys.Fs.read_at(fd, skip, FMT_HEAD, mut head)?
+    fmt_guess(head.view_of(), start)
+}
+
+priv fn fmt_guess(head: [u8], start_us: Option<i64>) -> Option<FmtHead> {
+    let n = head.len()
+    if n < 6 { return .None }
+    let kind: FmtKind = if head[0] == 0x47 && (n <= 188 || head[188] == 0x47) {
+        .MpegTs
+    } else if fmt_is_box(head[4..std.num.min(n, 8)]) {
+        .Mov
+    } else if head[0..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        .Matroska
+    } else if head[0] == 0xff && head[1] & 0xf6 == 0xf0 {
+        .Aac
+    } else if head[0] == 0xff && head[1] & 0xe0 == 0xe0 && head[1] & 0x06 != 0 {
+        .Mp3
+    } else if head[0] == 0x0b && head[1] == 0x77 {
+        if head[5] >> 3 > 10 { .Eac3 } else { .Ac3 }
+    } else if head[0..6] == b"WEBVTT" || (n >= 9 && head[0..9] == b"\xef\xbb\xbfWEBVTT") {
+        .WebVtt
+    } else {
+        return .None
+    }
+    .Some(FmtHead { kind, start_us })
+}
+
+/// The names of the boxes that an MP4 file or a part of one can start with.
+priv fn fmt_is_box(name: [u8]) -> bool {
+    for known in ["ftyp", "styp", "moov", "moof", "sidx", "emsg", "prft", "free", "skip", "wide", "mdat"] {
+        if name == std.bytes.of_str(known).view_of() { return true }
+    }
+    false
+}
+
+/// Where the ID3 tag at the start ends. 0 without a tag.
+priv fn fmt_id3_end(head: [u8]) -> u64 {
+    if head.len() < 10 || head[0..3] != b"ID3" { return 0 }
+    let size: u64 = 0
+    for i in 6u64..10 { size = size << 7 | (head[i] & 0x7f).to_u64() }
+    size + 10
+}
+
+/// HLS puts the time of raw audio into the ID3 tag, as a private frame.
+priv fn fmt_id3_time(head: [u8]) -> Option<i64> {
+    let owner = std.bytes.of_str("com.apple.streaming.transportStreamTimestamp\0")
+    let last = std.num.min(head.len(), fmt_id3_end(head))
+    for at in 10u64..last {
+        if head[at] != 'c' || at + owner.len() + 8 > last { continue }
+        if head[at..at + owner.len()] != owner.view_of() { continue }
+        let ticks: u64 = 0
+        for i in 0u64..8 { ticks = ticks << 8 | head[at + owner.len() + i].to_u64() }
+        return .Some(((ticks % FMT_TS_WRAP) * 100 / 9).to_i64())
+    }
+    .None
+}

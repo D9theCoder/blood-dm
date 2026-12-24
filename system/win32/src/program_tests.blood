@@ -1,0 +1,134 @@
+namespace system.win32
+
+priv fn test_shell() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("SystemRoot") ?? ""}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+}
+
+priv fn test_command(script: str) -> Vec<str> { ["-NoProfile", "-NonInteractive", "-Command", script.clone()] }
+
+test "a program gets every argument unchanged" {
+    provide { std.sys.Host, Native, Program } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-system ü")?
+        defer dir.close_quiet()
+        let script = dir.join("args.ps1")?
+        std.sys.write_text(script, "[Environment]::GetCommandLineArgs() | % { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($$_)) }")?
+        let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script.clone()]
+        let hard: Vec<str> = [
+            "plain", "two words", "", "a\"b", "\"", "\\", "C:\\dir with space\\", "a\\\"b", "a\\\\\"", "\\\\server\\x", "tab\there",
+            "日本 🎬", "%PATH%", "^&|<>", "'single'", "a=b;c", "*.txt",
+        ]
+        for a in hard { args.push(a.clone()) }
+        let stop = std.sync.Atomic.new(false)
+        let got: Vec<str> = []
+        let ran = system.run_lines(test_shell(), args, stop, { line =>
+            got.push(std.bytes.to_str(std.enc.base64_decode_vec(line, .Standard) ?? []) ?? "not UTF-8")
+        })?
+        assert ran == system.Ran {}
+        assert got.len() == args.len() + 1
+        for i in 0..args.len() { assert got[i + 1] == args[i] }
+    }
+}
+
+test "both outputs are read at once, and only the end of stderr is kept" {
+    provide { std.sys.Host, Native, Program } {
+        let script = "$$o = [Console]::OpenStandardOutput(); $$e = [Console]::OpenStandardError(); $$b = [Text.Encoding]::ASCII.GetBytes('A' * 100000); for ($$i = 0; $$i -lt 20; $$i++) { $$e.Write($$b, 0, $$b.Length); $$o.Write($$b, 0, $$b.Length) }; $$t = [Text.Encoding]::UTF8.GetBytes('last words'); $$e.Write($$t, 0, $$t.Length); exit 7"
+        let stop = std.sync.Atomic.new(false)
+        let out = system.run_text(test_shell(), test_command(script), stop, 2_000_000)?
+        assert out.text.len() == 2_000_000 && out.ran.code == 7
+        assert out.ran.errors.len() == system.MAX_ERRORS && out.ran.errors.ends_with("AAlast words")
+        assert (try system.run_text(test_shell(), test_command(script), stop, 1_999_999)) == .Err(system.ProgramError.TooMuchOutput)
+    }
+}
+
+test "a program has no window and no input" {
+    provide { std.sys.Host, Native, Program } {
+        let script = "$$t = Add-Type -PassThru -Name W -Namespace N -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern System.IntPtr GetConsoleWindow();'; [string]$$t::GetConsoleWindow() + ' ' + [Console]::In.Read()"
+        let stop = std.sync.Atomic.new(false)
+        let out = system.run_text(test_shell(), test_command(script), stop, 1000)?
+        assert out.text.trim() == "0 -1"
+    }
+}
+
+/// Whether a process with this id runs.
+priv fn test_runs(pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    test_script("x", "@(Get-Process | ? Id -eq $pid).Count")? != "0"
+}
+
+/// Runs a script that writes the ids of itself and of a child that lives for a minute, and then does `after`.
+/// Gives the ids, whether it was stopped, and the time since the second id. `with_stop` sets the stop at that time.
+priv fn test_family(after: str, with_stop: bool) -> (Vec<str>, bool, u64)
+    needs { system.Program, std.sys.Env, std.sys.Clock } fails { system.ProgramError } {
+    let stop = std.sync.Atomic.new(false)
+    let ids: Vec<str> = []
+    let from: u64 = 0
+    let script = "$$PID; $$i = New-Object Diagnostics.ProcessStartInfo 'ping.exe', '-n 60 127.0.0.1'; $$i.UseShellExecute = $$false; [Diagnostics.Process]::Start($$i).Id; $after"
+    let stopped = false
+    try {
+        let _ = system.run_lines(test_shell(), test_command(script), stop, { line =>
+            if ids.len() < 2 {
+                ids.push(line.clone())
+                from = std.sys.Clock.now()
+                if ids.len() == 2 && with_stop { stop.store(true, .Release) }
+            }
+        })?
+    } catch {
+        system.ProgramError.Stopped => stopped = true,
+        _ => ?,
+    }
+    (ids, stopped, std.sys.Clock.now() - from)
+}
+
+test "a stop ends the program and its children" {
+    provide { std.sys.Host, Native, Program } {
+        let (ids, stopped, spent) = test_family("Start-Sleep 60", true)?
+        std.sys.Stdio.eprintln("stopped after ${spent / TEST_MS} ms")
+        assert stopped && spent < 200 * TEST_MS && ids.len() == 2
+        for id in ids { assert !test_runs(id)? }
+    }
+}
+
+test "a child that lives on does not keep the program open" {
+    provide { std.sys.Host, Native, Program } {
+        let (ids, stopped, spent) = test_family("exit 0", false)?
+        assert !stopped && spent < 3000 * TEST_MS && ids.len() == 2
+        for id in ids { assert !test_runs(id)? }
+    }
+}
+
+test "only a full path of an .exe file starts" {
+    provide { std.sys.Host, Native, Program } {
+        let stop = std.sync.Atomic.new(false)
+        let folder = "${std.sys.Env.var("SystemRoot") ?? ""}\\System32"
+        let paths: Vec<str> = [
+            "", "where.exe", ".\\where.exe", "C:where.exe", "\\Windows\\System32\\where.exe", "$folder\\where", "$folder\\none.exe",
+            "$folder\\x.bat", "$folder\\drivers\\etc\\hosts",
+        ]
+        for path in paths { assert (try system.run_text(path, [], stop, 100)) is .Err(.NotStarted { .. }) }
+        assert (try system.run_text("$folder\\where.exe", ["a\0b"], stop, 100)) is .Err(.NotStarted { .. })
+        assert (try system.run_text("$folder\\where.exe", ["x".repeat(33_000)], stop, 100)) is .Err(.NotStarted { .. })
+    }
+}
+
+test "a program is found in the PATH, and only by a plain name" {
+    provide { std.sys.Host, Native, Program } {
+        let found = system.Program.find("powershell") ?? ""
+        assert test_absolute(found) && std.text.ascii_lower_str(found).ends_with("\\powershell.exe") && std.sys.Fs.exists(found)?
+        for name in ["", "blood-dm-no-such-program", "..\\powershell", "C:\\Windows\\explorer", "powershell.exe", "a b", "ü"] {
+            assert system.Program.find(name) is .None
+        }
+    }
+}
+
+test "programs leave no handle behind" {
+    provide { std.sys.Host, Native, Program } {
+        let stop = std.sync.Atomic.new(false)
+        let tool = "${std.sys.Env.var("SystemRoot") ?? ""}\\System32\\where.exe"
+        for _ in 0u64..3 { let _ = system.run_text(tool, ["where"], stop, 10_000)? }
+        let before = Native.test_handles()
+        for _ in 0u64..30 { assert system.run_text(tool, ["where"], stop, 10_000)?.text.contains("where.exe") }
+        let after = Native.test_handles()
+        std.sys.Stdio.eprintln("handles: $before before, $after after 30 programs")
+        // Other tests of this process may run at the same time.
+        assert after < before + 30
+    }
+}

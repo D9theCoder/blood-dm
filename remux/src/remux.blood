@@ -1,0 +1,464 @@
+namespace remux
+
+/// All part files of one track.
+@derive(Eq, Show)
+pub struct Input {
+    pub kind: media.Kind
+    pub codecs: str = ""
+    pub language: str = ""
+    pub name: str = ""
+    pub is_default: bool = false
+    /// In playing order. A new part starts where the header or the timestamps change.
+    pub parts: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Order {
+    /// The full path of ffmpeg.exe.
+    pub ffmpeg: str
+    pub inputs: Vec<Input>
+    /// The full path of the new file. A file with this name is replaced, and deleted when the work fails.
+    pub out: str
+    /// A folder for small files that are gone at the end.
+    pub work: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Container { Mp4, Mkv }
+
+@derive(Eq, Show)
+pub struct Done {
+    pub container: Container
+    /// Places in `Order.inputs` of subtitles in a format that no container takes, or without any text.
+    pub left_out: Vec<u64> = []
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Stopped
+    DiskFull
+    /// `detail` is for a log or a detail view, without the folders of the user.
+    Failed { detail: str }
+}
+
+/// Starts further apart than this come from different clocks, so they say nothing about each other.
+priv const RMX_SAME_CLOCK_US: i64 = 10_000_000
+/// A new part whose clock is nearer than this to the end of the part before goes on with the same clock.
+priv const RMX_SMALL_GAP_US: i64 = 500_000
+priv const RMX_MAX_SECONDS: f64 = 10_000_000.0
+priv const RMX_DETAIL_LINES: u64 = 8
+priv const RMX_DETAIL_BYTES: u64 = 2_000
+/// The share of the progress that measuring the parts gets, when there are several.
+priv const RMX_MEASURE_SHARE: u64 = 300
+/// `ENOSPC` as an exit code of ffmpeg.
+priv const RMX_NO_SPACE: u32 = 0xffff_ffe4
+
+/// What ffmpeg says about one part file.
+priv struct RmxPart {
+    /// The time of its first sample. `.None` when the format has no times.
+    start_us: Option<i64> = .None
+    /// 0 when nobody measured it.
+    length_us: i64 = 0
+    video: Option<u64> = .None
+    audios: Vec<u64> = []
+}
+
+priv struct RmxTrack {
+    /// Its place in `Order.inputs`.
+    input: u64
+    kind: FmtKind
+    parts: Vec<RmxPart>
+}
+
+/// Which part files a remux creates in `Order.work`, and what it knows about the time.
+priv struct RmxPlan {
+    sources: Vec<ArgSource> = []
+    streams: Vec<ArgStream> = []
+    temps: Vec<str> = []
+    left_out: Vec<u64> = []
+}
+
+/// Puts all tracks into one file without a new encoding: MP4, or MKV when there are subtitles or MP4 does not take a
+/// codec. `progress` goes from 0 to 1000.
+pub fn remux(order: Order, stop: std.sync.Atomic<bool>, progress: std.sync.Atomic<u64>) -> Done
+    needs { system.Program, std.sys.Fs } fails { Error } {
+    let plan = RmxPlan {}
+    let r = try rmx_work(order, stop, progress, mut plan)
+    for path in plan.temps { let _ = rmx_delete(path) }
+    if r.is_err() { let _ = rmx_delete(order.out) }
+    let container = r?
+    progress.store(1000, .Release)
+    Done { container, left_out: plan.left_out }
+}
+
+/// Whether the file is gone now. Often it never existed, and nobody could do more about it.
+priv fn rmx_delete(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }
+
+priv fn rmx_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
+
+/// Where the name in a path starts. `std.path` only knows `/`.
+priv fn rmx_name_at(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '\\' && path.byte(at - 1) != '/' { at -= 1 }
+    at
+}
+
+priv fn rmx_name(path: str) -> str { path[rmx_name_at(path)..].clone() }
+
+/// With the separator at its end.
+priv fn rmx_folder(path: str) -> str { path[..rmx_name_at(path)].clone() }
+
+priv fn rmx_io(e: std.sys.IoError) -> Error {
+    if e.kind is .Other { code } {
+        if code == std.os.ENOSPC { return .DiskFull }
+    }
+    rmx_failed("${rmx_name(e.path)}: ${e.kind.message()}")
+}
+
+priv fn rmx_work(order: Order, stop: std.sync.Atomic<bool>, progress: std.sync.Atomic<u64>, mut plan: RmxPlan) -> Container
+    needs { system.Program, std.sys.Fs } fails { Error } {
+    let bytes: u64 = 0
+    let tracks: Vec<RmxTrack> = []
+    let texts: Vec<u64> = []
+    for i in 0..order.inputs.len() {
+        let input = order.inputs[i]
+        let kind = rmx_format(input)?
+        if input.kind == .Subtitle {
+            if kind == .Some(.WebVtt) { texts.push(i) } else { plan.left_out.push(i) }
+            continue
+        }
+        let known = kind ?? fail rmx_failed("track ${i + 1}: unknown file format")
+        if known == .WebVtt { fail rmx_failed("track ${i + 1}: text instead of picture or sound") }
+        for path in input.parts { bytes += (std.sys.Fs.stat(path) catch { e => fail rmx_io(e) }).len }
+        tracks.push(RmxTrack { input: i, kind: known, parts: [] })
+    }
+    if tracks.is_empty() { fail rmx_failed("no track with picture or sound") }
+
+    let measured: u64 = 0
+    let share = if tracks.any({ t => order.inputs[t.input].parts.len() > 1 }) { RMX_MEASURE_SHARE } else { 0 }
+    for i in 0..tracks.len() {
+        let paths = order.inputs[tracks[i].input].parts
+        for path in paths {
+            let part = rmx_look(order, path, tracks[i].kind, paths.len() > 1, stop)?
+            tracks[i].parts.push(part)
+            measured += (std.sys.Fs.stat(path) catch { e => fail rmx_io(e) }).len
+            progress.store(share * measured / std.num.max(bytes, 1), .Release)
+        }
+    }
+
+    let spans = rmx_plan(order, tracks, mut plan)?
+    for i in 0..plan.sources.len() {
+        if !plan.sources[i].is_list { continue }
+        // ffmpeg moves the first packet of a list to 0, but in a single file the first sound that plays. AAC has a
+        // silent packet before that, so the sound would come too late.
+        let ran = system.run_lines(order.ffmpeg, arg_probe(plan.sources[i]), stop, { _ => () }) catch { e => fail rmx_program(e) }
+        plan.sources[i].delay_us += rmx_streams(ran.errors).start_us ?? 0
+    }
+    rmx_texts(order, texts, spans, mut plan)?
+    rmx_defaults(order, tracks.len(), mut plan)
+
+    let has_text = plan.streams.any({ s => s.kind == .Subtitle })
+    if !has_text {
+        try {
+            rmx_run(order, plan, .Mp4, bytes, share, stop, progress)?
+            return .Mp4
+        } catch {
+            Error.Failed { .. } => {
+                let _ = rmx_delete(order.out)
+            },
+            _ => ?,
+        }
+    }
+    rmx_run(order, plan, .Mkv, bytes, share, stop, progress)?
+    .Mkv
+}
+
+/// The format of all parts of a track. `.None` when it is unknown or not the same in all of them.
+priv fn rmx_format(input: Input) -> Option<FmtKind> needs { std.sys.Fs } fails { Error } {
+    let found: Option<FmtKind> = .None
+    for path in input.parts {
+        let .Some(head) = (fmt_read(path) catch { e => fail rmx_io(e) }) else { return .None }
+        if (found ?? head.kind) != head.kind { return .None }
+        found = .Some(head.kind)
+    }
+    found
+}
+
+/// Asks ffmpeg what is in a part, and with `measure` also how long it is. The length in the file cannot be
+/// trusted: for joined fMP4 segments ffmpeg reports the time of the end instead.
+priv fn rmx_look(order: Order, path: str, kind: FmtKind, measure: bool, stop: std.sync.Atomic<bool>) -> RmxPart
+    needs { system.Program, std.sys.Fs } fails { Error } {
+    let scales: Vec<f64> = []
+    let end = 0.0
+    let args = if measure { arg_measure(path, kind) } else { arg_probe(ArgSource { path: path.clone(), kind }) }
+    let ran = try {
+        system.run_lines(order.ffmpeg, args, stop, { line => rmx_packet(line, mut scales, mut end) })?
+    } catch { e => fail rmx_program(e) }
+    let part = rmx_streams(ran.errors)
+    if (part.video.is_none() && part.audios.is_empty()) || (measure && ran.code != 0) { fail rmx_ended(order, ran) }
+    if !fmt_has_clock(kind) {
+        let head = fmt_read(path) catch { e => fail rmx_io(e) }
+        part.start_us = if head is .Some(h) { h.start_us } else { .None }
+    }
+    part.length_us = rmx_us(end)
+    part
+}
+
+priv fn rmx_program(e: system.ProgramError) -> Error {
+    match e {
+        .Stopped => .Stopped
+        .NotStarted { detail } => rmx_failed("ffmpeg did not start: $detail")
+        .TooMuchOutput => rmx_failed("ffmpeg wrote too much")
+    }
+}
+
+/// Reads a line of `framecrc`: `#tb 0: 1/90000` or `stream, dts, pts, duration, size, checksum`.
+priv fn rmx_packet(line: str, mut scales: Vec<f64>, mut end: f64) {
+    if line.starts_with("#tb ") {
+        let slash = std.text.find_byte_in(line, 0, line.len(), '/')
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon > slash || slash == line.len() { return }
+        let above = std.num.parse_f64(line[colon + 1..slash].trim()) ?? 0.0
+        let below = std.num.parse_f64(line[slash + 1..].trim()) ?? 0.0
+        scales.push(if below > 0.0 { above / below } else { 0.0 })
+        return
+    }
+    let fields = line.split(",")
+    if fields.len() < 5 { return }
+    let stream = std.num.parse_u64(fields[0].trim()) ?? return
+    let at = std.num.parse_i64(fields[2].trim()) ?? return
+    let length = std.num.parse_i64(fields[3].trim()) ?? 0
+    if stream >= scales.len() { return }
+    end = std.f64.max(end, (at.to_f64() + length.to_f64()) * scales[stream])
+}
+
+/// Microseconds. A broken file can have any time in it, so there are limits that no sum can overflow.
+priv fn rmx_us(seconds: f64) -> i64 {
+    if !(seconds > 0.0 - RMX_MAX_SECONDS && seconds < RMX_MAX_SECONDS) { return 0 }
+    (seconds * 1_000_000.0).to_i64()
+}
+
+/// Reads ffmpeg's description of its first input.
+priv fn rmx_streams(errors: str) -> RmxPart {
+    let part = RmxPart {}
+    for raw in errors.lines() {
+        let line = raw.trim()
+        if line.starts_with("Output #") { break }
+        if line.starts_with("Duration: ") {
+            let at = line.find("start: ") ?? continue
+            let from = at + "start: ".len()
+            let end = std.text.find_byte_in(line, from, line.len(), ',')
+            if (try std.num.parse_f64(line[from..end])).ok() is .Some(s) { part.start_us = .Some(rmx_us(s)) }
+        }
+        let prefix = "Stream #0:"
+        if !line.starts_with(prefix) { continue }
+        let at = prefix.len()
+        while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' { at += 1 }
+        let number = std.num.parse_u64(line[prefix.len()..at]) ?? continue
+        let video = line.contains(": Video: ") && !line.contains("(attached pic)")
+        if video && part.video.is_none() { part.video = .Some(number) }
+        if line.contains(": Audio: ") && !line.contains(": Audio: none") { part.audios.push(number) }
+    }
+    part
+}
+
+/// Finds out when each part of each track plays, and writes the lists of parts. Gives the parts of the film for the
+/// subtitles.
+///
+/// ffmpeg moves the first sample of every file to 0. Picture and sound rarely start at exactly the same time, so
+/// the difference has to be put back, at the start and after each break.
+priv fn rmx_plan(order: Order, tracks: Vec<RmxTrack>, mut plan: RmxPlan) -> Vec<VttSpan> needs { std.sys.Fs } fails { Error } {
+    let count = tracks[0].parts.len()
+    let delays: Vec<Vec<i64>> = [[] for _ in 0..tracks.len()]
+    // How long each part of the film is: until its last track ends.
+    let film_us: Vec<i64> = []
+    // What the clock says when a part starts.
+    let zeros: Vec<Option<i64>> = []
+    for k in 0..count {
+        let first: Option<i64> = .None
+        let least: i64 = 0
+        for i in 0..tracks.len() {
+            // A track with another number of parts has breaks at other places.
+            let start: Option<i64> = if tracks[i].parts.len() == count { tracks[i].parts[k].start_us } else { .None }
+            if first.is_none() { first = start }
+            let apart = (start ?? 0) - (first ?? 0)
+            if start.is_none() || apart >= RMX_SAME_CLOCK_US || apart <= 0 - RMX_SAME_CLOCK_US { apart = 0 }
+            least = std.num.min(least, apart)
+            delays[i].push(apart)
+        }
+        let length: i64 = 0
+        for i in 0..tracks.len() {
+            delays[i][k] -= least
+            if tracks[i].parts.len() == count { length = std.num.max(length, delays[i][k] + tracks[i].parts[k].length_us) }
+        }
+        film_us.push(length)
+        zeros.push(if first is .Some(f) { .Some(f + least) } else { .None })
+    }
+
+    let spans: Vec<VttSpan> = []
+    let at_us: i64 = 0
+    for k in 0..count {
+        if k + 1 < count && zeros[k] is .Some(from) && zeros[k + 1] is .Some(to) {
+            // The clock runs on when only the header changes, and then it is exact.
+            let apart = to - from - film_us[k]
+            if apart < RMX_SMALL_GAP_US && apart > 0 - RMX_SMALL_GAP_US { film_us[k] = to - from }
+        }
+        let clock_ms: Option<i64> = if zeros[k] is .Some(z) { .Some(z / 1000) } else { .None }
+        // Only the length of a film with several parts was measured.
+        spans.push(VttSpan { at_ms: at_us / 1000, length_ms: if count > 1 { film_us[k] / 1000 } else { std.i64.MAX / 4 }, clock_ms })
+        at_us += film_us[k]
+    }
+
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let input = order.inputs[t.input]
+        let source = ArgSource { path: input.parts[0].clone(), kind: t.kind, delay_us: delays[i][0] }
+        if t.parts.len() > 1 {
+            // The list joins streams by their numbers, so sound could go on as picture.
+            for p in t.parts {
+                if p.video != t.parts[0].video || p.audios.slice(0, std.num.min(p.audios.len(), 1)) != t.parts[0].audios.slice(0, std.num.min(t.parts[0].audios.len(), 1)) {
+                    fail rmx_failed("track ${t.input + 1}: its parts do not have the same streams")
+                }
+            }
+            let lengths: Vec<i64> = []
+            for k in 0..t.parts.len() {
+                let own = t.parts[k].length_us
+                // Until the next part of this track, which waits for the longest track.
+                let next = if t.parts.len() == count && k + 1 < count { film_us[k] + delays[i][k + 1] - delays[i][k] } else { own }
+                lengths.push(std.num.max(next, 0))
+            }
+            source.path = rmx_temp(order, "parts${i + 1}.txt", arg_list(input.parts, t.kind, lengths), mut plan)?
+            source.is_list = true
+        }
+        let at = plan.sources.len()
+        plan.sources.push(source)
+        rmx_choose(input, t.parts[0], at, mut plan)?
+    }
+    spans
+}
+
+/// Adds the streams of a source that go into the film.
+priv fn rmx_choose(input: Input, part: RmxPart, source: u64, mut plan: RmxPlan) fails { Error } {
+    if input.kind == .Audio {
+        if part.audios.is_empty() { fail rmx_failed("a sound track without sound") }
+        plan.streams.push(ArgStream {
+            source
+            stream: part.audios[0]
+            kind: .Audio
+            language: input.language.clone()
+            title: input.name.clone()
+        })
+        return
+    }
+    // A video track can hold its own sound, or nothing but sound.
+    if part.video is .Some(stream) { plan.streams.push(ArgStream { source, stream, kind: .Video, title: input.name.clone() }) }
+    for i in 0..part.audios.len() {
+        plan.streams.push(ArgStream { source, stream: part.audios[i], kind: .Audio, language: if i == 0 { input.language.clone() } else { "" } })
+    }
+}
+
+priv fn rmx_temp(order: Order, ending: str, text: str, mut plan: RmxPlan) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(order.work, "${rmx_name(order.out)}.$ending")
+    plan.temps.push(path.clone())
+    std.sys.write_text(path, text) catch { e => fail rmx_io(e) }
+    path
+}
+
+priv fn rmx_texts(order: Order, texts: Vec<u64>, spans: Vec<VttSpan>, mut plan: RmxPlan) needs { std.sys.Fs } fails { Error } {
+    for i in texts {
+        let input = order.inputs[i]
+        let parts: Vec<str> = []
+        for path in input.parts {
+            let bytes = std.sys.Fs.read_regular_bounded(path, VTT_MAX_BYTES) catch { e => fail rmx_io(e) }
+            parts.push(std.bytes.Bytes.into_str_lossy(move bytes))
+        }
+        let text = vtt_join(parts, spans)
+        if text.is_empty() {
+            plan.left_out.push(i)
+            continue
+        }
+        let path = rmx_temp(order, "text${i + 1}.vtt", text, mut plan)?
+        plan.streams.push(ArgStream {
+            source: plan.sources.len()
+            stream: 0
+            kind: .Subtitle
+            language: input.language.clone()
+            title: input.name.clone()
+            is_default: input.is_default
+        })
+        plan.sources.push(ArgSource { path, kind: .WebVtt })
+    }
+}
+
+/// One picture and one sound play without a choice of the user: those that the manifest marks, or the first ones.
+priv fn rmx_defaults(order: Order, tracks: u64, mut plan: RmxPlan) {
+    for kind in [ArgType.Video, ArgType.Audio] {
+        let first: Option<u64> = .None
+        let marked: Option<u64> = .None
+        for i in 0..plan.streams.len() {
+            if plan.streams[i].kind != kind { continue }
+            if first.is_none() { first = .Some(i) }
+            if marked.is_none() && rmx_is_marked(order, tracks, plan.streams[i], kind) { marked = .Some(i) }
+        }
+        let chosen = if marked.is_some() { marked } else { first }
+        if chosen is .Some(i) { plan.streams[i].is_default = true }
+    }
+}
+
+priv fn rmx_is_marked(order: Order, tracks: u64, stream: ArgStream, kind: ArgType) -> bool {
+    // The sources are in the order of the inputs, without the subtitles.
+    let at: u64 = 0
+    for input in order.inputs {
+        if input.kind == .Subtitle { continue }
+        if at == stream.source && at < tracks { return input.is_default && (input.kind == .Audio) == (kind == .Audio) }
+        at += 1
+    }
+    false
+}
+
+priv fn rmx_run(
+    order: Order,
+    plan: RmxPlan,
+    container: Container,
+    bytes: u64,
+    share: u64,
+    stop: std.sync.Atomic<bool>,
+    progress: std.sync.Atomic<u64>,
+) needs { system.Program } fails { Error } {
+    let written: u64 = 0
+    let ended = false
+    let ran = try {
+        system.run_lines(order.ffmpeg, arg_remux(plan.sources, plan.streams, container, order.out), stop, { line =>
+            if line.starts_with("total_size=") {
+                written = std.num.max(written, std.num.parse_u64(line["total_size=".len()..].trim()) ?? 0)
+                let part = (1000 - share).saturating_mul(written) / std.num.max(bytes, 1)
+                // The end is only certain when ffmpeg has closed the file.
+                progress.store(std.num.max(progress.load(.Acquire), std.num.min(share + part, 999)), .Release)
+            }
+            if line == "progress=end" { ended = true }
+        })?
+    } catch { e => fail rmx_program(e) }
+    // ffmpeg ends with 0 when it cannot read on in the middle, and the rest of the film is not there.
+    let cut = ran.errors.contains("Error during demuxing")
+    if ran.code != 0 || !ended || written == 0 || cut { fail rmx_ended(order, ran) }
+}
+
+/// Why ffmpeg failed.
+priv fn rmx_ended(order: Order, ran: system.Ran) -> Error {
+    if ran.code == RMX_NO_SPACE || ran.errors.contains("No space left on device") { return .DiskFull }
+    let folders: Vec<str> = ["${order.work}/", "${order.work}\\", rmx_folder(order.out), rmx_folder(order.ffmpeg)]
+    for input in order.inputs {
+        for path in input.parts { folders.push(rmx_folder(path)) }
+    }
+    folders.dedup()
+    let lines: Vec<str> = []
+    for line in ran.errors.lines() {
+        if !line.trim().is_empty() { lines.push(line.trim()) }
+    }
+    let text = std.text.join(lines.slice(lines.len().saturating_sub(RMX_DETAIL_LINES), lines.len()), "\n")
+    for folder in folders {
+        if folder.len() > 3 { text = text.replace(folder, "").replace(folder.replace("\\", "/"), "") }
+    }
+    if text.len() > RMX_DETAIL_BYTES { text = text[text.floor_char_boundary(text.len() - RMX_DETAIL_BYTES)..].clone() }
+    rmx_failed("ffmpeg ended with code ${ran.code}\n$text")
+}

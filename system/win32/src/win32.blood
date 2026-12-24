@@ -39,9 +39,19 @@ pub shareable extern service Native {
     fn shell_event(shell: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_shell_event";
     fn reduced_motion() -> u32 = "bdm_system_reduced_motion";
 
+    /// Answers 0 when it found an `.exe` file with this name.
+    fn program_find(name: [u8], mut path: [u8], mut len: u64) -> u32 = "bdm_system_program_find";
+    /// `line` is the whole command line. Answers 0 or a Win32 error code.
+    fn program_start(path: [u8], line: [u8], mut run: u64) -> u32 = "bdm_system_program_start";
+    /// Moves waiting output to `data`. Answers 0 when the program has ended and there is no more.
+    fn program_read(run: u64, wait_ms: u32, mut data: [u8], mut len: u64) -> u32 = "bdm_system_program_read";
+    /// Ends the program and everything that it started. `errors` gets the end of stderr. Must come last.
+    fn program_close(run: u64, mut errors: [u8], mut len: u64) -> u32 = "bdm_system_program_close";
+
     /// For tests: a minimized window on the calling thread.
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
     fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
+    fn test_handles() -> u32 = "bdm_system_test_handles";
     fn test_window_close(window: u64) -> () = "bdm_system_test_window_close";
 }
 
@@ -54,12 +64,17 @@ priv const W32_MAX_PATH: u64 = 98_301
 priv const W32_SHA_BYTES: u64 = 32
 priv const W32_AES_BLOCK: u64 = 16
 
+priv const W32_READ_BYTES: u64 = 65_536
+/// `CreateProcessW` takes no longer command line, counted in UTF-16 units.
+priv const W32_MAX_COMMAND: u64 = 32_766
+
 priv const W32_SHOW_NORMAL: u32 = 1
 
 priv const W32_FILE_NOT_FOUND: u32 = 2
 priv const W32_PATH_NOT_FOUND: u32 = 3
 priv const W32_ACCESS_DENIED: u32 = 5
 priv const W32_SHARING_VIOLATION: u32 = 32
+priv const W32_NAME_TOO_LONG: u32 = 206
 
 /// `Instance` over the mutex `Local\blood-dm-instance` and a named pipe for the current user only.
 pub layer Instance: system.Instance needs { Native } {
@@ -107,6 +122,14 @@ pub layer Shell: system.Shell needs { Native } {
 /// `Look` over the system parameters.
 pub layer Look: system.Look needs { Native } {
     fn reduced_motion() -> bool { Native.reduced_motion() != 0 }
+}
+
+/// `Program` over `CreateProcessW` and a job object.
+pub layer Program: system.Program needs { Native } {
+    fn find(name: str) -> Option<str> { w32_program_find(name) }
+    fn start(path: str, args: Vec<str>) -> u64 fails { system.ProgramError } { w32_program_start(path, args)? }
+    fn read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool { w32_program_read(run, wait_ms, mut out) }
+    fn close(run: u64) -> system.Ran { w32_program_close(run) }
 }
 
 priv fn w32_open(name: str) -> u64 needs { Native } { Native.open(name) }
@@ -224,4 +247,58 @@ priv fn w32_decrypt(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> b
     }
     data.truncate(len - padding)
     true
+}
+
+priv fn w32_program_find(name: str) -> Option<str> needs { Native } {
+    // A name with a folder or a drive in it would leave the folders that are searched.
+    if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !plain { return .None }
+    }
+    let path = std.bytes.Bytes.zeroed(W32_MAX_PATH)
+    let len: u64 = 0
+    if Native.program_find("$name.exe", mut path.slice_mut(0, W32_MAX_PATH), mut len) != 0 { return .None }
+    path.truncate(len)
+    .Some(std.bytes.Bytes.into_str_lossy(move path))
+}
+
+priv fn w32_program_start(path: str, args: Vec<str>) -> u64 needs { Native } fails { system.ProgramError } {
+    // Windows gives a `.bat` file to cmd.exe, which reads the arguments in its own way and can run parts of them.
+    if !std.text.ascii_lower_str(path).ends_with(".exe") || !std.path.is_fully_qualified_win(path) {
+        fail .NotStarted { detail: "not the full path of an .exe file" }
+    }
+    for arg in args {
+        if arg.contains("\0") { fail .NotStarted { detail: "a NUL in an argument" } }
+    }
+    let line = std.sys.win_build_command_line(path, args)
+    let run: u64 = 0
+    let code = if w32_units(line) > W32_MAX_COMMAND { W32_NAME_TOO_LONG } else { Native.program_start(path, line, mut run) }
+    if code != 0 { fail .NotStarted { detail: "Windows error $code" } }
+    run
+}
+
+/// The length of `text` in UTF-16.
+priv fn w32_units(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+priv fn w32_program_read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool needs { Native } {
+    let from = out.len()
+    out.resize(from + W32_READ_BYTES, 0)
+    let got: u64 = 0
+    let more = Native.program_read(run, wait_ms, mut out.slice_mut(from, from + W32_READ_BYTES), mut got)
+    out.truncate(from + got)
+    more != 0
+}
+
+priv fn w32_program_close(run: u64) -> system.Ran needs { Native } {
+    let errors = std.bytes.Bytes.zeroed(system.MAX_ERRORS)
+    let len: u64 = 0
+    let code = Native.program_close(run, mut errors.slice_mut(0, system.MAX_ERRORS), mut len)
+    errors.truncate(len)
+    system.Ran { code, errors: std.bytes.Bytes.into_str_lossy(move errors) }
 }

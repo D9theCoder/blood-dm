@@ -1,0 +1,194 @@
+namespace remux
+
+priv const VTT_MAX_BYTES: u64 = 67_108_864
+/// HLS repeats a cue in every segment that it touches. The copies are never far apart.
+priv const VTT_LOOK_BACK: u64 = 32
+/// How far a cue may lie outside the part of the film that its clock points to.
+priv const VTT_SLACK_MS: i64 = 10_000
+
+/// A part of the film between two breaks of the timestamps.
+@derive(Copy, Eq, Show)
+priv struct VttSpan {
+    /// Where it starts in the film.
+    at_ms: i64
+    length_ms: i64
+    /// What the clock of the video says at that place. `.None` without a clock.
+    clock_ms: Option<i64> = .None
+}
+
+@derive(Eq)
+priv struct VttCue {
+    id: str
+    from_ms: i64
+    to_ms: i64
+    settings: str
+    text: str
+}
+
+/// `X-TIMESTAMP-MAP`: the clock of the video says `clock_ms` when the cues say `local_ms`.
+@derive(Copy)
+priv struct VttMap {
+    clock_ms: i64
+    local_ms: i64
+}
+
+/// Puts the WebVTT files `parts` into one, with times that count from the start of the film. The parts are HLS
+/// segments one after the other, so headers can come again anywhere. Empty when there is no cue.
+priv fn vtt_join(parts: Vec<str>, spans: Vec<VttSpan>) -> str {
+    let cues: Vec<VttCue> = []
+    for i in 0..parts.len() { vtt_read(parts[i], spans, i, mut cues) }
+    if cues.is_empty() { return "" }
+    let out = "WEBVTT\n\n"
+    for c in cues {
+        if !c.id.is_empty() { out.push("${c.id}\n") }
+        out.push("${vtt_time(c.from_ms)} --> ${vtt_time(c.to_ms)}${if c.settings.is_empty() { "" } else { " ${c.settings}" }}\n${c.text}\n\n")
+    }
+    out
+}
+
+priv fn vtt_read(text: str, spans: Vec<VttSpan>, part: u64, mut cues: Vec<VttCue>) {
+    let lines = vtt_lines(text)
+    let map: Option<VttMap> = .None
+    // The offset for the cues after a header is found with the first of them.
+    let offset: Option<i64> = .None
+    let at: u64 = 0
+    while at < lines.len() {
+        let line: str = lines[at]
+        at += 1
+        if vtt_is_header(line) {
+            map = .None
+            offset = .None
+            while at < lines.len() && !lines[at].is_empty() && !lines[at].contains("-->") {
+                if lines[at].starts_with("X-TIMESTAMP-MAP=") { map = vtt_map(lines[at]) }
+                at += 1
+            }
+            continue
+        }
+        if line.is_empty() { continue }
+        let id = ""
+        let timing = line.clone()
+        if !line.contains("-->") {
+            // The name of a cue, or a block such as NOTE or STYLE.
+            if at < lines.len() && lines[at].contains("-->") && !line.starts_with("NOTE") {
+                id = line.clone()
+                timing = lines[at].clone()
+                at += 1
+            } else {
+                while at < lines.len() && !lines[at].is_empty() { at += 1 }
+                continue
+            }
+        }
+        let body: Vec<str> = []
+        while at < lines.len() && !lines[at].is_empty() && !lines[at].contains("-->") && !vtt_is_header(lines[at]) {
+            body.push(lines[at].clone())
+            at += 1
+        }
+        let .Some(cue) = vtt_cue(id, timing, std.text.join(body, "\n")) else { continue }
+        if offset.is_none() { offset = .Some(vtt_offset(map, cue.from_ms, spans, part)) }
+        vtt_add(mut cues, move cue, offset ?? 0)
+    }
+}
+
+/// The lines without their breaks. A segment often ends without a line break, and then the header of the next one
+/// follows directly after the text.
+priv fn vtt_lines(text: str) -> Vec<str> {
+    let raw = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u{feff}", "").split("\n")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let line: str = raw[i].trim_end()
+        let next: str = if i + 1 < raw.len() { raw[i + 1].clone() } else { "x" }
+        if line.len() > 6 && line.ends_with("WEBVTT") && (next.is_empty() || next.starts_with("X-TIMESTAMP-MAP=")) {
+            out.push(line[..line.len() - 6].clone())
+            out.push("WEBVTT")
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv fn vtt_is_header(line: str) -> bool { line == "WEBVTT" || line.starts_with("WEBVTT ") || line.starts_with("WEBVTT\t") }
+
+/// `X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000`, in any order.
+priv fn vtt_map(line: str) -> Option<VttMap> {
+    let clock: Option<i64> = .None
+    let local: Option<i64> = .None
+    let fields: str = line["X-TIMESTAMP-MAP=".len()..].clone()
+    for item in fields.split(",") {
+        let text = item.trim()
+        if text.starts_with("MPEGTS:") {
+            let ticks = (try std.num.parse_u64(text["MPEGTS:".len()..])).ok()?
+            clock = .Some((ticks % FMT_TS_WRAP / 90).to_i64())
+        } else if text.starts_with("LOCAL:") {
+            local = vtt_parse_time(text["LOCAL:".len()..])
+        }
+    }
+    .Some(VttMap { clock_ms: clock?, local_ms: local? })
+}
+
+/// What to add to the times of the cues after a header.
+priv fn vtt_offset(map: Option<VttMap>, first_ms: i64, spans: Vec<VttSpan>, part: u64) -> i64 {
+    if map is .Some(m) {
+        for s in spans {
+            let .Some(clock) = s.clock_ms else { continue }
+            // The clock can start again at 0 between the start of the video and the cue.
+            let wrap = (FMT_TS_WRAP / 90).to_i64()
+            let shift = (m.clock_ms - clock) % wrap
+            if shift > wrap / 2 { shift -= wrap }
+            if shift < 0 - wrap / 2 { shift += wrap }
+            let place = first_ms - m.local_ms + shift
+            if place >= 0 - VTT_SLACK_MS && place <= s.length_ms + VTT_SLACK_MS { return s.at_ms + shift - m.local_ms }
+        }
+    }
+    // Without a clock, the cues count from the start of their part.
+    if part < spans.len() { spans[part].at_ms } else { 0 }
+}
+
+priv fn vtt_cue(id: str, timing: str, text: str) -> Option<VttCue> {
+    let arrow = timing.find("-->") ?? return .None
+    let from = vtt_parse_time(timing[..arrow].trim())?
+    let rest = timing[arrow + 3..].trim()
+    let end = std.text.find_byte_from(rest, 0, { b => b == ' ' || b == '\t' }) ?? rest.len()
+    let to = vtt_parse_time(rest[..end])?
+    if to <= from || text.is_empty() { return .None }
+    .Some(VttCue { id: id.clone(), from_ms: from, to_ms: to, settings: rest[end..].trim(), text: text.clone() })
+}
+
+priv fn vtt_add(mut cues: Vec<VttCue>, move cue: VttCue, offset: i64) {
+    cue.from_ms = std.num.max(cue.from_ms + offset, 0)
+    cue.to_ms += offset
+    if cue.to_ms <= 0 { return }
+    let n = cues.len()
+    for i in n.saturating_sub(VTT_LOOK_BACK)..n {
+        if cues[i] == cue { return }
+    }
+    cues.push(cue)
+}
+
+/// `[hours:]minutes:seconds.milliseconds`
+priv fn vtt_parse_time(text: str) -> Option<i64> {
+    let dot = std.text.find_byte_in(text, 0, text.len(), '.')
+    if dot + 4 != text.len() { return .None }
+    let ms = (try std.num.parse_u64(text[dot + 1..])).ok()?
+    let clock: str = text[..dot].clone()
+    let fields = clock.split(":")
+    if fields.len() < 2 || fields.len() > 3 { return .None }
+    let total: u64 = 0
+    for i in 0..fields.len() {
+        let n = (try std.num.parse_u64(fields[i])).ok()?
+        // Only the hours may have more than two digits.
+        if n > (if fields.len() == 3 && i == 0 { 9_999 } else { 59 }) { return .None }
+        total = total * 60 + n
+    }
+    .Some((total * 1000 + ms).to_i64())
+}
+
+priv fn vtt_time(ms: i64) -> str {
+    let n = ms.to_u64()
+    "${fmt_padded(n / 3_600_000, 2)}:${fmt_padded(n / 60_000 % 60, 2)}:${fmt_padded(n / 1000 % 60, 2)}.${fmt_padded(n % 1000, 3)}"
+}
+
+priv fn fmt_padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    if digits.len() >= width { digits } else { "${"0".repeat(width - digits.len())}$digits" }
+}

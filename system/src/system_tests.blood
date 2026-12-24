@@ -148,3 +148,29 @@ test "the shell in memory notes its calls and gives its events in order" {
     let noted = calls.with { mut c => std.mem.take(mut c) }
     assert noted == [ShellCall.ChooseFolder { title: "Save to", start: "C:\\" }, ShellCall.OpenFile { path: "a" }, ShellCall.ShowInFolder { path: "b" }]
 }
+
+test "program output comes as lines or as one text" {
+    let calls = std.sync.Shared.new_mutex<Vec<ProgramCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let long = "y".repeat(200_000)
+    let answers: Vec<Output> = [
+        Output { ran: Ran { code: 3, errors: "why" }, text: "one\r\n\ntwo ü\n$long\nend" },
+        Output { ran: Ran {}, text: "12345" },
+        Output { ran: Ran {}, text: "12345" },
+    ]
+    let stop = std.sync.Atomic.new(false)
+    provide { Program.Memory(calls.share(), move answers) } {
+        assert Program.find("tool") == .Some("C:\\tools\\tool.exe")
+        let lines: Vec<str> = []
+        assert run_lines("a.exe", ["x"], stop, { line => lines.push(line.clone()) })? == Ran { code: 3, errors: "why" }
+        assert lines == ["one", "", "two ü", long[..65_536].clone(), "end"]
+        assert run_text("b.exe", [], stop, 5)?.text == "12345"
+        assert (try run_text("b.exe", [], stop, 4)) == .Err(ProgramError.TooMuchOutput)
+        assert run_text("c.exe", [], stop, 0)? == Output { ran: Ran {}, text: "" }
+        stop.store(true, .Release)
+        assert (try run_text("d.exe", [], stop, 5)) == .Err(ProgramError.Stopped)
+        assert (try run_lines("d.exe", [], stop, { _ => () })) == .Err(ProgramError.Stopped)
+    }
+    let seen = calls.with_mutex() { mut c => c.clone() }
+    assert seen.len() == 4 && seen[0] == ProgramCall { path: "a.exe", args: ["x"] }
+}
