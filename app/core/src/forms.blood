@@ -74,9 +74,10 @@ priv fn add_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
         v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
         v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
         let ink = if wrong { p.wait } else { p.quiet }
-        if v.measure_text(note, font(p, WORDS, 13.0)) > DIALOG_IN { words(mut v, "url-note", note, DIALOG_IN, font(p, WORDS, 13.0), ink) } else {
-            remark(p, mut v, "url-note", note, DIALOG_IN, ink)
-        }
+        // Without a text the line keeps its place, so nothing moves while the user types.
+        if note.is_empty() { remark(p, mut v, "url-note", note, DIALOG_IN, ink) }
+            else if wrong && link_problem(m.add_url).is_empty() { copy_row(m, p, mut v, "url-note", note, DIALOG_IN, 6, ink) }
+            else { copyable(m, p, mut v, "url-note", note, DIALOG_IN, 3, ink) }
         if can_open_offer(m) { browser_button(p, mut v, .OpenOffer) }
         let (yt_dlp, ffmpeg) = wanted_tools(m)
         if m.look.offer is .Some(.Film { .. }) && ffmpeg {
@@ -276,7 +277,7 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
         for i in 6..8 { setting(m, p, i, w, mut v) }
         if !m.trouble.is_empty() {
             group(p, mut v, "trouble", "Problem", "", w)
-            words(mut v, "trouble-text", m.trouble, w, font(p, WORDS, 13.0), p.text)
+            copy_row(m, p, mut v, "trouble-text", m.trouble, w, 8, p.text)
         }
         if m.eclipse.unlocked && !slab_beside(m, v.width(), v.height()) {
             v.canvas("crack", ui.Size { w, h: 48.0 }) { mut c, _ => crack(mut c, 0.0, 28.0, w, 28.0, 0.6 + 0.4 * m.eclipse.pulse()) }

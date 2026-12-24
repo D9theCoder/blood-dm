@@ -1,0 +1,157 @@
+namespace app.core
+
+const COPY_LINE: f32 = 17.0
+/// How many ticks a button says "Copied".
+const COPIED_TICKS: u64 = 8
+const COPY_W: f32 = 64.0
+const KEY_A: u32 = 'a'
+const KEY_C: u32 = 'c'
+
+/// What the user marks with the mouse, in points from the corner of the text. Only the view can measure text, so it
+/// finds the letters under these places.
+@derive(Eq, Show)
+pub struct Marked {
+    /// The name of the place in the window.
+    pub of: str
+    /// Another text in the same place is not marked.
+    pub text: str
+    pub from_x: f32
+    pub from_y: f32
+    pub to_x: f32
+    pub to_y: f32
+}
+
+/// Text that the user can mark with the mouse and copy, in at most `most` lines of `w` points. A field of `ui` that
+/// is read-only takes no pointer, and one that takes it has a single line.
+priv fn copyable(m: Model, p: Palette, mut v: ui.View<Msg>, of: str, text: str, w: f32, most: u64, color: ui.Color) {
+    let f = font(p, WORDS, 13.0)
+    let lines = copy_lines(mut v, text, std.num.max(w, 20.0), most, f)
+    let h = COPY_LINE * lines.len().to_f64().to_f32()
+    let (from, to) = marked_part(m, mut v, of, text, lines, f)
+    v.stack(of, ui.Box { w: .Fixed { pt: std.num.max(w, 20.0) }, h: .Fixed { pt: h } }) { mut v =>
+        for i in 0..lines.len() {
+            let (a, b) = (std.num.max(from, lines[i].0), std.num.min(to, lines[i].1))
+            if a >= b { continue }
+            let x = v.measure_text(text[lines[i].0..a], f)
+            let end = v.measure_text(text[lines[i].0..b], f)
+            let at = ui.Rect.new(x, COPY_LINE * i.to_f64().to_f32(), std.num.min(end, w) - x, COPY_LINE)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: p.blood.with_alpha(0.6) })
+        }
+        v.col("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for i in 0..lines.len() {
+                let (a, b) = lines[i]
+                let part = text[a..b].clone()
+                let flat = part.replace("\n", " ")
+                let shown = if i + 1 == lines.len() { fit(mut v, flat, w, f) } else { flat }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: COPY_LINE } }) { mut v => v.text("text", shown, v.style(ui.Style { font: f, color: .Some(color) })) }
+            }
+            v.decorative()
+        }
+        let clear = ui.Color.clear()
+        let style = v.style(ui.Style { font: font(p, WORDS, 0.0), bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear) })
+        v.button_box("take", text, .Fill, .Fill, style, .Unmark)
+        v.on_drag({ ev => mark_of(of, text, ev) })
+        v.on_key(.Char { ch: KEY_A }, ui.Mods { cmd: true }, .Mark(marked_all(of, text)))
+        v.on_key(.Char { ch: KEY_C }, ui.Mods { cmd: true }, .Copy { of: of.clone(), text: if from < to { text[from..to].clone() } else { text.clone() } })
+        takes_paste(mut v)
+    }
+}
+
+priv fn mark_of(of: str, text: str, ev: ui.DragEvent) -> Option<Msg> {
+    if ev.kind == .End || ev.kind == .Cancel { return .None }
+    .Some(.Mark(Marked {
+        of: of.clone(), text: text.clone()
+        from_x: ev.start_x - ev.rect.x, from_y: ev.start_y - ev.rect.y, to_x: ev.x - ev.rect.x, to_y: ev.y - ev.rect.y
+    }))
+}
+
+priv fn marked_all(of: str, text: str) -> Marked { Marked { of: of.clone(), text: text.clone(), from_x: 0.0, from_y: -1.0, to_x: 0.0, to_y: 1.0e9 } }
+
+/// The bytes of `text` between the two places, the first one first.
+priv fn marked_part(m: Model, mut v: ui.View<Msg>, of: str, text: str, lines: Vec<(u64, u64)>, f: ui.Font) -> (u64, u64) {
+    let .Some(k) = m.marked else { return (0, 0) }
+    if k.of != of || k.text != text { return (0, 0) }
+    let a = letter_at(mut v, text, lines, k.from_x, k.from_y, f)
+    let b = letter_at(mut v, text, lines, k.to_x, k.to_y, f)
+    (std.num.min(a, b), std.num.max(a, b))
+}
+
+/// The nearest gap between two letters.
+priv fn letter_at(mut v: ui.View<Msg>, text: str, lines: Vec<(u64, u64)>, x: f32, y: f32, f: ui.Font) -> u64 {
+    if y < 0.0 { return 0 }
+    let row = (y / COPY_LINE).to_u64()
+    if row >= lines.len() { return text.len() }
+    let (from, end) = lines[row]
+    let low = from + fitting(mut v, text[from..end], x, f)
+    if low >= end { return end }
+    let high = next_letter(text, low, end)
+    let left = v.measure_text(text[from..low], f)
+    let right = v.measure_text(text[from..high], f)
+    if x - left > right - x { high } else { low }
+}
+
+priv fn next_letter(text: str, at: u64, end: u64) -> u64 {
+    let to = at + 1
+    while to < end && text.floor_char_boundary(to) != to { to += 1 }
+    to
+}
+
+/// How many bytes from the start of `text` fit into `w` points.
+priv fn fitting(mut v: ui.View<Msg>, text: str, w: f32, f: ui.Font) -> u64 {
+    let hi = text.floor_char_boundary(std.num.min(text.len(), (std.num.max(w, 0.0) * 4.0).to_u64()))
+    if v.measure_text(text[0..hi], f) <= w { return hi }
+    let lo: u64 = 0
+    while lo < hi {
+        let mid = text.floor_char_boundary(lo + (hi - lo + 1) / 2)
+        if mid <= lo { break }
+        if v.measure_text(text[0..mid], f) <= w { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Where each line starts and ends. The last one can have more text than it shows.
+priv fn copy_lines(mut v: ui.View<Msg>, text: str, w: f32, most: u64, f: ui.Font) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if out.len() + 1 >= most {
+            out.push((at, text.len()))
+            break
+        }
+        let end = at + fitting(mut v, text[at..], w, f)
+        if end <= at { end = next_letter(text, at, text.len()) }
+        if end < text.len() {
+            let back = end
+            while back > at && !breaks_at(text, back) { back -= 1 }
+            if back > at { end = back }
+        }
+        let feed = text[at..end].find("\n") ?? end
+        if feed < end { end = at + feed + 1 }
+        out.push((at, end))
+        at = end
+    }
+    if out.is_empty() { out.push((0, 0)) }
+    out
+}
+
+/// After a space, and after the signs between the parts of an address or a path.
+priv fn breaks_at(text: str, at: u64) -> bool {
+    let b = text.byte(at - 1)
+    b == ' ' || b == '\n' || b == '/' || b == '\\' || b == '?' || b == '&' || b == '-' || b == '='
+}
+
+/// Copies all of `text` with one click, and says so for a moment.
+priv fn copy_button(m: Model, p: Palette, mut v: ui.View<Msg>, of: str, text: str) {
+    let face = ui.Style { font: aligned(p, WORDS, 12.0, .Center), pad: ui.Insets.xy(8.0, 2.0), ..face_of(p, .Plain) }
+    let label = if m.copied == of { "Copied" } else { "Copy" }
+    v.button_box("copy", label, .Fixed { pt: COPY_W - 8.0 }, .Fixed { pt: 22.0 }, v.style(face), .Copy { of: of.clone(), text: text.clone() })
+    takes_paste(mut v)
+}
+
+/// A text and the button beside it, together `w` points wide.
+priv fn copy_row(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, text: str, w: f32, most: u64, color: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed { pt: std.num.max(w, 0.0) }, gap: 8.0 }) { mut v =>
+        copyable(m, p, mut v, key, text, w - COPY_W, most, color)
+        copy_button(m, p, mut v, key, text)
+    }
+}

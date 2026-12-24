@@ -105,10 +105,11 @@ priv fn downloads(m: Model, mut v: ui.View<Msg>) {
     }
 }
 
-/// Strands and a graph need room. Without them the panel is short.
+/// Strands and a graph need room, and so does an error text. Without them the panel is short.
 priv fn panel_height(m: Model, window_h: f32) -> f32 {
-    let running = m.selected_at() is .Some(i) && m.snapshot.items[i].status == .Active
-    if running { std.num.clamp(window_h * 0.42, 252.0, 340.0) } else { 208.0 }
+    let .Some(i) = m.selected_at() else { return 208.0 }
+    if m.snapshot.items[i].status == .Active { return std.num.clamp(window_h * 0.42, 252.0, 340.0) }
+    if m.snapshot.items[i].error.is_empty() { 208.0 } else { std.num.clamp(window_h * 0.36, 208.0, 296.0) }
 }
 
 priv fn tabs(m: Model, mut v: ui.View<Msg>) {
@@ -205,7 +206,10 @@ priv fn notice(m: Model, mut v: ui.View<Msg>) {
     v.row("notice", ui.Box { h: .Fixed { pt: NOTICE_H }, gap: 10.0, align: .Center, style }) { mut v =>
         icon(mut v, "icon", "exclamationmark.triangle", 14.0, p.wait)
         line(mut v, "text", text, w, font(p, WORDS, 14.0), p.text)
-        if !m.notice.is_empty() {
+        if m.notice.is_empty() {
+            v.space()
+            copy_button(m, p, mut v, "trouble", m.trouble)
+        } else {
             v.space()
             icon_button(p, mut v, "close", "Close this message", "xmark", .CloseNotice)
         }

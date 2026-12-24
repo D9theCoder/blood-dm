@@ -42,6 +42,7 @@ pub enum Ask {
     OpenPage { url: str }
     ChooseFolder { start: str }
     ReadClipboard
+    WriteClipboard { text: str }
     /// Turns the start with Windows on or off.
     StartWithWindows { on: bool }
 }
@@ -186,6 +187,11 @@ pub struct Model {
     /// What came of a click, for a few seconds.
     pub notice: str = ""
     pub notice_ticks: u64 = 0
+    /// What the user marks with the mouse.
+    pub marked: Option<Marked> = .None
+    /// The text that was copied a moment ago, by the name of its place.
+    pub copied: str = ""
+    pub copied_ticks: u64 = 0
     pub picking: Option<Place> = .None
     pub asks: Vec<Ask> = []
     pub now: Now = Now {}
@@ -269,6 +275,10 @@ pub enum Msg {
     Paste
     /// The text from the clipboard.
     Pasted(str)
+    /// The mouse goes over a text that can be copied.
+    Mark(Marked)
+    Unmark
+    Copy { of: str, text: str }
     PickFolder(Place)
     Happened(system.ShellEvent)
     CloseNotice
@@ -689,6 +699,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Tick => {
             m.notice_ticks = m.notice_ticks.saturating_sub(1)
             if m.notice_ticks == 0 { m.notice = "" }
+            m.copied_ticks = m.copied_ticks.saturating_sub(1)
+            if m.copied_ticks == 0 { m.copied = "" }
             look_behind(mut m, mut orders)
         }
         .Settle => {}
@@ -772,6 +784,16 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Pasted(text) => if m.dialog == .None {
             let link = first_line(text)
             if is_web_link(link) { ask_add(mut m, Offered { url: link }) } else { tell_user(mut m, "There is no web link in the clipboard.") }
+        }
+        .Mark(marked) => {
+            let empty = marked.from_x == marked.to_x && marked.from_y == marked.to_y
+            m.marked = if empty { .None } else { .Some(marked) }
+        }
+        .Unmark => m.marked = .None
+        .Copy { of, text } => {
+            m.copied = of
+            m.copied_ticks = COPIED_TICKS
+            m.asks.push(.WriteClipboard { text })
         }
         .PickFolder(place) => if m.picking.is_none() {
             m.picking = .Some(place)

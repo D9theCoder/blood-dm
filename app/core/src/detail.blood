@@ -37,7 +37,7 @@ priv fn detail(m: Model, p: Palette, item: queue.Item, inner: f32, h: f32, mut v
         let near = (inner - 32.0) * 0.6
         let far = inner - 32.0 - near
         v.row("halves", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
-            v.scroll("facts", ui.Box { w: .Fixed { pt: near }, h: .Fill, gap: 6.0 }) { mut v => facts(p, item, near, mut v) }
+            v.scroll("facts", ui.Box { w: .Fixed { pt: near }, h: .Fill, gap: 6.0 }) { mut v => facts(m, p, item, near, mut v) }
             v.scroll("tune", ui.Box { w: .Fixed { pt: far }, h: .Fill, gap: 6.0 }) { mut v => tune(m, p, item, far, mut v) }
         }
     }
@@ -68,14 +68,22 @@ priv fn plain_fact(p: Palette, mut v: ui.View<Msg>, key: str, label: str, text: 
     fact(p, mut v, key, label) { mut v => line(mut v, "text", text, w, font(p, WORDS, 13.0), p.text) }
 }
 
-priv fn facts(p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
+/// A fact that the user can mark and copy.
+priv fn copy_fact(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, label: str, text: str, w: f32, most: u64) {
+    v.row("$key-fact", ui.Box { gap: 8.0 }) { mut v =>
+        line(mut v, "label", label, LABEL_W, font(p, WORDS, 13.0), p.quiet)
+        copy_row(m, p, mut v, key, text, w, most, p.text)
+    }
+}
+
+priv fn facts(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let rest = std.num.max(w - LABEL_W - 16.0, 40.0)
     if !item.error.is_empty() {
-        fact(p, mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(p, WORDS, 13.0), p.text) }
+        copy_fact(m, p, mut v, "error", "Error text", item.error, rest, 8)
     }
-    plain_fact(p, mut v, "folder", "Folder", item.dir, rest)
+    copy_fact(m, p, mut v, "folder", "Folder", item.dir, rest, 3)
     if item.checked == .Right { plain_fact(p, mut v, "sum", "Checksum", "The file is complete and correct", rest) }
-    plain_fact(p, mut v, "link", "Link", item.url, rest)
+    copy_fact(m, p, mut v, "link", "Link", item.url, rest, 3)
 }
 
 priv fn tune(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {

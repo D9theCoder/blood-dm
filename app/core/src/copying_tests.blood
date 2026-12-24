@@ -1,0 +1,129 @@
+namespace app.core
+
+priv fn fact_id(name: str) -> ui.Id {
+    main_id().child("panel").child("detail").child("halves").child("facts").child("$name-fact").child(name)
+}
+
+/// Goes with the pressed button from one place to the other, in parts of the rectangle.
+priv fn drag(mut b: Bench, id: ui.Id, from: (f32, f32), to: (f32, f32)) {
+    let r = rect(b, id)
+    let (x, y) = (r.x + r.w * from.0, r.y + r.h * from.1)
+    let (end_x, end_y) = (r.x + r.w * to.0, r.y + r.h * to.1)
+    input(mut b, .Move { x, y })
+    input(mut b, .Down { x, y })
+    for i in 1u64..=4 {
+        let part = i.to_f64().to_f32() / 4.0
+        input(mut b, .Move { x: x + (end_x - x) * part, y: y + (end_y - y) * part })
+    }
+    input(mut b, .Up { x: end_x, y: end_y })
+}
+
+priv fn hit(mut b: Bench, ch: u32) { input(mut b, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }) }
+
+/// What went to the clipboard since the last look.
+priv fn taken(mut b: Bench) -> Vec<str> {
+    let out: Vec<str> = []
+    for ask in std.mem.replace(mut b.rig.model.asks, []) { if ask is .WriteClipboard { text } { out.push(text.clone()) } }
+    out
+}
+
+priv fn failed_bench(error: str) -> Bench {
+    let s = samples()
+    s.items[6].error = error.clone()
+    let b = open_bench(1100.0, 900.0, move s)
+    click_row(mut b, 6)
+    settle(mut b)
+    b
+}
+
+test "a part of a long error text is marked with the mouse over several lines and copied" {
+    let error = "the server sent something that nobody understands, and it said: ${"every word counts here ".repeat(12)}(end)"
+    let b = failed_bench(error)
+    let take = fact_id("error").child("error").child("take")
+    assert rect(b, take).h >= COPY_LINE * 3.0
+    drag(mut b, take, (0.3, 0.1), (0.4, 0.6))
+    let .Some(marked) = b.rig.model.marked else {
+        assert false
+        return
+    }
+    assert marked.of == "error" && marked.text == error
+    hit(mut b, KEY_C)
+    let parts = taken(mut b)
+    assert parts.len() == 1 && error.contains(parts[0]) && parts[0].len() > 60 && parts[0].len() < error.len()
+    assert !error.starts_with(parts[0]) && !error.ends_with(parts[0])
+
+    // The same way back marks the same.
+    drag(mut b, take, (0.4, 0.6), (0.3, 0.1))
+    hit(mut b, KEY_C)
+    assert taken(mut b) == parts
+    hit(mut b, KEY_A)
+    hit(mut b, KEY_C)
+    assert taken(mut b) == [error]
+    click(mut b, take)
+    assert b.rig.model.marked.is_none()
+}
+
+test "one click copies all of a text, and the button says so for a moment" {
+    let b = failed_bench("the disk is full")
+    for (name, text) in [("error", "the disk is full"), ("folder", "D:\\Downloads"), ("link", "https://downloads.example.com/files/driver-package.exe")] {
+        click(mut b, fact_id(name).child("copy"))
+        assert taken(mut b) == [text.clone()] && b.rig.model.copied == name && shows(b, "Copied")
+    }
+    for _ in 0..COPIED_TICKS { let _ = send(mut b.rig.model, .Tick) }
+    redraw(mut b)
+    assert !shows(b, "Copied")
+}
+
+test "another download is not marked where the last one was" {
+    let b = failed_bench("the disk is full")
+    drag(mut b, fact_id("link").child("link").child("take"), (0.0, 0.5), (0.2, 0.5))
+    assert b.rig.model.marked.is_some()
+    click_row(mut b, 3)
+    settle(mut b)
+    hit(mut b, KEY_C)
+    assert taken(mut b).is_empty()
+    click(mut b, fact_id("link").child("link").child("take"))
+    hit(mut b, KEY_C)
+    assert taken(mut b) == ["https://downloads.example.com/files/dataset-part-02.tar.gz"]
+}
+
+test "an error in the add dialog can be copied, and a problem in the background too" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    let _ = send(mut b.rig.model, .Offer(PAGE.clone()))
+    let _ = send(mut b.rig.model, .Tick)
+    answered_with(mut b.rig.model, .Some(.Failed { reason: "yt-dlp needs the login of the browser for this video" }), queue.Tools {})
+    settle(mut b)
+    let note = dialog_id().child("form").child("url-note")
+    let text = offer_line(b.rig.model).0
+    assert text.starts_with("This site wants to see your login")
+    click(mut b, note.child("copy"))
+    assert taken(mut b) == [text.clone()] && shows(b, "Copied")
+    drag(mut b, note.child("url-note").child("take"), (0.0, 0.0), (0.5, 0.2))
+    hit(mut b, KEY_C)
+    let part = taken(mut b)
+    assert part.len() == 1 && text.starts_with(part[0]) && part[0].len() > 5 && part[0].len() < text.len()
+    let all = rect(b, dialog_id())
+    assert all.y >= 0.0 && all.bottom() <= 480.0
+
+    let c = open_bench(820.0, 480.0, queue.Snapshot {})
+    let _ = send(mut c.rig.model, .Trouble("The browser cannot send downloads: access denied"))
+    settle(mut c)
+    click(mut c, main_id().child("notice").child("copy"))
+    assert taken(mut c) == ["The browser cannot send downloads: access denied"]
+}
+
+test "strange texts stay whole, line for line" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    for text in ["", "a", "é".repeat(300), "one\ntwo\n\nfour", "https://h/${"a".repeat(400)}?x=1&y=2", "🩸 ".repeat(80)] {
+        let s = samples()
+        s.items[6].error = text.clone()
+        on(mut b.rig.model, .Arrived(move s), mut b.rig.orders)
+        b.rig.model.selected = .Some(7)
+        b.rig.model.panel = true
+        settle(mut b)
+        if text.is_empty() { continue }
+        input(mut b, .Tick { now_ns: 2_000_000_000 })
+        click(mut b, fact_id("error").child("copy"))
+        assert taken(mut b) == [text.clone()]
+    }
+}

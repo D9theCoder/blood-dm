@@ -13,6 +13,8 @@ priv struct Desktop {
     /// Quit after this many ticks. 0 keeps the window open.
     auto_close: u64 = 0
     wants_clipboard: bool = false
+    /// For the clipboard.
+    copies: Option<str> = .None
     wants_startup: Option<bool> = .None
     /// Only the icon near the clock is there.
     hidden: bool = false
@@ -78,6 +80,10 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
         .ChooseFolder { start } => system.Shell.choose_folder("Choose a folder for downloads", start)
         .ReadClipboard => {
             d.wants_clipboard = true
+            true
+        }
+        .WriteClipboard { text } => {
+            d.copies = .Some(text.clone())
             true
         }
         .StartWithWindows { on } => {
@@ -149,6 +155,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     let changed = false
     let dialog = d.model.dialog
     let silent = d.model.notice.is_empty()
+    let copied = !d.model.copied.is_empty()
     if d.ticks % 4 == 0 {
         d.model.still = system.Look.reduced_motion()
         let wall = std.sys.Clock.wall()
@@ -201,7 +208,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     on(mut d.model, .Tick, mut d.orders)
     if d.model.dialog != dialog { d.refocus = true }
-    changed || d.refocus || !d.orders.is_empty() || d.model.notice.is_empty() != silent
+    changed || d.refocus || !d.orders.is_empty() || d.model.notice.is_empty() != silent || d.model.copied.is_empty() == copied
 }
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
@@ -251,6 +258,15 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             on(mut desktop.model, .Pasted(text), mut desktop.orders)
             if desktop.model.dialog != was { desktop.refocus = true }
             r.invalidate(ui.app.MAIN)
+        }
+        if std.mem.replace(mut desktop.copies, .None) is .Some(text) {
+            let written = false
+            let _ = r.with_window(ui.app.MAIN, { mut w => written = w.clipboard_write(text) })
+            if !written {
+                desktop.model.copied = ""
+                tell_user(mut desktop.model, "Windows is still busy. Try again in a moment.")
+                r.invalidate(ui.app.MAIN)
+            }
         }
         let now = std.sys.Clock.now()
         let glided = desktop.model.glides.turn(now) && !desktop.model.away

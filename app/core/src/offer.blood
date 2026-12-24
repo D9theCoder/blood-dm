@@ -315,7 +315,7 @@ priv fn tools_part(m: Model, p: Palette, start: str, w: f32, mut v: ui.View<Msg>
             line(mut v, "progress", work_text(work), w, font(p, WORDS, 14.0), p.text)
             return
         }
-        if !work.error.is_empty() { words(mut v, "error", install_trouble(work.error), w, font(p, WORDS, 13.0), p.wait) }
+        if !work.error.is_empty() { copy_row(m, p, mut v, "error", install_trouble(work.error), w, 6, p.wait) }
         v.row("row", ui.Box { w: .Hug }) { mut v =>
             button(p, mut v, "install", if work.error.is_empty() { start } else { "Try again" }, .Primary, true, .InstallTools)
         }
