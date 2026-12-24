@@ -149,6 +149,25 @@ test "only a completed download can leave the list and keep its file" {
     }
 }
 
+test "the dialog for an expired link opens the page of the download, if it has one" {
+    let stale = samples()
+    stale.items[5].page_url = "https://page.example/files"
+    let b = open_bench(820.0, 480.0, stale)
+    click_row(mut b, 5)
+    let _ = send(mut b.rig.model, .Do { id: 6, deed: .Relink })
+    settle(mut b)
+    click(mut b, dialog_id().child("page").child("open"))
+    assert b.rig.model.asks == [.OpenPage { url: "https://page.example/files" }] && b.rig.model.dialog == .Relink { id: 6 }
+    let all = rect(b, dialog_id())
+    assert all.y >= 0.0 && all.bottom() <= 480.0
+    let without = open_bench(820.0, 480.0, samples())
+    let _ = send(mut without.rig.model, .Do { id: 6, deed: .Relink })
+    settle(mut without)
+    assert without.scene.rect_of(dialog_id().child("page")).is_none()
+    let _ = send(mut without.rig.model, .Do { id: 6, deed: .OpenPage })
+    assert without.rig.model.asks.is_empty()
+}
+
 test "typing in the search box does not reach the list" {
     let b = open_bench(1100.0, 680.0, samples())
     click_row(mut b, 0)

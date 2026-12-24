@@ -87,6 +87,7 @@ priv fn mem_mask(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) {
 pub enum ShellCall {
     OpenFile { path: str }
     ShowInFolder { path: str }
+    OpenPage { url: str }
     ChooseFolder { title: str, start: str }
 }
 
@@ -98,6 +99,11 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
     }
     fn show_in_folder(path: str) -> bool {
         calls.with { mut c => c.push(ShellCall.ShowInFolder { path: path.clone() }) }
+        true
+    }
+    fn open_page(url: str) -> bool {
+        if !is_page(url) { return false }
+        calls.with { mut c => c.push(ShellCall.OpenPage { url: url.clone() }) }
         true
     }
     fn choose_folder(title: str, start: str) -> bool {

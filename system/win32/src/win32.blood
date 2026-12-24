@@ -118,6 +118,7 @@ pub layer Shell: system.Shell needs { Native } {
 
     fn open_file(path: str) -> bool { Native.shell_file(shell, 0, W32_SHOW_NORMAL, path) != 0 }
     fn show_in_folder(path: str) -> bool { Native.shell_file(shell, 1, W32_SHOW_NORMAL, path) != 0 }
+    fn open_page(url: str) -> bool { system.is_page(url) && Native.shell_file(shell, 2, W32_SHOW_NORMAL, url) != 0 }
     fn choose_folder(title: str, start: str) -> bool { Native.shell_choose(shell, title, start) != 0 }
     fn event() -> Option<system.ShellEvent> { w32_shell_event(shell) }
 }

@@ -19,11 +19,19 @@ pub service Shell {
     fn open_file(path: str) -> bool;
     /// Opens the folder of a file or folder and selects it there. `false` as for `open_file`.
     fn show_in_folder(path: str) -> bool;
+    /// Opens a web page in the user's browser. `false` as for `open_file`, and for an address that is not HTTP or HTTPS.
+    fn open_page(url: str) -> bool;
     /// Shows the folder dialog of Windows in front of the program's window, at the folder `start`. The answer is
     /// `.FolderChosen` or `.FolderNotChosen`. `false` when a dialog is already open.
     fn choose_folder(title: str, start: str) -> bool;
     /// The next event, oldest first.
     fn event() -> Option<ShellEvent>;
+}
+
+/// Windows starts a program for some other schemes, and the address can come from a strange web page.
+pub fn is_page(url: str) -> bool {
+    let start = std.text.ascii_lower_str(url[0..url.floor_char_boundary(std.num.min(url.len(), 8))].clone())
+    start.starts_with("http://") && url.len() > 7 || start.starts_with("https://") && url.len() > 8
 }
 
 /// The settings of the user for how programs behave on screen. Cheap enough to ask again each second.

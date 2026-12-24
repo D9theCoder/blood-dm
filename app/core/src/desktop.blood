@@ -58,6 +58,7 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
     let taken = match ask {
         .OpenFile { path } => system.Shell.open_file(path)
         .ShowInFolder { path } => system.Shell.show_in_folder(path)
+        .OpenPage { url } => system.Shell.open_page(url)
         .ChooseFolder { start } => system.Shell.choose_folder("Choose a folder for downloads", start)
         .ReadClipboard => {
             d.wants_clipboard = true

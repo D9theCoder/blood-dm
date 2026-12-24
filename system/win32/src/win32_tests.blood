@@ -476,6 +476,7 @@ test "a file that is gone gives an event for opening and for showing" {
         assert test_shell_event() == .Some(system.ShellEvent.Missing { path: path.clone() })
         assert !system.Shell.open_file("bad\0name")
         assert !system.Shell.open_file("")
+        assert !system.Shell.open_page("file:///C:/Windows/System32/calc.exe") && !system.Shell.open_page("https://a\0b")
     }
 }
 

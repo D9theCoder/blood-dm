@@ -141,12 +141,14 @@ test "the shell in memory notes its calls and gives its events in order" {
         assert Shell.choose_folder("Save to", "C:\\")
         assert Shell.open_file("a")
         assert Shell.show_in_folder("b")
+        assert Shell.open_page("https://a.example/")
+        assert !Shell.open_page("file:///C:/a.exe")
         assert Shell.event() == .Some(ShellEvent.FolderChosen { path: "D:\\x" })
         assert Shell.event() == .Some(ShellEvent.FolderNotChosen)
         assert Shell.event() == .None
     }
     let noted = calls.with { mut c => std.mem.take(mut c) }
-    assert noted == [ShellCall.ChooseFolder { title: "Save to", start: "C:\\" }, ShellCall.OpenFile { path: "a" }, ShellCall.ShowInFolder { path: "b" }]
+    assert noted == [ShellCall.ChooseFolder { title: "Save to", start: "C:\\" }, ShellCall.OpenFile { path: "a" }, ShellCall.ShowInFolder { path: "b" }, ShellCall.OpenPage { url: "https://a.example/" }]
 }
 
 test "program output comes as lines or as one text" {
@@ -173,4 +175,9 @@ test "program output comes as lines or as one text" {
     }
     let seen = calls.with_mutex() { mut c => c.clone() }
     assert seen.len() == 4 && seen[0] == ProgramCall { path: "a.exe", args: ["x"] }
+}
+
+test "only a web address is a page" {
+    for good in ["http://a", "HTTPS://a.example/x?y"] { assert is_page(good) }
+    for bad in ["", "http://", "https://", "file:///C:/a.exe", "ms-settings:", "C:\\a.exe", " https://a", "é", "https:/é"] { assert !is_page(bad) }
 }

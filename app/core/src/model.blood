@@ -28,7 +28,7 @@ pub enum Dialog {
 
 /// What the buttons of one download do.
 @derive(Copy, Eq, Show)
-pub enum Deed { Pause, Resume, Relink, OpenFile, OpenFolder, Remove }
+pub enum Deed { Pause, Resume, Relink, OpenPage, OpenFile, OpenFolder, Remove }
 
 /// The field that a chosen folder goes to.
 @derive(Copy, Eq, Show)
@@ -39,6 +39,7 @@ pub enum Place { Add, Settings }
 pub enum Ask {
     OpenFile { path: str }
     ShowInFolder { path: str }
+    OpenPage { url: str }
     ChooseFolder { start: str }
     ReadClipboard
 }
@@ -429,6 +430,7 @@ priv fn act(mut m: Model, id: i64, deed: Deed, mut orders: Vec<queue.Order>) {
             m.fresh_draft = ""
             m.dialog = .Relink { id }
         }
+        .OpenPage => if can.refresh && is_web_link(m.snapshot.items[at].page_url) { m.asks.push(.OpenPage { url: m.snapshot.items[at].page_url.clone() }) }
         .Remove => m.dialog = .Remove { id }
         .OpenFile => if can.open { m.asks.push(.OpenFile { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
         .OpenFolder => if can.open { m.asks.push(.ShowInFolder { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }

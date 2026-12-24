@@ -26,6 +26,8 @@ pub struct Item {
     pub id: i64
     pub name: str
     pub url: str
+    /// The web page that the download came from. Empty when nobody knows.
+    pub page_url: str = ""
     pub dir: str
     pub status: store.Status
     pub priority: i64 = 0

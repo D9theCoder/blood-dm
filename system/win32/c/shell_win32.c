@@ -13,7 +13,7 @@
 
 #define BDM_MAX_RUNNING 8
 
-enum { BDM_OPEN, BDM_SHOW, BDM_CHOOSE };
+enum { BDM_OPEN, BDM_SHOW, BDM_PAGE, BDM_CHOOSE };
 enum { BDM_NONE, BDM_CHOSEN, BDM_NOT_CHOSEN, BDM_MISSING, BDM_FAILED };
 
 typedef struct bdm_event {
@@ -93,6 +93,15 @@ static uint32_t bdm_shell_open_file(const bdm_job *job) {
     return ShellExecuteExW(&info) ? 0 : GetLastError();
 }
 
+/* The caller has checked that it is an HTTP or HTTPS address. */
+static uint32_t bdm_shell_open_page(const bdm_job *job) {
+    SHELLEXECUTEINFOW info = {.cbSize = sizeof(info)};
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    info.lpFile = job->path;
+    info.nShow = (int)job->show;
+    return ShellExecuteExW(&info) ? 0 : GetLastError();
+}
+
 static uint32_t bdm_shell_show(const bdm_job *job) {
     if (GetFileAttributesW(job->path) == INVALID_FILE_ATTRIBUTES) return GetLastError();
     PIDLIST_ABSOLUTE item = NULL;
@@ -158,7 +167,9 @@ static DWORD WINAPI bdm_shell_run(void *argument) {
         ReleaseSRWLockExclusive(&shell->lock);
         bdm_shell_push(shell, event);
     } else {
-        uint32_t code = job->action == BDM_OPEN ? bdm_shell_open_file(job) : bdm_shell_show(job);
+        uint32_t code = job->action == BDM_OPEN   ? bdm_shell_open_file(job)
+                        : job->action == BDM_PAGE ? bdm_shell_open_page(job)
+                                                  : bdm_shell_show(job);
         /* ERROR_CANCELLED: the user said no to a warning of Windows. */
         if (code != 0 && code != ERROR_CANCELLED) {
             if (bdm_is_missing(code)) job->failure->kind = BDM_MISSING;
@@ -211,13 +222,13 @@ static uint32_t bdm_shell_start(bdm_shell *shell, bdm_job *job) {
     return 0;
 }
 
-/* `folder` 0 opens the file, 1 selects it in its folder. `show` is an SW_ value. Answers 1 when it started. */
-uint32_t bdm_system_shell_file(uint64_t handle, uint32_t folder, uint32_t show, const uint8_t *path, size_t len) {
+/* `what` 0 opens the file, 1 selects it in its folder, 2 opens a web page in the browser. `show` is an SW_ value. Answers 1 when it started. */
+uint32_t bdm_system_shell_file(uint64_t handle, uint32_t what, uint32_t show, const uint8_t *path, size_t len) {
     if (handle == 0) return 0;
     bdm_job *job = calloc(1, sizeof(*job));
     if (job == NULL) return 0;
     job->shell = (bdm_shell *)(uintptr_t)handle;
-    job->action = folder ? BDM_SHOW : BDM_OPEN;
+    job->action = what == 2 ? BDM_PAGE : what == 1 ? BDM_SHOW : BDM_OPEN;
     job->show = show;
     job->failure = bdm_event_new(BDM_FAILED, path, len);
     if (job->failure == NULL || bdm_wide(path, len, &job->path) != 0) {

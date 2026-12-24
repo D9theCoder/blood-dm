@@ -126,8 +126,18 @@ priv fn relink_dialog(m: Model, id: i64, mut v: ui.View<Msg>) {
 
 priv fn relink_form(m: Model, item: queue.Item, mut v: ui.View<Msg>) {
     line(mut v, "name", title_text(item), DIALOG_IN, font(STRONG, 14.0), Ink.text())
-    words(mut v, "how", "Open the page of this download again, copy its link and paste it here. The download goes on from where it stopped.",
-        DIALOG_IN, font(WORDS, 14.0), Ink.quiet())
+    let has_page = is_web_link(item.page_url)
+    let how = if has_page {
+        "Open the page of this download and start it there again. With the browser extension it goes on by itself, else copy its link and paste it here."
+    } else {
+        "Open the page of this download again, copy its link and paste it here. The download goes on from where it stopped."
+    }
+    words(mut v, "how", how, DIALOG_IN, font(WORDS, 14.0), Ink.quiet())
+    if has_page {
+        v.row("page", ui.Box { w: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            button(mut v, "open", "Open the page", .Plain, true, .Do { id: item.id, deed: .OpenPage })
+        }
+    }
     let wrong = link_problem(m.fresh_draft)
     let spec = field_spec(mut v, .Fill, m.fresh_draft, !wrong.is_empty())
     label(mut v, "fresh-label", "New link")
