@@ -86,40 +86,57 @@ test "a store problem goes before a listener problem, and settings come once" {
     assert after.trouble == "listener" && after.settings.is_none()
 }
 
-test "a sender that gets no answer gives up after 2 seconds" {
-    provide { std.sys.Clock.Fixed } {
-        let mail = std.sync.Mutex.new(Mailbox.new())
-        assert ask(mail, .Add { what: addition(handoff("https://h/a")) }) == .Refused
-        assert mail.with({ mut m => m.take_work() }).calls.is_empty()
-        let _ = std.sync.Mutex.into_inner(move mail)
-    }
+test "a sender that gets no answer gives up, and the late ring does not count for the next call" {
+    let mail = std.sync.Mutex.new(Mailbox.new())
+    let bells = Bells.new()
+    defer close_bells(move bells)
+    assert ask(mail, bells, .Add { what: addition(handoff("https://h/a")) }, 1_000_000) == .Refused
+    assert await_ring(bells, .Worker, 0) && !await_ring(bells, .Worker, 0)
+    assert mail.with({ mut m => m.take_work() }).calls.is_empty()
+    ring(bells, .Listener)
+    let started = std.perf.now_ns()
+    assert ask(mail, bells, .State { id: 1 }, 20_000_000) == .Refused
+    assert std.perf.now_ns() - started > 10_000_000
+    let _ = std.sync.Mutex.into_inner(move mail)
+}
+
+test "many rings before a sleep end only that sleep" {
+    let bells = Bells.new()
+    defer close_bells(move bells)
+    for _ in 0..5 { ring(bells, .Hashes) }
+    assert !await_ring(bells, .Worker, 0) && await_ring(bells, .Hashes, 0) && !await_ring(bells, .Hashes, 0)
 }
 
 /// Answers each call with 77.
-priv fn answer_all(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+priv fn answer_all(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>) {
     while !stop.load(.Acquire) {
+        let _ = await_ring(bells, .Worker, ANSWER_NS)
         let work = mail.with({ mut m => m.take_work() })
         for c in work.calls { mail.with({ mut m => m.answer(c.no, .Done { id: 77 }) }) }
-        give_way()
+        if !work.calls.is_empty() { ring(bells, .Listener) }
     }
 }
 
 test "a sender on another thread gets the worker's answer, and 0 when the worker ends" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         let stop = std.sync.Atomic.new<bool>(false)
         scope {
-            let worker = fork { answer_all(mail, stop) }
-            for _ in 0..5 { assert ask(mail, add("https://h/a")) == .Done { id: 77 } }
+            let worker = fork { answer_all(mail, bells, stop) }
+            for _ in 0..5 { assert ask(mail, bells, add("https://h/a"), ANSWER_NS) == .Done { id: 77 } }
             stop.store(true, .Release)
+            ring(bells, .Worker)
             std.tasks.Task.join_ok(move worker)
-            let sender = fork { ask(mail, add("https://h/b")) }
+            let sender = fork { ask(mail, bells, add("https://h/b"), ANSWER_NS) }
             while mail.with({ mut m => m.waiting.is_empty() }) { give_way() }
             let started = std.sys.Clock.now()
             mail.with({ mut m =>
                 let _ = m.close()
                 m.refuse_waiting()
             })
+            ring(bells, .Listener)
             assert std.tasks.Task.join_ok(move sender) == .Refused
             assert std.sys.Clock.now() - started < 1_000_000_000
         }

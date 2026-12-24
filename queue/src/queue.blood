@@ -393,6 +393,12 @@ priv fn stop_all(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services
 /// Whether any download runs or is compared, so that the app holds its power request.
 pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() }
 
+/// Whether nothing happens before somebody orders something, or the PC gets its power back. `step` can wait until then.
+pub fn Queue.idle(q: Queue) -> bool {
+    q.now_ns > 0 && !q.busy() && !behind(q) && next_waiting(q).is_none()
+        && q.questions.all({ question => question.film.offer().is_some() })
+}
+
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 priv fn entry_of(q: Queue, id: i64) -> Option<u64> {

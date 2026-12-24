@@ -36,7 +36,7 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
     f
 }
 
-priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { system.Shell } {
     let was = d.model.dialog
     on(mut d.model, move msg, mut d.orders)
@@ -45,12 +45,14 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut
         cmds.focus(focus_id(d.model))
     }
     for ask in std.mem.replace(mut d.model.asks, []) { answer(mut d, ask) }
-    send_orders(mut d, mail)
+    send_orders(mut d, mail, bells)
 }
 
-priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) {
+priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>) {
+    if d.orders.is_empty() { return }
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
     d.orders.clear()
+    ring(bells, .Worker)
 }
 
 priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
@@ -118,7 +120,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
-pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
+pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags) -> u8
     needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
     desktop.model.still = system.Look.reduced_motion()
@@ -138,7 +140,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
         sh.on_change({ info => .Sized(info.w * info.scale) })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
         if d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
-    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
+    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
             // Windows 10 has no Variable faces.
@@ -166,7 +168,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
             if tick(mut desktop, mail) { r.invalidate(ui.app.MAIN) }
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
-        send_orders(mut desktop, mail)
+        send_orders(mut desktop, mail, bells)
         r.set_idle_wait_ms((due - now) / 1_000_000 + 1)
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }

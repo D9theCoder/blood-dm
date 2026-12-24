@@ -71,6 +71,8 @@ test "an order downloads into the default folder, and a call gets the new id" {
         transport.scripted.Script.page(page("a.bin", 1, 3 * MIB))
         transport.scripted.Script.page(page("b.bin", 2, 2 * MIB))
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
@@ -79,20 +81,20 @@ test "an order downloads into the default folder, and a call gets the new id" {
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
         let nobody = mail.with({ mut m => m.call(.Refresh { id: 99, what: wish("https://cdn.example/b.bin") }) }) ?? 0
-        worker_turn(mut w, mut s, mail)
+        worker_turn(mut w, mut s, mail, bells)
         assert mail.with({ mut m => m.collect(no) }) == .Some(.Done { id: 2 })
         assert mail.with({ mut m => m.collect(nobody) }) == .Some(.Refused)
         let snapshot = news(mail).snapshot ?? queue.Snapshot {}
         assert snapshot.items.len() == 2 && snapshot.items[0].dir == "/dl" && snapshot.items[1].dir == "/dl"
-        worker_turn(mut w, mut s, mail)
+        worker_turn(mut w, mut s, mail, bells)
         assert w.q.busy() && PowerLog.held() == 1
         for _ in 0..2000 {
             if !w.q.busy() { break }
-            worker_turn(mut w, mut s, mail)
+            worker_turn(mut w, mut s, mail, bells)
         }
         assert !w.q.busy() && PowerLog.held() == 0
         assert holds("/dl/a.bin", 1, 3 * MIB) && holds("/dl/b.bin", 2, 2 * MIB)
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
     }
 }
 
@@ -103,18 +105,20 @@ test "a coming suspend saves the bytes before Windows gets its answer" {
         std.sys.Fs.make_dir_all("/data")?
         transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
-        for _ in 0..12 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..12 { worker_turn(mut w, mut s, mail, bells) }
         let before = s.ranges(1)?.total()
         PowerLog.announce()
-        worker_turn(mut w, mut s, mail)
+        worker_turn(mut w, mut s, mail, bells)
         assert PowerLog.answered() == 1 && w.q.busy()
         assert s.ranges(1)?.total() > before
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
         assert PowerLog.held() == 0
     }
 }
@@ -127,16 +131,18 @@ test "the last orders and calls before the end still count, and the next start g
         transport.scripted.Script.page(page("a.bin", 1, 8 * MIB))
         transport.scripted.Script.page(page("b.bin", 2, MIB))
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         put(mail, .Setting { key: "dir", value: "/other" })
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
-        for _ in 0..12 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..12 { worker_turn(mut w, mut s, mail, bells) }
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
         put(mail, .Prioritize { id: 1, priority: 3 })
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
         assert mail.with({ mut m => m.collect(no) }) == .Some(.Done { id: 2 })
         assert mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }).is_none()
         assert s.ranges(1)?.total() > 0
@@ -147,11 +153,11 @@ test "the last orders and calls before the end still count, and the next start g
         let stored = news(next).settings ?? []
         assert stored[0] == "/other"
         for _ in 0..2000 {
-            worker_turn(mut again, mut s, next)
+            worker_turn(mut again, mut s, next, bells)
             if !again.q.busy() { break }
         }
         assert holds("/other/a.bin", 1, 8 * MIB) && holds("/other/b.bin", 2, MIB)
-        worker_end(mut again, mut s, next)?
+        worker_end(mut again, mut s, next, bells)?
         for r in s.list()? { assert r.status == .Complete && (r.id != 1 || r.priority == 3) }
     }
 }
@@ -163,6 +169,8 @@ test "on battery the downloads wait and the PC may sleep, if the user wants that
         std.sys.Fs.make_dir_all("/data")?
         transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
@@ -170,22 +178,22 @@ test "on battery the downloads wait and the PC may sleep, if the user wants that
         let w = worker_open(mail, mut s, test_places())?
         put(mail, .Setting { key: "battery", value: "pause" })
         assert grant(mut w, mut s, add("https://cdn.example/a.bin"))? is .Done { .. }
-        for _ in 0..5 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..5 { worker_turn(mut w, mut s, mail, bells) }
         assert !w.q.busy() && PowerLog.held() == 0 && transport.scripted.Script.seen().is_empty()
         assert (news(mail).snapshot ?? queue.Snapshot {}).on_battery
 
         PowerLog.unplug(false)
-        for _ in 0..8 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..8 { worker_turn(mut w, mut s, mail, bells) }
         assert w.q.busy() && PowerLog.held() == 1
         PowerLog.unplug(true)
-        for _ in 0..8 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..8 { worker_turn(mut w, mut s, mail, bells) }
         assert !w.q.busy() && PowerLog.held() == 0
         assert w.q.snapshot(w.now).items[0].status == .Queued
 
         PowerLog.unplug(false)
-        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         assert holds("/dl/a.bin", 1, 24 * MIB)
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
     }
 }
 
@@ -200,6 +208,8 @@ test "the browser sees that a download starts, and can take an unfinished one ba
         gone.status = 403
         transport.scripted.Script.page(gone)
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
@@ -209,15 +219,15 @@ test "the browser sees that a download starts, and can take an unfinished one ba
         }
         assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Waiting }
         assert grant(mut w, mut s, .State { id: 9 })? == .Refused
-        for _ in 0..8 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..8 { worker_turn(mut w, mut s, mail, bells) }
         assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Running }
-        for _ in 0..200 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..200 { worker_turn(mut w, mut s, mail, bells) }
         assert grant(mut w, mut s, .State { id: 2 })? == .State { state: .Complete }
         assert grant(mut w, mut s, .State { id: 3 })? == .State { state: .Refused }
         assert grant(mut w, mut s, .GiveBack { id: 2 })? == .Refused && holds("/dl/b.bin", 2, MIB)
         assert grant(mut w, mut s, .GiveBack { id: 3 })? == .Done { id: 3 }
         assert grant(mut w, mut s, .State { id: 3 })? == .Refused
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
     }
 }
 
@@ -239,19 +249,21 @@ test "an expired download that the browser starts again goes on, and the browser
         }
         transport.scripted.Script.page(page("a.bin?sig=3", 1, 24 * MIB))
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=1"))? == .Done { id: 1 }
-        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         let had = if w.q.state(1) is .Some(state) { state.received } else { 0 }
         assert had > 0 && w.q.waiting_for_refresh().len() == 1
 
         // The new address is refused too, so the browser keeps its own download.
         assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=2"))? == .Done { id: 1 }
         assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Waiting }
-        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Refused }
         assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
         assert w.q.state(1) == .Some(queue.State { status: .NeedsRefresh, received: had })
@@ -261,10 +273,10 @@ test "an expired download that the browser starts again goes on, and the browser
         assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
         assert w.q.state(1) == .Some(queue.State { status: .Paused, received: had })
         w.q.order(mut s, w.now, .Resume { id: 1 })?
-        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Complete }
         assert holds("/dl/a.bin", 1, 24 * MIB)
-        worker_end(mut w, mut s, mail)?
+        worker_end(mut w, mut s, mail, bells)?
     }
 }
 
@@ -280,12 +292,80 @@ test "a data folder that cannot be made shows its text and refuses calls" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
         std.sys.write_text("/file", "x")?
         let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
         defer close_mail(move mail)
         let stop = std.sync.Atomic.new<bool>(false)
-        work_with(mail, stop, Places { data: "/file/data", downloads: "/dl" })
+        work_with(mail, bells, stop, Places { data: "/file/data", downloads: "/dl" }, Shifts {})
         assert news(mail).trouble.starts_with("Cannot use the data folder")
         assert mail.with({ mut m => m.call(add("https://h/a")) }).is_none()
     }
 }
 
 priv fn close_mail(move mail: std.sync.Mutex<Mailbox>) { let _ = std.sync.Mutex.into_inner(move mail) }
+
+test "a worker with nothing to do says so once, and a ring wakes it" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert !w.q.idle()
+        worker_turn(mut w, mut s, mail, bells)
+        assert w.q.idle() && news(mail).snapshot.is_some()
+        for _ in 0..10 {
+            worker_turn(mut w, mut s, mail, bells)
+            assert w.q.idle() && news(mail).snapshot.is_none()
+        }
+
+        put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
+        worker_turn(mut w, mut s, mail, bells)
+        assert !w.q.idle() && news(mail).snapshot.is_some()
+        let last: Option<queue.Snapshot> = .None
+        for _ in 0..400 {
+            if w.q.idle() { break }
+            worker_turn(mut w, mut s, mail, bells)
+            if news(mail).snapshot is .Some(shown) { last = .Some(shown) }
+        }
+        // The end shows in the turn that brings it, not a rest later.
+        assert w.q.idle() && last is .Some(shown) && shown.items[0].status == .Complete
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a queue that waits for power rests, and the power shows" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        PowerLog.unplug(true)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Setting { key: "battery", value: "pause" })
+        put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
+        for _ in 0..3 { worker_turn(mut w, mut s, mail, bells) }
+        assert w.q.idle() && (news(mail).snapshot ?? queue.Snapshot {}).on_battery
+        PowerLog.unplug(false)
+        // As after a sleep, so the transport does not wait too.
+        w.rested = true
+        worker_turn(mut w, mut s, mail, bells)
+        assert !w.q.idle() && !(news(mail).snapshot ?? queue.Snapshot { on_battery: true }).on_battery
+        w.rested = false
+        worker_turn(mut w, mut s, mail, bells)
+        assert w.q.busy()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}

@@ -1,0 +1,124 @@
+namespace app.core
+
+/// A task that sleeps until another one rings for it.
+@derive(Copy, Eq, Show)
+pub enum Sleeper {
+    /// There is an order or a call, or the worker has to stop.
+    Worker
+    /// There is an answer.
+    Listener
+    /// These three run the slow programs that the worker needs.
+    Joins
+    Pages
+    Hashes
+}
+
+/// Who wakes whom, beside the `Mailbox`. Each flag is good for one ring, so the sleeper then puts up a new one. A
+/// `Semaphore` would look 20 times a second whether somebody rang.
+pub linear struct Bells {
+    priv flags: Vec<std.sync.Shared<std.sync.WaitFlag>>
+}
+
+pub fn Bells.new() -> std.sync.Mutex<Bells> {
+    let flags = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+    for _ in 0..place_of(.Hashes) + 1 { flags.push_linear(new_flag()) }
+    std.sync.Mutex.new(Bells { flags: move flags })
+}
+
+priv fn new_flag() -> std.sync.Shared<std.sync.WaitFlag> { std.sync.Shared.new(std.sync.WaitFlag.new()) }
+
+priv fn place_of(who: Sleeper) -> u64 {
+    match who {
+        .Worker => 0
+        .Listener => 1
+        .Joins => 2
+        .Pages => 3
+        .Hashes => 4
+    }
+}
+
+/// Wakes `who`, or ends its next sleep at once. Put the news where it looks before this. Rings that it has not heard yet
+/// count as one.
+pub fn ring(bells: std.sync.Mutex<Bells>, who: Sleeper) {
+    bells.with({ mut b => b.flags[place_of(who)].with({ f => f.notify_all() }) })
+}
+
+/// Sleeps until a ring for `who`, or for `ns`. Returns whether it rang.
+pub fn await_ring(bells: std.sync.Mutex<Bells>, who: Sleeper, ns: u64) -> bool {
+    let at = place_of(who)
+    let flag = bells.with({ mut b => b.flags[at].share() })
+    let rang = flag.with({ f => f.wait_timeout(ns) })
+    std.sync.Shared.release(move flag)
+    if rang {
+        let heard = bells.with({ mut b => std.mem.replace(mut b.flags[at], new_flag()) })
+        std.sync.Shared.release(move heard)
+    }
+    rang
+}
+
+pub fn close_bells(move bells: std.sync.Mutex<Bells>) {
+    let Bells { flags } = std.sync.Mutex.into_inner(move bells)
+    for f in move flags { std.sync.Shared.release(move f) }
+}
+
+/// When the tasks for slow programs go back to sleep. They only run while there can be work for them, because the
+/// functions that do the work look for more of it many times a second.
+priv struct Shifts {
+    /// These functions return soon after theirs is `true`.
+    joins: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    pages: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    hashes: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    /// Nobody works any more.
+    closed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+/// Sleeps until there is work for `who`. `false` when there will be none.
+priv fn shift_next(shifts: Shifts, bells: std.sync.Mutex<Bells>, who: Sleeper) -> bool {
+    while !shifts.closed.load(.Acquire) { if await_ring(bells, who, REST_NS * 3600) { break } }
+    !shifts.closed.load(.Acquire)
+}
+
+priv fn shift_start(shifts: Shifts, bells: std.sync.Mutex<Bells>, who: Sleeper) {
+    match who {
+        .Joins => shifts.joins.store(false, .Release)
+        .Pages => shifts.pages.store(false, .Release)
+        .Hashes => shifts.hashes.store(false, .Release)
+        .Worker | .Listener => ()
+    }
+    ring(bells, who)
+}
+
+/// Only while no work is open.
+priv fn shifts_end(shifts: Shifts) {
+    shifts.joins.store(true, .Release)
+    shifts.pages.store(true, .Release)
+    shifts.hashes.store(true, .Release)
+}
+
+priv fn shifts_close(shifts: Shifts, bells: std.sync.Mutex<Bells>) {
+    shifts.closed.store(true, .Release)
+    shifts_end(shifts)
+    for who in [Sleeper.Joins, .Pages, .Hashes] { ring(bells, who) }
+}
+
+/// Starts the shift that a job needs.
+priv layer Called(shifts: view Shifts, bells: view std.sync.Mutex<Bells>): film.Helper needs { film.Helper } {
+    fn use_tools(tools: film.Tools) -> () { film.Helper.use_tools(tools) }
+    fn has_ffmpeg() -> bool { film.Helper.has_ffmpeg() }
+    fn has_yt_dlp() -> bool { film.Helper.has_yt_dlp() }
+    fn join(job: u64, order: remux.Order) -> () {
+        film.Helper.join(job, order)
+        shift_start(shifts, bells, .Joins)
+    }
+    fn look_up(job: u64, url: str) -> () {
+        film.Helper.look_up(job, url)
+        shift_start(shifts, bells, .Pages)
+    }
+    fn hash(job: u64, path: str) -> () {
+        film.Helper.hash(job, path)
+        shift_start(shifts, bells, .Hashes)
+    }
+    fn progress(job: u64) -> u64 { film.Helper.progress(job) }
+    fn answer(job: u64) -> Option<film.Answer> { film.Helper.answer(job) }
+    fn stop(job: u64) -> () { film.Helper.stop(job) }
+}

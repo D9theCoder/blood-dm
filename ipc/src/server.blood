@@ -5,8 +5,10 @@ priv const SRV_MAX_CONNS: u64 = 32
 priv const SRV_REQUEST_NS: u64 = 10_000_000_000
 /// For sending the answer and for the client to close after it.
 priv const SRV_ANSWER_NS: u64 = 2_000_000_000
-/// The longest wait, and so the time until `stop` is seen.
-priv const SRV_TICK_NS: u64 = 100_000_000
+/// The longest wait, and so the time until `stop` is seen when nobody cancels the task.
+priv const SRV_TICK_NS: u64 = 1_000_000_000
+/// Pause after Windows refused to accept a connection.
+priv const SRV_REFUSED_NS: u64 = 100_000_000
 priv const SRV_READ_BYTES: u64 = 65_536
 /// Firefox and its relatives, with several profiles each.
 priv const SRV_MAX_ORIGINS: u64 = 32
@@ -62,7 +64,7 @@ priv fn srv_prepare(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.
     std.sys.Net.local_port(fd)?
 }
 
-/// Serves on `listener` until `stop`. One thread, many connections, one request per connection.
+/// Serves on `listener` until `stop`. Cancelling the task ends its wait, so that it sees `stop` at once. One thread, many connections, one request per connection.
 /// Fails only when the poller fails.
 pub fn serve(listener: std.os.Fd, port: u16, options: Options, stop: std.sync.Atomic<bool>)
     needs { Inbox, std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -99,7 +101,7 @@ priv fn srv_loop(
     while !stop.load(.Acquire) {
         srv_sweep(mut s, std.sys.Clock.now())
         srv_listen(mut s, listener, std.sys.Clock.now())?
-        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(SRV_TICK_NS))?
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(srv_wait_ns(s, std.sys.Clock.now())))?
         let now = std.sys.Clock.now()
         for ev in events {
             if ev.token.raw == SRV_LISTENER {
@@ -113,6 +115,13 @@ priv fn srv_loop(
             }
         }
     }
+}
+
+priv fn srv_wait_ns(s: SrvState, now: u64) -> u64 {
+    let due = now + SRV_TICK_NS
+    for c in s.conns { due = std.num.min(due, c.deadline_ns) }
+    if !s.listening { due = std.num.min(due, now + SRV_REFUSED_NS) }
+    due.saturating_sub(now)
 }
 
 /// Drops what is finished or late, and sets what the poller waits for.
@@ -152,7 +161,7 @@ priv fn srv_accept(mut s: SrvState, listener: std.os.Fd, now: u64, limit_ns: u64
                 s.next_token += 1
             },
             .Err(e) => {
-                if !(e.kind is .WouldBlock) { s.accept_at_ns = now + SRV_TICK_NS }
+                if !(e.kind is .WouldBlock) { s.accept_at_ns = now + SRV_REFUSED_NS }
                 return
             },
         }
