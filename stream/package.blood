@@ -1,0 +1,13 @@
+/// Downloads the segments of HLS and DASH tracks and joins them into part files for the remuxer.
+Package {
+    name: "stream"
+    deps: [
+        Dep { name: "disk" }
+        Dep { name: "engine" }
+        Dep { name: "media" }
+        Dep { name: "system" }
+        Dep { name: "transport" }
+    ]
+    test_deps: [Dep { name: "transport.scripted" }, Dep { name: "verify", source: .Blood }]
+    test_caps: [.Fs]
+}

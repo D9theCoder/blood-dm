@@ -14,6 +14,8 @@ pub struct Page {
     /// Body bytes are `body_byte(seed, offset)`.
     pub size: u64 = 0
     pub seed: u64 = 1
+    /// Exactly these bytes instead of generated ones. `size` then follows from them.
+    pub body: Vec<u8> = []
     /// Sent as is when it is not 200. A 200 page answers 206 to a `Range` request.
     pub status: u16 = 200
     /// Extra response headers, e.g. `Location`, `Retry-After`, `Content-Disposition`.
@@ -60,7 +62,9 @@ pub layer Script.Memory: Script {
     let store: std.sync.Mutex<NetState> = std.sync.Mutex.new(NetState {})
 
     fn page(p: Page) -> () {
-        std.sync.Mutex.with(store, { mut s => s.pages.push(NetPage { page: p.clone() }) })
+        let page = p.clone()
+        if !page.body.is_empty() { page.size = page.body.len() }
+        std.sync.Mutex.with(store, { mut s => s.pages.push(NetPage { page: page.clone() }) })
     }
     fn seen() -> Vec<Seen> {
         std.sync.Mutex.with(store, { mut s => s.seen.clone() })
@@ -120,6 +124,7 @@ priv struct NetConn {
     priv body_ns: u64 = 0
     priv held_at: Option<u64> = .None
     priv seed: u64 = 0
+    priv body: Vec<u8> = []
     priv from: u64 = 0
     priv len: u64 = 0
     priv sent: u64 = 0
@@ -258,6 +263,7 @@ priv fn net_answer(p: Page, id: u64, now_ns: u64, req: transport.Request) -> Net
         first_ns
         body_ns: first_ns
         seed: p.seed
+        body: p.body.clone()
         from
         len: if cut { p.cut_after } else { len }
         bps: std.num.min(p.bps, NET_MAX_BPS)
@@ -321,7 +327,7 @@ priv fn net_step(mut c: NetConn, mut out: transport.Batch) -> bool {
         let len = net_chunk(c)
         let from = out.data.len()
         let at = c.from + c.sent
-        net_fill(mut out.data, c.seed, at, at + len)
+        if c.body.is_empty() { net_fill(mut out.data, c.seed, at, at + len) } else { out.data.push_bytes(c.body[at..at + len]) }
         if len > 0 { out.events.push(.Body { id, from, len }) }
         c.sent += len
     }

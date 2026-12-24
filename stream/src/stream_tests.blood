@@ -1,0 +1,351 @@
+namespace stream
+
+priv const DIR: str = "/dl"
+priv const BASE: str = "https://cdn.example/show/"
+priv const MIB: u64 = 1_048_576
+
+priv fn url_of(name: str) -> str { "$BASE$name" }
+
+/// Segment `i` of track `t` has this size and seed.
+priv fn size_of(t: u64, i: u64) -> u64 { 20_000 + (t * 7919 + i * 104_729) % 300_000 }
+
+priv fn seed_of(t: u64, i: u64) -> u64 { t * 1000 + i + 1 }
+
+priv fn plain(t: u64, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for at in 0..size_of(t, i) { out.push(transport.scripted.body_byte(seed_of(t, i), at)) }
+    out
+}
+
+priv fn page(name: str, size: u64, seed: u64) -> transport.scripted.Page {
+    transport.scripted.Page { url: url_of(name), size, seed, first_byte_ms: 30 }
+}
+
+priv fn segment(name: str) -> media.Segment {
+    media.Segment { data: media.Resource { url: url_of(name) }, duration_ms: 4000 }
+}
+
+/// A track of `count` segments that the scripted server has, faster and slower ones mixed.
+priv fn serve_track(t: u64, count: u64) -> media.Track needs { transport.scripted.Script } {
+    let track = media.Track { kind: if t == 0 { .Video } else { .Audio }, id: "t$t" }
+    for i in 0..count {
+        let p = page("$t-$i.ts", size_of(t, i), seed_of(t, i))
+        p.bps = 300_000 + (i * 7 % 5) * 900_000
+        transport.scripted.Script.page(p)
+        track.segments.push(segment("$t-$i.ts"))
+    }
+    track
+}
+
+priv fn job(tracks: Vec<media.Track>) -> Job {
+    Job { id: 7, url: "https://site.example/watch", dir: DIR, name: "film", tracks: tracks.clone() }
+}
+
+priv fn stream(move j: Job) -> Stream { Stream.new(move j, engine.ConcurrencyOptions {}, 3) }
+
+/// Runs until the end, or for `ms`.
+priv fn drive(mut s: Stream, ms: u64) needs { transport.Transport, disk.Disk, system.Cipher } {
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    let stop_ns = batch.now_ns.saturating_add(ms.saturating_mul(1_000_000))
+    s.begin(batch.now_ns)
+    while s.ended().is_none() && batch.now_ns < stop_ns {
+        let wait_ns = (s.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns)
+        transport.Transport.poll(std.num.min(wait_ns / 1_000_000 + 1, 100), mut batch)
+        for ev in batch.events { s.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        s.on_time(batch.now_ns)
+        assert waiting_bytes(s) <= WAITING_CAP + 32 * 330_000
+    }
+}
+
+/// Whether the file is exactly these segments of track `t`.
+priv fn holds(path: str, t: u64, segments: [u64]) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return false
+    let at: u64 = 0
+    for i in segments {
+        let size = size_of(t, i)
+        if at + size > bytes.len() { return false }
+        for k in 0..size {
+            if bytes[at + k] != transport.scripted.body_byte(seed_of(t, i), k) { return false }
+        }
+        at += size
+    }
+    at == bytes.len()
+}
+
+priv fn upto(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(i) }
+    out
+}
+
+test "two tracks arrive in order, one file each, over several connections" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = stream(job([serve_track(0, 40), serve_track(1, 25)]))
+        drive(mut s, std.u64.MAX)
+        let paths = ["/dl/film (7).0.0.bloodpart", "/dl/film (7).1.0.bloodpart"]
+        assert s.ended() == .Some(.Complete { parts: [
+            Part { track: 0, path: paths[0].clone() },
+            Part { track: 1, path: paths[1].clone() },
+        ] })
+        assert holds(paths[0], 0, upto(40).view_of()) && holds(paths[1], 1, upto(25).view_of())
+        assert transport.scripted.Script.seen().len() == 65
+        // 65 segments at about 2 MB/s and less need far longer one after the other.
+        assert transport.scripted.Script.now_ns() < 12_000_000_000
+    }
+}
+
+test "a new header or a jump in time starts a new file" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let t = serve_track(0, 7)
+        for i in 5u64..7 { t.inits.push(media.Init { data: media.Resource { url: url_of("0-$i.ts") } }) }
+        t.segments.truncate(5)
+        for i in 0..5 { t.segments[i].init = .Some(if i < 3 { 0 } else { 1 }) }
+        t.segments[1].discontinuity = true
+        let s = stream(job([t]))
+        drive(mut s, std.u64.MAX)
+        assert holds("/dl/film (7).0.0.bloodpart", 0, [5, 0])
+        assert holds("/dl/film (7).0.1.bloodpart", 0, [5, 1, 2])
+        assert holds("/dl/film (7).0.2.bloodpart", 0, [6, 3, 4])
+    }
+}
+
+test "encrypted segments are decrypted with their own key and IV, and a key loads once" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let t = media.Track { kind: .Video, id: "v" }
+        for k in 0u64..2 {
+            let p = page("key$k", 16, 900 + k)
+            p.first_byte_ms = 400
+            transport.scripted.Script.page(p)
+        }
+        for i in 0u64..12 {
+            let key: [u8; 16] = [0; 16]
+            for at in 0u64..16 { key[at] = transport.scripted.body_byte(900 + i / 6, at) }
+            let iv: [u8; 16] = [i.to_u8(); 16]
+            let p = page("0-$i.ts", 0, 0)
+            p.body = std.bytes.Bytes.into_vec(system.memory_encrypt(key, iv, plain(0, i).view_of()))
+            transport.scripted.Script.page(p)
+            let one = segment("0-$i.ts")
+            one.key = .Some(media.Key { url: url_of("key${i / 6}"), iv })
+            t.segments.push(one)
+        }
+        let s = stream(job([t]))
+        drive(mut s, std.u64.MAX)
+        assert s.ended() is .Some(.Complete { .. }) && holds("/dl/film (7).0.0.bloodpart", 0, upto(12).view_of())
+        assert transport.scripted.Script.seen().len() == 14
+    }
+}
+
+test "a wrong key or a missing one ends with a reason" {
+    for size in [16u64, 15, 5000] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let t = serve_track(0, 1)
+            transport.scripted.Script.page(page("key", size, 5))
+            t.segments[0].key = .Some(media.Key { url: url_of("key"), iv: [0; 16] })
+            let s = stream(job([t]))
+            drive(mut s, std.u64.MAX)
+            assert s.ended() is .Some(.Failed { .. })
+        }
+    }
+}
+
+test "byte ranges of one file make up the track" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(page("all.mp4", 3 * MIB, 42))
+        let t = media.Track { kind: .Video, id: "v" }
+        let from: u64 = 1000
+        while from < 3 * MIB {
+            let to = std.num.min(from + 200_000, 3 * MIB)
+            t.segments.push(media.Segment { data: media.Resource { url: url_of("all.mp4"), range: .Some(engine.Span { start: from, end: to }) } })
+            from = to
+        }
+        let s = stream(job([t]))
+        drive(mut s, std.u64.MAX)
+        let bytes = std.sys.Fs.read("/dl/film (7).0.0.bloodpart")?
+        assert bytes.len() == 3 * MIB - 1000
+        for i in 0..bytes.len() { assert bytes[i] == transport.scripted.body_byte(42, i + 1000) }
+    }
+}
+
+priv fn whole() -> media.Track {
+    media.Track { kind: .Video, id: "v", segments: [media.Segment { data: media.Resource { url: url_of("film.mp4") }, duration_ms: 60_000 }] }
+}
+
+priv fn holds_file(size: u64, seed: u64) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("/dl/film (7).0.0.bloodpart") ?? return false
+    if bytes.len() != size { return false }
+    for i in 0..size { if bytes[i] != transport.scripted.body_byte(seed, i) { return false } }
+    true
+}
+
+test "a track that is one file comes over several connections and goes on after a stop" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = page("film.mp4", 70 * MIB + 5, 42)
+        p.bps = 4_000_000
+        transport.scripted.Script.page(p)
+        let s = Stream.new(job([whole()]), engine.ConcurrencyOptions { max: 4 }, 3)
+        drive(mut s, 3000)
+        assert s.size_guess() == .Some(70 * MIB + 5) && s.active_workers() > 1
+        s.pause()
+        let saved = s.checkpoint()
+        assert s.ended() == .Some(.Paused) && saved.len() == 1 && saved[0].len >= 8 * MIB
+
+        let again = job([whole()])
+        again.resume = saved.clone()
+        let next = stream(again)
+        assert next.received() == saved[0].len
+        let before = transport.scripted.Script.seen().len()
+        drive(mut next, std.u64.MAX)
+        assert next.ended() is .Some(.Complete { .. }) && holds_file(70 * MIB + 5, 42)
+        let seen = transport.scripted.Script.seen()
+        for i in before..seen.len() { assert (seen[i].request.range ?? engine.Span { start: 0, end: 0 }).start >= saved[0].len }
+
+        // Everything is there, only the last step was missing.
+        let last = job([whole()])
+        last.resume = next.checkpoint()
+        let done = stream(last)
+        drive(mut done, std.u64.MAX)
+        assert done.ended() is .Some(.Complete { .. }) && transport.scripted.Script.seen().len() == seen.len()
+    }
+}
+
+test "a one-file track that changed or has no parts comes as one stream from its start" {
+    for ranges in [true, false] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page("film.mp4", 10 * MIB, 43)
+            p.ranges = ranges
+            p.etag = .Some("\"v2\"")
+            transport.scripted.Script.page(p)
+            let path = "/dl/film (7).0.0.bloodpart"
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(12 * MIB)))?
+            let j = job([whole()])
+            j.resume = [SavedPart { path, pieces: 1, len: 8 * MIB, size: .Some(12 * MIB), if_range: .Some("\"v1\"") }]
+            let s = stream(j)
+            drive(mut s, std.u64.MAX)
+            assert s.ended() is .Some(.Complete { .. }) && holds_file(10 * MIB, 43)
+            assert transport.scripted.Script.seen().len() == 1
+        }
+    }
+}
+
+test "refusals: busy waits, expired asks for a fresh manifest, gone fails" {
+    for status in [429u16, 503, 403, 404] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page("0-3.ts", 0, 1)
+            p.status = status
+            p.uses = 2
+            transport.scripted.Script.page(p)
+            let s = stream(job([serve_track(0, 8)]))
+            drive(mut s, std.u64.MAX)
+            match status {
+                403 => assert s.ended() == .Some(.NeedsRefresh)
+                404 => assert s.ended() == .Some(.Failed { reason: "the server answered HTTP 404" })
+                _ => assert s.ended() is .Some(.Complete { .. }) && holds("/dl/film (7).0.0.bloodpart", 0, upto(8).view_of())
+            }
+        }
+    }
+}
+
+test "secrets go to the manifest's origin only, also after a redirect" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let hop = transport.scripted.Page { url: "https://site.example/a", status: 302 }
+        hop.headers.push(engine.Header { name: "Location", value: url_of("0-0.ts") })
+        transport.scripted.Script.page(hop)
+        let t = serve_track(0, 1)
+        t.segments[0].data.url = "https://site.example/a"
+        let j = job([t])
+        j.headers = [engine.Header { name: "Cookie", value: "id=1" }, engine.Header { name: "User-Agent", value: "x" }]
+        let s = stream(j)
+        drive(mut s, std.u64.MAX)
+        assert s.ended() is .Some(.Complete { .. })
+        let seen = transport.scripted.Script.seen()
+        assert seen.len() == 2 && seen[0].request.headers.len() == 2
+        assert seen[1].request.headers == [engine.Header { name: "User-Agent", value: "x" }]
+    }
+}
+
+test "a slow first segment does not fill the memory" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let t = media.Track { kind: .Video, id: "v" }
+        for i in 0u64..40 {
+            let p = page("0-$i.ts", 5 * MIB, seed_of(0, i))
+            p.bps = if i == 0 { 200_000 } else { 50_000_000 }
+            transport.scripted.Script.page(p)
+            t.segments.push(segment("0-$i.ts"))
+        }
+        let s = stream(job([t]))
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        s.begin(batch.now_ns)
+        let most: u64 = 0
+        while s.ended().is_none() {
+            transport.Transport.poll(50, mut batch)
+            for ev in batch.events { s.on_event(batch.now_ns, ev, batch.data.view_of()) }
+            s.on_time(batch.now_ns)
+            most = std.num.max(most, waiting_bytes(s))
+        }
+        assert s.ended() is .Some(.Complete { .. })
+        // Requests that were already on the way may still arrive.
+        assert most > 50 * MIB && most <= WAITING_CAP + 32 * 5 * MIB
+    }
+}
+
+/// A download with random faults, stopped and continued at random times. Empty when all is right.
+priv fn story(seed: u64) -> str
+    needs { transport.Transport, transport.scripted.Script, disk.Disk, system.Cipher, std.sys.Fs } {
+    let r = std.rand.seeded(seed)
+    std.sys.Fs.make_dir_all(DIR) ?? return "no folder"
+    let counts = [1 + r.below(12), 1 + r.below(12)]
+    for t in 0u64..2 {
+        for i in 0..counts[t] {
+            if r.below(4) != 0 { continue }
+            let bad = page("$t-$i.ts", size_of(t, i), seed_of(t, i))
+            bad.uses = 1 + r.below(2)
+            match r.below(3) {
+                0 => bad.cut_after = 1 + r.below(size_of(t, i))
+                1 => bad.status = 503
+                _ => bad.first_byte_ms = 11_000
+            }
+            transport.scripted.Script.page(bad)
+        }
+    }
+    let tracks: Vec<media.Track> = [serve_track(0, counts[0]), serve_track(1, counts[1])]
+    let saved: Vec<SavedPart> = []
+    for turn in 0u64..60 {
+        let j = job(tracks)
+        j.resume = saved.clone()
+        // Answers to a crashed run must not reach the next one.
+        let s = Stream.new(move j, engine.ConcurrencyOptions {}, turn.to_u32() + 1)
+        drive(mut s, if turn < 50 { 1 + r.below(1500) } else { std.u64.MAX })
+        if s.ended().is_none() {
+            // Half of the stops are crashes: only an earlier checkpoint survives.
+            saved = s.checkpoint()
+            if r.below(2) == 0 { s.pause() } else { drive(mut s, 200) }
+            continue
+        }
+        if !(s.ended() is .Some(.Complete { .. })) { return "${s.ended()}" }
+        for t in 0u64..2 {
+            if !holds("/dl/film (7).$t.0.bloodpart", t, upto(counts[t]).view_of()) { return "track $t is wrong" }
+        }
+        return ""
+    }
+    "no end"
+}
+
+test "random faults, stops and crashes never damage a track" {
+    verify.property(seed: 11, trials: 25) { mut t =>
+        let result = provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } { story(t.draw<u64>()) }
+        t.show("result", result)
+        result == ""
+    }
+}

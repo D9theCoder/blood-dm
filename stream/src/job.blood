@@ -1,0 +1,48 @@
+namespace stream
+
+/// The chosen tracks of one manifest.
+pub struct Job {
+    /// Keeps the part files of downloads with equal names apart.
+    pub id: u64 = 0
+    /// Where the manifest came from. Only this origin sees headers with credentials.
+    pub url: str
+    pub headers: Vec<engine.Header> = []
+    pub dir: str
+    /// The base of the names of the part files.
+    pub name: str
+    /// With their segments.
+    pub tracks: Vec<media.Track>
+    pub resume: Vec<SavedPart> = []
+}
+
+/// A file with consecutive segments of one track. A track has more than one when its header or its
+/// timestamps change on the way.
+@derive(Eq, Show)
+pub struct Part {
+    /// Place in `Job.tracks`.
+    pub track: u32
+    pub path: str
+}
+
+/// What must survive a restart of the app to continue a part file.
+@derive(Eq, Show)
+pub struct SavedPart {
+    pub path: str
+    /// How many pieces the file has, its header included, and their length in bytes.
+    pub pieces: u64
+    pub len: u64
+    /// Only for a track that is one file: its size on the server and the version of its bytes.
+    pub size: Option<u64> = .None
+    pub if_range: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum End {
+    /// In the order of the tracks and of their time.
+    Complete { parts: Vec<Part> }
+    Paused
+    DiskFull
+    /// The server refuses the addresses. The manifest has to be loaded again.
+    NeedsRefresh
+    Failed { reason: str }
+}
