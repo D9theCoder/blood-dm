@@ -297,3 +297,21 @@ test "both switches fit into the smallest window" {
         assert r.x >= 0.0 && r.right() <= 820.0 && r.h >= 40.0
     }
 }
+
+test "a switch has a wide knob that fills its track, but for its edge, on both sides" {
+    let b = open_bench(1100.0, 680.0, samples())
+    on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+    let track = main_id().child("settings").child("power").child("over").child("track")
+    let first = false
+    for step in 0..2 {
+        if step == 1 { click(mut b, main_id().child("settings").child("power").child("press")) }
+        for i in 1..=20 { input(mut b, .Tick { now_ns: step * 1_000_000_000 + i * 50_000_000 }) }
+        let lit = switch_on(b.rig.model, BATTERY_ROW)
+        assert step == 0 || lit != first
+        first = lit
+        let (t, k) = (rect(b, track), rect(b, track.child("rail").child("knob")))
+        assert t.w == SWITCH_W && t.h == SWITCH_H && k.w == KNOB_W && k.w > k.h && k.h == t.h - 2.0 && k.y == t.y + 1.0
+        let left = if lit { t.x + t.w - k.w - 1.0 } else { t.x + 1.0 }
+        assert std.f32.abs(k.x - left) < 0.1
+    }
+}

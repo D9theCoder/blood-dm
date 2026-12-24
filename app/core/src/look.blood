@@ -253,8 +253,7 @@ priv fn drop_point(i: u64, steps: u64, r: f32, low: f32) -> (f32, f32) {
     (r + std.f32.sin(turn) * r, low - r - std.f32.cos(turn) * r)
 }
 
-/// A switch with its words. The whole row takes the click, and the switch is drawn in the style of
-/// the browser extension.
+/// A switch with its words. The whole row takes the click.
 priv fn switch(p: Palette, mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w: f32, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 44.0 } }) { mut v =>
         let owner = v.scope_id().child("press")
@@ -264,28 +263,39 @@ priv fn switch(p: Palette, mut v: ui.View<Msg>, key: str, name: str, hint: str, 
         takes_paste(mut v)
         v.row("over", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center }) { mut v =>
             v.decorative()
-            v.col("words", ui.Box { w: .Fixed { pt: w - 52.0 }, gap: 2.0 }) { mut v =>
-                line(mut v, "name", name, w - 52.0, font(WORDS, 14.0), p.text)
-                line(mut v, "hint", hint, w - 52.0, font(WORDS, 13.0), p.quiet)
+            v.col("words", ui.Box { w: .Fixed { pt: w - SWITCH_W - 16.0 }, gap: 2.0 }) { mut v =>
+                line(mut v, "name", name, w - SWITCH_W - 16.0, font(WORDS, 14.0), p.text)
+                line(mut v, "hint", hint, w - SWITCH_W - 16.0, font(WORDS, 13.0), p.quiet)
             }
             switch_track(p, owner, on, mut v)
         }
     }
 }
 
+const SWITCH_W: f32 = 40.0
+const SWITCH_H: f32 = 18.0
+const KNOB_W: f32 = 24.0
+
+/// A slim track with a wide knob that fills its height, but for the edge of the track.
 priv fn switch_track(p: Palette, owner: ui.Id, on: bool, mut v: ui.View<Msg>) {
     let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, ui.motion.SNAP)
-    let track = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(ui.Color.mix_srgb(p.raised, p.blood, lit))
-        border_w: 1.0
-        border: .Some(ui.Color.mix_srgb(p.quiet, p.blood, lit))
-        focus_for: owner
-    })
-    v.stack("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: track }) { mut v =>
-        v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 + 16.0 * lit } }) { mut v =>
-            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.mix_srgb(p.quiet, p.text, lit)) })
-            v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
+    let fill = ui.Color.mix_srgb(ui.Color.mix_srgb(p.raised, p.quiet, 0.3), p.blood, lit)
+    let night = dye(0x000000, 1.0)
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(fill), border_w: 1.0, border: .Some(ui.Color.mix_srgb(fill, night, 0.28)), focus_for: owner })
+    v.stack("track", ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H }, style: track }) { mut v =>
+        // The track is a hollow: dark under its upper edge, and with light on its floor.
+        let r = SWITCH_H / 2.0
+        for i in 1..(SWITCH_H - 1.0).to_u64() {
+            let y = num(i)
+            let up = std.f32.abs(y + 0.5 - r)
+            let side = r - std.f32.sqrt(r * r - up * up) + 1.0
+            let deep = 1.0 - y / SWITCH_H
+            let ink = if i == 1 { night.with_alpha(0.20) } else if deep > 0.5 { night.with_alpha((deep - 0.5) * 0.22) } else { p.text.with_alpha((0.5 - deep) * 0.16) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(side, y, SWITCH_W - side * 2.0, 1.0), fill: ink })
+        }
+        v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 1.0 + (SWITCH_W - KNOB_W - 2.0) * lit } }) { mut v =>
+            let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.mix_srgb(p.quiet, dye(0xFFFFFF, 1.0), 0.6 + 0.4 * lit)), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.4 })
+            v.rect("knob", ui.Box { w: .Fixed { pt: KNOB_W }, h: .Fixed { pt: SWITCH_H - 2.0 }, style: knob })
         }
     }
 }
