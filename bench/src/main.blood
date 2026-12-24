@@ -82,11 +82,14 @@ priv fn measure<P: engine.Policy>(c: Case, label: str, move policy: P) -> str
     }
 }
 
-/// Arguments are the numbers of the scenarios to run, from 1. Without any, all run.
+/// Arguments are the numbers of the scenarios to run, from 1. Without any, all run. `own` leaves out the
+/// simpler schedulers, for a quick comparison of two builds.
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { std.sys.IoError } {
     let wanted = std.os.args()
+    let own = wanted.contains("own")
+    wanted.retain({ a => a != "own" })
     std.sys.Fs.make_dir_all(DIR)?
     provide { std.tasks.PoolTasks, disk.Disk.Portable, loopback.Client } {
         std.sys.Stdio.write_out(row(["scenario", "policy", "seconds", "MB/s", "requests", "connections", "429s, file"]))?
@@ -94,9 +97,11 @@ pub fn main() -> u8
         for c in cases() {
             number += 1
             if !wanted.is_empty() && !wanted.contains("$number") { continue }
-            std.sys.Stdio.write_out(measure(c, "StaticChunks(8)", sim.StaticChunks.new(8))?)?
-            std.sys.Stdio.write_out(measure(c, "HalfSplit(8, 1 MiB)", sim.HalfSplit.new(8, MIB))?)?
-            std.sys.Stdio.write_out(measure(c, "HalfSplit(16, 1 MiB)", sim.HalfSplit.new(16, MIB))?)?
+            if !own {
+                std.sys.Stdio.write_out(measure(c, "StaticChunks(8)", sim.StaticChunks.new(8))?)?
+                std.sys.Stdio.write_out(measure(c, "HalfSplit(8, 1 MiB)", sim.HalfSplit.new(8, MIB))?)?
+                std.sys.Stdio.write_out(measure(c, "HalfSplit(16, 1 MiB)", sim.HalfSplit.new(16, MIB))?)?
+            }
             std.sys.Stdio.write_out(measure(c, "blood-dm", engine.Scheduler.new(engine.SchedulerOptions {}))?)?
         }
     }

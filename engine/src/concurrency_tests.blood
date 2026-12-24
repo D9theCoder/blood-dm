@@ -332,3 +332,29 @@ test "concurrency: settles near the link's best count" {
         ok
     }
 }
+
+test "concurrency: a slow first answer doubles the start once, before any measurement" {
+    let far = Concurrency.new(ConcurrencyOptions {})
+    far.opened_after(FAR_OPEN_MS - 1)
+    assert far.target() == 8
+    far.opened_after(FAR_OPEN_MS)
+    assert far.target() == 16
+
+    // The link carries 9, so the wider start comes down like any other count.
+    let link = Link.new(9)
+    run(mut link, mut far, 400)
+    assert far.target() >= 8 && far.target() <= 10
+
+    let few = Concurrency.new(ConcurrencyOptions { max: 10 })
+    few.opened_after(1000)
+    assert few.target() == 10
+    let refused = Concurrency.new(ConcurrencyOptions { start: 6, settled: true })
+    refused.opened_after(1000)
+    assert refused.target() == 6
+    let measured = Concurrency.new(ConcurrencyOptions { start: 4 })
+    let wide = Link.new(1000)
+    run(mut wide, mut measured, 3)
+    assert measured.target() == 8
+    measured.opened_after(1000)
+    assert measured.target() == 8
+}

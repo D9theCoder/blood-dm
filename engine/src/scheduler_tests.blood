@@ -75,6 +75,29 @@ test "a lease grows with the round trip, from half of an equal share up to a who
     assert lease_len(s, SCHED_MIB, bps) == SCHED_MIB
 }
 
+test "a host far away gets twice the connections at the start, a near one does not" {
+    for (open_ms, want) in [(100u64, 8u32), (300, 16)] {
+        let s = Scheduler.new(SchedulerOptions {})
+        let _ = send(mut s, 0, .Begin)
+        let _ = send(mut s, open_ms, opened(0, 400 * SCHED_MIB))
+        assert s.active_workers() == want
+    }
+}
+
+test "more workers start with the bytes that prove them useful, not at the next tick" {
+    let s = Scheduler.new(four_workers())
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 50, opened(0, 400 * SCHED_MIB))
+    for w in 1u32..4 { let _ = send(mut s, 100, opened(w, 400 * SCHED_MIB)) }
+    assert send(mut s, 110, .Received { worker: 0, len: SCHED_MIB }).is_empty()
+    let out = send(mut s, 240, .Received { worker: 0, len: SCHED_MIB })
+    let starts: u64 = 0
+    for c in out {
+        if c is .Start { .. } { starts += 1 }
+    }
+    assert starts == 4 && s.active_workers() == 8
+}
+
 test "a small file finishes on worker 0 alone" {
     let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)

@@ -5,6 +5,8 @@ priv const MAX_PROBE_STEP: u32 = 4
 /// Doubling goes on while it brings at least half of a perfect result. Below that, the
 /// measurement already shows how many connections the link can use.
 priv const STARTUP_GAIN: f64 = 0.5
+/// A new HTTPS connection needs about four round trips to its first byte, so this is one of 40 ms.
+priv const FAR_OPEN_MS: u64 = 160
 priv const FLAT_WINDOWS: u32 = 6
 priv const CEILING_NS: u64 = 30_000_000_000
 priv const FIRST_BACKOFF_MS: u64 = 500
@@ -116,6 +118,13 @@ pub fn Concurrency.learned(c: Concurrency) -> Option<Learned> {
         .Up { from, .. } | .Down { from } | .Startup { from } => from
     }
     if c.refused || c.baseline_bps > 0.0 { .Some(Learned { workers, refused: c.refused }) } else { .None }
+}
+
+/// The first connection took `open_ms` to answer. When that is long, every doubling costs much time before it
+/// brings a byte, so the first one happens before any measurement. A host that refused keeps its count.
+pub fn Concurrency.opened_after(mut c: Concurrency, open_ms: u64) {
+    if !c.startup || c.baseline_bps > 0.0 || open_ms < FAR_OPEN_MS { return }
+    c.target = std.num.min(c.target.saturating_mul(2), std.num.max(c.target, std.num.min(c.options.max, c.ceiling)))
 }
 
 /// Changes the highest count. More room starts a new climb from the present count.

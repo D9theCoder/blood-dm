@@ -440,7 +440,8 @@ priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
 }
 
 /// Reports progress to the controller, which must not judge a new worker before it can show its speed.
-priv fn sample(mut s: Scheduler, now_ns: u64) {
+/// Returns whether more workers may run now.
+priv fn sample(mut s: Scheduler, now_ns: u64) -> bool {
     let opened: u32 = 0
     let settled: u32 = 0
     for w in s.workers {
@@ -454,7 +455,9 @@ priv fn sample(mut s: Scheduler, now_ns: u64) {
             settled += 1
         }
     }
+    let before = s.concurrency.target()
     s.concurrency.sample(now_ns, opened, settled, s.received)
+    s.concurrency.target() > before
 }
 
 /// Ends the download once every byte has arrived. Returns whether it did.
@@ -484,6 +487,7 @@ priv fn on_opened(mut s: Scheduler, i: u64, now_ns: u64, size: Option<u64>, rang
     s.workers[i].opened = true
     if s.stage != .Probing { return }
 
+    s.concurrency.opened_after((waited / 1.0e6).to_u64())
     s.stage = .Running
     s.ranges = ranges
     if size is .Some(total) {
@@ -505,7 +509,7 @@ priv fn on_received(mut s: Scheduler, i: u64, now_ns: u64, len: u64, mut out: Ve
     s.failures = 0
     s.budget.earn(len)
     let _ = s.done.add(Span { start: from, end: from + len })
-    sample(mut s, now_ns)
+    let more = sample(mut s, now_ns)
 
     let rival: Option<u64> = if s.workers[i].role is .Hedge { of } { .Some(of.to_u64()) } else { hedge_of(s, i) }
     if rival is .Some(r) && s.workers[r].role != .Idle {
@@ -513,6 +517,8 @@ priv fn on_received(mut s: Scheduler, i: u64, now_ns: u64, len: u64, mut out: Ve
             cancel(mut s, r, now_ns, .Cut, mut out)
         }
     }
+    // The next tick can be 100 ms away, as long as many connections need to open.
+    if more { fill(mut s, now_ns, mut out) }
 }
 
 priv fn hedge_of(s: Scheduler, i: u64) -> Option<u64> {
@@ -620,7 +626,7 @@ priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
             if s.stage == .Done { return }
         }
     }
-    sample(mut s, now_ns)
+    let _ = sample(mut s, now_ns)
     resume_work(mut s, now_ns, mut out)
 }
 

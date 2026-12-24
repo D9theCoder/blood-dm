@@ -295,7 +295,7 @@ test "a checkpoint tells the truth about the part file, and a resume fetches onl
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         std.sys.Fs.make_dir_all(DIR)?
         transport.scripted.Script.page(page(CDN, 24 * MIB))
-        let .Some(saved) = interrupted_run(700) else { fail std.NotFound {} }
+        let .Some(saved) = interrupted_run(500) else { fail std.NotFound {} }
         assert saved.part_path == "/dl/f.bin.bloodpart"
         assert saved.size == .Some(24 * MIB)
         assert saved.done.total() > MIB && saved.done.total() < 24 * MIB
