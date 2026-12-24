@@ -1,0 +1,6 @@
+/// A scripted internet in virtual time behind the `Transport` service. Tests only.
+Package {
+    name: "transport.scripted"
+    caps: []
+    deps: [Dep { name: "engine" }, Dep { name: "transport" }]
+}

@@ -1,0 +1,308 @@
+namespace transport.scripted
+
+const NET_START_NS: u64 = 1_000_000_000
+const NET_NS_PER_S: u64 = 1_000_000_000
+const NET_CHUNK_BYTES: u64 = 262_144
+const NET_BATCH_BYTES: u64 = 4_194_304
+/// Keeps nanosecond arithmetic inside `u64`.
+const NET_MAX_WAIT_MS: u64 = 1_000_000_000
+const NET_MAX_BPS: u64 = 10_000_000_000
+
+/// One address of the scripted internet. The first page whose `url` equals the request's URL answers.
+pub struct Page {
+    pub url: str
+    /// Body bytes are `body_byte(seed, offset)`.
+    pub size: u64 = 0
+    pub seed: u64 = 1
+    /// Sent as is when it is not 200. A 200 page answers 206 to a `Range` request.
+    pub status: u16 = 200
+    /// Extra response headers, e.g. `Location`, `Retry-After`, `Content-Disposition`.
+    pub headers: Vec<engine.Header> = []
+    /// Sent with 2xx and 416 answers. A weak one (`W/"..."`) never matches `If-Range`, as in RFC 9110.
+    pub etag: Option<str> = .Some("\"v1\"")
+    /// `false`: ignore `Range` and answer 200 with everything.
+    pub ranges: bool = true
+    /// No `Content-Length`; the body ends with the connection.
+    pub hide_length: bool = false
+    /// Bytes per second of each connection. 0 = unlimited.
+    pub bps: u64 = 0
+    /// Delay before the head.
+    pub first_byte_ms: u64 = 0
+    /// Closes the connection after this many body bytes of each response. 0 = never. Together with
+    /// `hide_length` a cut looks like a normal end, so the request ends in `Done`.
+    pub cut_after: u64 = 0
+    /// Requests this page answers before the next page with the same URL takes over. 0 = no limit.
+    pub uses: u64 = 0
+}
+
+/// A request as the server saw it.
+pub struct Seen {
+    pub id: u64
+    pub at_ns: u64
+    pub request: transport.Request
+}
+
+/// The test's side of the scripted internet.
+pub service Script {
+    /// Adds a page behind the ones that exist already.
+    fn page(p: Page) -> ();
+    /// Every valid request so far in start order, also those to unknown URLs.
+    fn seen() -> Vec<Seen>;
+    fn now_ns() -> u64;
+    priv fn start(id: u64, req: transport.Request) -> ();
+    priv fn cancel(id: u64) -> ();
+    priv fn poll(timeout_ms: u64, mut out: transport.Batch) -> ();
+}
+
+/// Holds the pages and the virtual clock.
+pub layer Script.Memory: Script {
+    let store: std.sync.Mutex<NetState> = std.sync.Mutex.new(NetState {})
+
+    fn page(p: Page) -> () {
+        std.sync.Mutex.with(store, { mut s => s.pages.push(NetPage { page: p.clone() }) })
+    }
+    fn seen() -> Vec<Seen> {
+        std.sync.Mutex.with(store, { mut s => s.seen.clone() })
+    }
+    fn now_ns() -> u64 {
+        std.sync.Mutex.with(store, { mut s => s.now_ns })
+    }
+    fn start(id: u64, req: transport.Request) -> () {
+        std.sync.Mutex.with(store, { mut s => net_start(mut s, id, req) })
+    }
+    fn cancel(id: u64) -> () {
+        std.sync.Mutex.with(store, { mut s => s.conns.retain({ c => c.id != id }) })
+    }
+    fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
+        std.sync.Mutex.with(store, { mut s => net_poll(mut s, timeout_ms, mut out) })
+    }
+}
+
+pub layer Client: transport.Transport needs { Script } {
+    fn start(id: u64, req: transport.Request) -> () { Script.start(id, req) }
+    fn cancel(id: u64) -> () { Script.cancel(id) }
+    fn poll(timeout_ms: u64, mut out: transport.Batch) -> () { Script.poll(timeout_ms, mut out) }
+}
+
+/// The scripted internet: `transport.Transport` for the code under test, `Script` for the test.
+/// ```
+/// provide { transport.scripted.Net } {
+///     transport.scripted.Script.page(transport.scripted.Page { url: "http://a/f", size: 1000 })
+///     transport.Transport.start(0, transport.Request { url: "http://a/f" })
+///     transport.Transport.poll(100, mut batch)
+///     assert transport.scripted.Script.seen().len() == 1
+/// }
+/// ```
+pub bundle Net = { Script.Memory, Client }
+
+priv struct NetPage {
+    priv page: Page
+    priv used: u64 = 0
+}
+
+/// How a response ends once its bytes are sent.
+@derive(Copy, Eq)
+priv enum NetEnd { Done, Cut }
+
+priv struct NetConn {
+    priv id: u64
+    /// `.None` once it is delivered.
+    priv head: Option<transport.Head> = .None
+    /// The request fails without a response.
+    priv refused: Option<transport.Error> = .None
+    priv first_ns: u64
+    priv seed: u64 = 0
+    priv from: u64 = 0
+    priv len: u64 = 0
+    priv sent: u64 = 0
+    priv bps: u64 = 0
+    priv end: NetEnd = .Done
+}
+
+priv struct NetState {
+    priv pages: Vec<NetPage> = []
+    priv seen: Vec<Seen> = []
+    priv conns: Vec<NetConn> = []
+    priv now_ns: u64 = NET_START_NS
+}
+
+@overflow(wrap)
+priv fn net_word(seed: u64, index: u64) -> u64 {
+    let x: u64 = (index + 1) * 0x9e37_79b9_7f4a_7c15 + seed * 0xd6e8_feb8_6659_fd93
+    let y: u64 = (x ^ (x >> 32)) * 0xd6e8_feb8_6659_fd93
+    y ^ (y >> 32)
+}
+
+/// The byte at offset `at` of every page with this `seed`.
+pub fn body_byte(seed: u64, at: u64) -> u8 {
+    ((net_word(seed, at >> 3) >> ((at & 7) * 8)) & 0xff).to_u8()
+}
+
+priv fn net_fill(mut data: std.bytes.Bytes, seed: u64, from: u64, to: u64) {
+    let at = from
+    while at < to && at & 7 != 0 {
+        data.push_byte(body_byte(seed, at))
+        at += 1
+    }
+    while to - at >= 8 {
+        data.push_u64_le(net_word(seed, at >> 3))
+        at += 8
+    }
+    while at < to {
+        data.push_byte(body_byte(seed, at))
+        at += 1
+    }
+}
+
+priv fn net_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' || text.byte(i) == '\n' || text.byte(i) == 0 { return false }
+    }
+    true
+}
+
+priv fn net_valid(req: transport.Request) -> bool {
+    for h in req.headers {
+        if !net_safe(h.name) || !net_safe(h.value) { return false }
+    }
+    if req.range is .Some(span) && span.is_empty() { return false }
+    if req.if_range is .Some(validator) && !net_safe(validator) { return false }
+    true
+}
+
+priv fn net_refuse(mut s: NetState, id: u64, kind: transport.ErrorKind, detail: str) {
+    let error = transport.Error { kind, detail: detail.clone() }
+    s.conns.push(NetConn { id, refused: .Some(error), first_ns: s.now_ns })
+}
+
+priv fn net_start(mut s: NetState, id: u64, req: transport.Request) {
+    if !net_valid(req) {
+        net_refuse(mut s, id, .Protocol, "bad request header or empty range")
+        return
+    }
+    s.seen.push(Seen { id, at_ns: s.now_ns, request: req.clone() })
+    for i in 0..s.pages.len() {
+        let spent = s.pages[i].page.uses > 0 && s.pages[i].used >= s.pages[i].page.uses
+        if !spent && s.pages[i].page.url == req.url {
+            s.pages[i].used += 1
+            let conn = net_answer(s.pages[i].page, id, s.now_ns, req)
+            s.conns.push(conn)
+            return
+        }
+    }
+    net_refuse(mut s, id, .Connect, "no scripted page answers ${req.url}")
+}
+
+priv fn net_wants_range(p: Page, req: transport.Request) -> bool {
+    if p.status != 200 || !p.ranges || req.range.is_none() { return false }
+    let .Some(validator) = req.if_range else { return true }
+    let .Some(etag) = p.etag else { return false }
+    validator == etag && !etag.starts_with("W/")
+}
+
+priv fn net_header(mut head: transport.Head, name: str, value: str) {
+    head.headers.push(engine.Header { name: name.clone(), value: value.clone() })
+}
+
+priv fn net_answer(p: Page, id: u64, now_ns: u64, req: transport.Request) -> NetConn {
+    let head = transport.Head { status: p.status, peer_ip: req.edge_ip.clone() ?? "192.0.2.1" }
+    let from: u64 = 0
+    let len = if p.status == 204 || p.status == 304 { 0 } else { p.size }
+    if net_wants_range(p, req) && req.range is .Some(span) {
+        if span.start >= p.size {
+            head.status = 416
+            len = 0
+            net_header(mut head, "Content-Range", "bytes */${p.size}")
+        } else {
+            head.status = 206
+            from = span.start
+            len = std.num.min(span.end, p.size) - from
+            net_header(mut head, "Content-Range", "bytes $from-${from + len - 1}/${p.size}")
+        }
+    }
+    if p.status >= 200 && p.status < 300 {
+        if p.ranges { net_header(mut head, "Accept-Ranges", "bytes") }
+        if p.etag is .Some(etag) { net_header(mut head, "ETag", etag) }
+    }
+    if !p.hide_length { net_header(mut head, "Content-Length", "$len") }
+    for h in p.headers { net_header(mut head, h.name, h.value) }
+    let cut = p.cut_after > 0 && p.cut_after < len
+    NetConn {
+        id
+        head: .Some(head)
+        first_ns: now_ns + std.num.min(p.first_byte_ms, NET_MAX_WAIT_MS) * 1_000_000
+        seed: p.seed
+        from
+        len: if cut { p.cut_after } else { len }
+        bps: std.num.min(p.bps, NET_MAX_BPS)
+        end: if cut && !p.hide_length { .Cut } else { .Done }
+    }
+}
+
+/// Slow connections send ten smaller chunks per second, so a slow body does not look stalled.
+priv fn net_chunk(c: NetConn) -> u64 {
+    let size = if c.bps == 0 { NET_CHUNK_BYTES } else { std.num.clamp(c.bps / 10, 1, NET_CHUNK_BYTES) }
+    std.num.min(size, c.len - c.sent)
+}
+
+/// When the next event of `c` happens: a chunk arrives together with its last byte.
+priv fn net_due(c: NetConn) -> u64 {
+    if c.bps == 0 || c.head.is_some() || c.refused.is_some() { return c.first_ns }
+    let bytes = c.sent + net_chunk(c)
+    c.first_ns + bytes / c.bps * NET_NS_PER_S + (bytes % c.bps * NET_NS_PER_S + c.bps - 1) / c.bps
+}
+
+priv fn net_poll(mut s: NetState, timeout_ms: u64, mut out: transport.Batch) {
+    out.clear()
+    let deadline = s.now_ns + std.num.min(timeout_ms, NET_MAX_WAIT_MS) * 1_000_000
+    loop {
+        let next: u64 = 0
+        let due: u64 = std.u64.MAX
+        for i in 0..s.conns.len() {
+            let at = net_due(s.conns[i])
+            if at < due || (at == due && s.conns[i].id < s.conns[next].id) {
+                next = i
+                due = at
+            }
+        }
+        if due > s.now_ns {
+            if !out.events.is_empty() { break }
+            s.now_ns = std.num.min(due, deadline)
+            if due > deadline { break }
+        }
+        let waiting = s.conns[next].head.is_none() && s.conns[next].refused.is_none()
+        if waiting && out.data.len() + net_chunk(s.conns[next]) > NET_BATCH_BYTES { break }
+        if net_step(mut s.conns[next], mut out) { let _ = try s.conns.remove(next) }
+    }
+    out.now_ns = s.now_ns
+}
+
+/// Delivers the next event of `c`. `true` when that was its last one.
+priv fn net_step(mut c: NetConn, mut out: transport.Batch) -> bool {
+    let id = c.id
+    let refused = std.mem.replace(mut c.refused, .None)
+    if move refused is .Some(error) {
+        out.events.push(.Failed { id, error })
+        return true
+    }
+    let head = std.mem.replace(mut c.head, .None)
+    if move head is .Some(h) {
+        out.events.push(.Head { id, head: h })
+    } else {
+        let len = net_chunk(c)
+        let from = out.data.len()
+        let at = c.from + c.sent
+        net_fill(mut out.data, c.seed, at, at + len)
+        out.events.push(.Body { id, from, len })
+        c.sent += len
+    }
+    if c.sent < c.len { return false }
+    match c.end {
+        .Done => out.events.push(.Done { id }),
+        .Cut => {
+            let error = transport.Error { kind: .Reset, detail: "closed before the end of the body" }
+            out.events.push(.Failed { id, error })
+        },
+    }
+    true
+}

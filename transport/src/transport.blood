@@ -1,0 +1,78 @@
+namespace transport
+
+/// Which connections a request may use.
+@derive(Copy, Eq, Show)
+pub enum Pool {
+    /// One socket per running request, reused by later requests.
+    Dedicated
+    /// Streams of shared HTTP/2 or HTTP/3 connections, for hosts that limit connections.
+    Multiplexed
+}
+
+pub struct Request {
+    pub url: str
+    pub headers: Vec<engine.Header> = []
+    /// `bytes=start-` when the end is `engine.UNKNOWN_END`; `.None` sends no `Range` header.
+    pub range: Option<engine.Span> = .None
+    pub if_range: Option<str> = .None
+    /// Text manifests may arrive compressed. Everything else asks for `identity`.
+    pub allow_compression: bool = false
+    pub pool: Pool = .Dedicated
+    /// Connect to this address instead of asking DNS.
+    pub edge_ip: Option<str> = .None
+}
+
+pub struct Head {
+    pub status: u16
+    pub headers: Vec<engine.Header> = []
+    pub peer_ip: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    BadUrl
+    Resolve
+    Connect
+    Tls
+    Timeout
+    Reset
+    Protocol
+}
+
+pub struct Error {
+    pub kind: ErrorKind
+    pub detail: str = ""
+}
+
+/// `id` is the caller's request number. Every started request ends in one `Done` or `Failed`,
+/// unless it is cancelled; nothing arrives for an id after `cancel`.
+pub enum Event {
+    /// Always first. Redirects are not followed: a 3xx arrives here like any other status.
+    Head { id: u64, head: Head }
+    /// Body bytes are `batch.data[from..from + len]`.
+    Body { id: u64, from: u64, len: u64 }
+    Done { id: u64 }
+    Failed { id: u64, error: Error }
+}
+
+/// What one `poll` delivered. Reuse one batch: `poll` clears it first.
+pub struct Batch {
+    /// Monotonic time of this poll. Schedulers take their clock from here.
+    pub now_ns: u64 = 0
+    pub events: Vec<Event> = []
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Batch.clear(mut b: Batch) {
+    b.events.clear()
+    b.data.clear()
+}
+
+/// Runs many HTTP requests from one thread. Problems with a request come back as `Failed`.
+pub service Transport {
+    fn start(id: u64, req: Request) -> ();
+    /// Stops a request at once and closes its connection if its body was not complete.
+    fn cancel(id: u64) -> ();
+    /// Waits up to `timeout_ms` for something to happen, then fills `out`.
+    fn poll(timeout_ms: u64, mut out: Batch) -> ();
+}

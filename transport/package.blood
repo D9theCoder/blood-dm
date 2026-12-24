@@ -1,0 +1,6 @@
+/// The byte-range HTTP service every download goes through, with no implementation in it.
+Package {
+    name: "transport"
+    caps: []
+    deps: [Dep { name: "engine" }]
+}

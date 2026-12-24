@@ -1,0 +1,349 @@
+namespace transport.scripted
+
+const TEST_MIB: u64 = 1_048_576
+const TEST_URL: str = "https://a.example/file.zip"
+
+priv struct TestReply {
+    priv status: u16 = 0
+    priv headers: Vec<engine.Header> = []
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv events: u64 = 0
+    priv done: bool = false
+    priv failed: Option<transport.ErrorKind> = .None
+    priv end_ns: u64 = 0
+}
+
+priv struct TestRun {
+    priv replies: Vec<TestReply> = []
+    /// One line per event, in order.
+    priv log: Vec<str> = []
+}
+
+priv fn test_header(r: TestReply, name: str) -> str {
+    for h in r.headers {
+        if h.name == name { return h.value.clone() }
+    }
+    ""
+}
+
+/// Polls until requests `0..count` have all ended, checking the event rules on the way.
+priv fn test_collect(count: u64) -> TestRun needs { transport.Transport, Script } {
+    let run = TestRun {}
+    for _ in 0..count { run.replies.push(TestReply {}) }
+    let batch = transport.Batch {}
+    let open = count
+    let polls: u64 = 0
+    let before = Script.now_ns()
+    while open > 0 {
+        polls += 1
+        assert polls < 10_000
+        transport.Transport.poll(100, mut batch)
+        assert batch.now_ns >= before && batch.now_ns == Script.now_ns()
+        before = batch.now_ns
+        assert batch.data.len() <= 4 * TEST_MIB
+        for ev in batch.events {
+            match ev {
+                .Head { id, head } => {
+                    assert run.replies[id].events == 0
+                    run.replies[id].events += 1
+                    run.replies[id].status = head.status
+                    run.replies[id].headers = head.headers.clone()
+                    run.log.push("${batch.now_ns} head $id ${head.status}")
+                },
+                .Body { id, from, len } => {
+                    assert run.replies[id].events > 0 && test_open(run.replies[id])
+                    assert len > 0 && len <= 262_144
+                    run.replies[id].events += 1
+                    run.replies[id].body.push_bytes(batch.data.view_range(from, from + len))
+                    run.log.push("${batch.now_ns} body $id $from $len")
+                },
+                .Done(id) => {
+                    assert run.replies[id].events > 0 && test_open(run.replies[id])
+                    run.replies[id].done = true
+                    run.replies[id].end_ns = batch.now_ns
+                    run.log.push("${batch.now_ns} done $id")
+                    open -= 1
+                },
+                .Failed { id, error } => {
+                    assert test_open(run.replies[id])
+                    run.replies[id].failed = .Some(error.kind)
+                    run.replies[id].end_ns = batch.now_ns
+                    run.log.push("${batch.now_ns} failed $id ${error.kind}")
+                    open -= 1
+                },
+            }
+        }
+    }
+    run
+}
+
+priv fn test_open(r: TestReply) -> bool { !r.done && r.failed.is_none() }
+
+priv fn assert_content(r: TestReply, seed: u64, from: u64, len: u64) {
+    assert r.body.len() == len
+    let bytes = r.body.view_of()
+    let wrong: u64 = 0
+    for i in 0..len {
+        if bytes[i] != body_byte(seed, from + i) { wrong += 1 }
+    }
+    assert wrong == 0
+}
+
+priv fn test_get(id: u64, range: Option<engine.Span>, if_range: Option<str>) needs { transport.Transport } {
+    transport.Transport.start(id, transport.Request { url: TEST_URL, range, if_range: if_range.clone() })
+}
+
+test "a whole body arrives with the right bytes" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 5_000_003, seed: 7 })
+        test_get(0, .None, .None)
+        let r = test_collect(1).replies
+        assert r[0].status == 200 && r[0].done
+        assert test_header(r[0], "Content-Length") == "5000003"
+        assert test_header(r[0], "Accept-Ranges") == "bytes"
+        assert test_header(r[0], "ETag") == "\"v1\""
+        assert test_header(r[0], "Content-Range") == ""
+        assert_content(r[0], 7, 0, 5_000_003)
+    }
+}
+
+test "different seeds give different bodies" {
+    let same: u64 = 0
+    for i in 0u64..4096 {
+        if body_byte(1, i) == body_byte(2, i) { same += 1 }
+    }
+    assert same < 200
+}
+
+test "bounded and open ranges answer 206" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1000 })
+        test_get(0, .Some(engine.Span { start: 101, end: 303 }), .None)
+        test_get(1, .Some(engine.Span { start: 900, end: engine.UNKNOWN_END }), .None)
+        test_get(2, .Some(engine.Span { start: 999, end: 5000 }), .None)
+        let r = test_collect(3).replies
+        assert r[0].status == 206 && r[1].status == 206 && r[2].status == 206
+        assert test_header(r[0], "Content-Range") == "bytes 101-302/1000"
+        assert test_header(r[0], "Content-Length") == "202"
+        assert test_header(r[1], "Content-Range") == "bytes 900-999/1000"
+        assert test_header(r[2], "Content-Range") == "bytes 999-999/1000"
+        assert_content(r[0], 1, 101, 202)
+        assert_content(r[1], 1, 900, 100)
+        assert_content(r[2], 1, 999, 1)
+    }
+}
+
+test "a page without range support sends everything" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1000, ranges: false })
+        test_get(0, .Some(engine.Span { start: 10, end: 20 }), .None)
+        let r = test_collect(1).replies
+        assert r[0].status == 200 && test_header(r[0], "Accept-Ranges") == ""
+        assert_content(r[0], 1, 0, 1000)
+    }
+}
+
+test "If-Range decides between the part and the whole" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1000 })
+        Script.page(Page { url: "https://a.example/weak", size: 1000, etag: .Some("W/\"v1\"") })
+        let span: Option<engine.Span> = .Some(engine.Span { start: 500, end: 600 })
+        test_get(0, span, .Some("\"v1\""))
+        test_get(1, span, .Some("\"v2\""))
+        transport.Transport.start(2, transport.Request {
+            url: "https://a.example/weak"
+            range: span
+            if_range: .Some("W/\"v1\"")
+        })
+        let r = test_collect(3).replies
+        assert r[0].status == 206
+        assert_content(r[0], 1, 500, 100)
+        assert r[1].status == 200 && test_header(r[1], "Content-Range") == ""
+        assert_content(r[1], 1, 0, 1000)
+        assert r[2].status == 200
+    }
+}
+
+test "a start beyond the end answers 416" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1000 })
+        test_get(0, .Some(engine.Span { start: 1000, end: engine.UNKNOWN_END }), .None)
+        let r = test_collect(1).replies
+        assert r[0].status == 416 && r[0].done && r[0].body.is_empty()
+        assert test_header(r[0], "Content-Range") == "bytes */1000"
+        assert test_header(r[0], "Content-Length") == "0"
+    }
+}
+
+test "a redirect is reported and not followed" {
+    provide { Net } {
+        let to = engine.Header { name: "Location", value: "https://cdn.example/x" }
+        Script.page(Page { url: TEST_URL, status: 302, headers: [to] })
+        Script.page(Page { url: "https://cdn.example/x", size: 10 })
+        test_get(0, .Some(engine.Span { start: 0, end: 5 }), .None)
+        let r = test_collect(1).replies
+        assert r[0].status == 302 && r[0].done && r[0].body.is_empty()
+        assert test_header(r[0], "Location") == "https://cdn.example/x"
+        assert test_header(r[0], "ETag") == ""
+        assert Script.seen().len() == 1
+    }
+}
+
+test "a used-up page hands over to the next one" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 10, uses: 2 })
+        Script.page(Page { url: TEST_URL, status: 429, uses: 1 })
+        Script.page(Page { url: TEST_URL, size: 20, etag: .Some("\"v2\""), uses: 1 })
+        for id in 0u64..5 { test_get(id, .None, .None) }
+        let r = test_collect(5).replies
+        assert r[0].status == 200 && r[1].status == 200 && r[2].status == 429 && r[3].status == 200
+        assert test_header(r[1], "ETag") == "\"v1\"" && test_header(r[3], "ETag") == "\"v2\""
+        assert r[3].body.len() == 20
+        assert r[4].failed == .Some(.Connect) && r[4].events == 0
+    }
+}
+
+test "an unknown address cannot be reached and a broken request is not sent" {
+    provide { Net } {
+        test_get(0, .None, .None)
+        test_get(1, .Some(engine.Span { start: 5, end: 5 }), .None)
+        let bad = engine.Header { name: "X-A", value: "1\r\nX-B: 2" }
+        transport.Transport.start(2, transport.Request { url: TEST_URL, headers: [bad] })
+        let r = test_collect(3).replies
+        assert r[0].failed == .Some(.Connect)
+        assert r[1].failed == .Some(.Protocol) && r[2].failed == .Some(.Protocol)
+        assert Script.seen().len() == 1
+    }
+}
+
+test "a cut connection resets after exactly that many bytes" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, cut_after: 300_001 })
+        test_get(0, .None, .None)
+        test_get(1, .Some(engine.Span { start: 600_000, end: engine.UNKNOWN_END }), .None)
+        test_get(2, .Some(engine.Span { start: 0, end: 300_001 }), .None)
+        let r = test_collect(3).replies
+        assert r[0].failed == .Some(.Reset) && r[1].failed == .Some(.Reset)
+        assert test_header(r[0], "Content-Length") == "1000000"
+        assert_content(r[0], 1, 0, 300_001)
+        assert_content(r[1], 1, 600_000, 300_001)
+        assert r[2].done && r[2].body.len() == 300_001
+    }
+}
+
+test "a hidden length ends with Done, also when the connection was cut" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 300_000, hide_length: true, uses: 1 })
+        Script.page(Page { url: TEST_URL, size: 300_000, hide_length: true, cut_after: 1000 })
+        test_get(0, .None, .None)
+        test_get(1, .None, .None)
+        let r = test_collect(2).replies
+        assert r[0].done && test_header(r[0], "Content-Length") == ""
+        assert_content(r[0], 1, 0, 300_000)
+        assert r[1].done && r[1].body.len() == 1000
+    }
+}
+
+test "paced connections run side by side in virtual time" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 4 * TEST_MIB, bps: TEST_MIB, first_byte_ms: 250 })
+        test_get(0, .None, .None)
+        test_get(1, .None, .None)
+        let run = test_collect(2)
+        assert run.log[0] == "1250000000 head 0 200" && run.log[1] == "1250000000 head 1 200"
+        assert run.replies[0].end_ns == 5_250_000_000 && run.replies[1].end_ns == 5_250_000_000
+        assert_content(run.replies[0], 1, 0, 4 * TEST_MIB)
+        assert_content(run.replies[1], 1, 0, 4 * TEST_MIB)
+    }
+}
+
+test "a chunk arrives with its last byte and not earlier" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000 })
+        test_get(0, .None, .None)
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        assert batch.events.len() == 1 && batch.now_ns == 1_000_000_000
+        transport.Transport.poll(99, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_099_000_000
+        transport.Transport.poll(50, mut batch)
+        assert batch.now_ns == 1_100_000_000 && batch.data.len() == 100_000
+        transport.Transport.poll(0, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 1_100_000_000
+    }
+}
+
+test "an unlimited body comes in full batches without time passing" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 9 * TEST_MIB })
+        test_get(0, .None, .None)
+        let batch = transport.Batch {}
+        for want in [4 * TEST_MIB, 4 * TEST_MIB, TEST_MIB] {
+            transport.Transport.poll(0, mut batch)
+            assert batch.data.len() == want && batch.now_ns == 1_000_000_000
+        }
+        assert batch.events[batch.events.len() - 1] is .Done(0)
+    }
+}
+
+test "a quiet poll advances the clock by exactly its timeout" {
+    provide { Net } {
+        let batch = transport.Batch {}
+        transport.Transport.poll(1234, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 2_234_000_000
+        assert Script.now_ns() == 2_234_000_000
+        transport.Transport.poll(0, mut batch)
+        assert batch.now_ns == 2_234_000_000
+    }
+}
+
+test "nothing arrives after cancel" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 1_000_000, bps: 1_000_000 })
+        test_get(0, .None, .None)
+        test_get(1, .None, .None)
+        transport.Transport.cancel(0)
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        assert batch.events.len() == 1 && batch.events[0] is .Head { id: 1, .. }
+        transport.Transport.poll(100, mut batch)
+        assert batch.events.len() == 1 && batch.events[0] is .Body { id: 1, .. }
+        transport.Transport.cancel(1)
+        transport.Transport.poll(5000, mut batch)
+        assert batch.events.is_empty() && batch.now_ns == 6_100_000_000
+    }
+}
+
+test "seen keeps the headers, range and time of each request" {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 10 })
+        let cookie = engine.Header { name: "Cookie", value: "a=b" }
+        transport.Transport.start(4, transport.Request { url: TEST_URL, headers: [cookie] })
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        transport.Transport.poll(20, mut batch)
+        test_get(5, .Some(engine.Span { start: 1, end: 3 }), .Some("\"v1\""))
+        let seen = Script.seen()
+        assert seen.len() == 2 && seen[0].id == 4 && seen[1].id == 5
+        assert seen[0].at_ns == 1_000_000_000 && seen[1].at_ns == 1_020_000_000
+        assert seen[0].request.headers.len() == 1 && seen[0].request.headers[0].value == "a=b"
+        assert seen[1].request.headers.is_empty()
+        assert seen[1].request.range == .Some(engine.Span { start: 1, end: 3 })
+        assert seen[1].request.if_range == .Some("\"v1\"")
+    }
+}
+
+priv fn test_story() -> Vec<str> {
+    provide { Net } {
+        Script.page(Page { url: TEST_URL, size: 700_000, bps: 900_001, uses: 2 })
+        Script.page(Page { url: TEST_URL, size: 600_000, bps: 700_003, first_byte_ms: 30, cut_after: 500_000 })
+        for id in 0u64..4 { test_get(id, .None, .None) }
+        test_collect(4).log
+    }
+}
+
+test "the same script gives the same events" {
+    let first = test_story()
+    let second = test_story()
+    assert first.len() > 20 && first == second
+}
