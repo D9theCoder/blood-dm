@@ -1,0 +1,13 @@
+/// The `system` services over Win32: mutex and named pipe, known folders, CNG hashes, `Zone.Identifier`.
+Package {
+    name: "system.win32"
+    deps: [Dep { name: "system" }]
+    ffi: Ffi {
+        symbols: ["bdm_system_*"]
+        windows: Link {
+            c_sources: ["c/files_win32.c", "c/instance_win32.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["kernel32", "advapi32", "bcrypt", "ole32", "shell32", "user32"]
+        }
+    }
+}

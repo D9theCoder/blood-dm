@@ -1,0 +1,141 @@
+namespace system
+
+priv const SHA_BYTES: u64 = 32
+priv const SHA_DIGITS: u64 = 64
+
+/// The SHA-256 that a user typed: 64 hex digits in any case. Gives it in lower case.
+pub fn parse_sha256(text: str) -> Option<str> {
+    let digits = text.trim()
+    if digits.len() != SHA_DIGITS { return .None }
+    let bytes = std.enc.hex_decode_vec(digits) catch { std.Malformed { .. } => return .None }
+    .Some(std.enc.hex_str(bytes))
+}
+
+/// The SHA-256 in the HTTP header `Repr-Digest` (RFC 9530) as 64 lower-case hex digits.
+/// `.None` when the header has none, or breaks the dictionary syntax of RFC 8941 anywhere.
+pub fn sha256_from_repr_digest(value: str) -> Option<str> {
+    let at = sha_skip(value, 0, false)
+    let found: Option<str> = .None
+    while true {
+        let key_end = sha_key(value, at)?
+        // RFC 8941: the last entry with the same name counts.
+        let ours: view str = value[at..key_end]
+        let is_ours = ours == "sha-256"
+        // RFC 9530 allows only byte sequences here, so an entry without a value is an error too.
+        if sha_at(value, key_end) != '=' || sha_at(value, key_end + 1) != ':' { return .None }
+        let end = sha_item(value, key_end + 1)?
+        let bytes = sha_base64(value[key_end + 2..end - 1])?
+        if is_ours {
+            if bytes.len() != SHA_BYTES { return .None }
+            found = .Some(std.enc.hex_str(bytes))
+        }
+        at = sha_skip(value, sha_parameters(value, end)?, true)
+        if at == value.len() { return found }
+        if sha_at(value, at) != ',' { return .None }
+        at = sha_skip(value, at + 1, true)
+    }
+    .None
+}
+
+/// The byte at `at`, or 0 past the end. A NUL is not valid anywhere in the header.
+priv fn sha_at(s: str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
+
+priv fn sha_skip(s: str, from: u64, tabs: bool) -> u64 {
+    let at = from
+    while sha_at(s, at) == ' ' || (tabs && sha_at(s, at) == '\t') { at += 1 }
+    at
+}
+
+priv fn sha_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn sha_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The end of the key that starts at `from`.
+priv fn sha_key(s: str, from: u64) -> Option<u64> {
+    let first = sha_at(s, from)
+    if !sha_lower(first) && first != '*' { return .None }
+    let at = from + 1
+    while true {
+        let b = sha_at(s, at)
+        if !sha_lower(b) && !sha_digit(b) && b != '_' && b != '-' && b != '.' && b != '*' { break }
+        at += 1
+    }
+    .Some(at)
+}
+
+/// The end of the parameters (`;name` or `;name=value`) that start at `from`.
+priv fn sha_parameters(s: str, from: u64) -> Option<u64> {
+    let at = from
+    while sha_at(s, at) == ';' {
+        at = sha_key(s, sha_skip(s, at + 1, false))?
+        if sha_at(s, at) == '=' { at = sha_item(s, at + 1)? }
+    }
+    .Some(at)
+}
+
+/// The end of the value that starts at `from`.
+priv fn sha_item(s: str, from: u64) -> Option<u64> {
+    match sha_at(s, from) {
+        ':' => {
+            let at = from + 1
+            while at < s.len() {
+                if s.byte(at) == ':' { return .Some(at + 1) }
+                at += 1
+            }
+            .None
+        }
+        '"' => sha_string(s, from)
+        '?' => {
+            let b = sha_at(s, from + 1)
+            if b == '0' || b == '1' { .Some(from + 2) } else { .None }
+        }
+        _ => sha_word(s, from)
+    }
+}
+
+priv fn sha_string(s: str, from: u64) -> Option<u64> {
+    let at = from + 1
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '"' { return .Some(at + 1) }
+        if b < ' ' || b > '~' { return .None }
+        if b == '\\' {
+            at += 1
+            let next = sha_at(s, at)
+            if next != '"' && next != '\\' { return .None }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The signs that RFC 8941 allows in a token.
+priv fn sha_sign(b: u8) -> bool {
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' | ':' | '/' => true
+        _ => false
+    }
+}
+
+/// A number or a token.
+priv fn sha_word(s: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < s.len() {
+        let b = s.byte(at)
+        let upper = b >= 'A' && b <= 'Z'
+        if !sha_lower(b) && !upper && !sha_digit(b) && !sha_sign(b) { break }
+        at += 1
+    }
+    if at == from { .None } else { .Some(at) }
+}
+
+priv fn sha_base64(text: str) -> Option<Vec<u8>> {
+    let digits = text.len()
+    while digits > 0 && text.byte(digits - 1) == '=' { digits -= 1 }
+    // The decoder ignores everything after the first `=`.
+    let padding = text.len() - digits
+    if padding > 2 || (padding > 0 && text.len() % 4 != 0) || text[..digits].contains("=") { return .None }
+    try {
+        .Some(std.enc.base64_decode_vec_with(text, .Standard, .Lenient)?)
+    } catch { std.Malformed { .. } => .None }
+}

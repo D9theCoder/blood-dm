@@ -1,0 +1,438 @@
+namespace system.win32
+
+priv const TEST_MIB: u64 = 1_048_576
+priv const TEST_MS: u64 = 1_000_000
+
+/// `Instance` under another name, so that a test does not meet a running app or another test.
+priv layer TestInstance(move name: str): system.Instance needs { Native } {
+    let instance: u64 = w32_open(name)
+    defer w32_close(instance)
+
+    fn claim() -> bool { Native.claim(instance) != 0 }
+    fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
+    fn received() -> Vec<str> { w32_received(instance) }
+    fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+}
+
+priv fn test_name(label: str) -> str needs { std.sys.Process } {
+    "blood-dm-test-${std.sys.Process.pid()}-$label"
+}
+
+/// Runs a script in a second process, with the pipe name for `name` in `$pipe`.
+priv fn test_script(name: str, script: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("powershell.exe")
+    let start = "$$ErrorActionPreference = 'Stop'; $$pipe = '$name-' + (Get-Process -Id $$PID).SessionId; "
+    command.args = ["-NoProfile", "-NonInteractive", "-Command", "$start$script"]
+    std.sys.Process.run(command)?.stdout.trim()
+}
+
+test "only the first claim gets the name, until it closes" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("claim")
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            assert system.Instance.claim()
+            provide { TestInstance(name.clone()) } {
+                assert !system.Instance.claim()
+                assert !system.Instance.claim()
+            }
+            assert system.Instance.claim()
+        }
+        provide { TestInstance(name.clone()) } { assert system.Instance.claim() }
+    }
+}
+
+test "the app layer uses the mutex Local\\blood-dm-instance" {
+    provide { std.sys.Host, Native, Instance } {
+        let _ = system.Instance.claim()
+        let seen = test_script("x", "$$m = [Threading.Mutex]::OpenExisting('Local\\blood-dm-instance'); $$m.Close(); 'open'")?
+        assert seen == "open"
+    }
+}
+
+test "messages arrive once, in order and unchanged" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("forward")
+        let longest = "ü".repeat(system.MAX_MESSAGE / 2)
+        assert longest.len() == system.MAX_MESSAGE
+        let texts: Vec<str> = ["https://a/f?q=1", "", "Grüße, 日本 🎬\r\n\0end", longest]
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            assert system.Instance.received().is_empty()
+            provide { TestInstance(name.clone()) } {
+                for text in texts { assert system.Instance.forward(text) }
+                assert !system.Instance.forward("x".repeat(system.MAX_MESSAGE + 1))
+                assert system.Instance.received().is_empty()
+            }
+            assert system.Instance.received() == texts
+            assert system.Instance.received().is_empty()
+        }
+    }
+}
+
+test "the first process keeps 64 messages and refuses more" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("bound")
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            for i in 0..system.MAX_WAITING { assert system.Instance.forward("message $i") }
+            assert !system.Instance.forward("too many")
+            let got = system.Instance.received()
+            assert got.len() == system.MAX_WAITING
+            for i in 0..got.len() { assert got[i] == "message $i" }
+            assert system.Instance.forward("again")
+            assert system.Instance.received() == ["again"]
+            // The layer frees what nobody read.
+            assert system.Instance.forward("unread")
+        }
+    }
+}
+
+test "without a first process a forward gives up after two seconds" {
+    provide { std.sys.Host, Native } {
+        provide { TestInstance(test_name("nobody")) } {
+            let started = std.sys.Clock.now()
+            assert !system.Instance.forward("x")
+            let spent = std.sys.Clock.now() - started
+            assert spent >= 1900 * TEST_MS
+            assert spent < 2500 * TEST_MS
+        }
+    }
+}
+
+test "another process can send, and only this user has access to the pipe" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("client")
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            let answer = test_script(name, r#"
+                $text = [Text.Encoding]::UTF8.GetBytes([string][char]0xFC + ' from outside')
+                $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipe, 'InOut')
+                $client.Connect(2000)
+                $client.Write([BitConverter]::GetBytes([int]$text.Length), 0, 4)
+                $client.Write($text, 0, $text.Length)
+                $taken = $client.ReadByte()
+                $rights = $client.GetAccessControl().GetSecurityDescriptorSddlForm('Access')
+                $client.Dispose()
+                $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                "$taken $($rights -eq "D:P(A;;FA;;;$me)")"
+            "#)?
+            assert answer == "1 True"
+            assert system.Instance.received() == ["ü from outside"]
+        }
+    }
+}
+
+test "a client that breaks the protocol leaves nothing behind" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("broken")
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            // A length over the limit, bytes that are not UTF-8, half a message, and silence.
+            let answers = test_script(name, r#"
+                foreach ($bytes in @((1, 128, 0, 0), (2, 0, 0, 0, 255, 254), (9, 0, 0, 0, 65), @())) {
+                    $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipe, 'InOut')
+                    $client.Connect(3000)
+                    if ($bytes.Count) { $client.Write([byte[]]$bytes, 0, $bytes.Count) }
+                    $client.ReadByte()
+                    $client.Dispose()
+                }
+            "#)?
+            assert answers.replace("\r", "").split("\n") == ["-1", "-1", "-1", "-1"]
+            assert system.Instance.received().is_empty()
+            assert system.Instance.forward("still here")
+            assert system.Instance.received() == ["still here"]
+        }
+    }
+}
+
+/// A pipe server in another process. Gives the bytes that it got and how far it may act as the sender.
+priv fn test_server(name: str) -> str needs { std.sys.Process } {
+    try {
+        test_script(name, r#"
+            $server = [IO.Pipes.NamedPipeServerStream]::new($pipe, 'InOut', 1)
+            $server.WaitForConnection()
+            $reader = [IO.BinaryReader]::new($server)
+            $text = $reader.ReadBytes($reader.ReadInt32())
+            $script:level = ''
+            try { $server.RunAsClient({ $script:level = [Security.Principal.WindowsIdentity]::GetCurrent($true).ImpersonationLevel }) } catch { $script:level = $_.Exception.InnerException.GetType().Name }
+            $server.WriteByte(1)
+            $server.WaitForPipeDrain()
+            "$([BitConverter]::ToString($text)) $script:level"
+        "#)?
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+        std.sys.Nonzero { .. } => "the server failed",
+    }
+}
+
+priv fn test_forward_soon() -> bool needs { system.Instance } {
+    for _ in 0u64..15 {
+        if system.Instance.forward("to the other 🎬") { return true }
+    }
+    false
+}
+
+test "a forward reaches another process, which cannot act as this user" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let name = test_name("server")
+        provide { TestInstance(name.clone()) } {
+            scope {
+                let server = fork {
+                    test_server(name)
+                }
+                assert test_forward_soon()
+                let seen = std.tasks.Task.join_ok(move server)
+                assert seen == "74-6F-20-74-68-65-20-6F-74-68-65-72-20-F0-9F-8E-AC Identification"
+            }
+        }
+    }
+}
+
+test "a process of another user is not trusted" {
+    provide { std.sys.Host, Native } {
+        assert Native.same_user(std.sys.Process.pid()) == 1
+        // The System process, and a process id that cannot exist.
+        assert Native.same_user(4) == 0
+        assert Native.same_user(3) == 0
+        let services = test_script("x", "(Get-Process services).Id")?
+        assert Native.same_user(std.num.parse_u64(services)?.to_u32()) == 0
+    }
+}
+
+test "show_window restores the window with exactly this title" {
+    provide { std.sys.Host, Native } {
+        let title = "${test_name("window")} ü"
+        provide { TestInstance("unused") } {
+            assert !system.Instance.show_window(title)
+            let window = Native.test_window(title)
+            assert window != 0
+            defer Native.test_window_close(window)
+            assert Native.test_minimized(window) == 1
+            assert !system.Instance.show_window("$title 2")
+            assert !system.Instance.show_window(title[..title.len() - 3].clone())
+            assert !system.Instance.show_window("")
+            assert Native.test_minimized(window) == 1
+            assert system.Instance.show_window(title)
+            assert Native.test_minimized(window) == 0
+            assert system.Instance.show_window(title)
+        }
+    }
+}
+
+priv fn test_absolute(path: str) -> bool { path.len() > 3 && path.byte(1) == ':' && path.byte(2) == '\\' }
+
+test "both folders exist and are absolute" {
+    provide { std.sys.Host, Native, Folders } {
+        let downloads = system.Folders.downloads() ?? ""
+        let data = system.Folders.local_app_data() ?? ""
+        for path in [downloads.clone(), data.clone()] {
+            assert test_absolute(path)
+            assert std.sys.Fs.exists(path)?
+        }
+        assert downloads != data
+        assert data == (std.sys.Env.var("LOCALAPPDATA") ?? "")
+        let fallback = w32_profile_downloads() ?? ""
+        assert fallback == "${std.sys.Env.var("USERPROFILE") ?? ""}\\Downloads"
+    }
+}
+
+test "SHA-256 matches known values" {
+    provide { std.sys.Host, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let stop = std.sync.Atomic.new(false)
+        let path = dir.join("Añó 🎬.bin")?
+        std.sys.write_text(path, "")?
+        assert system.Digest.sha256(path, stop)? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        std.sys.write_text(path, "abc")?
+        assert system.Digest.sha256(path, stop)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        // Byte i is i % 251. The value is from Get-FileHash.
+        let bytes = Vec.with_capacity<u8>(3 * TEST_MIB + 1)
+        for i in 0..3 * TEST_MIB + 1 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(path, bytes)?
+        assert system.Digest.sha256(path, stop)? == "fc66cb381d8de4396b685896bfef3b1811ca920b052873bea5227a354fd64f37"
+    }
+}
+
+test "a hash of a long path works" {
+    provide { std.sys.Host, Native, Digest, WebMark } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("${"0123456789".repeat(23)}.bin")?
+        assert path.len() > 260
+        std.sys.write_text(path, "abc")?
+        let stop = std.sync.Atomic.new(false)
+        assert system.Digest.sha256(path, stop)?.starts_with("ba7816bf")
+        assert system.WebMark.mark(path, "https://a/f", "")
+    }
+}
+
+test "a hash fails for a missing file, an open file, a folder and a stop" {
+    provide { std.sys.Host, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let stop = std.sync.Atomic.new(false)
+        let path = dir.join("a.bin")?
+        assert (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.NotFound { path: path.clone() })
+        assert (try system.Digest.sha256(dir.path(), stop)) == .Err(system.DigestError.Denied { path: dir.path().clone() })
+        assert (try system.Digest.sha256("a\0b", stop)).is_err()
+        std.sys.write_text(path, "abc")?
+        let writer = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        assert (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.Denied { path: path.clone() })
+        std.sys.Fs.close(move writer)?
+        assert system.Digest.sha256(path, stop)?.len() == 64
+        stop.store(true, .Release)
+        assert (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.Stopped)
+        // The file is closed again, or this would fail.
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn test_hash_until_stopped(path: str, stop: std.sync.Atomic<bool>, started: std.sync.Atomic<bool>) -> bool
+    needs { system.Digest } {
+    started.store(true, .Release)
+    (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.Stopped)
+}
+
+test "a stop ends a hash that runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("big.bin")?
+        // 8 GiB without data on the disk: far more than a hash gets through before the stop.
+        let made = std.sys.command("powershell.exe")
+        made.args = ["-NoProfile", "-Command", "$$f = [IO.File]::Create('$path'); fsutil sparse setflag '$path' | Out-Null; $$f.SetLength(8GB); $$f.Close()"]
+        let _ = std.sys.Process.run(made)?
+        let stop = std.sync.Atomic.new(false)
+        let started = std.sync.Atomic.new(false)
+        scope {
+            let hash = fork { test_hash_until_stopped(path, stop, started) }
+            while !started.load(.Acquire) {}
+            let running = std.sys.Clock.now()
+            while std.sys.Clock.now() - running < 50 * TEST_MS {}
+            let from = std.sys.Clock.now()
+            stop.store(true, .Release)
+            let stopped = std.tasks.Task.join_ok(move hash)
+            let spent = std.sys.Clock.now() - from
+            assert stopped
+            assert spent < 500 * TEST_MS
+        }
+    }
+}
+
+test "the mark is a stream and leaves the content alone" {
+    provide { std.sys.Host, Native, WebMark } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("Añó.zip")?
+        let stream = "$path:Zone.Identifier"
+        std.sys.write_text(path, "content")?
+        assert system.WebMark.mark(path, "https://a/a-much-longer-address", "https://a/page")
+        assert std.sys.Fs.read_text(stream)? ==
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://a/page\r\nHostUrl=https://a/a-much-longer-address\r\n"
+        assert system.WebMark.mark(path, "https://a/f", "")
+        assert std.sys.Fs.read_text(stream)? == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://a/f\r\n"
+        assert system.WebMark.mark(path, "https://a/\r\nZoneId=0", "https://a/\nZoneId=0")
+        assert std.sys.Fs.read_text(stream)? == "[ZoneTransfer]\r\nZoneId=3\r\n"
+        assert std.sys.Fs.read_text(path)? == "content"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a mark on a missing file fails and creates nothing" {
+    provide { std.sys.Host, Native, WebMark } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        assert !system.WebMark.mark(dir.join("none.zip")?, "https://a/f", "")
+        assert !system.WebMark.mark("", "https://a/f", "")
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "the mark has no name and password from the URLs" {
+    provide { std.sys.Host, Native, WebMark } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("a.zip")?
+        std.sys.write_text(path, "content")?
+        assert system.WebMark.mark(path, "https://user:pass@a.example:8443/f?mail=x@y#z", "http://user@b.example")
+        assert std.sys.Fs.read_text("$path:Zone.Identifier")? ==
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=http://b.example\r\nHostUrl=https://a.example:8443/f?mail=x@y#z\r\n"
+    }
+    let same: Vec<str> = ["", "https://a", "https://a/x@y", "https://a?x@y", "https://a#x@y", "https://a\\x@y", "about:x@y", "https://ä/日本"]
+    for url in same { assert w32_without_login(url) == url }
+    assert w32_without_login("https://u:p@w@a/x") == "https://a/x"
+    assert w32_without_login("https://ü:p@ä/x") == "https://ä/x"
+    assert w32_without_login("https://u:p@") == "https://"
+}
+
+// The key and IV of NIST SP 800-38A. The messages below are from OpenSSL.
+priv const TEST_KEY: str = "2b7e151628aed2a6abf7158809cf4f3c"
+priv const TEST_IV: str = "000102030405060708090a0b0c0d0e0f"
+priv const TEST_EMPTY: str = "c84af0b613435d5d9182801a9bd9320b"
+
+priv fn test_block(hex: str) -> [u8; 16] fails { std.Malformed } {
+    let out: [u8; 16] = [0; 16]
+    let bytes = std.enc.hex_decode_vec(hex)?
+    for i in 0u64..16 { out[i] = bytes[i] }
+    out
+}
+
+test "AES-128-CBC opens what OpenSSL made" {
+    provide { Native, Cipher } {
+        let key = test_block(TEST_KEY)?
+        let iv = test_block(TEST_IV)?
+        let text = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec("d34fd3d41fb30d31fe0599b234fc5ffd1263f0bffd7f92b47af6d83819a7085b")?)
+        assert system.Cipher.decrypt_cbc(key, iv, mut text)
+        assert text.to_str()? == "the open stream 🎬"
+        let empty = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(TEST_EMPTY)?)
+        assert system.Cipher.decrypt_cbc(key, iv, mut empty)
+        assert empty.is_empty()
+        // The caller's key and IV stay as they were.
+        assert key == test_block(TEST_KEY)? && iv == test_block(TEST_IV)?
+    }
+}
+
+test "a wrong length or a wrong padding is refused" {
+    provide { Native, Cipher } {
+        let key = test_block(TEST_KEY)?
+        for len in [0u64, 1, 15, 17, 31] {
+            let data = std.bytes.Bytes.zeroed(len)
+            assert !system.Cipher.decrypt_cbc(key, test_block(TEST_IV)?, mut data)
+        }
+        // A change in the IV changes the same bits of the first block, which here is padding only: 16 times 16.
+        let cases = [(15u64, 0x10u8, false), (15, 0x01, false), (15, 0x30, false), (0, 0x01, false), (15, 0x11, true)]
+        for (at, bits, good) in cases {
+            let iv = test_block(TEST_IV)?
+            iv[at] = iv[at] ^ bits
+            let data = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(TEST_EMPTY)?)
+            assert system.Cipher.decrypt_cbc(key, iv, mut data) == good
+            if good { assert data.len() == 15 }
+        }
+    }
+}
+
+test "10 MiB from .NET come back unchanged" {
+    provide { std.sys.Host, Native, Cipher } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let plain = dir.join("plain")?
+        let sealed = dir.join("sealed")?
+        let _ = test_script("x", "$$bytes = [byte[]]::new(10MB); [Random]::new(5).NextBytes($$bytes); [IO.File]::WriteAllBytes('$plain', $$bytes); $$aes = [Security.Cryptography.Aes]::Create(); $$aes.Key = [byte[]](0..15); $$aes.IV = [byte[]](16..31); [IO.File]::WriteAllBytes('$sealed', $$aes.CreateEncryptor().TransformFinalBlock($$bytes, 0, $$bytes.Length))")?
+        let key: [u8; 16] = [0; 16]
+        let iv: [u8; 16] = [0; 16]
+        for i in 0u64..16 {
+            key[i] = i.to_u8()
+            iv[i] = (i + 16).to_u8()
+        }
+        let data = std.bytes.Bytes.from_vec(std.sys.Fs.read(sealed)?)
+        assert data.len() == 10 * TEST_MIB + 16
+        let started = std.sys.Clock.now()
+        assert system.Cipher.decrypt_cbc(key, iv, mut data)
+        std.sys.Stdio.eprintln("10 MiB decrypted in ${(std.sys.Clock.now() - started) / 1000} us")
+        assert data.len() == 10 * TEST_MIB
+        assert data.view_of() == std.sys.Fs.read(plain)?.view_of()
+    }
+}

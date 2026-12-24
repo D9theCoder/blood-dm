@@ -1,0 +1,5 @@
+/// What the app asks of the desktop: one instance, known folders, file hashes and the mark of the web.
+Package {
+    name: "system"
+    caps: []
+}

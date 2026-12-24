@@ -1,0 +1,180 @@
+namespace system.win32
+
+/// The C code locks what it shares, so calls may come from any thread; only `close` and `digest_close` must
+/// come last.
+pub shareable extern service Native {
+    /// `name` is the base of the mutex and pipe names. Answers 0 when Windows is out of resources.
+    fn open(name: [u8]) -> u64 = "bdm_system_open";
+    fn claim(instance: u64) -> u32 = "bdm_system_claim";
+    fn forward(instance: u64, message: [u8]) -> u32 = "bdm_system_forward";
+    /// `text` needs room for `system.MAX_MESSAGE` bytes. Answers 0 when no message waits.
+    fn take(instance: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_take";
+    fn close(instance: u64) -> () = "bdm_system_close";
+    fn show_window(title: [u8]) -> u32 = "bdm_system_show_window";
+    /// 1 only when it is certain that this process id belongs to the current user.
+    fn same_user(pid: u32) -> u32 = "bdm_system_same_user";
+
+    /// 0 is Downloads, 1 is LocalAppData and 2 is `%USERPROFILE%`. Answers 0 or an error code.
+    fn folder(which: u32, mut text: [u8], mut len: u64) -> u32 = "bdm_system_folder";
+
+    /// These answer 0, a Win32 error code or an NTSTATUS.
+    fn digest_open(path: [u8], mut digest: u64) -> u32 = "bdm_system_digest_open";
+    fn digest_step(digest: u64, mut got: u64) -> u32 = "bdm_system_digest_step";
+    fn digest_finish(digest: u64, mut hash: [u8]) -> u32 = "bdm_system_digest_finish";
+    fn digest_close(digest: u64) -> () = "bdm_system_digest_close";
+
+    /// AES-128-CBC in place. The padding stays. Answers 0 or an error code.
+    fn decrypt(key: [u8], iv: [u8], mut data: [u8]) -> u32 = "bdm_system_decrypt";
+
+    /// Replaces the `Zone.Identifier` stream of an existing file. Answers 0 or a Win32 error code.
+    fn mark(path: [u8], text: [u8]) -> u32 = "bdm_system_mark";
+
+    /// For tests: a minimized window on the calling thread.
+    fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
+    fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
+    fn test_window_close(window: u64) -> () = "bdm_system_test_window_close";
+}
+
+priv const W32_INSTANCE: str = "blood-dm-instance"
+priv const W32_DOWNLOADS: u32 = 0
+priv const W32_LOCAL_APP_DATA: u32 = 1
+priv const W32_PROFILE: u32 = 2
+/// The longest Windows path, 32767 UTF-16 units, as UTF-8.
+priv const W32_MAX_PATH: u64 = 98_301
+priv const W32_SHA_BYTES: u64 = 32
+priv const W32_AES_BLOCK: u64 = 16
+
+priv const W32_FILE_NOT_FOUND: u32 = 2
+priv const W32_PATH_NOT_FOUND: u32 = 3
+priv const W32_ACCESS_DENIED: u32 = 5
+priv const W32_SHARING_VIOLATION: u32 = 32
+
+/// `Instance` over the mutex `Local\blood-dm-instance` and a named pipe for the current user only.
+pub layer Instance: system.Instance needs { Native } {
+    let instance: u64 = w32_open(W32_INSTANCE)
+    defer w32_close(instance)
+
+    fn claim() -> bool { Native.claim(instance) != 0 }
+    fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
+    fn received() -> Vec<str> { w32_received(instance) }
+    fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+}
+
+/// `Folders` over the Known Folder API.
+pub layer Folders: system.Folders needs { Native } {
+    fn downloads() -> Option<str> { w32_downloads() }
+    fn local_app_data() -> Option<str> { w32_folder(W32_LOCAL_APP_DATA) }
+}
+
+/// `Digest` over Windows CNG.
+pub layer Digest: system.Digest needs { Native } {
+    fn sha256(path: str, stop: std.sync.Atomic<bool>) -> str fails { system.DigestError } { w32_sha256(path, stop)? }
+}
+
+/// `WebMark` over the `Zone.Identifier` stream of NTFS.
+pub layer WebMark: system.WebMark needs { Native } {
+    fn mark(path: str, url: str, referrer: str) -> bool { Native.mark(path, w32_zone(url, referrer)) == 0 }
+}
+
+/// `Cipher` over Windows CNG.
+pub layer Cipher: system.Cipher needs { Native } {
+    fn decrypt_cbc(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool { w32_decrypt(key, iv, mut data) }
+}
+
+priv fn w32_open(name: str) -> u64 needs { Native } { Native.open(name) }
+
+priv fn w32_close(instance: u64) needs { Native } { Native.close(instance) }
+
+priv fn w32_received(instance: u64) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let text = std.bytes.Bytes.zeroed(system.MAX_MESSAGE)
+    // A bound, or a sender that never stops could keep the caller here.
+    while out.len() < system.MAX_WAITING {
+        let len: u64 = 0
+        if Native.take(instance, mut text.slice_mut(0, system.MAX_MESSAGE), mut len) == 0 { break }
+        out.push(std.text.from_utf8_lossy(text.view_of()[0..len]))
+    }
+    out
+}
+
+priv fn w32_folder(which: u32) -> Option<str> needs { Native } {
+    let text = std.bytes.Bytes.zeroed(W32_MAX_PATH)
+    let len: u64 = 0
+    if Native.folder(which, mut text.slice_mut(0, W32_MAX_PATH), mut len) != 0 { return .None }
+    text.truncate(len)
+    .Some(std.bytes.Bytes.into_str_lossy(move text))
+}
+
+priv fn w32_downloads() -> Option<str> needs { Native } {
+    let known = w32_folder(W32_DOWNLOADS)
+    if known.is_some() { known } else { w32_profile_downloads() }
+}
+
+priv fn w32_profile_downloads() -> Option<str> needs { Native } {
+    let profile = w32_folder(W32_PROFILE)?
+    .Some("$profile\\Downloads")
+}
+
+priv fn w32_digest_error(code: u32, path: str) -> system.DigestError {
+    match code {
+        W32_FILE_NOT_FOUND | W32_PATH_NOT_FOUND => system.DigestError.NotFound { path: path.clone() }
+        W32_ACCESS_DENIED | W32_SHARING_VIOLATION => system.DigestError.Denied { path: path.clone() }
+        _ => system.DigestError.Io { detail: "$path: Windows error $code" }
+    }
+}
+
+priv fn w32_sha256(path: str, stop: std.sync.Atomic<bool>) -> str needs { Native } fails { system.DigestError } {
+    if stop.load(.Acquire) { fail system.DigestError.Stopped }
+    let digest: u64 = 0
+    let opened = Native.digest_open(path, mut digest)
+    if opened != 0 { fail w32_digest_error(opened, path) }
+    defer Native.digest_close(digest)
+    while true {
+        if stop.load(.Acquire) { fail system.DigestError.Stopped }
+        let got: u64 = 0
+        let code = Native.digest_step(digest, mut got)
+        if code != 0 { fail w32_digest_error(code, path) }
+        if got == 0 { break }
+    }
+    let hash = std.bytes.Bytes.zeroed(W32_SHA_BYTES)
+    let code = Native.digest_finish(digest, mut hash.slice_mut(0, W32_SHA_BYTES))
+    if code != 0 { fail w32_digest_error(code, path) }
+    std.enc.hex_str(hash.view_of())
+}
+
+/// The text of the stream, where zone 3 is the internet.
+priv fn w32_zone(url: str, referrer: str) -> str {
+    let text = "[ZoneTransfer]\r\nZoneId=3\r\n"
+    if w32_one_line(referrer) { text.push("ReferrerUrl=${w32_without_login(referrer)}\r\n") }
+    if w32_one_line(url) { text.push("HostUrl=${w32_without_login(url)}\r\n") }
+    text
+}
+
+/// A line break in a URL could add a second `ZoneId` line.
+priv fn w32_one_line(url: str) -> bool { !url.is_empty() && !url.contains("\r") && !url.contains("\n") && !url.contains("\0") }
+
+/// Cuts `user:password@` out of a URL.
+priv fn w32_without_login(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let host = from
+    for at in from..url.len() {
+        let b = url.byte(at)
+        // Browsers take a backslash for a slash.
+        if b == '/' || b == '\\' || b == '?' || b == '#' { break }
+        if b == '@' { host = at + 1 }
+    }
+    "${url[..from]}${url[host..]}"
+}
+
+priv fn w32_decrypt(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool needs { Native } {
+    let len = data.len()
+    if len == 0 || len % W32_AES_BLOCK != 0 { return false }
+    if Native.decrypt(key, iv, mut data.slice_mut(0, len)) != 0 { return false }
+    let padding = data.byte(len - 1).to_u64()
+    if padding == 0 || padding > W32_AES_BLOCK { return false }
+    for i in len - padding..len {
+        if data.byte(i).to_u64() != padding { return false }
+    }
+    data.truncate(len - padding)
+    true
+}

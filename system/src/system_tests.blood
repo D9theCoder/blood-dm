@@ -1,0 +1,133 @@
+namespace system
+
+// SHA-256 of "abc" (FIPS 180-2), in hex and in Base64.
+priv const TEST_HEX: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const TEST_64: str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+
+priv fn test_drop<T>(move m: std.sync.Mutex<T>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+test "a typed hash is trimmed and put in lower case" {
+    assert parse_sha256(TEST_HEX) == .Some(TEST_HEX)
+    assert parse_sha256("  BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD \n") == .Some(TEST_HEX)
+    for bad in ["", "   ", "abc", "${TEST_HEX}0", "g${TEST_HEX[1..]}", "ä${TEST_HEX[2..]}", "${TEST_HEX[..32]} ${TEST_HEX[33..]}"] {
+        assert parse_sha256(bad) is .None
+    }
+}
+
+test "Repr-Digest gives the sha-256 entry" {
+    let bare: view str = TEST_64[..43]
+    let good: Vec<str> = [
+        "sha-256=:$TEST_64:",
+        "  sha-256=:$TEST_64:  ",
+        "sha-256=:$bare:",
+        "sha-256=:$TEST_64:, sha-512=:AAAA:",
+        "sha-512=:AAAA:\t,\tsha-256=:$TEST_64:",
+        "md5=:AAAA:,sha-256=:$TEST_64:,*x_1.y-z=::",
+        "sha-256=:AAAA${TEST_64[4..]}:, sha-256=:$TEST_64:",
+        "sha-256=:$TEST_64:;q=0.5; a;b=\"x, \\\" sha-256=:\";c=?1;d=tok/en:x;e=:AAAA:, sha-512=:AAAA:",
+    ]
+    for value in good { assert sha256_from_repr_digest(value) == .Some(TEST_HEX) }
+}
+
+test "a broken Repr-Digest or one without sha-256 gives nothing" {
+    let bad: Vec<str> = [
+        "",
+        " ",
+        "sha-512=:AAAA:",
+        "SHA-256=:$TEST_64:",
+        "sha-256",
+        "sha-256=",
+        "sha-256=:",
+        "sha-256=::",
+        "sha-256=:AAAA:",
+        "sha-256=:$TEST_64",
+        "sha-256=$TEST_64",
+        "sha-256=\"$TEST_64\"",
+        "sha-256 =:$TEST_64:",
+        "sha-256= :$TEST_64:",
+        "sha-256=:$TEST_64:,",
+        "sha-256=:$TEST_64:,,md5=:AAAA:",
+        ",sha-256=:$TEST_64:",
+        "sha-256=:$TEST_64: md5=:AAAA:",
+        "sha-256=:$TEST_64:x",
+        "sha-256=:$TEST_64:;",
+        "sha-256=:$TEST_64:;a=",
+        "sha-256=:$TEST_64:;a=\"open",
+        "sha-256=:$TEST_64:;a=ä",
+        "sha-256=:$TEST_64:;a=?2",
+        "sha-256=:$TEST_64:, md5=:A*AA:",
+        "sha-256=:$TEST_64:, md5=1",
+        "sha-256=:${TEST_64[..20]} ${TEST_64[21..]}:",
+        "sha-256=:${TEST_64[..20]}-${TEST_64[21..]}:",
+        "sha-256=:${TEST_64}=:",
+        "sha-256=:$TEST_64$TEST_64:",
+        "sha-256=:${TEST_64}==:",
+        "sha-256=:$TEST_64:, sha-256=:AAAA:",
+        "sha-256=:$TEST_64:\0",
+    ]
+    for value in bad {
+        if sha256_from_repr_digest(value) is .Some(_) { std.test.fail_msg(value) }
+        assert sha256_from_repr_digest(value) is .None
+    }
+}
+
+test "Instance.Memory hands messages from a second process to the first" {
+    let messages = std.sync.Mutex.new<Vec<str>>([])
+    defer test_drop(move messages)
+    provide { Instance.Memory(false, messages) } {
+        assert !Instance.claim()
+        assert Instance.forward("Grüße 🎬")
+        assert Instance.forward("")
+        assert !Instance.forward("x".repeat(MAX_MESSAGE + 1))
+    }
+    provide { Instance.Memory(true, messages) } {
+        assert Instance.claim()
+        assert Instance.received() == ["Grüße 🎬", ""]
+        assert Instance.received().is_empty()
+        for _ in 0..MAX_WAITING { assert Instance.forward("x") }
+        assert !Instance.forward("x")
+        assert Instance.received().len() == MAX_WAITING
+        assert !Instance.show_window("blood-dm")
+    }
+}
+
+test "the other Memory layers answer what the test gave them" {
+    let marks = std.sync.Mutex.new<Vec<Mark>>([])
+    defer test_drop(move marks)
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("C:\\a", TEST_HEX.clone())
+    let downloads: Option<str> = .Some("C:\\d")
+    let nowhere: Option<str> = .None
+    let stop = std.sync.Atomic.new(false)
+    provide { Folders.Memory(downloads, nowhere), Digest.Memory(move hashes), WebMark.Memory(marks) } {
+        assert Folders.downloads() == .Some("C:\\d")
+        assert Folders.local_app_data() is .None
+        assert Digest.sha256("C:\\a", stop)? == TEST_HEX
+        assert (try Digest.sha256("C:\\b", stop)) == .Err(DigestError.NotFound { path: "C:\\b" })
+        stop.store(true, .Release)
+        assert (try Digest.sha256("C:\\a", stop)) == .Err(DigestError.Stopped)
+        assert WebMark.mark("C:\\a", "https://a/f", "")
+    }
+    assert marks.with { mut m => m.clone() } == [Mark { path: "C:\\a", url: "https://a/f", referrer: "" }]
+}
+
+test "Cipher.Memory undoes memory_encrypt with the same key and IV only" {
+    let key: [u8; 16] = [7; 16]
+    let iv: [u8; 16] = [9; 16]
+    provide { Cipher.Memory } {
+        for len in 0u64..=33 {
+            let plain = "x".repeat(len)
+            let data = memory_encrypt(key, iv, plain)
+            assert data.len() == (len / 16 + 1) * 16
+            assert Cipher.decrypt_cbc(key, iv, mut data)
+            assert data.to_str()? == plain
+        }
+        let swapped = memory_encrypt(key, iv, "text")
+        assert !Cipher.decrypt_cbc(iv, key, mut swapped)
+        let short = memory_encrypt(key, iv, "text")
+        short.truncate(15)
+        assert !Cipher.decrypt_cbc(key, iv, mut short)
+        let empty = std.bytes.Bytes.new()
+        assert !Cipher.decrypt_cbc(key, iv, mut empty)
+    }
+}

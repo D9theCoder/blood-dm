@@ -1,0 +1,84 @@
+namespace system
+
+/// `Instance` for tests. Layers with the same `messages` act as processes of one session.
+pub layer Instance.Memory(first: bool, messages: view std.sync.Mutex<Vec<str>>): Instance {
+    fn claim() -> bool { first }
+    fn forward(message: str) -> bool {
+        messages.with { mut m =>
+            if message.len() > MAX_MESSAGE || m.len() >= MAX_WAITING { return false }
+            m.push(message.clone())
+            true
+        }
+    }
+    fn received() -> Vec<str> { messages.with { mut m => std.mem.take(mut m) } }
+    fn show_window(_title: str) -> bool { false }
+}
+
+/// `Folders` for tests, with fixed answers.
+pub layer Folders.Memory(downloads: view Option<str>, local_app_data: view Option<str>): Folders {
+    fn downloads() -> Option<str> { downloads.to_owned() }
+    fn local_app_data() -> Option<str> { local_app_data.to_owned() }
+}
+
+/// `Digest` for tests: looks the hash up by path and reads no file.
+pub layer Digest.Memory(move hashes: Map<str, str>): Digest {
+    let table: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(move hashes)
+
+    fn sha256(path: str, stop: std.sync.Atomic<bool>) -> str fails { DigestError } {
+        if stop.load(.Acquire) { fail DigestError.Stopped }
+        let .Some(hash) = table.with({ mut t => t.lookup(path) }) else { fail DigestError.NotFound { path: path.clone() } }
+        hash
+    }
+}
+
+@derive(Eq, Show)
+pub struct Mark {
+    pub path: str
+    pub url: str
+    pub referrer: str
+}
+
+/// `WebMark` for tests: keeps the marks in `marks` and touches no file.
+pub layer WebMark.Memory(marks: view std.sync.Mutex<Vec<Mark>>): WebMark {
+    fn mark(path: str, url: str, referrer: str) -> bool {
+        marks.with { mut m => m.push(Mark { path: path.clone(), url: url.clone(), referrer: referrer.clone() }) }
+        true
+    }
+}
+
+/// `Cipher` for tests: undoes `memory_encrypt`, which is no encryption. Its padding is real PKCS#7.
+pub layer Cipher.Memory: Cipher {
+    fn decrypt_cbc(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool {
+        let len = data.len()
+        if len == 0 || len % MEM_BLOCK != 0 { return false }
+        mem_mask(key, iv, mut data)
+        let padding = data.byte(len - 1).to_u64()
+        if padding == 0 || padding > MEM_BLOCK { return false }
+        for i in len - padding..len {
+            if data.byte(i).to_u64() != padding { return false }
+        }
+        data.truncate(len - padding)
+        true
+    }
+}
+
+priv const MEM_BLOCK: u64 = 16
+
+/// Makes a message for `Cipher.Memory`. The result depends on the key, the IV and the place of each byte.
+pub fn memory_encrypt(key: [u8; 16], iv: [u8; 16], plain: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + MEM_BLOCK)
+    out.push_bytes(plain)
+    let padding = MEM_BLOCK - plain.len() % MEM_BLOCK
+    for _ in 0..padding { out.push_byte(padding.to_u8()) }
+    mem_mask(key, iv, mut out)
+    out
+}
+
+priv fn mem_mask(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) {
+    for i in 0..data.len() {
+        let at = i % MEM_BLOCK
+        // The factor makes a swap of key and IV visible.
+        let mask = (key[at].to_u64() + iv[at].to_u64() * 3 + i / MEM_BLOCK) & 0xff
+        data.set(i, data.byte(i) ^ mask.to_u8())
+    }
+}

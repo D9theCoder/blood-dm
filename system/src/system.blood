@@ -1,0 +1,56 @@
+namespace system
+
+/// Longest text that `Instance.forward` takes, in UTF-8 bytes.
+pub const MAX_MESSAGE: u64 = 32_768
+/// Most messages that wait for `Instance.received`. The first process refuses more.
+pub const MAX_WAITING: u64 = 64
+
+/// Another program start that found this one running.
+pub service Instance {
+    /// `true` when this process is the first of this user session. Holds the name until the layer closes.
+    fn claim() -> bool;
+    /// For a second process: sends `message` (may be empty, at most `MAX_MESSAGE` bytes) to the first one and
+    /// lets it take the foreground. `false` when nobody took it within 2 s.
+    fn forward(message: str) -> bool;
+    /// For the first process: messages that arrived since the last call. Never blocks.
+    fn received() -> Vec<str>;
+    /// Restores this process's visible window with exactly this title when it is minimized, and asks Windows to
+    /// put it in front. `false` when there is no such window.
+    fn show_window(title: str) -> bool;
+}
+
+pub service Folders {
+    /// The user's Downloads folder. `.None` when Windows does not say.
+    fn downloads() -> Option<str>;
+    /// The folder for data of this user on this PC, `%LOCALAPPDATA%`.
+    fn local_app_data() -> Option<str>;
+}
+
+@derive(Eq, Show)
+pub enum DigestError {
+    Stopped
+    NotFound { path: str }
+    /// No access, or another program has the file open for writing.
+    Denied { path: str }
+    Io { detail: str }
+}
+
+/// Shareable, because a large file takes long enough to need a worker task.
+pub shareable service Digest {
+    /// SHA-256 of a file as 64 lower-case hex digits. `stop` ends it early with `.Stopped`.
+    fn sha256(path: str, stop: std.sync.Atomic<bool>) -> str fails { DigestError };
+}
+
+pub service WebMark {
+    /// Marks a finished file as downloaded from the internet, so that Windows and Office warn before they open it.
+    /// A name and password inside a URL are left out.
+    /// `false` when the volume has no place for the mark (FAT32, exFAT) or writing failed.
+    fn mark(path: str, url: str, referrer: str) -> bool;
+}
+
+/// For open HLS `AES-128` only, where the server gives the key to everybody.
+pub shareable service Cipher {
+    /// Decrypts a whole AES-128-CBC message in place and cuts its PKCS#7 padding off. `false`: the length is not a
+    /// multiple of 16, or the padding is wrong; `data` is then undefined.
+    fn decrypt_cbc(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool;
+}
