@@ -1,4 +1,4 @@
-/// What the app asks of the desktop: one instance, known folders, file hashes and the mark of the web.
+/// What the app asks of the desktop: one instance, an icon near the clock, a start with Windows, known folders, file hashes and the mark of the web.
 Package {
     name: "system"
     caps: []

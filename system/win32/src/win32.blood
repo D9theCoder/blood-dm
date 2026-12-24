@@ -52,13 +52,37 @@ pub shareable extern service Native {
     /// `line` is the whole command line. Answers 0 or a Win32 error code.
     fn launch(path: [u8], line: [u8]) -> u32 = "bdm_system_launch";
 
+    /// Answers 0 when Windows is out of memory.
+    fn tray_open() -> u64 = "bdm_system_tray_open";
+    /// `offers` is 1 for "Pause all" plus 2 for "Resume all".
+    fn tray_show(tray: u64, tip: [u8], offers: u32) -> () = "bdm_system_tray_show";
+    fn tray_there(tray: u64) -> u32 = "bdm_system_tray_there";
+    /// Takes the oldest event: 1 open, 2 pause all, 3 resume all, 4 quit, 0 none.
+    fn tray_event(tray: u64) -> u32 = "bdm_system_tray_event";
+    fn tray_close(tray: u64) -> () = "bdm_system_tray_close";
+
+    /// Text values under `HKEY_CURRENT_USER`. These answer 0 or a Win32 error code.
+    fn registry_read(key: [u8], name: [u8], mut text: [u8], mut len: u64) -> u32 = "bdm_system_registry_read";
+    fn registry_write(key: [u8], name: [u8], text: [u8]) -> u32 = "bdm_system_registry_write";
+    fn registry_remove(key: [u8], name: [u8]) -> u32 = "bdm_system_registry_remove";
+    /// 1 when Task Manager keeps the program `name` from starting.
+    fn startup_blocked(key: [u8], name: [u8]) -> u32 = "bdm_system_startup_blocked";
+
+    fn say(text: [u8]) -> u32 = "bdm_system_say";
+
     /// For tests: a minimized window on the calling thread.
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
     fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
+    fn test_hide(window: u64) -> u32 = "bdm_system_test_hide";
+    /// 0 is a click on the icon, 1 a new taskbar, and 10 and more a choice in the menu.
+    fn test_tray(tray: u64, what: u32) -> () = "bdm_system_test_tray";
     fn test_handles() -> u32 = "bdm_system_test_handles";
     fn test_window_close(window: u64) -> () = "bdm_system_test_window_close";
 }
 
+priv const W32_RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const W32_APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const W32_RUN_NAME: str = "blood-dm"
 priv const W32_INSTANCE: str = "blood-dm-instance"
 priv const W32_DOWNLOADS: u32 = 0
 priv const W32_LOCAL_APP_DATA: u32 = 1
@@ -145,6 +169,62 @@ pub layer Launcher: system.Launcher needs { Native } {
     fn start(path: str) -> bool {
         w32_is_program(path) && Native.launch(path, std.sys.win_build_command_line(path, [])) == 0
     }
+}
+
+/// `Tray` over `Shell_NotifyIconW`.
+pub layer Tray: system.Tray needs { Native } {
+    let tray: u64 = w32_tray()
+    defer w32_tray_close(tray)
+
+    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
+        Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
+    }
+    fn is_there() -> bool { Native.tray_there(tray) != 0 }
+    fn event() -> Option<system.TrayEvent> { w32_tray_event(tray) }
+}
+
+/// `Startup` over the key `Run` of the current user, which needs no admin rights.
+pub layer Startup: system.Startup needs { Native } {
+    fn is_on() -> bool { w32_startup_is_on(W32_RUN_KEY, W32_APPROVED_KEY) }
+    fn turn(on: bool) -> bool { w32_startup_turn(W32_RUN_KEY, W32_APPROVED_KEY, on) }
+}
+
+/// `Terminal` over the standard output or the console of the parent process.
+pub layer Terminal: system.Terminal needs { Native } {
+    fn say(text: str) -> bool { Native.say("$text\r\n") != 0 }
+}
+
+priv fn w32_tray() -> u64 needs { Native } { Native.tray_open() }
+
+priv fn w32_tray_close(tray: u64) needs { Native } { Native.tray_close(tray) }
+
+priv fn w32_tray_event(tray: u64) -> Option<system.TrayEvent> needs { Native } {
+    match Native.tray_event(tray) {
+        1 => .Some(system.TrayEvent.Open)
+        2 => .Some(system.TrayEvent.PauseAll)
+        3 => .Some(system.TrayEvent.ResumeAll)
+        4 => .Some(system.TrayEvent.Quit)
+        _ => .None
+    }
+}
+
+/// What Windows runs at the start.
+priv fn w32_startup_line() -> Option<str> needs { Native } { .Some("\"${w32_folder(W32_PROGRAM)?}\" --tray") }
+
+priv fn w32_startup_is_on(run: str, approved: str) -> bool needs { Native } {
+    let .Some(line) = w32_startup_line() else { return false }
+    let text = std.bytes.Bytes.zeroed(W32_MAX_PATH)
+    let len: u64 = 0
+    if Native.registry_read(run, W32_RUN_NAME, mut text.slice_mut(0, W32_MAX_PATH), mut len) != 0 { return false }
+    text.truncate(len)
+    std.text.eq_ignore_ascii_case(std.bytes.Bytes.into_str_lossy(move text), line) && Native.startup_blocked(approved, W32_RUN_NAME) == 0
+}
+
+priv fn w32_startup_turn(run: str, approved: str, on: bool) -> bool needs { Native } {
+    if !on { return Native.registry_remove(run, W32_RUN_NAME) == 0 }
+    let .Some(line) = w32_startup_line() else { return false }
+    // Otherwise the switch of Task Manager would still keep the program from starting.
+    Native.registry_write(run, W32_RUN_NAME, line) == 0 && Native.registry_remove(approved, W32_RUN_NAME) == 0
 }
 
 priv fn w32_open(name: str) -> u64 needs { Native } { Native.open(name) }

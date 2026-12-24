@@ -14,7 +14,7 @@ pub service Instance {
     fn forward(message: str) -> bool;
     /// For the first process: messages that arrived since the last call. Never blocks.
     fn received() -> Vec<str>;
-    /// Restores this process's visible window with exactly this title when it is minimized, and asks Windows to
+    /// Restores this process's window with exactly this title when it is minimized or hidden, and asks Windows to
     /// put it in front. `false` when there is no such window.
     fn show_window(title: str) -> bool;
 }

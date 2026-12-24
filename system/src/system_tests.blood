@@ -181,3 +181,18 @@ test "only a web address is a page" {
     for good in ["http://a", "HTTPS://a.example/x?y"] { assert is_page(good) }
     for bad in ["", "http://", "https://", "file:///C:/a.exe", "ms-settings:", "C:\\a.exe", " https://a", "é", "https:/é"] { assert !is_page(bad) }
 }
+
+test "the tray and the start with Windows in memory do what the test says" {
+    let face = std.sync.Mutex.new(TrayFace {})
+    let events: std.sync.Mutex<Vec<TrayEvent>> = std.sync.Mutex.new([.Open, .Quit])
+    let state = std.sync.Mutex.new(false)
+    provide { Tray.Memory(true, face, events), Startup.Memory(state, true) } {
+        Tray.show("a", true, false)
+        assert Tray.is_there() && Tray.event() == .Some(.Open) && Tray.event() == .Some(.Quit) && Tray.event() == .None
+        assert !Startup.is_on() && Startup.turn(true) && Startup.is_on()
+    }
+    provide { Startup.Memory(state, false) } { assert !Startup.turn(false) && Startup.is_on() }
+    assert std.sync.Mutex.into_inner(move face) == TrayFace { tip: "a", can_pause: true }
+    let _ = std.sync.Mutex.into_inner(move events)
+    let _ = std.sync.Mutex.into_inner(move state)
+}

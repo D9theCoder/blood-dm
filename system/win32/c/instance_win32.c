@@ -329,37 +329,43 @@ typedef struct {
     wchar_t *text;
     int units;
     HWND found;
+    HWND hidden;
 } bdm_search;
 
 static BOOL CALLBACK bdm_match(HWND window, LPARAM context) {
     bdm_search *search = (bdm_search *)context;
     DWORD owner = 0;
     GetWindowThreadProcessId(window, &owner);
-    if (owner != GetCurrentProcessId() || !IsWindowVisible(window)) return TRUE;
+    if (owner != GetCurrentProcessId()) return TRUE;
     /* GetWindowTextW would send a message and wait for the thread of the window. */
     InternalGetWindowText(window, search->text, search->units);
     if (wcscmp(search->text, search->title) != 0) return TRUE;
+    if (!IsWindowVisible(window)) {
+        search->hidden = window;
+        return TRUE;
+    }
     search->found = window;
     return FALSE;
 }
 
-/* The visible window of this process with exactly this title. */
+/* The window of this process with exactly this title. A visible one comes first. */
 static HWND bdm_find_window(const uint8_t *title, size_t len) {
     wchar_t *wide = NULL;
     if (bdm_wide(title, len, &wide) != 0) return 0;
     /* One unit more than the title, so that a longer title does not look equal. */
     int units = (int)wcslen(wide) + 2;
-    bdm_search search = {wide, calloc((size_t)units, sizeof(wchar_t)), units, NULL};
+    bdm_search search = {wide, calloc((size_t)units, sizeof(wchar_t)), units, NULL, NULL};
     if (search.text != NULL) EnumWindows(bdm_match, (LPARAM)&search);
     free(search.text);
     free(wide);
-    return search.found;
+    return search.found != NULL ? search.found : search.hidden;
 }
 
 uint32_t bdm_system_show_window(const uint8_t *title, size_t len) {
     HWND window = bdm_find_window(title, len);
     if (window == NULL) return 0;
     if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    else if (!IsWindowVisible(window)) ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     return 1;
 }
@@ -395,5 +401,10 @@ uint64_t bdm_system_test_window(const uint8_t *title, size_t len) {
 }
 
 uint32_t bdm_system_test_minimized(uint64_t window) { return IsIconic((HWND)(uintptr_t)window) != FALSE; }
+
+uint32_t bdm_system_test_hide(uint64_t window) {
+    ShowWindow((HWND)(uintptr_t)window, SW_HIDE);
+    return IsWindowVisible((HWND)(uintptr_t)window) == FALSE;
+}
 
 void bdm_system_test_window_close(uint64_t window) { DestroyWindow((HWND)(uintptr_t)window); }

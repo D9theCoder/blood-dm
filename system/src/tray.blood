@@ -1,0 +1,56 @@
+namespace system
+
+@derive(Copy, Eq, Show)
+pub enum TrayEvent { Open, PauseAll, ResumeAll, Quit }
+
+/// The icon of the app near the clock, with its menu. It works on a thread of its own, so no function blocks.
+pub service Tray {
+    /// Shows the icon with the text `tip`, or changes the text. The menu always has "Open" and "Quit", and the other
+    /// two only on request. Call it again now and then: it also brings back an icon that the taskbar did not take.
+    fn show(tip: str, can_pause: bool, can_resume: bool) -> ();
+    /// Whether the icon is there now, so that the user can get back to a hidden window.
+    fn is_there() -> bool;
+    /// The next choice of the user, oldest first. The calling thread of `show` gets a message when there is one.
+    fn event() -> Option<TrayEvent>;
+}
+
+@derive(Eq, Show)
+pub struct TrayFace {
+    pub tip: str = ""
+    pub can_pause: bool = false
+    pub can_resume: bool = false
+}
+
+/// `Tray` for tests: keeps what it shows in `face` and answers with `events`, oldest first.
+pub layer Tray.Memory(there: bool, face: view std.sync.Mutex<TrayFace>, events: view std.sync.Mutex<Vec<TrayEvent>>): Tray {
+    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
+        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume } }
+    }
+    fn is_there() -> bool { there }
+    fn event() -> Option<TrayEvent> {
+        events.with { mut e => try { .Some(e.remove(0)?) } catch { std.NotFound { .. } => .None } }
+    }
+}
+
+/// Whether Windows starts this program when the user signs in. It then starts hidden, with `--tray`.
+pub service Startup {
+    /// `false` also when another copy of the program is registered, or the user turned it off in Task Manager.
+    fn is_on() -> bool;
+    /// `false` when Windows refused the change.
+    fn turn(on: bool) -> bool;
+}
+
+/// `Startup` for tests. With `works` off, Windows refuses every change.
+pub layer Startup.Memory(state: view std.sync.Mutex<bool>, works: bool): Startup {
+    fn is_on() -> bool { state.with { mut s => s } }
+    fn turn(on: bool) -> bool {
+        if works { state.with { mut s => s = on } }
+        works
+    }
+}
+
+/// The terminal that started a program without a console of its own.
+pub service Terminal {
+    /// `false` when there is none.
+    fn say(text: str) -> bool;
+}

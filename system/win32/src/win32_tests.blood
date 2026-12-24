@@ -225,6 +225,67 @@ test "show_window restores the window with exactly this title" {
 
 priv fn test_absolute(path: str) -> bool { path.len() > 3 && path.byte(1) == ':' && path.byte(2) == '\\' }
 
+test "show_window also brings back a hidden window" {
+    provide { std.sys.Host, Native } {
+        let title = test_name("hidden")
+        let window = Native.test_window(title)
+        defer Native.test_window_close(window)
+        assert Native.test_hide(window) == 1
+        assert Native.show_window(title) == 1
+        // It would still hide here, because it is shown again.
+        assert Native.test_hide(window) == 1 && Native.show_window(title) == 1
+    }
+}
+
+test "the tray gives each choice once and in order" {
+    provide { std.sys.Host, Native } {
+        let tray = w32_tray()
+        defer w32_tray_close(tray)
+        assert w32_tray_event(tray) == .None && Native.tray_there(tray) == 0
+        Native.tray_show(tray, "blood-dm test – ü", 3)
+        // The thread answers these in turn, so the icon is there or was refused after the first one.
+        Native.test_tray(tray, 0)
+        let there = Native.tray_there(tray)
+        for choice in [12u32, 13, 14, 11, 99] { Native.test_tray(tray, choice) }
+        let seen: Vec<system.TrayEvent> = []
+        while w32_tray_event(tray) is .Some(event) { seen.push(event) }
+        assert seen == [.Open, .PauseAll, .ResumeAll, .Quit, .Open]
+        Native.tray_show(tray, "another text", 0)
+        // Explorer started again. A PC without a taskbar has no icon before and none after.
+        Native.test_tray(tray, 1)
+        assert Native.tray_there(tray) == there
+        for _ in 0..40 { Native.test_tray(tray, 0) }
+        let most: u64 = 0
+        while w32_tray_event(tray).is_some() { most += 1 }
+        assert most == 16
+    }
+}
+
+test "a tray that never showed anything closes" {
+    provide { Native, Tray } {
+        assert !system.Tray.is_there() && system.Tray.event() == .None
+    }
+}
+
+test "the start with Windows is a value of the current user, and Task Manager can turn it off" {
+    provide { std.sys.Host, Native } {
+        let key = "Software\\${test_name("startup")}"
+        let approved = "$key\\Approved"
+        defer { let _: Option<str> = try test_script("x", "Remove-Item -Recurse -LiteralPath 'HKCU:\\$key'") }
+        assert !w32_startup_is_on(key, approved) && w32_startup_turn(key, approved, false)
+        assert w32_startup_turn(key, approved, true) && w32_startup_is_on(key, approved)
+        let line = test_script("x", "(Get-Item -LiteralPath 'HKCU:\\$key').GetValue('blood-dm')")?
+        assert line == (w32_startup_line() ?? "") && line.starts_with("\"") && line.ends_with(".exe\" --tray")
+
+        let off = "$$k = New-Item -Force 'HKCU:\\$approved'; [void](New-ItemProperty -LiteralPath $$k.PSPath -Name blood-dm -PropertyType Binary -Value ([byte[]](3,0,0,0,0,0,0,0,0,0,0,0)))"
+        let _ = test_script("x", off)?
+        assert !w32_startup_is_on(key, approved)
+        assert w32_startup_turn(key, approved, true) && w32_startup_is_on(key, approved)
+        assert Native.registry_write(key, W32_RUN_NAME, "\"C:\\other\\blood-dm.exe\" --tray") == 0 && !w32_startup_is_on(key, approved)
+        assert w32_startup_turn(key, approved, false) && !w32_startup_is_on(key, approved)
+    }
+}
+
 test "all folders exist and are absolute" {
     provide { std.sys.Host, Native, Folders } {
         let downloads = system.Folders.downloads() ?? ""
