@@ -184,6 +184,53 @@ test "the browser sees that a download starts, and can take an unfinished one ba
     }
 }
 
+priv fn from_page(url: str) -> Wish { .Add { what: queue.Addition { url: url.clone(), dir: "", page_url: "https://page.example/" } } }
+
+test "an expired download that the browser starts again goes on, and the browser cannot take away what it had" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        let old = page("a.bin?sig=1", 1, 24 * MIB)
+        old.uses = 4
+        old.cut_after = 2 * MIB
+        transport.scripted.Script.page(old)
+        for sig in 1..3 {
+            let gone = page("a.bin?sig=$sig", 1, 0)
+            gone.status = 403
+            transport.scripted.Script.page(gone)
+        }
+        transport.scripted.Script.page(page("a.bin?sig=3", 1, 24 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=1"))? == .Done { id: 1 }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        let had = if w.q.state(1) is .Some(state) { state.received } else { 0 }
+        assert had > 0 && w.q.waiting_for_refresh().len() == 1
+
+        // The new address is refused too, so the browser keeps its own download.
+        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=2"))? == .Done { id: 1 }
+        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Waiting }
+        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Refused }
+        assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
+        assert w.q.state(1) == .Some(queue.State { status: .NeedsRefresh, received: had })
+
+        // The browser is faster and takes its start back.
+        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=3"))? == .Done { id: 1 }
+        assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
+        assert w.q.state(1) == .Some(queue.State { status: .Paused, received: had })
+        w.q.order(mut s, w.now, .Resume { id: 1 })?
+        for _ in 0..400 { worker_turn(mut w, mut s, mail) }
+        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Complete }
+        assert holds("/dl/a.bin", 1, 24 * MIB)
+        worker_end(mut w, mut s, mail)?
+    }
+}
+
 test "the playlist of a video becomes a film, and a file stays a file" {
     let h = handoff("https://h/a.m3u8")
     assert addition(h).film.is_none()

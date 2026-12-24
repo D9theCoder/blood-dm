@@ -20,6 +20,8 @@ priv struct Worker {
     published: Option<u64> = .None
     /// The PC is kept awake.
     awake: bool = false
+    /// Expired downloads that the browser started again, and what they had by then.
+    again: Vec<(i64, u64)> = []
 }
 
 /// Lets the other tasks start. Calls into C keep their place in the task pool, so on a PC with one or two CPUs
@@ -161,27 +163,48 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
 priv fn grant(mut w: Worker, mut s: store.Store, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
         .Add { what } => {
+            if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }
             let placed = what.clone()
             placed.dir = place(placed.dir, w.folder)
             .Done { id: w.q.add(mut s, w.now, placed)? }
         }
         .Refresh { id, what } => if w.q.refresh(mut s, w.now, id, what.url, what.headers)? { .Done { id } } else { .Refused }
-        .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state) } } else { .Refused }
+        .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state, had_before(w, id) ?? 0) } } else { .Refused }
         .GiveBack { id } => {
             let state = w.q.state(id) ?? return .Refused
             if state.status == .Complete { return .Refused }
+            if had_before(w, id).is_some() {
+                // The browser takes only its own start back. What the user had before stays.
+                if state.status == .Queued || state.status == .Active { w.q.order(mut s, w.now, .Pause { id })? }
+                return .Done { id }
+            }
             w.q.order(mut s, w.now, .Remove { id, delete_file: false })?
             .Done { id }
         }
     }
 }
 
-priv fn shown_state(state: queue.State) -> ipc.State {
+priv fn continued(mut w: Worker, mut s: store.Store, id: i64, what: queue.Addition) -> bool
+    needs { queue.Services } fails { bsqlite.Error } {
+    let state = w.q.state(id) ?? return false
+    if !w.q.refresh(mut s, w.now, id, what.url, what.headers)? { return false }
+    w.again.retain({ a => a.0 != id })
+    w.again.push((id, state.received))
+    true
+}
+
+priv fn had_before(w: Worker, id: i64) -> Option<u64> {
+    for (known, bytes) in w.again { if known == id { return .Some(bytes) } }
+    .None
+}
+
+/// `before` bytes came from an earlier address, so they do not show that this one works.
+priv fn shown_state(state: queue.State, before: u64) -> ipc.State {
     match state.status {
         .Complete => .Complete
         .Paused => .Paused
         .Failed | .NeedsRefresh => .Refused
-        .Queued | .Active => if state.has_bytes { .Running } else { .Waiting }
+        .Queued | .Active => if state.received > before { .Running } else { .Waiting }
     }
 }
 

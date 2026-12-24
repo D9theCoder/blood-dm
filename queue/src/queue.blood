@@ -220,6 +220,34 @@ pub fn Queue.refresh(
     true
 }
 
+/// The download that waits for a new address and gets one with `a`: the same file, started again from the same page.
+pub fn Queue.expired_for(q: Queue, a: Addition) -> Option<i64> {
+    let page = without_fragment(a.page_url)
+    if page.is_empty() { return .None }
+    for e in q.entries {
+        if e.record.status != .NeedsRefresh || without_fragment(e.record.page_url) != page || e.record.film.is_empty() != a.film.is_none() { continue }
+        let same = if a.film.is_some() {
+            path_of(a.url) == path_of(e.record.source_url)
+        } else {
+            // In `get.php?id=5` the path does not say which file it is. Then the name on disk is another one.
+            let name = engine.filename_from_url(a.url)
+            name == engine.filename_from_url(e.record.source_url) && engine.sanitize_filename(name ?? "") == e.record.name
+        }
+        if same { return .Some(e.record.id) }
+    }
+    .None
+}
+
+priv fn without_fragment(url: str) -> str { url[..url.find("#") ?? url.len()].clone() }
+
+/// The part of a web address between the host and the question mark.
+priv fn path_of(url: str) -> str {
+    let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    let host = (url[..end].find("://") ?? return "") + 3
+    let path = url[host..end].find("/") ?? return ""
+    url[host + path..end].clone()
+}
+
 /// Downloads with status NeedsRefresh and a page URL, for the browser extension.
 pub fn Queue.waiting_for_refresh(q: Queue) -> Vec<Stale> {
     let out: Vec<Stale> = []
@@ -239,14 +267,13 @@ pub fn Queue.waiting_for_refresh(q: Queue) -> Vec<Stale> {
 @derive(Copy, Eq, Show)
 pub struct State {
     pub status: store.Status
-    /// Something has arrived.
-    pub has_bytes: bool
+    pub received: u64
 }
 
 pub fn Queue.state(q: Queue, id: i64) -> Option<State> {
     let i = entry_of(q, id)?
-    let has_bytes = if run_of(q, id) is .Some(j) { work_received(q.runs[j].work) > 0 } else { q.entries[i].done.total() > 0 }
-    .Some(State { status: q.entries[i].record.status, has_bytes })
+    let received = if run_of(q, id) is .Some(j) { work_received(q.runs[j].work) } else { q.entries[i].done.total() }
+    .Some(State { status: q.entries[i].record.status, received })
 }
 
 /// One turn: polls the transport for at most `timeout_ms`, hands events to their downloads, saves
