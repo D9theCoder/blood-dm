@@ -593,6 +593,14 @@ test "a tick asks for a new picture only when there is something new" {
             assert tick(mut d, mail)
         }
 
+        mail.with({ mut m => m.publish_running(running.clone()) })
+        assert tick(mut d, mail)
+        for (part, new) in [(queue.Snapshot { on_battery: true }, true), (queue.Snapshot { on_battery: true }, false)] {
+            mail.with({ mut m => m.publish_running(part.clone()) })
+            assert tick(mut d, mail) == new
+        }
+        assert d.model.snapshot.items.len() == 1
+
         mail.with({ mut m => m.set_store_trouble("no") })
         assert tick(mut d, mail) && !tick(mut d, mail)
         events.with({ mut e => e.push(.Missing { path: "x" }) })
@@ -604,4 +612,19 @@ test "a tick asks for a new picture only when there is something new" {
     let _ = std.sync.Mutex.into_inner(move messages)
     let _ = std.sync.Mutex.into_inner(move calls)
     let _ = std.sync.Mutex.into_inner(move events)
+}
+
+test "what runs changes its rows only, and a new name can end a match" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "a.bin", .Complete), item(2, "b.bin", .Active)] }))
+    let _ = send(mut m, .Search("b.b"))
+    assert m.shown == [1] && m.counts == [2, 1, 1]
+    let moved = item(2, "b.bin", .Active)
+    moved.done += 1
+    let _ = send(mut m, .Moved(queue.Snapshot { items: [moved.clone()], bps: 7.0 }))
+    assert m.snapshot.items[1] == moved && m.snapshot.items[0].name == "a.bin" && m.snapshot.bps == 7.0 && m.shown == [1]
+    moved.name = "c.bin"
+    moved.url = "https://h.example/c.bin"
+    let _ = send(mut m, .Moved(queue.Snapshot { items: [moved.clone(), item(9, "gone", .Active)] }))
+    assert m.shown.is_empty() && m.snapshot.items.len() == 2
 }

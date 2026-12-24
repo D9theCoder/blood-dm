@@ -63,6 +63,22 @@ pub struct Snapshot {
     pub answer: Option<Answer> = .None
 }
 
+/// Takes over what `Queue.running` shows. Returns whether a download got another name.
+pub fn Snapshot.update(mut s: Snapshot, move part: Snapshot) -> bool {
+    let Snapshot { items, bps, limit_bps, on_battery, answer } = move part
+    s.bps = bps
+    s.limit_bps = limit_bps
+    s.on_battery = on_battery
+    s.answer = move answer
+    let renamed = false
+    for item in move items {
+        let at = s.items.find_index({ old => old.id == item.id }) ?? continue
+        if s.items[at].name != item.name { renamed = true }
+        s.items[at] = move item
+    }
+    renamed
+}
+
 /// What is behind the address that the user asked about.
 @derive(Eq, Show)
 pub struct Answer {

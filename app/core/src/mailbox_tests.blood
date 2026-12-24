@@ -37,6 +37,26 @@ test "one snapshot is in flight, and a newer one replaces it" {
     }
 }
 
+test "what runs goes into a snapshot that still waits, else it comes alone" {
+    let m = Mailbox.new()
+    let whole = queue.Snapshot { items: [sample(1, "old", .Complete, 1, 1), sample(2, "new", .Active, 100, 10)] }
+    let part = queue.Snapshot { items: [sample(2, "new", .Active, 100, 60)], bps: 5.0 }
+    m.publish(whole.clone(), [stale(7)])
+    m.publish_running(part.clone())
+    let first = m.take_news()
+    let both = first.snapshot ?? queue.Snapshot {}
+    assert first.running.is_none() && both.items.len() == 2 && both.items[1] == part.items[0] && both.bps == 5.0
+    m.publish_running(queue.Snapshot {})
+    m.publish_running(part.clone())
+    let next = m.take_news()
+    assert next.snapshot.is_none() && next.running == .Some(part.clone())
+    assert m.take_news().running.is_none() && m.waiting_for_refresh() == [stale(7)]
+    m.publish_running(part.clone())
+    m.publish(whole.clone(), [])
+    let last = m.take_news()
+    assert last.running.is_none() && last.snapshot == .Some(whole)
+}
+
 test "a call gets its own answer once" {
     let m = Mailbox.new()
     let a = m.call(add("https://h/a")) ?? 0
@@ -141,5 +161,35 @@ test "a sender on another thread gets the worker's answer, and 0 when the worker
             assert std.sys.Clock.now() - started < 1_000_000_000
         }
         let _ = std.sync.Mutex.into_inner(move mail)
+    }
+}
+
+/// Reads the news after each ring, until it is `last`. Returns how often it slept too long.
+priv fn read_all(news: std.sync.Atomic<u64>, bells: std.sync.Mutex<Bells>, last: u64) -> u64 {
+    let late: u64 = 0
+    while news.load(.Acquire) < last {
+        if !await_ring(bells, .Hashes, 2_000_000_000) { late += 1 }
+        // The other side goes on only after this, so a lost ring stops both.
+        ring(bells, .Joins)
+    }
+    late
+}
+
+test "no ring gets lost between two tasks, however they meet" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let news = std.sync.Atomic.new<u64>(0)
+        let last: u64 = 6000
+        scope {
+            let reader = fork { read_all(news, bells, last) }
+            for i in 1..=last {
+                news.store(i, .Release)
+                ring(bells, .Hashes)
+                // Every third time two rings meet one sleep.
+                if i % 3 != 0 { let _ = await_ring(bells, .Joins, 2_000_000_000) }
+            }
+            assert std.tasks.Task.join_ok(move reader) == 0
+        }
     }
 }

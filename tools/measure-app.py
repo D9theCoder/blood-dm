@@ -95,7 +95,7 @@ class Stream(http.server.BaseHTTPRequestHandler):
     """A huge file at a steady speed for each connection. Its bytes are never read, so they are all zero."""
 
     protocol_version = "HTTP/1.1"
-    bps = 2_000_000
+    bps = 20_000
 
     def do_GET(self):
         start, end = 0, STREAM_BYTES - 1
@@ -110,7 +110,7 @@ class Stream(http.server.BaseHTTPRequestHandler):
         if asked:
             self.send_header("Content-Range", f"bytes {start}-{end}/{STREAM_BYTES}")
         self.end_headers()
-        block = bytes(64 * 1024)
+        block = bytes(min(64 * 1024, max(self.bps // 20, 1)))
         due = time.perf_counter()
         left = end - start + 1
         try:
@@ -145,6 +145,8 @@ def fill(exe, data, items):
                 1_766_000_030_000 + i * 60_000,
             ),
         )
+    # Else the files would go to the user's own folder.
+    db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('dir', ?)", (str(data / "files"),))
     db.commit()
     db.close()
 
@@ -193,6 +195,20 @@ def handoffs(data, count):
     return adds, asks
 
 
+def finish(data, url):
+    """Seconds until a whole download is there."""
+    started = time.perf_counter()
+    made = add(data, url, "whole.bin")
+    while time.perf_counter() - started < 120:
+        status, text = call(data, "GET", f"/v1/downloads/{made}")
+        if status != 200 or "refused" in text:
+            raise RuntimeError(f"the download failed: {status} {text}")
+        if "complete" in text:
+            return time.perf_counter() - started
+        time.sleep(0.05)
+    raise RuntimeError("the download did not end in 2 minutes")
+
+
 def click(hwnd, x, y):
     at = (y << 16) | x
     for message, keys in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
@@ -204,6 +220,7 @@ def measure(exe, options):
     process = None
     try:
         data = root / "data"
+        (root / "data" / "files").mkdir(parents=True)
         fill(exe, data, options.items)
         (data / "port").unlink(missing_ok=True)
         process = subprocess.Popen([exe, "--data", str(data)])
@@ -238,6 +255,8 @@ def measure(exe, options):
                 result["add"], result["ask"] = handoffs(data, options.handoffs)
             except RuntimeError as e:
                 print(f"{exe}: {e}", file=sys.stderr)
+        if options.whole:
+            result["whole_s"] = finish(data, options.whole)
         user32.PostMessageW(hwnd, 0x0010, 0, 0)
         process.wait(15)
         return result
@@ -264,18 +283,23 @@ def main():
     p.add_argument("exe", nargs="+", type=lambda path: str(pathlib.Path(path).resolve()))
     p.add_argument("--items", type=int, default=0, help="finished downloads in the list")
     p.add_argument("--active", action="store_true", help="one download runs, from a server in this script")
+    p.add_argument("--speed", type=int, default=20_000, help="bytes per second of each connection to that server")
     p.add_argument("--panel", type=int, nargs=2, metavar=("X", "Y"), help="click here first, in points, to open the detail panel")
     p.add_argument("--handoffs", type=int, default=0, help="downloads that the browser sends after the count of the cycles")
     p.add_argument("--seconds", type=float, default=8)
     p.add_argument("--settle", type=float, default=3, help="seconds before the count starts")
+    p.add_argument("--whole", metavar="URL", help="also time this download from its start to its end, for example from loopback.main")
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--shot", help="save a picture of the window here")
     options = p.parse_args()
     # The app links to libcurl beside it or in the PATH.
     curl = pathlib.Path(__file__).resolve().parent.parent / "third_party" / "build" / "curl" / "dll"
     os.environ["PATH"] = f"{curl};{os.environ['PATH']}"
+    Stream.bps = options.speed
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stream)
     server.daemon_threads = True
+    # The app cuts connections all the time.
+    server.handle_error = lambda *_: None
     options.port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     found = {exe: [] for exe in options.exe}
@@ -290,6 +314,9 @@ def main():
             all_ms = [ms for r in results for ms in r.get(name, [])]
             if all_ms:
                 print(f"  {name}: median {statistics.median(all_ms):.2f} ms, worst {max(all_ms):.2f} ms, {len(all_ms)} times")
+        times = [r["whole_s"] for r in results if "whole_s" in r]
+        if times:
+            print(f"  whole download: median {statistics.median(times):.2f} s, all {' '.join(f'{t:.2f}' for t in times)}")
     return 0
 
 

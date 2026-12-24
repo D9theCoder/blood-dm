@@ -1,0 +1,82 @@
+namespace queue
+
+/// A list of `finished` downloads and one that runs as far as the lists know. It has no transport.
+priv fn bench_queue(finished: u64) -> Queue {
+    let q = Queue { now_ns: 1_000_000_000 }
+    for i in 0..finished {
+        q.entries.push(Entry {
+            record: store.Record {
+                id: i.to_i64() + 1
+                source_url: "https://downloads.example.com/releases/2026/archive-$i.zip?token=0123456789abcdef"
+                page_url: "https://www.example.com/releases/page-$i.html"
+                dir: "C:\\Users\\somebody\\Downloads"
+                name: "archive-$i-windows-x64.zip"
+                size: .Some(700_000_000)
+                status: .Complete
+            }
+            done: engine.SpanSet.new()
+        })
+    }
+    let id = finished.to_i64() + 1
+    let job = download.Job { id: id.to_u64(), url: "https://downloads.example.com/big.iso", headers: [], dir: "C:\\Users\\somebody\\Downloads", name: .None }
+    q.entries.push(Entry {
+        record: store.Record { id, source_url: job.url.clone(), dir: job.dir.clone(), name: "big.iso", status: .Active }
+        done: engine.SpanSet.new()
+    })
+    let policy = engine.Scheduler.resume(engine.SchedulerOptions {}, .Some(4_000_000_000), engine.SpanSet.new())
+    q.runs.push(Run {
+        id
+        work: work_of_file(download.Download.new(move job, move policy, 1))
+        full: 8
+        workers: 8
+        speed: Speed { since_ns: 0 }
+        saved_ns: 0
+        saved_total: 0
+        seen_total: 0
+        known: true
+    })
+    q
+}
+
+/// The whole list, which the window takes when a download comes, goes or ends.
+pub fn bench_snapshot_500(mut b: std.perf.Bencher) -> u64 {
+    let q = bench_queue(500)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(q.snapshot(q.now_ns).items.len()) }
+    sum
+}
+
+/// What the window takes 4 times a second.
+pub fn bench_running_500(mut b: std.perf.Bencher) -> u64 {
+    let q = bench_queue(500)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(q.running(q.now_ns).items.len()) }
+    sum
+}
+
+/// Runs for every block of bytes that arrives.
+pub fn bench_entry_of_500(mut b: std.perf.Bencher) -> u64 {
+    let q = bench_queue(500)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(entry_of(q, 501i64.black_box()) ?? 0) }
+    sum
+}
+
+/// Runs in every turn.
+pub fn bench_wait_ms_500(mut b: std.perf.Bencher) -> u64 {
+    let q = bench_queue(500)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(wait_ms(q, 100u64.black_box())) }
+    sum
+}
+
+/// Runs for every block of bytes that arrives: 2 seconds of a fast download.
+pub fn bench_speed_add(mut b: std.perf.Bencher) -> u64 {
+    let s = Speed { since_ns: 0 }
+    let now: u64 = 0
+    while b.step() {
+        now += 50_000
+        speed_add(mut s, now, 16_384)
+    }
+    s.marks.len()
+}

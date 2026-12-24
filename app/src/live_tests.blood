@@ -16,7 +16,10 @@ priv fn exact(path: str) -> bool needs { std.sys.Fs } {
 priv fn wait_for(mail: std.sync.Mutex<app.core.Mailbox>, wanted: (queue.Item) -> bool) -> bool needs { std.sys.Clock } {
     let seen = "nothing"
     for _ in 0..500 {
-        if mail.with({ mut m => m.take_news() }).snapshot is .Some(s) {
+        let app.core.News { snapshot, running, .. } = mail.with({ mut m => m.take_news() })
+        // There is only one download, so what runs is the whole list too.
+        let list = if snapshot.is_some() { move snapshot } else { move running }
+        if list is .Some(s) {
             if s.items.len() > 0 {
                 if wanted(s.items[0]) { return true }
                 seen = "${s.items[0].status} ${s.items[0].done} of ${s.items[0].size}, ${s.items[0].lanes.len()} lanes, ${s.items[0].error}"

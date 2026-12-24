@@ -20,6 +20,8 @@ priv struct Worker {
     folder: str
     now: u64 = 0
     published: Option<u64> = .None
+    /// `Queue.changes` of the last whole snapshot.
+    changes: Option<u64> = .None
     /// The last snapshot shows a queue that has nothing to do, so it stays true.
     settled: bool = false
     /// The worker has just slept instead of the transport.
@@ -152,9 +154,16 @@ priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailb
 priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
     w.published = .Some(w.now)
     w.settled = w.q.idle()
+    let changes = w.q.changes()
+    if w.changes == .Some(changes) {
+        let part = w.q.running(w.now)
+        mail.with({ mut m => m.publish_running(std.mem.replace(mut part, queue.Snapshot {})) })
+        return
+    }
+    w.changes = .Some(changes)
     let snapshot = w.q.snapshot(w.now)
     let refreshes = w.q.waiting_for_refresh()
-    mail.with({ mut m => m.publish(snapshot.clone(), refreshes.clone()) })
+    mail.with({ mut m => m.publish(std.mem.replace(mut snapshot, queue.Snapshot {}), std.mem.replace(mut refreshes, [])) })
 }
 
 /// Returns the text of the last store error.

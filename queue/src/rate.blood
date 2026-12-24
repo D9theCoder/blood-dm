@@ -62,11 +62,11 @@ priv struct Speed {
 }
 
 priv fn speed_add(mut s: Speed, now_ns: u64, len: u64) {
-    s.marks.retain({ m => m.at_ns + SPEED_WINDOW_NS > now_ns })
     let n = s.marks.len()
     if n > 0 && now_ns - s.marks[n - 1].at_ns < SPEED_MARK_NS {
         s.marks[n - 1].len += len
     } else {
+        s.marks.retain({ m => m.at_ns + SPEED_WINDOW_NS > now_ns })
         s.marks.push(Mark { at_ns: now_ns, len })
     }
 }

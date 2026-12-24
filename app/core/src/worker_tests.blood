@@ -322,7 +322,8 @@ test "a worker with nothing to do says so once, and a ring wakes it" {
         assert w.q.idle() && news(mail).snapshot.is_some()
         for _ in 0..10 {
             worker_turn(mut w, mut s, mail, bells)
-            assert w.q.idle() && news(mail).snapshot.is_none()
+            let quiet = news(mail)
+            assert w.q.idle() && quiet.snapshot.is_none() && quiet.running.is_none()
         }
 
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
@@ -362,7 +363,7 @@ test "a queue that waits for power rests, and the power shows" {
         // As after a sleep, so the transport does not wait too.
         w.rested = true
         worker_turn(mut w, mut s, mail, bells)
-        assert !w.q.idle() && !(news(mail).snapshot ?? queue.Snapshot { on_battery: true }).on_battery
+        assert !w.q.idle() && !(news(mail).running ?? queue.Snapshot { on_battery: true }).on_battery
         w.rested = false
         worker_turn(mut w, mut s, mail, bells)
         assert w.q.busy()
