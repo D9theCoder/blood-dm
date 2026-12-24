@@ -184,12 +184,16 @@ priv fn attribute(list: Vec<Attribute>, name: str) -> str {
 priv fn has(list: Vec<Attribute>, name: str) -> bool { list.any({ a => a.name == name }) }
 
 priv fn read_tag(mut r: Reader, tag: str, list: Vec<Attribute>, after: u64) {
+    // Players that start from their HTML have their settings there, as JSON.
+    for a in list { if a.name.starts_with("data-") && (a.value.trim_view().starts_with("{") || a.value.trim_view().starts_with("[")) { read_addresses(mut r, a.value) } }
     match tag {
         "base" => if absolute(r.base, attribute(list, "href")) is .Some(url) { r.base = url }
         "meta" => read_meta(mut r, list)
         "video" | "audio" | "source" => read_player(mut r, tag, list)
-        "iframe" | "embed" => if absolute(r.base, attribute(list, "src")) is .Some(url) && is_player_page(url) {
-            add(mut r, url, .Embed, RANK_EMBED, attribute(list, "title"))
+        "iframe" | "embed" => {
+            for name in ["src", "data-src"] {
+                if absolute(r.base, attribute(list, name)) is .Some(url) && is_player_page(url) { add(mut r, url, .Embed, RANK_EMBED, attribute(list, "title")) }
+            }
         }
         "a" => {
             r.anchor = .None
@@ -200,13 +204,16 @@ priv fn read_tag(mut r: Reader, tag: str, list: Vec<Attribute>, after: u64) {
     }
 }
 
+/// `src`, and where players that load late keep it until then.
+priv const PLAYER_SOURCES: [str; 5] = ["src", "data-src", "data-hls", "data-video-src", "data-file"]
+
 priv fn read_player(mut r: Reader, tag: str, list: Vec<Attribute>) {
     if tag != "source" {
         // A silent film in a loop without controls is wallpaper.
         r.decoration = has(list, "muted") && has(list, "loop") && has(list, "autoplay") && !has(list, "controls")
     }
     if r.decoration { return }
-    for name in ["src", "data-src"] {
+    for name in PLAYER_SOURCES {
         let address = attribute(list, name)
         let .Some(url) = absolute(r.base, address) else { continue }
         let declared = attribute(list, "type")
@@ -257,11 +264,17 @@ priv fn refresh_target(base: str, content: str) -> Option<str> {
 
 priv fn read_script(mut r: Reader, list: Vec<Attribute>, text: str) {
     if std.text.ascii_lower_str(attribute(list, "type")).contains("ld+json") { read_data(mut r, text) }
+    read_addresses(mut r, text)
+}
+
+/// Videos in quotes, as they stand in the settings of players.
+priv fn read_addresses(mut r: Reader, text: str) {
+    let low = std.text.ascii_lower_str(text)
     for (ending, rank) in [(".m3u8", RANK_SCRIPT_LIST), (".mpd", RANK_SCRIPT_LIST), (".mp4", RANK_SCRIPT_FILE), (".webm", RANK_SCRIPT_FILE)] {
         let at: u64 = 0
         let seen: u64 = 0
         while seen < MAX_MEDIA {
-            let hit = text.find_from(ending, at) ?? break
+            let hit = low.find_from(ending, at) ?? break
             seen += 1
             at = hit + ending.len()
             let raw = quoted_around(text, hit) ?? continue

@@ -81,11 +81,33 @@ pub fn filename_from_url(url: str) -> Option<str> {
     } else {
         from = 0
     }
-    let start = end
-    while start > from && url.byte(start - 1) != '/' { start -= 1 }
-    if start == end { return .None }
+    let start = fname_segment(url, from, end)
+    if start == end {
+        // Some servers write a slash after the file: `/get/film.mp4/`.
+        while end > from && url.byte(end - 1) == '/' { end -= 1 }
+        start = fname_segment(url, from, end)
+        if !fname_has_ending(url[start..end]) { return .None }
+    }
     let decoded = fname_percent_decode(url[start..end], false) ?? Vec.new<u8>()
     .Some(std.text.from_utf8_lossy(decoded))
+}
+
+priv fn fname_segment(url: str, from: u64, end: u64) -> u64 {
+    let start = end
+    while start > from && url.byte(start - 1) != '/' { start -= 1 }
+    start
+}
+
+/// Whether `name` ends as files do. A version such as `v1.2` does not.
+priv fn fname_has_ending(name: str) -> bool {
+    let at = name.len()
+    let letters = false
+    while at > 0 && name.byte(at - 1) != '.' {
+        at -= 1
+        let b = std.text.ascii_lower(name.byte(at))
+        if b >= 'a' && b <= 'z' { letters = true } else if b < '0' || b > '9' { return false }
+    }
+    letters && at > 1 && name.len() - at <= 5
 }
 
 /// Picks the name to save under: the disposition, then the URL, then `download`.

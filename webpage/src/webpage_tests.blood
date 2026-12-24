@@ -53,6 +53,22 @@ test "playlists inside scripts are found, also in JSON inside JSON" {
     assert media_of("<script>var a = '/v/film.mpd', b = \"/v/film.mp4\"; if (x.endsWith('.m3u8')) {}</script>") == ["Manifest https://site.example/v/film.mpd", "Video https://site.example/v/film.mp4"]
 }
 
+test "addresses in scripts are found with escaped slashes, in capitals and with a slash at the end" {
+    let html = "<script>var c={\"hls\":\"https:\\/\\/cdn.example\\/v\\/INDEX.M3U8?k=1\\u0026e=2\",\"dash\":\"https:\\/\\/cdn.example\\/v.mpd\",\"file\":\"https:\\/\\/cdn.example\\/get_file\\/1\\/ab\\/123.MP4\\/?br=5\"}</script>"
+    assert media_of(html) == ["Manifest https://cdn.example/v/INDEX.M3U8?k=1&e=2", "Manifest https://cdn.example/v.mpd", "Video https://cdn.example/get_file/1/ab/123.MP4/?br=5"]
+    assert media_of("<script>f = 'https://cdn.example/live/index.m3u8/'</script>") == ["Manifest https://cdn.example/live/index.m3u8/"]
+}
+
+test "players that load late keep their addresses in other attributes" {
+    for name in ["data-src", "data-hls", "data-video-src", "data-file"] {
+        assert media_of("<video $name='/v/a.m3u8'></video>") == ["Manifest https://site.example/v/a.m3u8"]
+        assert media_of("<video><source $name='/v/a.mp4/'></video>") == ["Video https://site.example/v/a.mp4/"]
+    }
+    assert media_of("<iframe src='about:blank' data-src='https://player.vimeo.com/video/1'></iframe>") == ["Embed https://player.vimeo.com/video/1"]
+    assert media_of("<video data-setup='{&quot;sources&quot;:[{&quot;src&quot;:&quot;/v/a.mp4&quot;}]}'></video>") == ["Video https://site.example/v/a.mp4"]
+    assert media_of("<div data-player=\"{'hls':'/v/a.m3u8'}\" data-note='a.mp4'></div>") == ["Manifest https://site.example/v/a.m3u8"]
+}
+
 test "players of video sites are embeds, other frames are not" {
     let html = "<iframe src='//www.youtube.com/embed/aqz-KE-bpKQ?rel=0' title='Bunny'></iframe><iframe src='https://ads.example/x'></iframe>"
     let s = scan(html, PAGE)
