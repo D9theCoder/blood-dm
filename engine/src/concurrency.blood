@@ -5,7 +5,7 @@ priv const MAX_PROBE_STEP: u32 = 4
 /// Doubling goes on while it brings at least half of a perfect result. Below that, the
 /// measurement already shows how many connections the link can use.
 priv const STARTUP_GAIN: f64 = 0.5
-priv const FLAT_WINDOWS: u32 = 3
+priv const FLAT_WINDOWS: u32 = 6
 priv const CEILING_NS: u64 = 30_000_000_000
 priv const FIRST_BACKOFF_MS: u64 = 500
 priv const MAX_BACKOFF_MS: u64 = 30_000
@@ -156,7 +156,7 @@ pub fn Concurrency.on_reset(mut c: Concurrency, now_ns: u64, active: u32) {
 /// When new requests are allowed again, or 0 when they are allowed now. `sample` clears it.
 pub fn Concurrency.blocked_until_ns(c: Concurrency) -> u64 { c.blocked_until_ns }
 
-/// Startup uses quarter windows. Growth proves that the link has room, so the count doubles at
+/// Startup uses eighths of a window. Growth proves that the link has room, so the count doubles at
 /// once. A lack of growth means nothing before the new connections are at full speed, so startup
 /// ends only after `FLAT_WINDOWS` windows without growth once all have settled.
 priv fn concurrency_startup(mut c: Concurrency, now_ns: u64, opened: u32, settled: u32, total_bytes: u64) {
@@ -168,7 +168,7 @@ priv fn concurrency_startup(mut c: Concurrency, now_ns: u64, opened: u32, settle
         return
     }
     let elapsed = now_ns.saturating_sub(c.window_start_ns)
-    if elapsed < c.options.window_ms.saturating_mul(250_000) { return }
+    if elapsed < c.options.window_ms.saturating_mul(125_000) { return }
     let bps = (total_bytes - c.window_start_bytes).to_f64() * 1.0e9 / elapsed.to_f64()
     c.window_start_ns = now_ns
     c.window_start_bytes = total_bytes

@@ -77,9 +77,11 @@ pub fn Meter.slow_bps(m: Meter, now_ns: u64) -> f64 {
     ewma_read(m, m.slow, now_ns, METER_SLOW_TAU_S)
 }
 
-/// The connection is still in TCP slow start, so its speed says little yet.
+/// The connection is still in TCP slow start, or has no complete quantum, so its speed says little
+/// yet.
 pub fn Meter.is_warming(m: Meter, now_ns: u64) -> bool {
-    m.total < METER_WARMUP_BYTES && now_ns.saturating_sub(m.opened_ns) < METER_WARMUP_NS
+    let age = now_ns.saturating_sub(m.opened_ns)
+    age < METER_QUANTUM_NS || (m.total < METER_WARMUP_BYTES && age < METER_WARMUP_NS)
 }
 
 pub fn Meter.is_degraded(m: Meter, now_ns: u64) -> bool {

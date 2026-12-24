@@ -44,8 +44,8 @@ test "concurrency: startup doubles the count while throughput keeps up" {
     let link = Link.new(1000)
     let c = Concurrency.new(ConcurrencyOptions {})
     for want in [8u32, 16, 32] {
-        // One tick opens the quarter window and three fill it.
-        assert ticks_to_change(mut link, mut c) == 4
+        // One tick opens the short window and two fill it.
+        assert ticks_to_change(mut link, mut c) == 3
         assert c.target() == want
     }
 }
@@ -56,19 +56,19 @@ test "concurrency: startup ends at the count the link needs" {
         let c = Concurrency.new(ConcurrencyOptions {})
         let _ = ticks_to_change(mut link, mut c)
         assert c.target() == 8
-        run(mut link, mut c, 10)
+        run(mut link, mut c, 13)
         assert c.target() == capacity
     }
     let link = Link.new(9)
     let c = Concurrency.new(ConcurrencyOptions {})
-    run(mut link, mut c, 8)
+    run(mut link, mut c, 6)
     assert c.target() == 16
-    run(mut link, mut c, 10)
+    run(mut link, mut c, 13)
     assert c.target() == 9
     // 4 to 8 workers still paid well for 7, so startup lands one too high and a probe corrects it.
     let seven = Link.new(7)
     let d = Concurrency.new(ConcurrencyOptions {})
-    run(mut seven, mut d, 18)
+    run(mut seven, mut d, 19)
     assert d.target() == 8
     run(mut seven, mut d, 120)
     assert d.target() == 7
@@ -89,7 +89,7 @@ test "concurrency: after startup, probes move by doubling steps" {
 test "concurrency: a useless probe goes back, holds eight windows, then alternates" {
     let link = Link.new(4)
     let c = Concurrency.new(ConcurrencyOptions {})
-    run(mut link, mut c, 14)
+    run(mut link, mut c, 16)
     assert c.target() == 4
     for want in [3u32, 4, 5, 4, 3] {
         let held = c.target() == 4
@@ -141,7 +141,7 @@ test "concurrency: startup trusts growth at once but no growth only from settled
     assert c.target() == 16
 
     c.sample(21 * quarter, 16, 16, 22_000_000)
-    for i in 1u64..4 {
+    for i in 1u64..7 {
         assert c.target() == 16
         c.sample((21 + i) * quarter, 16, 16, 22_000_000 + i * 1_760_000)
     }

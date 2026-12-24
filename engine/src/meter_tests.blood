@@ -72,7 +72,9 @@ test "meter: warming ends by bytes or by time" {
     assert m.is_warming(499 * MS)
     assert !m.is_warming(500 * MS)
     m.record(2 * MS, 1)
-    assert !m.is_warming(2 * MS)
+    // Enough bytes, but no speed can be read before the first quantum is over.
+    assert m.is_warming(49 * MS) && m.fast_bps(49 * MS) == 0.0
+    assert !m.is_warming(50 * MS) && m.fast_bps(50 * MS) > 0.0
 }
 
 test "meter: a warming connection is not degraded" {

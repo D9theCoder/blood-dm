@@ -59,7 +59,8 @@ priv struct Worker {
     open_ended: bool = false
     warm: bool = false
     started_ns: u64 = 0
-    /// Speed of earlier requests on this slot; `0` until measured.
+    /// Speed of the last request on this slot; `0` until measured. It says something about the next
+    /// one only while the connection stays warm.
     prior_bps: f64 = 0.0
     meter: Meter
 }
@@ -136,7 +137,7 @@ priv fn remaining(w: Worker) -> u64 { if w.end > w.pos { w.end - w.pos } else { 
 priv fn plan_bps(s: Scheduler, i: u64, now_ns: u64) -> f64 {
     let w = s.workers[i]
     let bps = if !w.opened || w.meter.is_warming(now_ns) {
-        if w.prior_bps > 0.0 { w.prior_bps } else { typical_bps(s, now_ns) }
+        if w.warm && w.prior_bps > 0.0 { w.prior_bps } else { typical_bps(s, now_ns) }
     } else if w.meter.is_degraded(now_ns) {
         w.meter.fast_bps(now_ns)
     } else {
@@ -339,19 +340,27 @@ priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Ve
     false
 }
 
-/// The idle slot to use next: a warm connection first, then the faster one.
-priv fn pick_idle(s: Scheduler) -> Option<u64> {
+/// The idle slot that would fetch `piece` bytes soonest.
+priv fn pick_idle(s: Scheduler, piece: u64, now_ns: u64) -> Option<u64> {
     let found: Option<u64> = .None
+    let least: f64 = 0.0
     for i in 0..s.workers.len() {
         if s.workers[i].role != .Idle { continue }
-        let .Some(best) = found else {
+        let bps = plan_bps(s, i, now_ns)
+        let time = lead_ns(s, s.workers[i].warm, bps) + piece.to_f64() / bps * 1.0e9
+        if found is .None || time < least {
             found = .Some(i)
-            continue
+            least = time
         }
-        let (a, b) = (s.workers[i].warm, s.workers[best].warm)
-        if (a && !b) || (a == b && s.workers[i].prior_bps > s.workers[best].prior_bps) { found = .Some(i) }
     }
     found
+}
+
+/// About how many bytes the next idle worker will get.
+priv fn next_piece(s: Scheduler, size: u64, now_ns: u64) -> u64 {
+    if unclaimed(s, size) is .Some(gap) { return std.num.min(gap.len(), s.options.max_lease) }
+    let .Some(victim) = slowest(s, now_ns) else { return s.options.min_split }
+    remaining(s.workers[victim]) / 2
 }
 
 priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
@@ -360,7 +369,7 @@ priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     if now_ns < s.retry_at_ns || now_ns < s.concurrency.blocked_until_ns() { return }
     let target: u32 = if s.solo { 1 } else { s.concurrency.target() }
     while s.active_workers() < target {
-        let slot = pick_idle(s) ?? s.workers.len()
+        let slot = pick_idle(s, next_piece(s, size, now_ns), now_ns) ?? s.workers.len()
         if slot == s.workers.len() { s.workers.push(Worker { meter: Meter.new(now_ns) }) }
         if !assign(mut s, slot, size, now_ns, mut out) { return }
     }
@@ -407,7 +416,7 @@ priv fn on_opened(mut s: Scheduler, i: u64, now_ns: u64, size: Option<u64>, rang
     let waited = (now_ns - s.workers[i].started_ns).to_f64()
     if s.workers[i].warm { note_open(mut s.warm_open_ns, waited) } else { note_open(mut s.cold_open_ns, waited) }
     let prior = s.workers[i].prior_bps
-    s.workers[i].meter = if prior > 0.0 { Meter.warm(now_ns, prior) } else { Meter.new(now_ns) }
+    s.workers[i].meter = if s.workers[i].warm && prior > 0.0 { Meter.warm(now_ns, prior) } else { Meter.new(now_ns) }
     s.workers[i].opened = true
     if s.stage != .Probing { return }
 
@@ -539,8 +548,6 @@ priv fn on_tick(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
         }
         if stuck {
             cancel(mut s, i, now_ns, mut out)
-            // The next lease on this slot starts small, whatever the connection did before.
-            s.workers[i].prior_bps = MIN_BPS
             retry(mut s, i, now_ns, .Reset, mut out)
             if s.stage == .Done { return }
         }
