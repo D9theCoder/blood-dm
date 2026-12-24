@@ -1,0 +1,92 @@
+namespace app.core
+
+test "a pasted list becomes one order for each link" {
+    let m = Model {}
+    m.saved[0] = "D:\\Files"
+    let _ = send(mut m, .AskBatch)
+    assert m.dialog == .Batch && m.batch.dir == "D:\\Files"
+    let _ = send(mut m, .Paste)
+    assert m.asks == [.ReadClipboard]
+    let _ = send(mut m, .Pasted("https://h.example/ep_[01..03].mp4\r\n# more\r\nhttps://h.example/list.m3u8\r\nnothing\r\nhttps://h.example/ep_02.mp4"))
+    assert batch_count_text(m.batch.found) == "Found 4 links" && batch_line_text(m.batch.found) == ("1 line is not a web link and is left out.", true)
+    let _ = send(mut m, .Pasted("https://www.youtube.com/watch?v=abc"))
+    let _ = send(mut m, .BatchDir(" E:\\b "))
+    let orders = send(mut m, .ConfirmBatch)
+    assert orders.len() == 5 && m.dialog == .None && m.notice == "5 downloads were added." && m.batch == BatchForm {}
+    assert orders[0] == .Add { url: "https://h.example/ep_01.mp4", dir: "E:\\b", name: .None, film: .None, sha256: "" }
+    assert orders[3] is .Add { url, film, .. } && url == "https://h.example/list.m3u8" && film == .Some(film.Plan {})
+    assert orders[4] is .Add { film, .. } && film == .Some(film.Plan { source: .Page })
+}
+
+test "typing gives a preview at once, and Enter takes the line before it adds all" {
+    let m = Model {}
+    let _ = send(mut m, .AskBatch)
+    assert send(mut m, .TakeBatchLine).is_empty() && m.dialog == .Batch
+    let _ = send(mut m, .BatchText("htt"))
+    assert m.batch.found == engine.Batch {}
+    let _ = send(mut m, .BatchText("https://h.example/a_[1..12].zip"))
+    assert m.batch.found.urls.len() == 12 && batch_count_text(m.batch.found) == "Found 12 links"
+    assert send(mut m, .TakeBatchLine).is_empty() && m.batch.draft == "" && m.batch.found.urls.len() == 12
+    // A field turns the breaks of a pasted list into spaces.
+    let _ = send(mut m, .BatchText("https://h.example/b.zip https://h.example/c.zip"))
+    assert m.batch.draft == "" && m.batch.found.urls.len() == 14
+    assert send(mut m, .TakeBatchLine).len() == 14 && m.dialog == .None
+    let _ = send(mut m, .AskBatch)
+    let _ = send(mut m, .Pasted("https://h.example/a"))
+    assert batch_line_text(m.batch.found) == ("1 of them may be a web page. A page is saved as it is.", false)
+    let _ = send(mut m, .EmptyBatch)
+    assert m.batch == BatchForm {} && send(mut m, .ConfirmBatch).is_empty()
+}
+
+test "a huge paste stays small" {
+    let m = Model {}
+    let _ = send(mut m, .AskBatch)
+    let _ = send(mut m, .Pasted("https://h.example/ü\n".repeat(40_000)))
+    assert m.batch.raw.len() <= MOST_BATCH_TEXT + 1 && m.batch.found.urls.len() == 1
+    let _ = send(mut m, .Pasted("https://h.example/[1..999999]"))
+    let _ = send(mut m, .EmptyBatch)
+    let _ = send(mut m, .Pasted("https://h.example/[1..999999]"))
+    assert m.batch.found.urls.len() == 200 && batch_line_text(m.batch.found) == ("Only the first 200 links fit into one batch.", true)
+}
+
+test "a folder that is chosen for the batch stays in the batch" {
+    let m = Model {}
+    let _ = send(mut m, .AskBatch)
+    let _ = send(mut m, .PickFolder(.Batch))
+    assert m.asks == [.ChooseFolder { start: "" }]
+    assert send(mut m, .Happened(.FolderChosen { path: "E:\\c" })).is_empty() && m.batch.dir == "E:\\c" && m.saved[0] == "" && m.add_dir == ""
+}
+
+/// Later than `settle`, whose times are over.
+priv fn fade_in(mut b: Bench) { for i in 1..=20 { input(mut b, .Tick { now_ns: 2_000_000_000 + i * 50_000_000 }) } }
+
+test "the dialog works with mouse and keys and fits into the smallest window, in both themes" {
+    for active in ["off", "on"] {
+        for w in [820.0f32, 1100.0] {
+            let b = open_bench(w, 480.0, samples())
+            on(mut b.rig.model, .Stored(stored("on", active)), mut b.rig.orders)
+            settle(mut b)
+            click(mut b, if w < SIDE_ROOM { head("batch").child("press") } else { head("batch") })
+            assert b.rig.model.dialog == .Batch
+            fade_in(mut b)
+            assert focus_id(b.rig.model) == dialog_id().child("line").child("url") && b.scene.rect_of(focus_id(b.rig.model)).is_some()
+            click(mut b, dialog_id().child("buttons").child("confirm"))
+            assert b.rig.orders.is_empty() && b.rig.model.dialog == .Batch
+            click(mut b, dialog_id().child("line").child("url"))
+            input(mut b, .Commit { text: "https://h.example/f_[001..150].zip" })
+            settle(mut b)
+            assert shows(b, "Found 150 links") && shows(b, "https://h.example/f_001.zip")
+            let all = rect(b, dialog_id())
+            assert all.y >= 0.0 && all.bottom() <= 480.0
+            input(mut b, .Key { key: .Enter })
+            click(mut b, dialog_id().child("line").child("paste"))
+            assert b.rig.model.asks == [.ReadClipboard]
+            settle(mut b)
+            click(mut b, dialog_id().child("buttons").child("confirm"))
+            assert b.rig.orders.len() == 150 && b.rig.model.dialog == .None
+            click(mut b, if w < SIDE_ROOM { head("batch").child("press") } else { head("batch") })
+            input(mut b, .Key { key: .Escape })
+            assert b.rig.model.dialog == .None
+        }
+    }
+}

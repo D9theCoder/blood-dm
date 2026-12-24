@@ -43,7 +43,7 @@ test "the menu pauses and resumes everything that can, and quits for real" {
     let d = Desktop { hidden: true }
     d.model.snapshot = busy(.Queued, 0.0)
     let _ = turn_with(mut d, true, [.PauseAll, .ResumeAll], false)
-    assert d.orders == [.Pause { id: 1 }, .Resume { id: 2 }] && d.hidden && !d.quits
+    assert d.orders == [.PauseAll, .ResumeAll] && d.hidden && !d.quits
     let _ = turn_with(mut d, true, [.Quit], false)
     assert d.quits
 }

@@ -1,0 +1,27 @@
+namespace app.core
+
+/// Remembers what was completed since the last list, for one notification.
+priv fn note_completed(mut m: Model, new: queue.Snapshot) {
+    if !m.greeted {
+        m.greeted = true
+        return
+    }
+    if !switch_on(m, NOTIFY_ROW) { return }
+    // The queue lists the lowest numbers first, on both sides.
+    let at: u64 = 0
+    for item in new.items {
+        if item.status != .Complete { continue }
+        while at < m.snapshot.items.len() && m.snapshot.items[at].id < item.id { at += 1 }
+        let known = at < m.snapshot.items.len() && m.snapshot.items[at].id == item.id
+        if !known || m.snapshot.items[at].status != .Complete { m.completed.push(title_text(item)) }
+    }
+}
+
+/// The title and the text of the notification. Many downloads that end together share one.
+pub fn completed_words(names: [str]) -> (str, str) {
+    if names.len() == 1 { return ("Download completed", names[0].clone()) }
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(names.len(), 3u64) { shown.push(names[i].clone()) }
+    let more = if names.len() > 3 { " and ${names.len() - 3} more" } else { "" }
+    ("${names.len()} downloads completed", "${std.text.join(shown, ", ")}$more")
+}

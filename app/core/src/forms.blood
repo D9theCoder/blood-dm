@@ -103,7 +103,11 @@ priv fn folder_field(p: Palette, mut v: ui.View<Msg>, key: str, text: str, place
     let spec = field_spec(p, mut v, .Fill, text, false)
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.field("text", "Your Downloads folder", text, spec) { move typed =>
-            if place == .Add { .AddDir(typed) } else { .SettingText { row: 0, text: typed } }
+            match place {
+                .Add => .AddDir(typed)
+                .Batch => .BatchDir(typed)
+                .Settings => .SettingText { row: 0, text: typed }
+            }
         }
         v.on_key(.Enter, ui.Mods {}, move enter)
         button(p, mut v, "browse", "Browse", .Plain, true, .PickFolder(place))
@@ -213,6 +217,7 @@ priv fn setting_words(row: u64) -> (str, str) {
         7 => ("Place of yt-dlp.exe", "blood-dm looks for it itself")
         SMALLEST_ROW => ("Leave files smaller than, in MB", "0")
         NOT_FROM_ROW => ("Never take files from", "example.com, example.org")
+        CONCURRENT_ROW => ("Downloads at the same time", "3")
         HIDDEN_ROW => ("No button on", "example.com, example.org")
         _ => ("Limit for all downloads, in KB/s", "No limit")
     }
@@ -223,57 +228,33 @@ const SETTING_LABEL: f32 = 216.0
 /// The settings, and beside them the slab of the ritual for those who found it.
 priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
     if !m.eclipse.unlocked || !slab_beside(m, v.width(), v.height()) {
-        settings_list(m, std.num.min(v.width() - PAD * 2.0, 720.0), mut v)
+        let shift = rail_shift(m, v.width(), v.height())
+        settings_list(m, std.num.min(v.width() - PAD * 2.0 - shift, 720.0), shift, mut v)
         return
     }
     let h = v.height() - HEADER_H - notice_height(m)
     let tall = std.num.min(h - 56.0, 660.0)
     let w = std.num.min(v.width() - PAD * 2.0 - SLAB_W - 52.0, 720.0)
     v.row("hall", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.stack("left", ui.Box { w: .Fixed { pt: PAD + w }, h: .Fill }) { mut v => settings_list(m, w, mut v) }
+        v.stack("left", ui.Box { w: .Fixed { pt: PAD + w }, h: .Fill }) { mut v => settings_list(m, w, 0.0, mut v) }
         v.canvas("crack", ui.Size { w: 32.0, h }) { mut c, _ => crack(mut c, 16.0, 16.0, 16.0, std.num.min(tall + 40.0, h - 8.0), 0.6 + 0.4 * m.eclipse.pulse()) }
         v.col("right", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 28.0 } }) { mut v => slab(m, tall, mut v) }
     }
 }
 
-priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
+/// `shift` is the room for the rail at the left.
+priv fn settings_list(m: Model, w: f32, shift: f32, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(m.eclipse.h * 0.45)
     v.key(.Escape, ui.Mods {}, .Open(.Downloads))
-    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
+    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD + shift, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
         v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
             line(mut v, "text", "Settings", 200.0, font(p, STRONG, 28.0), p.text)
             line(mut v, "version", "blood-dm v${engine.VERSION}", 160.0, font(p, WORDS, 13.0), p.quiet)
             v.space()
             button(p, mut v, "back", "Back to downloads", .Plain, true, .Open(.Downloads))
         }
-        group(p, mut v, "folder", "Folder", "", w)
-        setting(m, p, 0, w, mut v)
-        group(p, mut v, "windows", "Windows", "", w)
-        switch(p, mut v, "tray", "Hide to system tray when closing",
-            "Downloads go on. To quit, right-click the icon near the clock.", switch_on(m, TRAY_ROW), w, .Flip(TRAY_ROW))
-        switch(p, mut v, "startup", "Start blood-dm when Windows starts",
-            "It starts without a window, as an icon near the clock.", m.startup, w, .FlipStartup)
-        group(p, mut v, "safety", "Safety", "", w)
-        switch(p, mut v, "mark", "Warn before opening files from the internet",
-            "Windows asks you first when you open a downloaded file that could harm your PC.", switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
-        group(p, mut v, "speed", "Speed", "", w)
-        setting(m, p, LIMIT_ROW, w, mut v)
-        group(p, mut v, "battery", "Battery", "", w)
-        switch(p, mut v, "power", "Pause downloads on battery power",
-            "Downloads wait until the PC is plugged in, and the PC can go to sleep.", switch_on(m, BATTERY_ROW), w, .Flip(BATTERY_ROW))
-        group(p, mut v, "connections", "Connections", "blood-dm opens several connections for one file and finds the best number itself.", w)
-        for i in 1..5 { setting(m, p, i, w, mut v) }
-        group(p, mut v, "extension", "Browser integration", "The browser extension has these settings too. A change here or there counts in both.", w)
-        switch(p, mut v, "take-over", "Use blood-dm as default browser downloader",
-            "blood-dm gets the files that you download in your browser.", switch_on(m, TAKE_OVER_ROW), w, .Flip(TAKE_OVER_ROW))
-        switch(p, mut v, "button", "Show download button on videos",
-            "The button lies on the video in your browser.", switch_on(m, BUTTON_ROW), w, .Flip(BUTTON_ROW))
-        for i in SMALLEST_ROW..SETTINGS { setting(m, p, i, w, mut v) }
-        group(p, mut v, "browser", "Requests", "One line that every request sends, for example Referer: https://example.com", w)
-        setting(m, p, HEADERS_ROW, w, mut v)
-        group(p, mut v, "videos", "Videos", "Two free programs for videos that come in parts. ffmpeg joins picture and sound, yt-dlp reads video pages.", w)
-        tools_state(m, p, w, mut v)
-        for i in 6..8 { setting(m, p, i, w, mut v) }
+        if shift == 0.0 { settings_pills(m, p, mut v) }
+        settings_groups(m, p, w, mut v)
         if !m.trouble.is_empty() {
             group(p, mut v, "trouble", "Problem", "", w)
             words(mut v, "trouble-text", m.trouble, w, font(p, WORDS, 13.0), p.text)
@@ -308,7 +289,7 @@ priv fn setting(m: Model, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
         if i == 0 {
             v.col("value", ui.Box { w: .Fill }) { mut v => folder_field(p, mut v, "folder", m.drafts[0], .Settings, .ApplySetting(0)) }
         } else {
-            let short = i == LIMIT_ROW || i == SMALLEST_ROW || i <= 3
+            let short = i == LIMIT_ROW || i == SMALLEST_ROW || i == CONCURRENT_ROW || (i > 0 && i <= 3)
             let spec = field_spec(p, mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i], !wrong.is_empty())
             v.field("value", hint, m.drafts[i], spec) { move text => .SettingText { row: i, text } }
             v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))

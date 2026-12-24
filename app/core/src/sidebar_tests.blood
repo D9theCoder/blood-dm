@@ -1,0 +1,220 @@
+namespace app.core
+
+priv fn side_id(key: str) -> ui.Id { main_id().child("body").child("side").child("filters").child(key).child("press") }
+
+priv fn tool_id(key: str) -> ui.Id { main_id().child("tabs").child("tools").child(key) }
+
+test "each number of the sidebar says what a click there shows" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(samples()))
+    let all = [Filter.All, .Active, .Completed, .Queued, .Failed]
+    for kind in [Option<engine.Category>.None, .Some(.Archive), .Some(.Video)] {
+        if kind is .Some(k) { let _ = send(mut m, .ShowKind(k)) }
+        assert m.side.kind == kind
+        for f in all {
+            let _ = send(mut m, .Show(f))
+            assert m.counts[f.place()] == m.shown.len()
+            for k in 0..5 {
+                let before = m.side.kind
+                if before != .Some(engine.CATEGORIES[k]) { let _ = send(mut m, .ShowKind(engine.CATEGORIES[k])) }
+                assert m.side.kinds[k] == m.shown.len()
+                let _ = send(mut m, .ShowKind(engine.CATEGORIES[k]))
+                if before is .Some(k) { let _ = send(mut m, .ShowKind(k)) }
+            }
+        }
+        if kind is .Some(k) { let _ = send(mut m, .ShowKind(k)) }
+    }
+    // An expired link needs the user as much as a failed download.
+    let _ = send(mut m, .Show(.Failed))
+    assert shown_ids(m) == [6, 7]
+    let _ = send(mut m, .Show(.Queued))
+    assert shown_ids(m) == [4]
+}
+
+test "the kind works together with the search, and a hidden selection goes away" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(samples()))
+    let _ = send(mut m, .Select { row: 0, view_h: 600.0 })
+    let _ = send(mut m, .ShowKind(.Archive))
+    assert shown_ids(m) == [1, 4, 5, 6] && m.selected == .Some(1)
+    let _ = send(mut m, .Search("photos"))
+    assert shown_ids(m) == [5] && m.selected.is_none()
+    let _ = send(mut m, .Search(""))
+    let _ = send(mut m, .ShowKind(.Archive))
+    assert m.shown.len() == 8 && m.side.kind.is_none()
+}
+
+test "the kind comes from the name, then from the link, and a video in parts is a video" {
+    let one = queue.Item { id: 1, name: "a.zip", url: "https://h/x.mp4", dir: "", status: .Active }
+    assert kind_of(one) == .Archive
+    one.name = ""
+    assert kind_of(one) == .Video
+    one.name = "The show"
+    assert kind_of(one) == .Other
+    one.film = true
+    assert kind_of(one) == .Video
+    one.name = "song.m4a"
+    assert kind_of(one) == .Music
+}
+
+test "the sidebar is open where there is room, and the user can change that" {
+    for (w, open) in [(820.0f32, false), (1100.0, true)] {
+        let b = open_bench(w, 680.0, samples())
+        settle(mut b)
+        assert b.scene.rect_of(side_id("all")).is_some() == open
+        assert rect(b, list_id()).x == (if open { SIDE_W } else { 0.0 }) && rect(b, list_id()).right() == w
+        click(mut b, main_id().child("tabs").child("side").child("press"))
+        for i in 0..40 { input(mut b, .Tick { now_ns: 3_000_000_000 + i * 50_000_000 }) }
+        assert b.scene.rect_of(side_id("all")).is_some() != open && rect(b, list_id()).right() == w
+    }
+    // Nothing to filter, so the first page stays as calm as it was.
+    let empty = open_bench(1100.0, 680.0, queue.Snapshot {})
+    assert empty.scene.rect_of(side_id("all")).is_none() && rect(empty, list_id()).w == 1100.0
+}
+
+test "a click in the sidebar filters the list, in both themes" {
+    for active in ["off", "on"] {
+        let b = open_bench(1100.0, 680.0, samples())
+        on(mut b.rig.model, .Stored(stored("on", active)), mut b.rig.orders)
+        settle(mut b)
+        click(mut b, side_id("Compressed"))
+        assert shown_ids(b.rig.model) == [1, 4, 5, 6]
+        assert b.scene.a11y.speak(side_id("Compressed")).contains("Archives, 4")
+        click(mut b, side_id("failed"))
+        assert shown_ids(b.rig.model) == [6]
+        click(mut b, side_id("Music"))
+        settle(mut b)
+        assert b.rig.model.shown.is_empty() && shows(b, "Nothing here is in Music.")
+        click(mut b, side_id("Music"))
+        click(mut b, side_id("all"))
+        assert b.rig.model.shown.len() == 8
+    }
+}
+
+/// Whether the parts of the row of the tabs, and of the first list row, are beside each other.
+priv fn assert_no_overlap(b: Bench, w: f32) {
+    let bar = main_id().child("tabs")
+    let last: f32 = 0.0
+    for id in [bar.child("side"), bar.child("all"), bar.child("active"), bar.child("completed"), bar.child("total"), bar.child("tools")] {
+        if b.scene.rect_of(id) is .Some(r) {
+            assert r.x >= last
+            last = r.right()
+        }
+    }
+    assert last <= w - PAD + 0.5
+    last = 0.0
+    for name in ["side", "logo", "name", "search", "batch", "add", "settings"] {
+        if b.scene.rect_of(head(name)) is .Some(r) {
+            assert r.x >= last
+            last = r.right()
+        }
+    }
+    assert last <= w - PAD + 0.5
+    for i in 0..5 {
+        let line = list_id().child("rows").index(i)
+        let mid = rect(b, line.child("mid"))
+        last = mid.x
+        for name in ["word", "rate", "time", "done"] {
+            if b.scene.rect_of(line.child("mid").child("facts").child(name)) is .Some(r) {
+                assert r.x >= last - 0.5
+                last = r.right()
+            }
+        }
+        assert last <= mid.right() + 0.5 && rect(b, line.child("deeds")).x >= mid.right()
+    }
+}
+
+test "the toolbar and the rows fit beside the sidebar in every window and both themes" {
+    for w in [820.0f32, 999.0, 1000.0, 1100.0, 1920.0] {
+        for active in ["off", "on"] {
+            for open in [false, true] {
+                let b = open_bench(w, 700.0, samples())
+                on(mut b.rig.model, .Stored(stored("on", active)), mut b.rig.orders)
+                on(mut b.rig.model, .OpenSide(open), mut b.rig.orders)
+                b.rig.model.snapshot.limit_bps = 1_047_552
+                b.rig.model.saved[LIMIT_ROW] = "1023"
+                b.rig.model.saved[LIMITER_ROW] = "on"
+                settle(mut b)
+                for i in 0..20 { input(mut b, .Tick { now_ns: 3_000_000_000 + i * 50_000_000 }) }
+                assert_no_overlap(b, w)
+            }
+        }
+    }
+}
+
+test "the toolbar has one order for all downloads, and dim buttons do nothing" {
+    let b = open_bench(1100.0, 680.0, samples())
+    settle(mut b)
+    click(mut b, tool_id("pause-all").child("press"))
+    click(mut b, tool_id("resume-all").child("press"))
+    click(mut b, tool_id("clear").child("press"))
+    assert b.rig.orders == [.PauseAll, .ResumeAll, .ClearCompleted]
+    let idle = open_bench(1100.0, 680.0, queue.Snapshot { items: [sample(1, "a.zip", .Failed, 5, 1)] })
+    settle(mut idle)
+    for key in ["pause-all", "resume-all", "clear"] {
+        assert idle.scene.rect_of(tool_id(key).child("press")).is_none()
+        click(mut idle, tool_id(key))
+    }
+    for msg in [Msg.PauseAll, .ResumeAll, .ClearCompleted] { on(mut idle.rig.model, msg.clone(), mut idle.rig.orders) }
+    assert idle.rig.orders.is_empty()
+}
+
+test "the pointer over a tool shows its name inside the window" {
+    let b = open_bench(820.0, 480.0, samples())
+    settle(mut b)
+    assert b.scene.rect_of(ui.key("root").child("tip")).is_none()
+    let r = rect(b, tool_id("clear").child("press"))
+    input(mut b, .Move { x: r.x + 10.0, y: r.y + 10.0 })
+    redraw(mut b)
+    let t = rect(b, ui.key("root").child("tip").child("box"))
+    assert shows(b, "Clear completed") && t.right() <= 820.0 && t.y >= r.y + 20.0
+    // It is only paint: the button under it still works.
+    click(mut b, tool_id("clear").child("press"))
+    assert b.rig.orders == [.ClearCompleted]
+}
+
+test "one click turns the limit on and off, and it keeps its speed" {
+    let limited = samples()
+    limited.limit_bps = 512 * 1024
+    limited.limiter = true
+    let b = open_bench(1100.0, 680.0, limited.clone())
+    settle(mut b)
+    assert shows(b, "Limit 512.0 KB/s") && b.scene.a11y.speak(tool_id("limit")).contains("checked")
+    click(mut b, tool_id("limit"))
+    assert b.rig.orders == [.Setting { key: "speed_limiter_on", value: "off" }] && shows(b, "Speed limit off")
+    limited.limiter = false
+    on(mut b.rig.model, .Arrived(limited), mut b.rig.orders)
+    assert b.rig.model.saved[LIMIT_ROW] == "512" && !switch_on(b.rig.model, LIMITER_ROW)
+    click(mut b, tool_id("limit"))
+    assert b.rig.orders[1] == .Setting { key: "speed_limiter_on", value: "on" } && b.rig.model.page == .Downloads
+}
+
+test "without a speed the limiter opens the place to write one, and a new limit turns it on" {
+    let m = Model {}
+    assert send(mut m, .FlipLimiter).is_empty() && m.page == .Settings && m.tab == .Queue
+    assert send(mut m, .Flip(LIMITER_ROW)).is_empty() && !switch_on(m, LIMITER_ROW)
+    let _ = send(mut m, .SettingText { row: LIMIT_ROW, text: "300" })
+    assert send(mut m, .ApplySetting(LIMIT_ROW)) == [.Limit { id: .None, bps: 307_200 }] && switch_on(m, LIMITER_ROW)
+    let _ = send(mut m, .SettingText { row: LIMIT_ROW, text: "" })
+    assert send(mut m, .ApplySetting(LIMIT_ROW)) == [.Limit { id: .None, bps: 0 }] && !switch_on(m, LIMITER_ROW)
+}
+
+test "a completed download is told once, and only when the user wants that" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "old.zip", .Complete), item(2, "b.zip", .Active)] }))
+    assert m.completed.is_empty()
+    let done = queue.Snapshot { items: [item(1, "old.zip", .Complete), item(2, "b.zip", .Complete), item(3, "tiny.txt", .Complete)] }
+    let _ = send(mut m, .Arrived(done.clone()))
+    let _ = send(mut m, .Arrived(done))
+    assert m.completed == ["b.zip", "tiny.txt"]
+    assert completed_words(["b.zip"]) == ("Download completed", "b.zip")
+    assert completed_words(["a", "b"]) == ("2 downloads completed", "a, b") && completed_words(["a", "b", "c", "d", "e"]).1 == "a, b, c and 2 more"
+
+    let d = Desktop { model: move m }
+    assert turn_with(mut d, true, [], false).said == "2 downloads completed: b.zip, tiny.txt" && d.model.completed.is_empty()
+    assert turn_with(mut d, true, [], true).said == ""
+    assert send(mut d.model, .Flip(NOTIFY_ROW)) == [.Setting { key: "notify_on_complete", value: "off" }]
+    let _ = send(mut d.model, .Arrived(queue.Snapshot { items: [item(4, "c.zip", .Active)] }))
+    let _ = send(mut d.model, .Arrived(queue.Snapshot { items: [item(4, "c.zip", .Complete)] }))
+    assert d.model.completed.is_empty()
+}

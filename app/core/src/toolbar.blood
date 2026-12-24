@@ -1,0 +1,114 @@
+namespace app.core
+
+const TOOL_GAP: f32 = 4.0
+/// How far under the top of the window the names of the buttons are.
+const TIP_Y: f32 = HEADER_H + TABS_H - 2.0
+
+pub fn can_pause_all(m: Model) -> bool { m.snapshot.items.any({ it => actions(it.status).pause }) }
+
+pub fn can_resume_all(m: Model) -> bool { m.snapshot.items.any({ it => it.status == .Paused }) }
+
+/// The speed that the limiter lets through while it is on. 0: the user has set none.
+pub fn wanted_limit(m: Model) -> u64 { parse_limit(m.saved[LIMIT_ROW]) ?? 0 }
+
+priv fn flip_limiter(mut m: Model, mut orders: Vec<queue.Order>) {
+    let on = !switch_on(m, LIMITER_ROW)
+    if on && wanted_limit(m) == 0 {
+        // There is nothing to turn on yet, and this is the place to write a speed.
+        m.page = .Settings
+        m.tab = .Queue
+        return
+    }
+    m.drafts[LIMITER_ROW] = switch_value(LIMITER_ROW, on)
+    save(mut m, LIMITER_ROW, mut orders)
+}
+
+/// The buttons for all downloads, from left to right: key, name, symbol, whether it can do anything, what it does.
+priv fn tools(m: Model) -> Vec<(str, str, str, bool, Msg)> {
+    [
+        ("pause-all", "Pause all", "pause.fill", can_pause_all(m), Msg.PauseAll)
+        ("resume-all", "Resume all", "play.fill", can_resume_all(m), .ResumeAll)
+        ("clear", "Clear completed", "checkmark", m.snapshot.items.any({ it => it.status == .Complete }), .ClearCompleted)
+    ]
+}
+
+/// The right end of the row with the tabs.
+priv fn toolbar(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { w: .Hug, gap: TOOL_GAP, align: .Center }) { mut v =>
+        limit_pill(m, p, mut v)
+        v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        for (key, name, symbol, can, press) in tools(m) { tool_button(p, mut v, key, name, symbol, can, press.clone()) }
+    }
+}
+
+/// Opens and closes the sidebar.
+priv fn side_button(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let open = side_open(m, v.width())
+    tool_button(p, mut v, "side", side_words(open), "line.3.horizontal", !m.snapshot.items.is_empty(), .OpenSide(!open))
+}
+
+priv fn side_words(open: bool) -> str { if open { "Hide the sidebar" } else { "Show the sidebar" } }
+
+priv fn limit_pill(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let on = switch_on(m, LIMITER_ROW)
+    let text = limit_words(m, v.width() >= SIDE_ROOM)
+    let base = face_of(p, .Plain)
+    let style = v.style(ui.Style {
+        font: aligned(p, WORDS, 13.0, .Center)
+        bg: .Some(if on { p.selected } else { ui.Color.clear() })
+        border: .Some(if on { p.lit } else { p.line })
+        hover_border: .Some(if on { p.lit } else { p.quiet })
+        color: .Some(if on { p.text } else { p.quiet })
+        corners: if p.inked() { .Sharp } else { .Capsule }
+        pad: ui.Insets.xy(12.0, 4.0)
+        ..base
+    })
+    v.button_box("limit", text, .Hug, .Fixed { pt: 26.0 }, style, .FlipLimiter)
+    v.describe_switch(on)
+    takes_paste(mut v)
+}
+
+priv fn limit_words(m: Model, wide: bool) -> str {
+    if !switch_on(m, LIMITER_ROW) { return if wide { "Speed limit off" } else { "Limit off" } }
+    let speed = speed_text(wanted_limit(m).to_f64())
+    if wide { "Limit $speed" } else { speed }
+}
+
+/// A button that is only a picture. While it can do nothing it is dim and takes no click.
+priv fn tool_button(p: Palette, mut v: ui.View<Msg>, key: str, name: str, symbol: str, enabled: bool, move press: Msg) {
+    if enabled {
+        icon_button(p, mut v, key, name, symbol, move press)
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H }, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, "icon", symbol, 16.0, p.disabled)
+    }
+}
+
+/// The name of the button under the pointer. It lies over everything, so the row of the tabs stays quiet.
+priv fn tool_tip(m: Model, mut v: ui.View<Msg>) {
+    let bar = ui.key("root").child("main").child("tabs")
+    let w = v.width()
+    if v.is_hovered(bar.child("side").child("press")) { tip(m, side_words(side_open(m, w)), PAD, mut v) }
+    if v.is_hovered(bar.child("tools").child("limit")) {
+        let limit = wanted_limit(m)
+        let text = if switch_on(m, LIMITER_ROW) { "Turn the speed limit off" } else if limit == 0 { "Set a speed limit" } else { "Limit all downloads to ${speed_text(limit.to_f64())}" }
+        tip(m, text, w, mut v)
+    }
+    for (key, name, _, _, _) in tools(m) { if v.is_hovered(bar.child("tools").child(key).child("press")) { tip(m, name, w, mut v) } }
+}
+
+/// `x` is where the tip begins. It moves to the left when the window ends before the tip.
+priv fn tip(m: Model, text: str, x: f32, mut v: ui.View<Msg>) {
+    let p = m.eclipse.inks(TIP_Y)
+    let face = font(p, WORDS, 12.0)
+    let long = std.f32.ceil(v.measure_text(text, face)) + 17.0
+    let left = std.num.min(x, v.width() - PAD - long)
+    v.stack("tip", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { overlay: true, blocks_input: false }), pad: ui.Insets { left, top: TIP_Y } }) { mut v =>
+        v.decorative()
+        let style = v.style(ui.Style { bg: .Some(p.raised.with_alpha(1.0)), border_w: 1.0, border: .Some(p.line), radius: p.round(4.0) })
+        v.row("box", ui.Box { w: .Fixed { pt: long }, h: .Fixed { pt: 24.0 }, align: .Center, style, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.text("text", text, v.style(ui.Style { font: face, color: .Some(p.text) }))
+        }
+    }
+}

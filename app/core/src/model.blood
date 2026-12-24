@@ -11,16 +11,24 @@ pub enum Page { Downloads, Settings }
 
 @derive(Copy, Eq, Show)
 pub enum Filter {
+    /// Every download.
     All
     /// Everything that is not completed, so also what waits for the user.
     Active
     Completed
+    /// Waits for its turn.
+    Queued
+    /// Goes on only with help of the user, so also an expired link.
+    Failed
 }
+
 
 @derive(Copy, Eq, Show)
 pub enum Dialog {
     None
     Add
+    /// Many links at once.
+    Batch
     Remove { id: i64 }
     /// A new link for a download whose link expired.
     Relink { id: i64 }
@@ -32,7 +40,7 @@ pub enum Deed { Pause, Resume, Relink, OpenPage, OpenFile, OpenFolder, Remove }
 
 /// The field that a chosen folder goes to.
 @derive(Copy, Eq, Show)
-pub enum Place { Add, Settings }
+pub enum Place { Add, Batch, Settings }
 
 /// What the window needs from Windows. `update` carries these out.
 @derive(Eq, Show)
@@ -102,7 +110,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 17
+pub const SETTINGS: u64 = 21
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -114,6 +122,13 @@ pub const BUTTON_ROW: u64 = 13
 pub const SMALLEST_ROW: u64 = 14
 pub const NOT_FROM_ROW: u64 = 15
 pub const HIDDEN_ROW: u64 = 16
+pub const AUTO_SORT_ROW: u64 = 17
+pub const CONCURRENT_ROW: u64 = 18
+pub const NOTIFY_ROW: u64 = 19
+/// Comes with each snapshot, like the limit itself.
+pub const LIMITER_ROW: u64 = 20
+/// These rows came after the theme, so their texts are behind its two.
+pub const LATE_ROWS: [u64; 3] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW]
 
 pub fn setting_key(row: u64) -> str {
     match row {
@@ -133,17 +148,21 @@ pub fn setting_key(row: u64) -> str {
         14 => "browser.smallest"
         15 => "browser.not_from"
         16 => "browser.hidden_on"
+        17 => "auto_sort_folders"
+        18 => "max_concurrent"
+        19 => "notify_on_complete"
+        20 => "speed_limiter_on"
         _ => ""
     }
 }
 
-/// The hidden theme has no row on the settings page, so its two texts come after those of the rows.
+/// The hidden theme has no row on the settings page, so its two texts come after those of the first rows.
 pub const MOON_UNLOCKED: str = "bloodmoon.unlocked"
 pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", ""]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off"]
 }
 
 pub struct Model {
@@ -151,7 +170,8 @@ pub struct Model {
     /// Places in `snapshot.items` that match the filter and the search, in order.
     pub shown: Vec<u64> = []
     /// How many downloads each `Filter` has, whatever the search says.
-    pub counts: [u64; 3] = [0; 3]
+    pub counts: [u64; 5] = [0; 5]
+    pub side: Side = Side {}
     /// For each download that runs, and for the selected one.
     pub histories: Vec<History> = []
     pub selected: Option<i64> = .None
@@ -162,6 +182,7 @@ pub struct Model {
     pub search: str = ""
     pub filter: Filter = .All
     pub page: Page = .Downloads
+    pub tab: SettingsTab = .General
     pub dialog: Dialog = .None
     pub scroll: f32 = 0.0
     pub add_url: str = ""
@@ -174,6 +195,7 @@ pub struct Model {
     pub add_headers: Vec<engine.Header> = []
     pub add_page_url: str = ""
     pub look: Look = Look {}
+    pub batch: BatchForm = BatchForm {}
     pub more: bool = false
     pub limit_draft: str = ""
     pub fresh_draft: str = ""
@@ -199,6 +221,10 @@ pub struct Model {
     /// Windows runs without animations.
     pub still: bool = false
     pub eclipse: Eclipse = Eclipse {}
+    /// Downloads that were completed since the last notification.
+    pub completed: Vec<str> = []
+    /// The first list only says what was completed before.
+    pub greeted: bool = false
 }
 
 @derive(Eq, Show)
@@ -230,7 +256,12 @@ pub enum Msg {
     /// A web page from the browser.
     OfferPage(Offered)
     Open(Page)
+    OpenTab(SettingsTab)
     Show(Filter)
+    /// Shows only this kind of file, and all of them after a second click.
+    ShowKind(engine.Category)
+    /// Whether the sidebar is open.
+    OpenSide(bool)
     Search(str)
     /// `row` counts the shown rows. `view_h` is the height of the list with a selection.
     Select { row: u64, view_h: f32 }
@@ -247,6 +278,13 @@ pub enum Msg {
     AskRemove
     Remove { delete_file: bool }
     AskAdd
+    AskBatch
+    /// The field for the next link of the batch.
+    BatchText(str)
+    BatchDir(str)
+    TakeBatchLine
+    EmptyBatch
+    ConfirmBatch
     AddUrl(str)
     AddDir(str)
     AddName(str)
@@ -283,9 +321,12 @@ pub enum Msg {
     /// A click on a switch.
     Flip(u64)
     FlipStartup
-    /// From the menu of the icon near the clock.
+    /// Also from the menu of the icon near the clock.
     PauseAll
     ResumeAll
+    ClearCompleted
+    /// The limit for all downloads on or off.
+    FlipLimiter
     /// The user closes the window.
     CloseWindow
 }
@@ -344,6 +385,8 @@ pub fn passes(filter: Filter, status: store.Status) -> bool {
         .All => true
         .Active => status != .Complete
         .Completed => status == .Complete
+        .Queued => status == .Queued
+        .Failed => status == .Failed || status == .NeedsRefresh
     }
 }
 
@@ -352,6 +395,8 @@ pub fn Filter.place(f: Filter) -> u64 {
         .All => 0
         .Active => 1
         .Completed => 2
+        .Queued => 3
+        .Failed => 4
     }
 }
 
@@ -397,13 +442,19 @@ pub fn can_limit(m: Model) -> bool {
 
 /// Shows the stored settings. `values` has the order of `setting_key`, and an empty text keeps
 /// the default. The total speed limit comes with each snapshot, so it is not part of `values`. After the rows come
-/// the texts of `MOON_UNLOCKED` and `MOON_ACTIVE`.
+/// the texts of `MOON_UNLOCKED` and `MOON_ACTIVE`, and then those of `LATE_ROWS`.
 pub fn Model.use_settings(mut m: Model, values: Vec<str>) {
     if values.len() >= LIMIT_ROW + 2 { m.eclipse.restore(if values[LIMIT_ROW + 1] == "on" { .Awake } else if values[LIMIT_ROW] == "on" { .Asleep } else { .Hidden }) }
     for row in 0..std.num.min(values.len(), LIMIT_ROW) {
         if values[row].is_empty() { continue }
         m.saved[row] = values[row].clone()
         m.drafts[row] = values[row].clone()
+    }
+    for i in 0..LATE_ROWS.len() {
+        let at = LIMIT_ROW + 2 + i
+        if at >= values.len() || values[at].is_empty() { continue }
+        m.saved[LATE_ROWS[i]] = values[at].clone()
+        m.drafts[LATE_ROWS[i]] = values[at].clone()
     }
 }
 
@@ -425,7 +476,9 @@ priv fn whole(text: str) -> Option<u64> {
 
 pub const HEADERS_ROW: u64 = 5
 
-priv fn is_switch(row: u64) -> bool { (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW }
+priv fn is_switch(row: u64) -> bool {
+    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW
+}
 
 /// Whether a switch is on, as the queue reads the stored text.
 pub fn switch_on(m: Model, row: u64) -> bool {
@@ -445,6 +498,10 @@ pub fn setting_problem(m: Model, row: u64) -> str {
     }
     if row == HEADERS_ROW { return headers_problem(text) }
     if row == SMALLEST_ROW { return if parse_smallest(text).is_some() { "" } else { "Use a number of MB, or leave it empty for all files." } }
+    if row == CONCURRENT_ROW {
+        if whole(text) is .Some(n) && n <= queue.MAX_CONCURRENT { return "" }
+        return "Use a number from 1 to ${queue.MAX_CONCURRENT}."
+    }
     if row < 1 || row > 3 { return "" }
     let most = engine.ConcurrencyOptions {}.max.to_u64()
     let low = if row > 1 { whole(m.saved[row - 1]) ?? 1 } else { 1 }
@@ -475,14 +532,14 @@ pub fn clamp_scroll(y: f32, rows: u64, view_h: f32) -> f32 {
 
 priv fn refilter(mut m: Model) {
     m.shown.clear()
-    m.counts = [0; 3]
+    m.counts = [0; 5]
+    m.side.kinds = [0; 5]
     let part = m.search.trim()
     let kept = false
     for i in 0..m.snapshot.items.len() {
         let status = m.snapshot.items[i].status
-        m.counts[Filter.All.place()] += 1
-        m.counts[if status == .Complete { Filter.Completed.place() } else { Filter.Active.place() }] += 1
-        let matches = passes(m.filter, status)
+        let right_kind = count_item(mut m, i)
+        let matches = right_kind && passes(m.filter, status)
             && (contains_folded(m.snapshot.items[i].name, part) || contains_folded(m.snapshot.items[i].url, part))
         if matches {
             m.shown.push(i)
@@ -513,6 +570,7 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
             if find(m, new.id) is .Some(i) && m.snapshot.items[i].status != new.status { m.eclipse.stamp(new.id) }
         }
     }
+    note_completed(mut m, snapshot)
     m.snapshot = snapshot
     refilter(mut m)
     use_news(mut m)
@@ -526,7 +584,7 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
 
 /// Between two whole snapshots. No download comes, goes or gets another status here.
 priv fn move_on(mut m: Model, move part: queue.Snapshot) {
-    if m.snapshot.update(move part) && !m.search.is_empty() { refilter(mut m) }
+    if m.snapshot.update(move part) { refilter(mut m) }
     use_news(mut m)
 }
 
@@ -535,6 +593,9 @@ priv fn use_news(mut m: Model) {
     let new_limit = limit_text(m.snapshot.limit_bps)
     if m.drafts[LIMIT_ROW] == old_limit { m.drafts[LIMIT_ROW] = new_limit.clone() }
     m.saved[LIMIT_ROW] = new_limit
+    let limiter = switch_value(LIMITER_ROW, m.snapshot.limiter)
+    m.saved[LIMITER_ROW] = limiter.clone()
+    m.drafts[LIMITER_ROW] = limiter
     remember_speeds(mut m)
     m.glides.aim(m.snapshot.items.view_of(), if m.panel { m.selected } else { .None }, if m.still || m.away { 0.0 } else { m.pixels })
     take_answer(mut m)
@@ -608,6 +669,7 @@ priv fn happened(mut m: Model, event: system.ShellEvent, mut orders: Vec<queue.O
     match event {
         .FolderChosen { path } => {
             if m.picking == .Some(.Add) { m.add_dir = path.clone() }
+            if m.picking == .Some(.Batch) { m.batch.dir = path.clone() }
             if m.picking == .Some(.Settings) {
                 m.drafts[0] = path.clone()
                 save(mut m, 0, mut orders)
@@ -626,6 +688,8 @@ priv fn save(mut m: Model, row: u64, mut orders: Vec<queue.Order>) {
     m.drafts[row] = value.clone()
     m.saved[row] = value.clone()
     if row == LIMIT_ROW {
+        // A new limit counts at once.
+        m.saved[LIMITER_ROW] = switch_value(LIMITER_ROW, (parse_limit(value) ?? 0) > 0)
         orders.push(.Limit { id: .None, bps: parse_limit(value) ?? 0 })
     } else {
         orders.push(.Setting { key: setting_key(row), value })
@@ -722,6 +786,16 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             if !shown && !m.offered.any({ o => o.url == page.url }) { m.offered.push(page) }
         }
         .Open(page) => m.page = page
+        .OpenTab(tab) => {
+            m.page = .Settings
+            m.tab = tab
+        }
+        .ShowKind(kind) => {
+            m.side.kind = if m.side.kind == .Some(kind) { .None } else { .Some(kind) }
+            m.scroll = 0.0
+            refilter(mut m)
+        }
+        .OpenSide(open) => m.side.open = .Some(open)
         .Show(filter) => {
             m.filter = filter
             m.scroll = 0.0
@@ -754,6 +828,12 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             m.dialog = .None
         }
         .AskAdd => ask_add(mut m, Offered { url: "" })
+        .AskBatch => ask_batch(mut m)
+        .BatchText(text) => type_batch(mut m, text)
+        .BatchDir(text) => m.batch.dir = text
+        .TakeBatchLine => if m.batch.draft.trim().is_empty() { add_batch(mut m, mut orders) } else { take_batch_line(mut m) }
+        .EmptyBatch => empty_batch(mut m)
+        .ConfirmBatch => add_batch(mut m, mut orders)
         .AddUrl(text) => {
             look_again(mut m, text)
             m.add_url = text
@@ -768,14 +848,18 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Sound(at) => m.look.sound = .Some(at)
         .Subtitle(at) => m.look.subtitle = at
         .MoreOptions => m.more = !m.more
-        .Paste => if m.dialog == .None { m.asks.push(.ReadClipboard) }
-        .Pasted(text) => if m.dialog == .None {
+        .Paste => if m.dialog == .None || m.dialog == .Batch { m.asks.push(.ReadClipboard) }
+        .Pasted(text) => if m.dialog == .Batch { take_batch(mut m, text) } else if m.dialog == .None {
             let link = first_line(text)
             if is_web_link(link) { ask_add(mut m, Offered { url: link }) } else { tell_user(mut m, "There is no web link in the clipboard.") }
         }
         .PickFolder(place) => if m.picking.is_none() {
             m.picking = .Some(place)
-            let typed = if place == .Add { m.add_dir.trim() } else { m.saved[0].clone() }
+            let typed = match place {
+                .Add => m.add_dir.trim()
+                .Batch => m.batch.dir.trim()
+                .Settings => m.saved[0].clone()
+            }
             m.asks.push(.ChooseFolder { start: typed })
         }
         .Happened(event) => happened(mut m, event, mut orders)
@@ -804,10 +888,12 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .SettingText { row, text } => if row < SETTINGS { m.drafts[row] = text }
         .ApplySetting(row) => save(mut m, row, mut orders)
         .FlipStartup => m.asks.push(.StartWithWindows { on: !m.startup })
-        .PauseAll => for item in m.snapshot.items { if actions(item.status).pause { orders.push(.Pause { id: item.id }) } }
-        .ResumeAll => for item in m.snapshot.items { if item.status == .Paused { orders.push(.Resume { id: item.id }) } }
+        .PauseAll => if can_pause_all(m) { orders.push(.PauseAll) }
+        .ResumeAll => if can_resume_all(m) { orders.push(.ResumeAll) }
+        .ClearCompleted => if m.snapshot.items.any({ it => it.status == .Complete }) { orders.push(.ClearCompleted) }
+        .FlipLimiter => flip_limiter(mut m, mut orders)
         .CloseWindow => {}
-        .Flip(row) => if is_switch(row) {
+        .Flip(row) => if row == LIMITER_ROW { flip_limiter(mut m, mut orders) } else if is_switch(row) {
             m.drafts[row] = switch_value(row, !switch_on(m, row))
             save(mut m, row, mut orders)
         }

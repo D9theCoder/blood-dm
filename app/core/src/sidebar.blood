@@ -1,0 +1,90 @@
+namespace app.core
+
+const SIDE_W: f32 = 184.0
+/// A window with this width has room for the sidebar beside the rows.
+const SIDE_ROOM: f32 = 1000.0
+const SIDE_ROW_H: f32 = 30.0
+
+/// The filters beside the list.
+@derive(Copy, Eq, Show)
+pub struct Side {
+    /// What the user wants. `.None`: open where there is room.
+    pub open: Option<bool> = .None
+    /// Shows only this kind of file.
+    pub kind: Option<engine.Category> = .None
+    /// How many downloads each of `engine.CATEGORIES` has under the filter by status.
+    pub kinds: [u64; 5] = [0; 5]
+}
+
+/// An empty list has nothing to filter.
+pub fn side_open(m: Model, window_w: f32) -> bool { !m.snapshot.items.is_empty() && (m.side.open ?? (window_w >= SIDE_ROOM)) }
+
+/// What the download is, as far as its name, its link or its tracks tell.
+pub fn kind_of(item: queue.Item) -> engine.Category {
+    let kind = engine.Category.of(if item.name.is_empty() { item.url } else { item.name })
+    if kind == .Other && item.film { .Video } else { kind }
+}
+
+/// Counts download `i` for both groups of filters: each number says what a click there would show. Returns whether the
+/// download has the kind that the user wants.
+priv fn count_item(mut m: Model, i: u64) -> bool {
+    let status = m.snapshot.items[i].status
+    let kind = kind_of(m.snapshot.items[i])
+    let right_kind = m.side.kind.is_none() || m.side.kind == .Some(kind)
+    if right_kind {
+        for f in [Filter.All, .Active, .Completed, .Queued, .Failed] { if passes(f, status) { m.counts[f.place()] += 1 } }
+    }
+    if passes(m.filter, status) {
+        for k in 0..engine.CATEGORIES.len() { if engine.CATEGORIES[k] == kind { m.side.kinds[k] += 1 } }
+    }
+    right_kind
+}
+
+/// `w` is how much of the sidebar shows now, while it opens or closes.
+priv fn sidebar(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = m.eclipse.inks(m.eclipse.top + h * 0.5)
+    v.stack("side", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: p.panel })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - 1.0, 0.0, 1.0, h), fill: p.line })
+        v.scroll("filters", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, top: 10.0, right: 11.0, bottom: 10.0 } }) { mut v =>
+            side_title(p, mut v, "status", "Status")
+            for (key, name, f) in [("all", "All", Filter.All), ("active", "Active", .Active), ("queued", "Queued", .Queued), ("completed", "Completed", .Completed), ("failed", "Failed", .Failed)] {
+                side_row(p, mut v, key, name, m.counts[f.place()], m.filter == f, .Show(f))
+            }
+            v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+            side_title(p, mut v, "kinds", "File type")
+            for k in 0..engine.CATEGORIES.len() {
+                let kind = engine.CATEGORIES[k]
+                side_row(p, mut v, kind.folder(), kind.label(), m.side.kinds[k], m.side.kind == .Some(kind), .ShowKind(kind))
+            }
+        }
+    }
+}
+
+priv fn side_title(p: Palette, mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v =>
+        line(mut v, "text", text, 120.0, font(p, STRONG, 12.0), p.quiet)
+    }
+}
+
+priv fn side_row(p: Palette, mut v: ui.View<Msg>, key: str, name: str, count: u64, on: bool, move press: Msg) {
+    let w = SIDE_W - 21.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: SIDE_ROW_H } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: font(p, WORDS, 0.0)
+            bg: .Some(if on { p.selected } else { ui.Color.clear() })
+            hover_bg: .Some(if on { p.selected } else { p.hover })
+            pressed_bg: .Some(p.line)
+            radius: p.round(6.0)
+            transition: QUICK
+        })
+        v.button_box("press", "$name, $count", .Fill, .Fill, style, move press)
+        if on { v.describe(ui.SELECTED, "") }
+        takes_paste(mut v)
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            line(mut v, "name", name, w - 64.0, font(p, if on { STRONG } else { WORDS }, 13.0), if on { p.text } else { p.quiet })
+            number(p, mut v, "count", "$count", 44.0, 12.0, if count == 0 { p.disabled } else if on { p.lit } else { p.quiet })
+        }
+    }
+}

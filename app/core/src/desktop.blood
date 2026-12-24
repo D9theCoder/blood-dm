@@ -110,6 +110,11 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
     if fresh {
         system.Tray.show(tray_tip(d.model.snapshot), items.any({ it => actions(it.status).pause }), items.any({ it => it.status == .Paused }))
     }
+    if !d.model.completed.is_empty() {
+        let (title, text) = completed_words(d.model.completed)
+        system.Tray.say(title, text)
+        d.model.completed.clear()
+    }
     while system.Tray.event() is .Some(event) {
         match event {
             .Open => reveal(mut d)
@@ -194,7 +199,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     if move running is .Some(part) {
         let old = d.model.snapshot
-        if !part.items.is_empty() || part.answer != old.answer || part.tools != old.tools || part.limit_bps != old.limit_bps || part.on_battery != old.on_battery {
+        if !part.items.is_empty() || part.answer != old.answer || part.tools != old.tools || part.limit_bps != old.limit_bps || part.limiter != old.limiter || part.on_battery != old.on_battery {
             changed = true
         }
         on(mut d.model, .Moved(part), mut d.orders)
