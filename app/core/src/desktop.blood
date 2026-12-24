@@ -149,7 +149,6 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         })
         sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale } })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
-        if !d.model.away && d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
@@ -173,8 +172,9 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             r.invalidate(ui.app.MAIN)
         }
         let now = std.sys.Clock.now()
-        let moving = moon_frame(mut desktop, now)
-        if moving { r.invalidate(ui.app.MAIN) }
+        let glided = desktop.model.glides.turn(now) && !desktop.model.away
+        let beats = moon_frame(mut desktop, now)
+        if glided || beats { r.invalidate(ui.app.MAIN) }
         if now >= due {
             due = now + TICK_MS.to_u64() * 1_000_000
             let was_away = desktop.model.away
@@ -187,14 +187,15 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
         send_orders(mut desktop, mail, bells)
-        r.set_idle_wait_ms(if moving { frame_wait_ms(now - turned) } else { (due - now) / 1_000_000 + 1 })
+        r.set_idle_wait_ms(turn_wait_ms(desktop.model, now - turned, due - now))
         turned = now
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }
 
 /// The next frame of the Blood Moon, when it has one. `ui` ends each frame at the next refresh of the screen, so a
-/// loop that never waits is exactly as fast as the screen at 60, 144 or 240 Hz. A timer would beat against it.
+/// loop that asks for a frame each turn and never waits is exactly as fast as the screen at 60, 144 or 240 Hz. A timer
+/// would beat against it.
 priv fn moon_frame(mut d: Desktop, now: u64) -> bool {
     if !d.model.moon_beats() {
         d.model.eclipse.unwind()
@@ -203,6 +204,13 @@ priv fn moon_frame(mut d: Desktop, now: u64) -> bool {
     d.model.eclipse.wind(now)
     on(mut d.model, .EclipseBeat, mut d.orders)
     true
+}
+
+/// How long the loop may sleep: not at all while the window moves by itself, else until the next tick. Springs, scrolls
+/// and transitions need nothing here. `ui` waits for the screen itself while one of them moves, and wakes the loop for
+/// each refresh. A shorter sleep would only make the loop run hot between two of them.
+priv fn turn_wait_ms(m: Model, last_ns: u64, left_ns: u64) -> u64 {
+    if !m.away && (m.glides.moving() || m.moon_beats()) { frame_wait_ms(last_ns) } else { left_ns / 1_000_000 + 1 }
 }
 
 /// How long the loop waits by itself between two frames. No screen has 1000 Hz, so a frame that was shorter had no

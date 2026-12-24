@@ -15,44 +15,74 @@ priv fn moving(done: u64) -> queue.Snapshot {
     }
 }
 
-test "a bar goes to its new length in even steps and then stops the clock" {
-    let m = Model { pixels: 1000.0 }
-    let _ = send(mut m, .Arrived(moving(100)))
-    assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, 0.1) == 0.1
-    let _ = send(mut m, .Arrived(moving(103)))
-    // Three pixels in four frames.
-    assert m.glides.wait_ms() == .Some(TICK_MS / 4)
-    let last: f32 = 0.0
-    for i in 0..4 {
-        let now = m.glides.at(1, .None, 0.103)
-        assert now > last && std.f32.abs(now - (0.1 + 0.003 * i.to_f64().to_f32() / 4.0)) < 0.0001
-        last = now
-        let _ = send(mut m, .Beat)
+test "a bar is where the clock says at any rate of the screen, and then rests" {
+    for rate in [60u64, 144, 165, 240] {
+        let m = Model { pixels: 1000.0 }
+        let _ = m.glides.turn(1_000_000_000)
+        let _ = send(mut m, .Arrived(moving(100)))
+        assert !m.glides.moving() && m.glides.at(1, .None, 0.1) == 0.1
+        let _ = send(mut m, .Arrived(moving(200)))
+        let frames: u64 = 0
+        let last: f32 = 0.0
+        while m.glides.moving() {
+            let now = m.glides.at(1, .None, 0.2)
+            let way = (frames * 1_000_000_000 / rate).to_f64() / GLIDE_NS.to_f64()
+            assert now > last && std.f32.abs(now - (0.1 + 0.1 * way.to_f32())) < 0.0001
+            last = now
+            frames += 1
+            // The picture changes with each frame, also with the last one.
+            assert m.glides.turn(1_000_000_000 + frames * 1_000_000_000 / rate)
+        }
+        assert frames >= rate / 4 && frames <= rate / 4 + 1
+        assert m.glides.at(1, .None, 0.2) == 0.2
+        assert !m.glides.turn(2_000_000_000)
     }
-    assert m.glides.at(1, .None, 0.103) == 0.103 && m.glides.wait_ms().is_none()
-    let _ = send(mut m, .Beat)
-    assert m.glides.wait_ms().is_none()
 }
 
 test "a new snapshot goes on from the place that the user sees" {
     let m = Model { pixels: 1000.0 }
     let _ = send(mut m, .Arrived(moving(100)))
     let _ = send(mut m, .Arrived(moving(200)))
-    for _ in 0..4 { let _ = send(mut m, .Beat) }
+    let _ = m.glides.turn(GLIDE_NS / 2)
     let seen = m.glides.at(1, .None, 0.2)
-    assert seen > 0.14 && seen < 0.16
+    assert seen > 0.149 && seen < 0.151
     let _ = send(mut m, .Arrived(moving(300)))
     assert m.glides.at(1, .None, 0.3) == seen
 }
 
-test "no clock runs for less than a pixel, for no news and without animations" {
+test "a clock that goes back moves nothing" {
+    let m = Model { pixels: 1000.0 }
+    let _ = m.glides.turn(500)
+    let _ = send(mut m, .Arrived(moving(100)))
+    let _ = send(mut m, .Arrived(moving(200)))
+    let _ = m.glides.turn(100)
+    assert m.glides.at(1, .None, 0.2) == 0.1
+}
+
+test "nothing moves for less than a pixel, for no news and without animations" {
     for (first, then, still) in [(500u64, 500u64, false), (500, 501, false), (100, 900, true)] {
         let m = Model { pixels: 900.0, still }
         let _ = send(mut m, .Arrived(moving(first)))
         let _ = send(mut m, .Arrived(moving(then)))
         let to = then.to_f64().to_f32() / 1000.0
-        assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, to) == to
+        assert !m.glides.moving() && m.glides.at(1, .None, to) == to
     }
+}
+
+test "the loop never waits while something moves, and sleeps until the next tick when nothing does" {
+    let m = Model { pixels: 1000.0 }
+    let _ = send(mut m, .Arrived(moving(100)))
+    assert turn_wait_ms(m, 6_000_000, 249_000_000) == 250
+    let _ = send(mut m, .Arrived(moving(200)))
+    // The end of a frame is the wait for the screen, whatever its rate.
+    for frame_ns in [16_666_667u64, 6_944_444, 6_060_606, 4_166_667] { assert turn_wait_ms(m, frame_ns, 249_000_000) == 0 }
+    // Without a screen no frame takes time, and the loop must not run hot.
+    assert turn_wait_ms(m, 20_000, 249_000_000) == 8
+    m.away = true
+    assert turn_wait_ms(m, 6_000_000, 100_000_000) == 101
+    m.away = false
+    let _ = m.glides.turn(GLIDE_NS)
+    assert turn_wait_ms(m, 6_000_000, 100_000_000) == 101
 }
 
 test "strands glide only while their panel is open" {
@@ -74,19 +104,11 @@ test "a download that ends still fills its bar" {
     end.items[0].status = .Complete
     end.items[0].lanes = []
     let _ = send(mut m, .Arrived(end.clone()))
-    assert m.glides.at(1, .None, 1.0) == 0.5 && m.glides.wait_ms().is_some()
-    for _ in 0..8 { let _ = send(mut m, .Beat) }
+    assert m.glides.at(1, .None, 1.0) == 0.5 && m.glides.moving()
+    let _ = m.glides.turn(GLIDE_NS)
     assert m.glides.at(1, .None, 1.0) == 1.0
     let _ = send(mut m, .Arrived(move end))
-    assert m.glides == Glides {}
-}
-
-test "each frame moves the picture by half a pixel or more" {
-    for pixels in [0.0f32, 0.9, 1.0, 1.9, 2.0, 3.9, 4.0, 15.9, 16.0, 800.0] {
-        let beats = beats_for(pixels)
-        assert beats == 0 || pixels / beats.to_f64().to_f32() >= 0.5
-        assert (beats == 0) == (pixels < 1.0)
-    }
+    assert m.glides == Glides { now_ns: GLIDE_NS, start_ns: GLIDE_NS, end_ns: GLIDE_NS }
 }
 
 test "a minimized window does not move, and shows the right place when it comes back" {
@@ -99,8 +121,8 @@ test "a minimized window does not move, and shows the right place when it comes 
     on(mut m, .Arrived(start.clone()), mut orders)
     m.away = true
     on(mut m, .Moved(later.clone()), mut orders)
-    assert m.glides.wait_ms().is_none() && m.glides.at(1, .None, 0.6) == part_of(later.items[0])
+    assert !m.glides.moving() && m.glides.at(1, .None, 0.6) == part_of(later.items[0])
     m.away = false
     on(mut m, .Moved(start), mut orders)
-    assert m.glides.wait_ms().is_some()
+    assert m.glides.moving()
 }

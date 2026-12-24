@@ -2,9 +2,8 @@ namespace app.core
 
 /// A length on its way from one snapshot to the next, as a part of the whole width.
 ///
-/// `View.spring` draws the window at the screen's rate for as long as it moves, and a download never
-/// stops moving. These lengths go on a clock of their own instead, which runs only while something
-/// moves by a pixel or more, and no faster than the eye needs.
+/// These lengths follow the clock, so they are as smooth as the screen at any rate. `View.spring` would never come to
+/// rest while a download runs. A glide does, when nothing moves by a pixel until the next snapshot.
 @derive(Copy, Eq, Show)
 pub struct Glide {
     pub id: i64
@@ -17,10 +16,15 @@ pub struct Glide {
 @derive(Eq, Show)
 pub struct Glides {
     priv all: Vec<Glide> = []
-    priv beat: u64 = 0
-    /// Frames until the next snapshot. 0 when everything is at its place.
-    priv beats: u64 = 0
+    /// The time of the newest frame.
+    priv now_ns: u64 = 0
+    priv start_ns: u64 = 0
+    /// When everything is at its place. Not after `now_ns`: nothing moves.
+    priv end_ns: u64 = 0
 }
+
+/// Snapshots come this often.
+const GLIDE_NS: u64 = 250_000_000
 
 /// Where a length is now, `to` when it does not glide.
 pub fn Glides.at(g: Glides, id: i64, strand: Option<u64>, to: f32) -> f32 {
@@ -29,16 +33,20 @@ pub fn Glides.at(g: Glides, id: i64, strand: Option<u64>, to: f32) -> f32 {
 }
 
 priv fn Glides.now(g: Glides, one: Glide) -> f32 {
-    if g.beat >= g.beats { return one.to }
-    one.from + (one.to - one.from) * g.beat.to_f64().to_f32() / g.beats.to_f64().to_f32()
+    if !g.moving() { return one.to }
+    let way = (g.now_ns - g.start_ns).to_f64() / (g.end_ns - g.start_ns).to_f64()
+    one.from + (one.to - one.from) * way.to_f32()
 }
 
-/// The time between two frames, while there is something to show.
-pub fn Glides.wait_ms(g: Glides) -> Option<i64> {
-    if g.beat < g.beats { .Some(TICK_MS / g.beats.to_i64()) } else { .None }
-}
+/// Whether the next frame of the screen shows something new.
+pub fn Glides.moving(g: Glides) -> bool { g.now_ns < g.end_ns }
 
-pub fn Glides.step(mut g: Glides) { g.beat = std.num.min(g.beat + 1, g.beats) }
+/// Goes on to the time `now_ns`. Answers whether the picture changed: the last frame shows the end of the way.
+pub fn Glides.turn(mut g: Glides, now_ns: u64) -> bool {
+    let moved = g.moving()
+    g.now_ns = std.num.max(g.now_ns, now_ns)
+    moved
+}
 
 /// Sets out for the lengths of a new snapshot. `pixels` is the width of the window.
 pub fn Glides.aim(mut g: Glides, items: [queue.Item], chosen: Option<i64>, pixels: f32) {
@@ -62,14 +70,8 @@ pub fn Glides.aim(mut g: Glides, items: [queue.Item], chosen: Option<i64>, pixel
         }
     }
     g.all = move next
-    g.beat = 0
-    g.beats = beats_for(most * pixels)
-}
-
-/// How many frames a way of `pixels` gets until the next snapshot: each frame moves at least half a pixel, and
-/// 32 frames a second look smooth at the speed of a bar.
-pub fn beats_for(pixels: f32) -> u64 {
-    if !(pixels >= 1.0) { 0 } else if pixels < 2.0 { 2 } else if pixels < 4.0 { 4 } else { 8 }
+    g.start_ns = g.now_ns
+    g.end_ns = if most * pixels >= 1.0 { g.now_ns + GLIDE_NS } else { g.now_ns }
 }
 
 pub fn part_of(item: queue.Item) -> f32 {

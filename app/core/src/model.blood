@@ -173,8 +173,6 @@ pub enum Msg {
     Tick
     /// Nothing but a turn of `update`, which moves the focus.
     Settle
-    /// The next frame of what moves with the downloads.
-    Beat
     /// The window in points, and how many pixels of the screen a point has.
     Sized { w: f32, h: f32, scale: f32 }
     /// The left button went down on a logo, and up again.
@@ -596,7 +594,6 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             look_behind(mut m, mut orders)
         }
         .Settle => {}
-        .Beat => m.glides.step()
         .Sized { w, h, scale } => {
             m.pixels = w * scale
             m.eclipse.w = w
