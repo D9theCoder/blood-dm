@@ -42,6 +42,7 @@ priv layer TestSleeper: std.sys.Clock {
 
 priv layer TestInbox: ipc.Inbox {
     fn add(_h: ipc.Handoff) -> u64 { 0 }
+    fn open_page(_h: ipc.Handoff) -> bool { false }
     fn state(_id: u64) -> Option<ipc.State> { .None }
     fn give_back(_id: u64) -> bool { false }
     fn refreshes() -> Vec<ipc.Refresh> { [] }

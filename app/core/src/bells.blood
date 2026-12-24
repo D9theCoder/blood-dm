@@ -110,12 +110,16 @@ priv layer Called(shifts: view Shifts, bells: view std.sync.Mutex<Bells>): film.
         film.Helper.join(job, order)
         shift_start(shifts, bells, .Joins)
     }
-    fn look_up(job: u64, url: str) -> () {
-        film.Helper.look_up(job, url)
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> () {
+        film.Helper.look_up(job, url, headers)
         shift_start(shifts, bells, .Pages)
     }
     fn hash(job: u64, path: str) -> () {
         film.Helper.hash(job, path)
+        shift_start(shifts, bells, .Hashes)
+    }
+    fn unpack(job: u64, archive: str, out: str) -> () {
+        film.Helper.unpack(job, archive, out)
         shift_start(shifts, bells, .Hashes)
     }
     fn progress(job: u64) -> u64 { film.Helper.progress(job) }

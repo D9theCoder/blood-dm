@@ -277,6 +277,10 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if Inbox.refreshed(id, handoff) { 204 } else { 404 }, "", "", now)
         return
     }
+    if c.route is .Page {
+        srv_answer(mut c, if Inbox.open_page(handoff) { 204 } else { 503 }, "", "", now)
+        return
+    }
     let id = Inbox.add(handoff)
     if id == 0 {
         srv_answer(mut c, 503, "", "", now)

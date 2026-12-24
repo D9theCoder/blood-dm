@@ -7,7 +7,7 @@ priv const GATE_MAX_HANDOFF_HEADERS: u64 = 100
 priv const GATE_MOZ: str = "moz-extension://"
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Origin, Add, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 } }
+priv enum Route { Ping, Origin, Add, Page, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 } }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -106,7 +106,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     let download = gate_id(target, "/v1/downloads/")
     let allow = if target == "/v1/ping" || target == "/v1/refreshes" { "GET" }
         else if download.is_some() { "GET, DELETE" }
-        else if target == "/v1/downloads" || target == "/v1/origins" || refresh.is_some() { "POST" }
+        else if target == "/v1/downloads" || target == "/v1/pages" || target == "/v1/origins" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
     let is_post = head.method is .Post
     let may = match head.method {
@@ -130,7 +130,8 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     if f.content_length == 0 { return gate_refuse(411) }
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
-    let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if target == "/v1/origins" { .Origin } else { .Add }
+    let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if target == "/v1/origins" { .Origin }
+        else if target == "/v1/pages" { .Page } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 

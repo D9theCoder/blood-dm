@@ -28,6 +28,8 @@ pub struct Version {
     pub codecs: str = ""
     /// The film has this one unless the user chooses.
     pub is_default: bool = false
+    /// A picture whose sound is a track of its own, so it needs ffmpeg.
+    pub joins: bool = false
     /// An estimate from the bandwidth and the length.
     pub size: Option<u64> = .None
 }
@@ -170,7 +172,8 @@ priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Versi
         } else {
             .None
         }
-        out.push(Version { pick, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size })
+        let joins = kind == .Video && !t.audio_group.is_empty() && m.tracks.any({ a => a.kind == .Audio && a.audio_group == t.audio_group })
+        out.push(Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size })
     }
     if kind == .Video {
         out.sort_by { a, b =>

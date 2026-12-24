@@ -193,3 +193,19 @@ test "no ring gets lost between two tasks, however they meet" {
         }
     }
 }
+
+test "a page from the browser reaches the window once, and not after the end" {
+    let m = Mailbox.new()
+    let h = handoff("https://h/watch")
+    h.file_name = .Some("Title")
+    h.headers = [engine.Header { name: "Cookie", value: "a=b" }]
+    assert m.open_page(offered_page(h))
+    let pages = m.take_news().pages
+    assert pages == [Offered { url: "https://h/watch", name: "Title", headers: h.headers.clone(), page_url: "https://page.example/" }]
+    assert m.take_news().pages.is_empty()
+    for _ in 0..MOST_PAGES { assert m.open_page(offered_page(h)) }
+    assert !m.open_page(offered_page(h))
+    let _ = m.take_news()
+    let _ = m.close()
+    assert !m.open_page(offered_page(h))
+}

@@ -1,0 +1,194 @@
+namespace film
+
+/// How often a page may send the look to another page.
+priv const MAX_FORWARDS: u32 = 3
+/// How many players of one page are tried. yt-dlp needs seconds for each.
+priv const MAX_CANDIDATES: u32 = 6
+priv const MAX_FOUND_LINKS: u64 = 40
+
+/// How far a look inside of web pages is.
+priv struct Hunt {
+    /// The last web page that was read. Empty: none yet.
+    page: str = ""
+    /// What the server of `page` may see.
+    headers: Vec<engine.Header> = []
+    title: str = ""
+    links: Vec<webpage.Link> = []
+    /// What the page plays and nobody has tried yet, the best last.
+    left: Vec<webpage.Link> = []
+    forwards: u32 = 0
+    tried: u32 = 0
+    /// The film's address is from `left`.
+    trying: bool = false
+    /// The addresses that yt-dlp had already. The player inside of a page of a video site is mostly that page again.
+    asked: Vec<str> = []
+    /// Why yt-dlp found nothing.
+    note: str = ""
+    /// One of the players was copy-protected.
+    protected: str = ""
+}
+
+/// Whether the path of an address ends like a file, so that nobody has to ask the server what it is.
+pub fn is_file_link(url: str) -> bool {
+    let (stem, ending) = split_name(std.text.ascii_lower_str(engine.filename_from_url(url.trim()) ?? ""))
+    if stem.is_empty() { return false }
+    for known in [
+        "zip", "rar", "7z", "gz", "tgz", "bz2", "xz", "zst", "tar", "iso", "img", "dmg", "exe", "msi", "msix", "apk", "deb", "rpm", "appimage", "jar", "cab"
+        "pdf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "csv", "txt", "torrent", "bin"
+        "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "mpg", "mpeg", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"
+        "jpg", "jpeg", "png", "gif", "webp", "svg", "psd", "m3u8", "mpd"
+    ] {
+        if ending == known { return true }
+    }
+    false
+}
+
+/// Goes to a new address: a page of a video site to yt-dlp, everything else to its server.
+priv fn visit(mut f: Film, now_ns: u64, url: str, headers: Vec<engine.Header>) needs { transport.Transport, disk.Disk, Helper } {
+    f.job.url = url.clone()
+    f.job.headers = headers.clone()
+    f.headers = headers.clone()
+    if webpage.is_video_site(url) && !is_file_link(url) && f.hunt.asked.is_empty() { ask_site(mut f, now_ns) } else { load(mut f, now_ns, true) }
+}
+
+priv fn ask_site(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    if webpage.is_playlist(f.job.url) {
+        f.offer = .Some(.Failed { reason: PLAYLIST.clone() })
+        return
+    }
+    if !Helper.has_yt_dlp() {
+        f.offer = .Some(.NeedsTools { yt_dlp: true, ffmpeg: !Helper.has_ffmpeg() })
+        return
+    }
+    f.hunt.asked.push(f.job.url.clone())
+    ask_page(mut f, now_ns)
+}
+
+priv fn load(mut f: Film, now_ns: u64, page: bool) {
+    f.stage = .Loading
+    f.first = Fetch { url: f.job.url.clone(), headers: f.job.headers.clone(), peek: true, page, time_ns: now_ns }
+}
+
+/// The start of a web page is here.
+priv fn on_page(mut f: Film, now_ns: u64, url: str, html: str) needs { transport.Transport, disk.Disk, Helper } {
+    let seen = webpage.scan(html, url)
+    f.hunt.page = url.clone()
+    // These went through every redirect.
+    f.hunt.headers = f.first.headers.clone()
+    if !seen.title.trim().is_empty() { f.hunt.title = seen.title.trim() }
+    for link in seen.links {
+        if f.hunt.links.len() < MAX_FOUND_LINKS && !f.hunt.links.any({ l => l.url == link.url }) { f.hunt.links.push(link.clone()) }
+    }
+    f.hunt.left = seen.media.clone()
+    f.hunt.left.reverse()
+    // A short address can lead to a video site.
+    if webpage.is_video_site(url) && f.hunt.asked.is_empty() {
+        f.job.url = webpage.single_video(url)
+        f.job.headers = f.hunt.headers.clone()
+        ask_site(mut f, now_ns)
+        return
+    }
+    if f.hunt.left.is_empty() && seen.forward is .Some(to) && to != url && f.hunt.forwards < MAX_FORWARDS {
+        f.hunt.forwards += 1
+        let target = webpage.single_video(webpage.direct_link(to) ?? to.clone())
+        visit(mut f, now_ns, target, engine.redirect_headers(f.hunt.headers, url, target))
+        return
+    }
+    try_next(mut f, now_ns)
+}
+
+/// Goes on after an address that gave no film. `false`: there is nothing left to try, and `end` or `Hunt.note` says why.
+priv fn look_on(mut f: Film, now_ns: u64, end: download.End) -> bool needs { transport.Transport, disk.Disk, Helper } {
+    if end is .Paused { return false }
+    let reason = if end is .Failed { reason } { reason.clone() } else { "" }
+    if reason.starts_with(COPY_PROTECTED) {
+        if !f.hunt.trying {
+            f.hunt.note = reason
+            return false
+        }
+        f.hunt.protected = reason.clone()
+    }
+    let from_yt_dlp = f.stage == .Asking
+    if from_yt_dlp && reason != NO_VIDEO { f.hunt.note = reason }
+    if f.hunt.page.is_empty() {
+        if !from_yt_dlp { return false }
+        // The page can still show something by itself.
+        load(mut f, now_ns, true)
+        return true
+    }
+    try_next(mut f, now_ns)
+    true
+}
+
+/// Tries the next player of the page, then yt-dlp with the page itself, and else offers what the page links to.
+priv fn try_next(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    fetch_stop(mut f.first)
+    for l in mut f.lists { fetch_stop(mut l.fetch) }
+    f.lists.clear()
+    f.tracks.clear()
+    f.manifest = media.Manifest {}
+    f.job.plan = Plan {}
+    f.job.name = ""
+    f.hunt.trying = false
+    while f.hunt.tried < MAX_CANDIDATES {
+        let link = f.hunt.left.pop() ?? break
+        let target = webpage.single_video(link.url)
+        if link.kind == .Embed && f.hunt.asked.contains(target) { continue }
+        f.hunt.tried += 1
+        f.hunt.trying = true
+        f.job.url = target
+        f.job.headers = player_headers(f.hunt.headers, f.hunt.page, f.job.url)
+        f.headers = f.job.headers.clone()
+        if link.kind == .Embed { ask_site(mut f, now_ns) } else { load(mut f, now_ns, false) }
+        return
+    }
+    if !f.hunt.protected.is_empty() {
+        f.offer = .Some(.Failed { reason: f.hunt.protected.clone() })
+        return
+    }
+    f.job.url = f.hunt.page.clone()
+    f.job.headers = f.hunt.headers.clone()
+    let there = Helper.has_yt_dlp()
+    if there && f.hunt.asked.is_empty() {
+        f.hunt.asked.push(f.job.url.clone())
+        ask_page(mut f, now_ns)
+        return
+    }
+    f.offer = .Some(.Page { title: f.hunt.title.clone(), links: f.hunt.links.clone(), no_yt_dlp: !there, note: f.hunt.note.clone() })
+}
+
+/// What a browser sends for a player on `page`: cookies for the same origin only, and where the request comes from.
+priv fn player_headers(headers: Vec<engine.Header>, page: str, url: str) -> Vec<engine.Header> {
+    let out = engine.redirect_headers(headers, page, url)
+    out.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "referer") })
+    out.push(engine.Header { name: "Referer", value: page[..page.find("#") ?? page.len()].clone() })
+    out
+}
+
+/// The title of the page, when the address of a manifest says nothing.
+priv fn name_for(f: Film, url: str) -> str {
+    let (stem, _) = split_name(engine.filename_from_url(url) ?? "")
+    let title = clean_name(f.hunt.title)
+    if says_nothing(stem) && !f.hunt.title.is_empty() && !title.is_empty() { title } else { name_from(url) }
+}
+
+/// The name that the server gives, else the one in the address, else the title of the page.
+priv fn file_name_for(f: Film, head: transport.Head, url: str, kind: str) -> str {
+    let disposition = header(head, "content-disposition")
+    let name = engine.choose_filename(disposition, url)
+    let says = disposition is .Some(d) && engine.filename_from_disposition(d).is_some()
+    if says || f.hunt.title.is_empty() { return name }
+    let (stem, own) = split_name(engine.filename_from_url(url) ?? "")
+    let title = clean_name(f.hunt.title)
+    if title.is_empty() || !says_nothing(stem) { return name }
+    let ending = if is_file_link("https://x/a.$own") { own } else {
+        match kind[..kind.find(";") ?? kind.len()].trim() {
+            "video/mp4" => "mp4"
+            "video/webm" => "webm"
+            "audio/mpeg" => "mp3"
+            "audio/mp4" => "m4a"
+            _ => ""
+        }
+    }
+    if ending.is_empty() { title } else { "$title.$ending" }
+}

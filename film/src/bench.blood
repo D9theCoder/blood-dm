@@ -8,8 +8,9 @@ priv const GONE_MS: i64 = 3000
 
 priv enum Request {
     Join { order: remux.Order }
-    LookUp { url: str }
+    LookUp { url: str, headers: Vec<engine.Header> }
     Hash { path: str }
+    Unpack { archive: str, out: str }
 }
 
 priv struct Waiting {
@@ -59,29 +60,44 @@ pub fn Signals.new() -> Signals {
     }
 }
 
-priv fn ffmpeg_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program } {
-    let own = bench.with({ mut j => j.tools.ffmpeg.clone() })
-    if own.is_empty() { system.Program.find("ffmpeg") } else { .Some(own) }
+priv fn ffmpeg_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program, std.sys.Fs } {
+    program_path(bench.with({ mut j => j.tools.ffmpeg.clone() }), bench.with({ mut j => j.tools.data.clone() }), .Ffmpeg)
 }
 
-priv fn yt_dlp_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program } {
-    let own = bench.with({ mut j => j.tools.yt_dlp.clone() })
-    if own.is_empty() { system.Program.find("yt-dlp") } else { .Some(own) }
+priv fn yt_dlp_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program, std.sys.Fs } {
+    program_path(bench.with({ mut j => j.tools.yt_dlp.clone() }), bench.with({ mut j => j.tools.data.clone() }), .YtDlp)
+}
+
+/// The place that the user named, then what blood-dm has installed, then beside the app or in the PATH.
+priv fn program_path(named: str, data: str, tool: kit.Tool) -> Option<str> needs { system.Program, std.sys.Fs } {
+    if !named.is_empty() { return .Some(named.clone()) }
+    if !data.is_empty() {
+        let own = kit.tool_path(tools_folder(data), tool)
+        if (try std.sys.Fs.exists(own)).ok() ?? false { return .Some(own) }
+    }
+    system.Program.find(match tool {
+        .Ffmpeg => "ffmpeg"
+        .YtDlp => "yt-dlp"
+    })
 }
 
 /// `Helper` over this PC.
-pub layer Helper.Programs(bench: view std.sync.Mutex<Bench>, signals: view Signals): Helper needs { system.Program, std.sys.Clock } {
+pub layer Helper.Programs(bench: view std.sync.Mutex<Bench>, signals: view Signals): Helper needs { system.Program, std.sys.Fs, std.sys.Clock } {
     fn use_tools(tools: Tools) -> () { bench.with({ mut j => j.tools = tools.clone() }) }
     fn has_ffmpeg() -> bool { ffmpeg_path(bench).is_some() }
     fn has_yt_dlp() -> bool { yt_dlp_path(bench).is_some() }
     fn join(job: u64, order: remux.Order) -> () {
         bench.with({ mut j => j.joins.waiting.push(Waiting { job, request: .Join { order: order.clone() } }) })
     }
-    fn look_up(job: u64, url: str) -> () {
-        bench.with({ mut j => j.pages.waiting.push(Waiting { job, request: .LookUp { url: url.clone() } }) })
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> () {
+        bench.with({ mut j => j.pages.waiting.push(Waiting { job, request: .LookUp { url: url.clone(), headers: headers.clone() } }) })
     }
     fn hash(job: u64, path: str) -> () {
         bench.with({ mut j => j.hashes.waiting.push(Waiting { job, request: .Hash { path: path.clone() } }) })
+    }
+    fn unpack(job: u64, archive: str, out: str) -> () {
+        // The installation of programs is rare, so it shares a task with the hashes.
+        bench.with({ mut j => j.hashes.waiting.push(Waiting { job, request: .Unpack { archive: archive.clone(), out: out.clone() } }) })
     }
     fn progress(job: u64) -> u64 {
         if bench.with({ mut j => j.joins.running == .Some(job) }) { signals.progress.load(.Acquire) } else { 0 }
@@ -152,11 +168,12 @@ pub fn join_parts(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.
 }
 
 /// Reads web pages until `end`.
-pub fn read_pages(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Program, std.sys.Clock } {
+pub fn read_pages(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>)
+    needs { system.Program, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !end.load(.Acquire) {
         let next = bench.with({ mut j => line_next(mut j.pages, signals.stop_page) })
-        if next is .Some(w) && w.request is .LookUp { url } {
-            let answer = read_page(bench, signals, url)
+        if next is .Some(w) && w.request is .LookUp { url, headers } {
+            let answer = read_page(bench, signals, url, headers)
             bench.with({ mut j => line_done(mut j.pages, mut j.finished, w.job, answer.clone()) })
         } else {
             std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
@@ -164,12 +181,16 @@ pub fn read_pages(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.
     }
 }
 
-/// Hashes files until `end`.
-pub fn hash_files(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Digest, std.sys.Clock } {
+/// Hashes files and unpacks archives until `end`.
+pub fn hash_files(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Digest, std.sys.Fs, std.sys.Clock } {
     while !end.load(.Acquire) {
         let next = bench.with({ mut j => line_next(mut j.hashes, signals.stop_hash) })
-        if next is .Some(w) && w.request is .Hash { path } {
-            let answer = hash_file(signals, path)
+        if next is .Some(w) {
+            let answer: Answer = match w.request {
+                .Hash { path } => hash_file(signals, path)
+                .Unpack { archive, out } => unpack_file(signals, archive, out)
+                _ => .NotHashed { detail: "no hash was asked for" }
+            }
             bench.with({ mut j => line_done(mut j.hashes, mut j.finished, w.job, answer.clone()) })
         } else {
             std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
@@ -190,12 +211,14 @@ priv fn join_order(bench: std.sync.Mutex<Bench>, signals: Signals, order: remux.
     }
 }
 
-priv fn read_page(bench: std.sync.Mutex<Bench>, signals: Signals, url: str) -> Answer needs { system.Program } {
+priv fn read_page(bench: std.sync.Mutex<Bench>, signals: Signals, url: str, headers: Vec<engine.Header>) -> Answer
+    needs { system.Program, std.sys.Fs, std.sys.Random } {
     let .Some(program) = yt_dlp_path(bench) else {
         return .NotFound { error: .Failed { detail: "yt-dlp.exe was not found" } }
     }
+    let tools = bench.with({ mut j => j.tools.clone() })
     try {
-        .Found { found: extract.look_up(program, url, bench.with({ mut j => j.tools.proxy.clone() }), signals.stop_page)? }
+        .Found { found: extract.look_up(program, url, headers, private_folder(tools.data), tools.proxy, signals.stop_page)? }
     } catch {
         e => .NotFound { error: e }
     }
@@ -209,5 +232,15 @@ priv fn hash_file(signals: Signals, path: str) -> Answer needs { system.Digest }
         system.DigestError.NotFound { .. } => .NotHashed { detail: "not found: $path" }
         system.DigestError.Denied { .. } => .NotHashed { detail: "access denied: $path" }
         system.DigestError.Io { detail } => .NotHashed { detail }
+    }
+}
+
+priv fn unpack_file(signals: Signals, archive: str, out: str) -> Answer needs { std.sys.Fs } {
+    try {
+        kit.unpack(archive, out, signals.stop_hash)?
+        .Unpacked
+    } catch {
+        kit.UnpackError.Stopped => .NotUnpacked { detail: "stopped" }
+        kit.UnpackError.Failed { detail } => .NotUnpacked { detail }
     }
 }

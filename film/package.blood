@@ -1,17 +1,19 @@
 /// Takes a video page or manifest to one finished file: finds the tracks, downloads them and has them joined.
 Package {
     name: "film"
-    caps: [.Fs]
+    caps: [.Fs, .Random]
     deps: [
         Dep { name: "disk" }
         Dep { name: "download" }
         Dep { name: "engine" }
-        Dep { name: "extract" }
+        Dep { name: "extract", caps: [.Fs, .Random] }
+        Dep { name: "kit", caps: [.Fs] }
         Dep { name: "media" }
         Dep { name: "remux", caps: [.Fs] }
         Dep { name: "stream" }
         Dep { name: "system" }
         Dep { name: "transport" }
+        Dep { name: "webpage" }
     ]
     test_deps: [Dep { name: "transport.scripted" }]
     test_caps: [.Fs]

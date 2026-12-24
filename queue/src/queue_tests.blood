@@ -637,7 +637,7 @@ test "orders for unknown downloads do nothing" {
         q.order(mut s, 0, .Prioritize { id: 9, priority: 1 })?
         q.order(mut s, 0, .Limit { id: .Some(9), bps: 1 })?
         q.order(mut s, 0, .Refresh { id: 9, url: "https://a.example/" })?
-        assert q.snapshot(0) == Snapshot {}
+        assert q.snapshot(0) == Snapshot { tools: q.shown_tools.clone() }
         assert s.get_setting("limit.9")?.is_none()
     }
 }

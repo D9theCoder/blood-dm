@@ -44,6 +44,17 @@ pub enum Ask {
     ReadClipboard
 }
 
+/// A link for the add dialog, with what the browser knows about it.
+@derive(Eq, Show)
+pub struct Offered {
+    pub url: str
+    /// The title of the page.
+    pub name: str = ""
+    /// They can hold cookies, so they stay in memory.
+    pub headers: Vec<engine.Header> = []
+    pub page_url: str = ""
+}
+
 /// Speeds over the last minute, oldest first.
 @derive(Eq, Show)
 pub struct Speeds {
@@ -141,6 +152,11 @@ pub struct Model {
     pub add_dir: str = ""
     pub add_name: str = ""
     pub add_sum: str = ""
+    /// `add_name` is the title of a page, so it has no ending such as `.mp4`.
+    pub add_title: bool = false
+    /// From the browser, for `add_url` only.
+    pub add_headers: Vec<engine.Header> = []
+    pub add_page_url: str = ""
     pub look: Look = Look {}
     pub more: bool = false
     pub limit_draft: str = ""
@@ -148,7 +164,7 @@ pub struct Model {
     pub saved: Vec<str> = default_settings()
     pub drafts: Vec<str> = default_settings()
     /// Links from other program starts that wait for the add dialog.
-    pub offered: Vec<str> = []
+    pub offered: Vec<Offered> = []
     /// Why something in the background does not work. Empty when all is well.
     pub trouble: str = ""
     /// What came of a click, for a few seconds.
@@ -191,6 +207,8 @@ pub enum Msg {
     Trouble(str)
     /// A link from another program start.
     Offer(str)
+    /// A web page from the browser.
+    OfferPage(Offered)
     Open(Page)
     Show(Filter)
     Search(str)
@@ -220,6 +238,11 @@ pub enum Msg {
     Subtitle(Option<u64>)
     MoreOptions
     ConfirmAdd
+    /// Adds the link as it is, although nobody found a file or a video there.
+    AddAnyway
+    /// Goes on with one of the files that the page links to.
+    FollowLink(u64)
+    InstallTools
     CloseDialog
     Paste
     /// The text from the clipboard.
@@ -286,7 +309,22 @@ pub fn Filter.place(f: Filter) -> u64 {
     }
 }
 
-pub fn can_add(m: Model) -> bool { is_web_link(m.add_url) && sum_problem(m.add_sum).is_empty() }
+/// Whether the link is known to be a file or a video. A web page is never added by itself.
+pub fn can_add(m: Model) -> bool {
+    if !is_web_link(m.add_url) || !sum_problem(m.add_sum).is_empty() { return false }
+    match m.look.offer {
+        .Some(.File { .. }) => true
+        .Some(.Film { .. }) => !lacks_ffmpeg(m)
+        .Some(_) => false
+        // Nobody has to wait for the answer when the link says what it is.
+        .None => film.is_file_link(m.add_url)
+    }
+}
+
+/// Whether the user may add the link although the look at it found nothing.
+pub fn can_add_anyway(m: Model) -> bool {
+    is_web_link(m.add_url) && sum_problem(m.add_sum).is_empty() && (m.look.offer is .Some(.Page { .. }) || m.look.offer is .Some(.Failed { .. }))
+}
 
 /// What is wrong with a checksum. Empty when it is one, or when there is none.
 pub fn sum_problem(text: str) -> str {
@@ -537,10 +575,13 @@ priv fn save(mut m: Model, row: u64, mut orders: Vec<queue.Order>) {
     }
 }
 
-priv fn ask_add(mut m: Model, url: str) {
+priv fn ask_add(mut m: Model, what: Offered) {
     m.more = false
-    m.add_url = url.clone()
-    m.add_name = ""
+    m.add_url = what.url.clone()
+    m.add_name = what.name.clone()
+    m.add_title = !what.name.is_empty()
+    m.add_headers = what.headers.clone()
+    m.add_page_url = what.page_url.clone()
     m.add_sum = ""
     // A link that is there already needs no rest.
     m.look = Look { rested: REST_TICKS }
@@ -554,8 +595,8 @@ pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
     if m.dialog != .Add { stop_looking(mut m, mut orders) }
     // One link after the other: a second link must not replace what the user is typing.
     if m.dialog == .None && !m.offered.is_empty() {
-        let url = m.offered.remove(0) ?? ""
-        ask_add(mut m, url)
+        let next = m.offered.remove(0) ?? Offered { url: "" }
+        ask_add(mut m, next)
     }
     // The logo is behind the dialog now.
     if m.dialog != .None && m.eclipse.pressed { m.eclipse.let_go() }
@@ -617,7 +658,11 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             if m.dialog == .Add && m.add_dir.is_empty() { m.add_dir = m.saved[0].clone() }
         }
         .Trouble(text) => m.trouble = text
-        .Offer(url) => m.offered.push(url)
+        .Offer(url) => m.offered.push(Offered { url })
+        .OfferPage(page) => {
+            let shown = m.dialog == .Add && m.add_url.trim() == page.url
+            if !shown && !m.offered.any({ o => o.url == page.url }) { m.offered.push(page) }
+        }
         .Open(page) => m.page = page
         .Show(filter) => {
             m.filter = filter
@@ -650,13 +695,16 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             orders.push(.Remove { id, delete_file })
             m.dialog = .None
         }
-        .AskAdd => ask_add(mut m, "")
+        .AskAdd => ask_add(mut m, Offered { url: "" })
         .AddUrl(text) => {
             look_again(mut m, text)
             m.add_url = text
         }
         .AddDir(text) => m.add_dir = text
-        .AddName(text) => m.add_name = text
+        .AddName(text) => {
+            m.add_name = text
+            m.add_title = false
+        }
         .AddSum(text) => m.add_sum = text
         .Quality(at) => m.look.quality = .Some(at)
         .Sound(at) => m.look.sound = .Some(at)
@@ -665,7 +713,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Paste => if m.dialog == .None { m.asks.push(.ReadClipboard) }
         .Pasted(text) => if m.dialog == .None {
             let link = first_line(text)
-            if is_web_link(link) { ask_add(mut m, link) } else { tell_user(mut m, "There is no web link in the clipboard.") }
+            if is_web_link(link) { ask_add(mut m, Offered { url: link }) } else { tell_user(mut m, "There is no web link in the clipboard.") }
         }
         .PickFolder(place) => if m.picking.is_none() {
             m.picking = .Some(place)
@@ -674,17 +722,10 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .Happened(event) => happened(mut m, event, mut orders)
         .CloseNotice => m.notice = ""
-        .ConfirmAdd => if m.dialog == .Add && can_add(m) {
-            let name = m.add_name.trim()
-            orders.push(.Add {
-                url: m.add_url.trim()
-                dir: m.add_dir.trim()
-                name: if name.is_empty() { .None } else { .Some(name) }
-                film: film_of(m)
-                sha256: m.add_sum.trim()
-            })
-            m.dialog = .None
-        }
+        .ConfirmAdd => if m.dialog == .Add && can_add(m) { add_link(mut m, mut orders) }
+        .AddAnyway => if m.dialog == .Add && can_add_anyway(m) { add_link(mut m, mut orders) }
+        .FollowLink(at) => follow_link(mut m, at)
+        .InstallTools => if !m.snapshot.tools.work.running { orders.push(.InstallTools) }
         .CloseDialog => m.dialog = .None
         .Prioritize(step) => if m.selected_at() is .Some(at) && m.actions().tune {
             let item = m.snapshot.items[at]

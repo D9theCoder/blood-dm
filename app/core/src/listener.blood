@@ -8,6 +8,7 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
     fn add(h: ipc.Handoff) -> u64 {
         if ask(mail, bells, .Add { what: addition(h) }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
     }
+    fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }
     fn state(id: u64) -> Option<ipc.State> {
         let known = known_id(id)?
         if ask(mail, bells, .State { id: known }, ANSWER_NS) is .State { state } { .Some(state) } else { .None }
@@ -32,6 +33,10 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
 
 /// The id comes from outside, and the store counts in `i64`.
 priv fn known_id(id: u64) -> Option<i64> { if id > std.i64.MAX.to_u64() { .None } else { .Some(id.to_i64()) } }
+
+priv fn offered_page(h: ipc.Handoff) -> Offered {
+    Offered { url: h.url.clone(), name: h.file_name.clone() ?? "", headers: h.headers.clone(), page_url: h.page_url.clone() }
+}
 
 priv fn addition(h: ipc.Handoff) -> queue.Addition {
     queue.Addition {

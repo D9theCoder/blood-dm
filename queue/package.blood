@@ -5,11 +5,12 @@ Package {
         Dep { name: "disk" }
         Dep { name: "download" }
         Dep { name: "engine" }
-        Dep { name: "film", caps: [.Fs] }
+        Dep { name: "film", caps: [.Fs, .Random] }
+        Dep { name: "kit", caps: [.Fs] }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "system" }
         Dep { name: "transport" }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
-    test_deps: [Dep { name: "remux", caps: [.Fs] }, Dep { name: "transport.scripted" }, Dep { name: "verify", source: .Blood }]
+    test_deps: [Dep { name: "extract", caps: [.Fs, .Random] }, Dep { name: "media" }, Dep { name: "remux", caps: [.Fs] }, Dep { name: "transport.scripted" }, Dep { name: "verify", source: .Blood }]
 }

@@ -290,14 +290,14 @@ test "the add dialog waits for a web link" {
         let _ = send(mut m, .AddUrl(bad.clone()))
         assert !can_add(m) && send(mut m, .ConfirmAdd).is_empty() && m.dialog == .Add
     }
-    let _ = send(mut m, .AddUrl(" HTTPS://example.com/a "))
-    assert send(mut m, .ConfirmAdd) == [.Add { url: "HTTPS://example.com/a", dir: "D:\\Files", name: .None, film: .None, sha256: "" }]
+    let _ = send(mut m, .AddUrl(" HTTPS://example.com/a.zip "))
+    assert send(mut m, .ConfirmAdd) == [.Add { url: "HTTPS://example.com/a.zip", dir: "D:\\Files", name: .None, film: .None, sha256: "" }]
     assert m.dialog == .None
     let _ = send(mut m, .AskAdd)
     assert m.add_url == ""
-    let _ = send(mut m, .AddUrl("http://h/a"))
+    let _ = send(mut m, .AddUrl("http://h/a.bin"))
     let _ = send(mut m, .AddName("b.bin"))
-    assert send(mut m, .ConfirmAdd) == [.Add { url: "http://h/a", dir: "D:\\Files", name: .Some("b.bin"), film: .None, sha256: "" }]
+    assert send(mut m, .ConfirmAdd) == [.Add { url: "http://h/a.bin", dir: "D:\\Files", name: .Some("b.bin"), film: .None, sha256: "" }]
 }
 
 test "each setting gives one order with its key" {
@@ -461,7 +461,7 @@ test "links from other starts open the add dialog one after the other" {
 }
 
 test "a tick takes links from other starts, but only when the guard is on" {
-    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(["", "file:///c:/x", " https://h/a "])
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(["", "file:///c:/x", " https://h/a.zip "])
     let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
     provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
@@ -474,11 +474,11 @@ test "a tick takes links from other starts, but only when the guard is on" {
         assert alone.model.dialog == .None
         let d = Desktop { guarded: true, refocus: false }
         assert tick(mut d, mail) && d.refocus
-        assert d.model.dialog == .Add && d.model.add_url == "https://h/a" && d.model.offered.is_empty()
+        assert d.model.dialog == .Add && d.model.add_url == "https://h/a.zip" && d.model.offered.is_empty()
         update(mut d, mail, bells, .ConfirmAdd, mut cmds)
         assert mail.with({ mut m => m.take_work() }).orders == [
-            .Ask { url: "https://h/a" }
-            .Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: "" }
+            .Ask { url: "https://h/a.zip", headers: [], page_url: "" }
+            .Add { url: "https://h/a.zip", dir: "", name: .None, film: .None, sha256: "" }
             .ForgetQuestion
         ]
         let _ = std.sync.Mutex.into_inner(move mail)

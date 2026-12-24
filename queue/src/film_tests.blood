@@ -137,13 +137,157 @@ test "a limit holds for a film, and a new question replaces the old one" {
         let q = Queue.load(mut s)?
         q.order(mut s, 0, .Limit { id: .None, bps: 400_000 })?
         let id = q.add(mut s, 0, Addition { url: "https://site.example/v/one.m3u8", dir: DIR, film: .Some(film.Plan {}) })?
-        q.order(mut s, 0, .Ask { url: SHOW })?
-        q.order(mut s, 0, .Ask { url: "https://site.example/v/en-0.ts" })?
-        assert test_answer(mut q, mut s)? == .Some(.File { name: "en-0.ts", size: .Some(50) })
+        q.order(mut s, 0, .Ask { url: SHOW, headers: [], page_url: "" })?
+        q.order(mut s, 0, .Ask { url: "https://site.example/v/en-0.ts", headers: [], page_url: "" })?
+        assert test_answer(mut q, mut s)? == .Some(.File { url: "https://site.example/v/en-0.ts", name: "en-0.ts", size: .Some(50) })
         test_drain(mut q, mut s)?
         assert test_item(q, id)?.status == .Complete && test_item(q, id)?.name == "one.ts"
         // 2 MB at 400 KB/s.
         assert q.now_ns > 4 * SECOND && q.now_ns < 7 * SECOND
+        q.shutdown(mut s)?
+    }
+}
+
+priv const WATCH: str = "https://www.youtube.com/watch?v=abcdefghijk"
+priv const SUM: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn test_text(url: str, kind: str, text: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: url.clone()
+        body: std.bytes.of_str(text)
+        headers: [engine.Header { name: "Content-Type", value: kind.clone() }]
+        ranges: false
+    })
+}
+
+priv fn test_memory(sha256: str) -> film.Memory {
+    let m = film.Memory.new(true)
+    m.sha256 = sha256.clone()
+    m
+}
+
+/// The newest release of yt-dlp.
+priv fn test_serve_yt_dlp() needs { transport.scripted.Script } {
+    let base = "https://github.com/yt-dlp/yt-dlp/releases/"
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: "${base}latest"
+        status: 302
+        headers: [engine.Header { name: "Location", value: "${base}tag/2026.12.12" }]
+    })
+    test_text("${base}download/2026.12.12/SHA2-256SUMS", "text/plain", "$SUM  yt-dlp.exe\n")
+    test_text("${base}download/2026.12.12/yt-dlp.exe", "application/octet-stream", "program")
+}
+
+priv fn test_clip() -> film.Answer {
+    let part = media.Track {
+        kind: .Video
+        id: "v0"
+        height: 720
+        bandwidth: 1000
+        segments: [media.Segment { data: media.Resource { url: "https://cdn.example/clip.mp4" }, duration_ms: 1000 }]
+    }
+    .Found { found: extract.Found { title: "Clip", headers: [], manifest: media.Manifest { tracks: [part], duration_ms: 1000 } } }
+}
+
+test "an open question goes on by itself when the missing program is installed" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(test_memory(SUM))
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        test_serve_yt_dlp()
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .InstallTools)?
+        assert !q.snapshot(0).tools.work.running && !q.snapshot(0).tools.work.error.is_empty()
+        std.sys.Fs.make_dir_all("/data/private")?
+        std.sys.write_text("/data/private/left.txt", "cookie")?
+        q.use_data("/data")
+        assert std.sys.Fs.list("/data/private")?.is_empty()
+        let before = q.snapshot(0).tools
+        assert !before.yt_dlp && before.ffmpeg && before.installed == kit.Installed {}
+        q.order(mut s, 0, .Ask { url: WATCH, headers: [engine.Header { name: "Cookie", value: "a=b" }], page_url: WATCH })?
+        assert test_answer(mut q, mut s)? == .Some(.NeedsTools { yt_dlp: true, ffmpeg: false })
+        assert q.idle()
+        q.order(mut s, q.now_ns, .InstallTools)?
+        q.order(mut s, q.now_ns, .InstallTools)?
+        assert q.busy() && !q.idle() && q.snapshot(q.now_ns).tools.work.running && q.kits.len() == 1
+        // The helper finds the program from now on.
+        m.with({ mut l => l.page = .Some(test_clip()) })
+        for _ in 0..400 {
+            if !q.busy() { break }
+            test_step(mut q, mut s, 50)?
+        }
+        let after = q.snapshot(q.now_ns).tools
+        assert after.yt_dlp && after.installed.yt_dlp == "2026.12.12" && !after.work.running && after.work.error == ""
+        assert m.with({ mut l => l.hashes.len() }) == 1
+        assert test_answer(mut q, mut s)? is .Some(.Film { .. })
+        assert m.with({ mut l => l.pages.clone() }) == [WATCH] && m.with({ mut l => l.page_headers[0].len() }) == 1
+        assert q.idle()
+        // An update does not touch an ffmpeg that is not ours.
+        assert wanted_tools(after) == [.YtDlp]
+        q.shutdown(mut s)?
+        assert !test_has(std.sys.Fs.read(DB)?, "a=b")
+    }
+}
+
+test "an installation that fails says why, and the end of the app stops one" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(test_memory("wrong"))
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        test_serve_yt_dlp()
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.use_data("/data")
+        q.order(mut s, 0, .Ask { url: WATCH, headers: [], page_url: "" })?
+        q.order(mut s, 0, .InstallTools)?
+        for _ in 0..400 {
+            if !q.busy() { break }
+            test_step(mut q, mut s, 50)?
+        }
+        let t = q.snapshot(q.now_ns).tools
+        assert !t.work.running && t.work.error.contains("checksum") && !t.yt_dlp && t.installed.yt_dlp == ""
+        assert q.snapshot(q.now_ns).answer is .Some(a) && a.offer == .Some(.NeedsTools { yt_dlp: true, ffmpeg: false })
+        m.with({ mut l => l.delay = 1000 })
+        q.order(mut s, q.now_ns, .InstallTools)?
+        for _ in 0..20 { test_step(mut q, mut s, 50)? }
+        assert q.busy() && q.kit_waits
+        q.shutdown(mut s)?
+        assert !q.busy() && m.with({ mut l => l.stopped.len() }) == 1
+    }
+    assert wanted_tools(Tools { yt_dlp: false, ffmpeg: false }) == [.YtDlp, .Ffmpeg]
+    assert wanted_tools(Tools { yt_dlp: true, ffmpeg: false }) == [.Ffmpeg]
+    assert wanted_tools(Tools { installed: kit.Installed { ffmpeg: "8" } }) == [.YtDlp, .Ffmpeg]
+}
+
+test "a file from a page is loaded with what its server may see" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        test_text("https://site.example/watch", "text/html", "<video src=\"https://cdn.example/a.mp4\"></video>")
+        test_text("https://cdn.example/a.mp4", "video/mp4", "clip")
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let headers: Vec<engine.Header> = [engine.Header { name: "Cookie", value: "a=b" }, engine.Header { name: "User-Agent", value: "B" }]
+        q.order(mut s, 0, .Ask { url: "https://site.example/watch", headers, page_url: "" })?
+        assert test_answer(mut q, mut s)? is .Some(.File { url: "https://cdn.example/a.mp4", .. })
+        q.order(mut s, q.now_ns, .Add { url: "https://cdn.example/a.mp4", dir: DIR, name: .None, film: .None, sha256: "" })?
+        q.order(mut s, q.now_ns, .ForgetQuestion)?
+        assert q.entries[0].record.page_url == "https://site.example/watch"
+        test_drain(mut q, mut s)?
+        let seen = transport.scripted.Script.seen()
+        let last = seen[seen.len() - 1].request.headers.clone()
+        assert last.any({ h => h.name == "Referer" && h.value == "https://site.example/watch" }) && last.any({ h => h.name == "User-Agent" })
+        assert !last.any({ h => h.name == "Cookie" })
         q.shutdown(mut s)?
     }
 }

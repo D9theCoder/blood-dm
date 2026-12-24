@@ -1,0 +1,106 @@
+namespace queue
+
+/// Marks the helper's jobs that belong to an installation.
+priv const KIT_JOB: u64 = 0x2000_0000_0000_0000
+/// How often slow work is asked for its answer.
+priv const KIT_AGAIN_NS: u64 = 100_000_000
+
+/// Tells where the data folder is. blood-dm installs programs there, and cookies for yt-dlp lie there for seconds.
+pub fn Queue.use_data(mut q: Queue, folder: str) needs { Services } {
+    q.tools.data = folder.clone()
+    film.clear_private(folder)
+    use_tools(mut q)
+}
+
+/// The search looks into many folders, so its answer is kept.
+priv fn find_tools(mut q: Queue) needs { Services } {
+    q.shown_tools.yt_dlp = film.Helper.has_yt_dlp()
+    q.shown_tools.ffmpeg = film.Helper.has_ffmpeg()
+    q.shown_tools.installed = if q.tools.data.is_empty() { kit.Installed {} } else { kit.installed(film.tools_folder(q.tools.data)) }
+}
+
+priv fn install(mut q: Queue, now_ns: u64) needs { Services } {
+    if !q.kits.is_empty() { return }
+    if q.tools.data.is_empty() {
+        q.shown_tools.work = kit.Status { error: "the data folder is not known" }
+        return
+    }
+    find_tools(mut q)
+    q.lane += 1
+    let i = kit.Installer.new(film.tools_folder(q.tools.data), wanted_tools(q.shown_tools), q.lane)
+    i.begin(now_ns)
+    q.kits.push(move i)
+}
+
+/// What is missing. When nothing is, what can get old: video sites change often, so yt-dlp always, and ffmpeg only when
+/// it is ours.
+priv fn wanted_tools(t: Tools) -> Vec<kit.Tool> {
+    let out: Vec<kit.Tool> = []
+    let all = t.yt_dlp && t.ffmpeg
+    if all || !t.yt_dlp { out.push(.YtDlp) }
+    if !t.ffmpeg || (all && !t.installed.ffmpeg.is_empty()) { out.push(.Ffmpeg) }
+    out
+}
+
+priv fn install_due_ns(q: Queue) -> u64 {
+    let due = std.u64.MAX
+    for i in q.kits { due = i.deadline_ns() ?? std.u64.MAX }
+    if q.kit_waits { std.num.min(due, q.next_kit_ns) } else { due }
+}
+
+priv fn install_turn(mut q: Queue, now_ns: u64) needs { Services } {
+    if q.kits.is_empty() { return }
+    for i in mut q.kits { i.on_time(now_ns) }
+    if q.kit_waits && now_ns >= q.next_kit_ns {
+        q.next_kit_ns = now_ns + KIT_AGAIN_NS
+        if film.Helper.answer(KIT_JOB | q.kit_job) is .Some(answer) {
+            q.kit_waits = false
+            let result: Result<str, str> = match answer {
+                .Hashed { sha256 } => .Ok(sha256.clone())
+                .Unpacked => .Ok("")
+                .NotHashed { detail } => .Err(detail.clone())
+                .NotUnpacked { detail } => .Err(detail.clone())
+                _ => .Err("the wrong work was done")
+            }
+            for i in mut q.kits { i.chore_done(now_ns, result) }
+        }
+    }
+    if !q.kit_waits && q.kits[0].chore() is .Some(chore) {
+        q.kit_job = start_chore(q.kit_job + 1, chore)
+        q.kit_waits = true
+        q.next_kit_ns = now_ns
+    }
+    if !q.kits[0].ended() { return }
+    q.shown_tools.work = q.kits[0].status()
+    q.kits.clear()
+    use_tools(mut q)
+    ask_with_tools(mut q, now_ns)
+}
+
+priv fn start_chore(no: u64, chore: kit.Chore) -> u64 needs { Services } {
+    match chore {
+        .Hash { path } => film.Helper.hash(KIT_JOB | no, path)
+        .Unpack { archive, out } => film.Helper.unpack(KIT_JOB | no, archive, out)
+    }
+    no
+}
+
+/// yt-dlp is there now, so a question that could not go on without it starts again.
+priv fn ask_with_tools(mut q: Queue, now_ns: u64) needs { Services } {
+    if !q.shown_tools.yt_dlp || q.questions.is_empty() { return }
+    let waits = match q.questions[0].film.offer() {
+        .Some(.NeedsTools { .. }) => true
+        .Some(.Page { no_yt_dlp, .. }) => no_yt_dlp
+        _ => false
+    }
+    if !waits { return }
+    let (url, headers, page_url) = (q.questions[0].url.clone(), q.questions[0].headers.clone(), q.questions[0].page_url.clone())
+    q.ask(now_ns, url, headers, page_url)
+}
+
+priv fn install_stop(mut q: Queue) needs { Services } {
+    if q.kit_waits { film.Helper.stop(KIT_JOB | q.kit_job) }
+    q.kit_waits = false
+    for i in mut q.kits { i.stop() }
+    q.kits.clear()
+}

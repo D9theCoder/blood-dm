@@ -1,7 +1,7 @@
 namespace film
 
 @derive(Copy, Eq)
-priv enum Kind { Join, Page, Hash }
+priv enum Kind { Join, Page, Hash, Unpack }
 
 /// What `Helper.Memory` was asked for and what it answers.
 pub struct Memory {
@@ -17,6 +17,11 @@ pub struct Memory {
     pub delay: u64 = 2
     pub joins: Vec<remux.Order> = []
     pub pages: Vec<str> = []
+    /// The headers of each entry in `pages`.
+    pub page_headers: Vec<Vec<engine.Header>> = []
+    pub unpacked: Vec<str> = []
+    /// With this, an unpacked archive makes ffmpeg appear, and yt-dlp with this answer.
+    pub grows: Option<Answer> = .None
     pub hashes: Vec<str> = []
     pub stopped: Vec<u64> = []
     /// Job and questions that are left.
@@ -36,9 +41,10 @@ pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.
             s.open.push((job, s.delay, .Join))
         })
     }
-    fn look_up(job: u64, url: str) -> () {
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> () {
         m.with({ mut s =>
             s.pages.push(url.clone())
+            s.page_headers.push(headers.clone())
             s.open.push((job, s.delay, .Page))
         })
     }
@@ -48,11 +54,26 @@ pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.
             s.open.push((job, s.delay, .Hash))
         })
     }
+    fn unpack(job: u64, archive: str, _out: str) -> () {
+        m.with({ mut s =>
+            s.unpacked.push(archive.clone())
+            s.open.push((job, s.delay, .Unpack))
+        })
+    }
     fn progress(_job: u64) -> u64 { 500 }
     fn answer(job: u64) -> Option<Answer> {
         match m.with({ mut s => memory_ready(mut s, job) })? {
             .Page => return m.with({ mut s => s.page.clone() })
             .Hash => return .Some(.Hashed { sha256: m.with({ mut s => s.sha256.clone() }) })
+            .Unpack => {
+                m.with({ mut s =>
+                    if s.grows.is_some() {
+                        s.page = s.grows.clone()
+                        s.ffmpeg = true
+                    }
+                })
+                return .Some(.Unpacked)
+            }
             .Join => ()
         }
         let refused = m.with({ mut s => s.refuse.clone() })
@@ -74,8 +95,9 @@ pub layer Helper.Without: Helper {
     fn has_ffmpeg() -> bool { false }
     fn has_yt_dlp() -> bool { false }
     fn join(_job: u64, _order: remux.Order) -> () { }
-    fn look_up(_job: u64, _url: str) -> () { }
+    fn look_up(_job: u64, _url: str, _headers: Vec<engine.Header>) -> () { }
     fn hash(_job: u64, _path: str) -> () { }
+    fn unpack(_job: u64, _archive: str, _out: str) -> () { }
     fn progress(_job: u64) -> u64 { 0 }
     fn answer(_job: u64) -> Option<Answer> { .None }
     fn stop(_job: u64) -> () { }

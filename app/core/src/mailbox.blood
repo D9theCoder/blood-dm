@@ -35,7 +35,12 @@ pub struct News {
     pub running: Option<queue.Snapshot> = .None
     pub settings: Option<Vec<str>> = .None
     pub trouble: str = ""
+    /// Web pages from the browser, for the add dialog.
+    pub pages: Vec<Offered> = []
 }
+
+/// Pages that may wait for the window.
+const MOST_PAGES: u64 = 8
 
 /// Everything the window, the worker and the listener tell each other. It stands behind one
 /// `Mutex`, and nobody does slow work while holding that.
@@ -46,6 +51,7 @@ pub struct Mailbox {
     /// Calls whose sender still waits.
     priv waiting: Vec<u64> = []
     priv replies: Vec<(u64, Reply)> = []
+    priv pages: Vec<Offered> = []
     priv newest: Option<queue.Snapshot> = .None
     priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
@@ -85,6 +91,13 @@ pub fn Mailbox.call(mut m: Mailbox, move wish: Wish) -> Option<u64> {
     m.calls.push(Call { no, wish: move wish })
     m.waiting.push(no)
     .Some(no)
+}
+
+/// From the listener. `false` when the window takes no more pages.
+pub fn Mailbox.open_page(mut m: Mailbox, move page: Offered) -> bool {
+    if m.closed || m.pages.len() >= MOST_PAGES { return false }
+    m.pages.push(move page)
+    true
 }
 
 /// The answer to call `no`, once.
@@ -144,6 +157,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
     let news = News {
         settings: std.mem.replace(mut m.settings, .None)
         trouble: if m.store_trouble.is_empty() { m.listener_trouble.clone() } else { m.store_trouble.clone() }
+        pages: std.mem.replace(mut m.pages, [])
     }
     let finished: Vec<ui.inbox.Completed> = []
     if m.tickets.drain(mut finished, 1) > 0 {

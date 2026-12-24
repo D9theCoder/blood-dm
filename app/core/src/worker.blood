@@ -42,7 +42,7 @@ pub fn give_way() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(
 pub fn work(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places)
     needs {
         transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark,
-        std.sys.Fs, std.sys.Clock, std.tasks.Tasks
+        std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
     } {
     let bench = std.sync.Mutex.new(film.Bench.new())
     let signals = film.Signals.new()
@@ -102,6 +102,8 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     for key in [MOON_UNLOCKED, MOON_ACTIVE] { settings.push(s.get_setting(key)? ?? "") }
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
+    // A program can only start from a full path.
+    q.use_data(std.sys.Fs.resolve(places.data) ?? places.data)
     let battery = power.Power.on_battery()
     q.power(battery)
     mail.with({ mut m => m.show_settings(settings.clone()) })

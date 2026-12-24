@@ -26,6 +26,9 @@ priv fn look_again(mut m: Model, text: str) {
     if text.trim() == m.add_url.trim() { return }
     let asked = m.look.asked.clone()
     m.look = Look { asked }
+    // These belong to the old link.
+    m.add_headers = []
+    m.add_page_url = ""
 }
 
 /// Asks the queue about the link in the add dialog, once for each link.
@@ -34,9 +37,93 @@ priv fn look_behind(mut m: Model, mut orders: Vec<queue.Order>) {
     if m.dialog != .Add || !is_web_link(url) || m.look.asked == url { return }
     m.look.rested += 1
     if m.look.rested < REST_TICKS { return }
-    m.look.asked = url.clone()
-    orders.push(.Ask { url })
+    ask_queue(mut m, mut orders)
 }
+
+priv fn ask_queue(mut m: Model, mut orders: Vec<queue.Order>) {
+    m.look.asked = m.add_url.trim()
+    orders.push(.Ask { url: m.look.asked.clone(), headers: m.add_headers.clone(), page_url: m.add_page_url.clone() })
+}
+
+/// Goes on with a file that the page links to. It gets what a browser would send for a click there.
+priv fn follow_link(mut m: Model, at: u64) {
+    let .Some(.Page { links, .. }) = m.look.offer else { return }
+    if m.dialog != .Add || at >= links.len() { return }
+    let page = m.add_url.trim()
+    let headers = engine.redirect_headers(m.add_headers, page, links[at].url)
+    headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "referer") })
+    headers.push(engine.Header { name: "Referer", value: page[0..page.find("#") ?? page.len()].clone() })
+    m.add_url = links[at].url.clone()
+    m.add_headers = headers
+    if m.add_page_url.is_empty() { m.add_page_url = page }
+    // The title of the page does not say which file this is.
+    if m.add_title { m.add_name = "" }
+    m.add_title = false
+    m.look = Look { asked: m.look.asked.clone(), rested: REST_TICKS }
+}
+
+/// Orders the download that the dialog shows, and closes it.
+priv fn add_link(mut m: Model, mut orders: Vec<queue.Order>) {
+    // The queue takes the headers of the browser from the question.
+    if !m.add_headers.is_empty() && m.look.asked != m.add_url.trim() { ask_queue(mut m, mut orders) }
+    let typed = m.add_url.trim()
+    let url = match m.look.offer {
+        .Some(.File { url, .. }) => url.clone()
+        .Some(.Film { url, .. }) => url.clone()
+        .Some(_) => typed.clone()
+        // A page that only shows its file ends like the file.
+        .None => webpage.direct_link(typed) ?? typed.clone()
+    }
+    orders.push(.Add { url, dir: m.add_dir.trim(), name: chosen_name(m), film: film_of(m), sha256: m.add_sum.trim() })
+    m.dialog = .None
+}
+
+/// The name for the new download. `.None`: the server knows it.
+priv fn chosen_name(m: Model) -> Option<str> {
+    let name = m.add_name.trim()
+    let typed = m.add_url.trim()
+    let known = match m.look.offer {
+        .Some(.File { url, name, .. }) => if url == typed { "" } else { name.clone() }
+        .Some(.Film { url, name, .. }) => if url == typed { "" } else { name.clone() }
+        _ => ""
+    }
+    if name.is_empty() { return if known.is_empty() { .None } else { .Some(known) } }
+    if !m.add_title || film_of(m).is_some() { return .Some(name) }
+    let file = if m.look.offer is .Some(.File { name, .. }) { name.clone() } else if can_add_anyway(m) { "page.html" } else { engine.filename_from_url(typed) ?? "" }
+    let ending = ending_of(file)
+    if ending.is_empty() || std.text.ascii_lower_str(name).ends_with(std.text.ascii_lower_str(ending)) { .Some(name) } else { .Some("$name$ending") }
+}
+
+/// `.mp4` for `a.mp4`. Empty when there is no short one.
+priv fn ending_of(file: str) -> str {
+    for back in 1..std.num.min(file.len(), 8u64) {
+        let b = file.byte(file.len() - back)
+        if b == '.' { return if back > 1 { file[file.len() - back..].clone() } else { "" } }
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return "" }
+    }
+    ""
+}
+
+/// Whether the chosen tracks have to be joined, and ffmpeg is missing.
+pub fn lacks_ffmpeg(m: Model) -> bool {
+    let .Some(.Film { videos, sounds, .. }) = m.look.offer else { return false }
+    if m.snapshot.tools.ffmpeg { return false }
+    let at = if m.look.quality.is_some() { m.look.quality } else { default_at(videos) }
+    let picture = if at is .Some(i) { i < videos.len() && videos[i].joins } else { false }
+    picture || (m.look.subtitle.is_some() && !(videos.is_empty() && sounds.is_empty()))
+}
+
+/// Which programs the link in the dialog waits for: yt-dlp and ffmpeg.
+pub fn wanted_tools(m: Model) -> (bool, bool) {
+    match m.look.offer {
+        .Some(.NeedsTools { yt_dlp, ffmpeg }) => (yt_dlp, ffmpeg)
+        .Some(.Page { no_yt_dlp, .. }) => (no_yt_dlp, no_yt_dlp && !m.snapshot.tools.ffmpeg)
+        .Some(.Film { .. }) => (false, lacks_ffmpeg(m))
+        _ => (false, false)
+    }
+}
+
+priv fn tool_names(yt_dlp: bool, ffmpeg: bool) -> str { if yt_dlp && ffmpeg { "yt-dlp & ffmpeg" } else if yt_dlp { "yt-dlp" } else { "ffmpeg" } }
 
 priv fn stop_looking(mut m: Model, mut orders: Vec<queue.Order>) {
     if !m.look.asked.is_empty() { orders.push(.ForgetQuestion) }
@@ -104,7 +191,14 @@ pub fn film_of(m: Model) -> Option<film.Plan> {
         // The user did not wait for the answer.
         return if is_playlist_link(m.add_url) { .Some(film.Plan {}) } else { .None }
     }
-    let .Film { source, videos, sounds, subtitles, .. } = offer else { return .None }
+    let .Film { source, videos, sounds, subtitles, .. } = offer else {
+        if offer is .Failed { .. } {
+            if is_playlist_link(m.add_url) { return .Some(film.Plan {}) }
+            // The page of a video site is no file, and yt-dlp can have more luck later.
+            if webpage.is_video_site(m.add_url.trim()) && !film.is_file_link(m.add_url) { return .Some(film.Plan { source: .Page }) }
+        }
+        return .None
+    }
     let look = m.look
     if look.quality.is_none() && look.sound.is_none() && look.subtitle.is_none() { return .Some(film.Plan { source }) }
     let choice = film.Choice {}
@@ -129,20 +223,28 @@ pub fn offer_line(m: Model) -> (str, bool) {
         return (if m.look.asked == m.add_url.trim() { "Looking at this link" } else { "" }, false)
     }
     match offer {
-        .File { name, size } => (if size is .Some(n) { "$name, ${size_text(n)}" } else { name.clone() }, false)
+        .File { name, size, .. } => (if size is .Some(n) { "$name, ${size_text(n)}" } else { name.clone() }, false)
         .Film { name, videos, .. } => {
             let at = (if m.look.quality.is_some() { m.look.quality } else { default_at(videos) }) ?? 0
             let size: Option<u64> = if at < videos.len() { videos[at].size } else { .None }
             let kind = if videos.is_empty() { "Sound" } else { "Video" }
             (if size is .Some(n) { "$kind, about ${size_text(n)}: $name" } else { "$kind: $name" }, false)
         }
-        .Page => ("This is a web page, not a file. Send the video from your browser instead.", true)
+        .Page { links, no_yt_dlp, note, .. } => {
+            if !note.is_empty() { return (without_retry(friendly(note)), true) }
+            if no_yt_dlp { return ("There is no video on this page that blood-dm can see. yt-dlp finds more.", true) }
+            (if links.is_empty() { "There is no video or file on this page." } else { "There is no video on this page, but there are files." }, true)
+        }
+        .NeedsTools { yt_dlp, ffmpeg } => {
+            let what = if yt_dlp && ffmpeg { "two free programs: yt-dlp and ffmpeg" } else { "the free program ${tool_names(yt_dlp, ffmpeg)}" }
+            ("This video needs $what.", false)
+        }
         .Refused => ("The server refuses this link. Copy it again from the page.", true)
         .Failed { reason } => (without_retry(friendly(reason)), true)
     }
 }
 
-/// The add dialog has no button "Try again".
+/// The add dialog has no button "Try again" for a link.
 priv fn without_retry(text: str) -> str {
     for (end, dot) in [(", then press Try again.", "."), (" Press Try again.", "")] {
         if text.ends_with(end) { return "${text[0..text.len() - end.len()]}$dot" }
@@ -203,4 +305,41 @@ priv fn track_choices(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let chosen: u64 = if m.look.subtitle is .Some(at) { (texts.find_index({ o => o.at == at }) ?? 0) + 1 } else { 0 }
     label(p, mut v, "subtitle-label", "Subtitles")
     chips(p, mut v, "subtitle", labels, .Some(chosen), DIALOG_IN) { i => .Subtitle(if i == 0 { .None } else { .Some(texts[i - 1].at) }) }
+}
+
+/// How far the installation of the programs is, or a button that starts it. The dialog and the settings show the same.
+priv fn tools_part(m: Model, p: Palette, start: str, w: f32, mut v: ui.View<Msg>) {
+    let work = m.snapshot.tools.work
+    v.col("tools", ui.Box { w: .Fixed { pt: w }, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        if work.running {
+            line(mut v, "progress", work_text(work), w, font(p, WORDS, 14.0), p.text)
+            return
+        }
+        if !work.error.is_empty() { words(mut v, "error", install_trouble(work.error), w, font(p, WORDS, 13.0), p.wait) }
+        v.row("row", ui.Box { w: .Hug }) { mut v =>
+            button(p, mut v, "install", if work.error.is_empty() { start } else { "Try again" }, .Primary, true, .InstallTools)
+        }
+    }
+}
+
+/// The files that the page links to. More than four rows scroll.
+priv fn page_links(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(.Page { links, .. }) = m.look.offer else { return }
+    if links.is_empty() { return }
+    label(p, mut v, "links-label", "Files on this page")
+    v.scroll("links", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: CONTROL_H * 4.0 + 18.0, gap: 6.0 }) { mut v =>
+        for i in 0..links.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                let shown = fit(mut v, link_text(links[i]), DIALOG_IN - 40.0, font(p, WORDS, 14.0))
+                button(p, mut v, "link", shown, .Plain, true, .FollowLink(i))
+            }
+        }
+    }
+}
+
+/// What the page calls the file, and the name of the file when that says more.
+priv fn link_text(link: webpage.Link) -> str {
+    let file = engine.sanitize_filename(engine.filename_from_url(link.url) ?? link.url)
+    let name = link.label.trim()
+    if name.is_empty() || contains_folded(file, name) { file } else if contains_folded(name, file) { name } else { "$name ($file)" }
 }

@@ -189,11 +189,11 @@ test "the add dialog takes a link, blocks the page behind it and closes on escap
     click(mut b, confirm)
     assert b.rig.orders.is_empty() && b.rig.model.dialog == .Add
     click(mut b, dialog_id().child("form").child("url"))
-    input(mut b, .Commit { text: "https://h.example/f" })
+    input(mut b, .Commit { text: "https://h.example/f.zip" })
     click(mut b, head("settings").child("press"))
     assert b.rig.model.page == .Downloads
     click(mut b, confirm)
-    assert b.rig.orders == [.Add { url: "https://h.example/f", dir: "", name: .None, film: .None, sha256: "" }]
+    assert b.rig.orders == [.Add { url: "https://h.example/f.zip", dir: "", name: .None, film: .None, sha256: "" }]
     click(mut b, head("add"))
     input(mut b, .Key { key: .Escape })
     assert b.rig.model.dialog == .None

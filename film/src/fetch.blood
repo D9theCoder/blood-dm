@@ -12,6 +12,8 @@ priv const HLS_START: str = "#EXTM3U"
 priv enum Fetched {
     /// `url` is the address after all redirects.
     Text { url: str, text: str }
+    /// The start of a web page.
+    Page { url: str, html: str }
     /// Something else than a manifest. Its bytes were not loaded.
     Other { url: str, head: transport.Head }
     /// The server wants another login or a fresh address.
@@ -26,6 +28,8 @@ priv struct Fetch {
     headers: Vec<engine.Header>
     /// The address can also be a web page or an ordinary file.
     peek: bool = false
+    /// The start of a web page is wanted too.
+    page: bool = false
     /// 0 while it waits for the next try.
     request: u64 = 0
     hops: u32 = 0
@@ -35,6 +39,8 @@ priv struct Fetch {
     head: Option<transport.Head> = .None
     /// The server or the first bytes said that this is a manifest.
     sure: bool = false
+    /// The body is a web page.
+    html: bool = false
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     end: Option<Fetched> = .None
 }
@@ -90,6 +96,7 @@ priv fn fetch_send(mut f: Fetch, now_ns: u64, id: u64) needs { transport.Transpo
     f.time_ns = now_ns
     f.head = .None
     f.sure = !f.peek
+    f.html = false
     f.body.clear()
     transport.Transport.start(id, transport.Request { url: f.url.clone(), headers: f.headers.clone(), allow_compression: true })
 }
@@ -145,10 +152,19 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
         return false
     }
     f.head = .Some(head.clone())
+    if f.page && fetch_is_page(head) {
+        f.html = true
+        return false
+    }
     if f.peek && fetch_is_manifest(f.url, head) { f.sure = true }
     // The first bytes of an ordinary file can be far away.
     if !f.sure && !fetch_can_be_manifest(head) { fetch_other(mut f) }
     false
+}
+
+priv fn fetch_is_page(head: transport.Head) -> bool {
+    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "").trim()
+    kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml")
 }
 
 /// The server or the address says that this is a manifest.
@@ -176,6 +192,12 @@ priv fn fetch_other(mut f: Fetch) needs { transport.Transport } {
 
 priv fn fetch_body(mut f: Fetch, data: [u8]) needs { transport.Transport } {
     if f.head.is_none() || f.end.is_some() { return }
+    if f.html {
+        // The rest of a page is not worth its bytes, and some pages never end.
+        f.body.push_bytes(data[..std.num.min(data.len(), webpage.MAX_PREFIX - f.body.len())])
+        if f.body.len() >= webpage.MAX_PREFIX { fetch_page_done(mut f) }
+        return
+    }
     f.body.push_bytes(data)
     if !f.sure && f.body.len() >= HLS_START.len() {
         if std.text.from_utf8_lossy(f.body.view_of()[0..HLS_START.len()]) != HLS_START {
@@ -190,8 +212,18 @@ priv fn fetch_body(mut f: Fetch, data: [u8]) needs { transport.Transport } {
     }
 }
 
+priv fn fetch_page_done(mut f: Fetch) needs { transport.Transport } {
+    fetch_stop(mut f)
+    f.end = .Some(.Page { url: f.url.clone(), html: std.text.from_utf8_lossy(f.body.view_of()) })
+    f.body.clear()
+}
+
 priv fn fetch_done(mut f: Fetch) needs { transport.Transport } {
     if f.end.is_some() { return }
+    if f.html {
+        fetch_page_done(mut f)
+        return
+    }
     if !f.sure {
         fetch_other(mut f)
         return

@@ -1,0 +1,67 @@
+namespace extract
+
+priv const JAR_NAME_BYTES: u64 = 16
+/// 2100-01-01. The file lives for seconds, but yt-dlp drops cookies that are over.
+priv const JAR_EXPIRY: u64 = 4_102_444_800
+
+/// Deletes what a crash left in the folder of the cookie files. Call it before the first `look_up`.
+pub fn clear_jars(private_dir: str) needs { std.sys.Fs } {
+    let left = std.sys.Fs.list(private_dir) ?? return
+    for e in left { if e.kind is .File { jar_remove(std.path.join(private_dir, e.name)) } }
+}
+
+/// Writes the cookies for the host of `page` in the format of Netscape. `.None` when there are none, or when the file
+/// cannot be written: many pages also answer without them.
+priv fn jar_write(private_dir: str, page: str, cookies: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    if private_dir.is_empty() { return .None }
+    let text = jar_text(page, cookies)?
+    let drawn = std.sys.Random.bytes(JAR_NAME_BYTES) ?? return .None
+    let digits = "0123456789abcdef"
+    let name = std.bytes.Bytes.new()
+    for b in drawn {
+        name.push_byte(digits.byte((b >> 4).to_u64()))
+        name.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    let path = std.path.join(private_dir, "${std.text.from_utf8_lossy(name.view_of())}.txt")
+    let written = try {
+        std.sys.Fs.make_dir_all(private_dir)?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+    if written.is_ok() { return .Some(path) }
+    // A part of it can be there.
+    jar_remove(path)
+    .None
+}
+
+/// `path` can be empty.
+priv fn jar_remove(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+}
+
+priv fn jar_text(page: str, cookies: str) -> Option<str> {
+    let origin = engine.parse_origin(page)?
+    let host = if origin.host.starts_with("www.") { origin.host[4..].clone() } else { origin.host.clone() }
+    // An address has no subdomains, and Python finds no cookie for one with a dot in front.
+    let is_address = host.starts_with("[") || jar_is_ipv4(host)
+    let site = if is_address { "$host\tFALSE" } else { ".$host\tTRUE" }
+    let secure = if origin.scheme == "https" { "TRUE" } else { "FALSE" }
+    let out = "# Netscape HTTP Cookie File\n"
+    let count: u64 = 0
+    for pair in cookies.split(";") {
+        let at = pair.find("=") ?? continue
+        let name = pair[..at].trim()
+        let value = pair[at + 1..].trim()
+        if name.is_empty() || ext_breaks_line(name) || ext_breaks_line(value) { continue }
+        out.push("$site\t/\t$secure\t$JAR_EXPIRY\t$name\t$value\n")
+        count += 1
+    }
+    if count == 0 { .None } else { .Some(out) }
+}
+
+priv fn jar_is_ipv4(host: str) -> bool {
+    for i in 0..host.len() { if host.byte(i) != '.' && !std.text.is_ascii_digit(host.byte(i)) { return false } }
+    true
+}
+
+/// Whether a line of the cookie file, or an argument, would end inside of `text`.
+priv fn ext_breaks_line(text: str) -> bool { text.contains("\t") || text.contains("\r") || text.contains("\n") || text.contains("\0") }

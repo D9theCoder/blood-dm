@@ -8,17 +8,32 @@ pub enum Answer {
     NotFound { error: extract.Error }
     Hashed { sha256: str }
     NotHashed { detail: str }
+    Unpacked
+    NotUnpacked { detail: str }
 }
 
-/// The settings of the user. An empty path: beside the app or in the PATH. An empty `proxy`: directly.
+/// The settings of the user. An empty path: what blood-dm has installed, else beside the app or in the PATH. An empty
+/// `proxy`: directly.
 @derive(Eq, Show)
 pub struct Tools {
     pub ffmpeg: str = ""
     pub yt_dlp: str = ""
     pub proxy: str = ""
+    /// The data folder of blood-dm. Empty: nothing is installed, and yt-dlp gets no cookies.
+    pub data: str = ""
 }
 
-/// Work that takes too long for the loop of the queue: `ffmpeg.exe`, `yt-dlp.exe` and the hashes of finished files.
+/// Where blood-dm installs the programs.
+pub fn tools_folder(data: str) -> str { std.path.join(data, "tools") }
+
+/// Where cookies lie while yt-dlp runs.
+priv fn private_folder(data: str) -> str { if data.is_empty() { "" } else { std.path.join(data, "private") } }
+
+/// Deletes cookies that a crash left. Call it before the first look.
+pub fn clear_private(data: str) needs { std.sys.Fs } { if !data.is_empty() { extract.clear_jars(private_folder(data)) } }
+
+/// Work that takes too long for the loop of the queue: `ffmpeg.exe`, `yt-dlp.exe`, the hashes of files
+/// and archives.
 /// `job` is a number that the caller chooses. Each job ends with one `answer` or with `stop`.
 pub service Helper {
     /// For the jobs that start after this.
@@ -27,9 +42,12 @@ pub service Helper {
     fn has_yt_dlp() -> bool;
     /// `order.ffmpeg` may be empty.
     fn join(job: u64, order: remux.Order) -> ();
-    fn look_up(job: u64, url: str) -> ();
+    /// `headers` are those that the server of `url` may see.
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> ();
     /// The SHA-256 of a file.
     fn hash(job: u64, path: str) -> ();
+    /// Takes the programs out of an archive, see `kit.unpack`.
+    fn unpack(job: u64, archive: str, out: str) -> ();
     /// In thousandths.
     fn progress(job: u64) -> u64;
     fn answer(job: u64) -> Option<Answer>;

@@ -129,9 +129,88 @@ priv fn test_look(url: str, proxy: str, move answers: Vec<system.Output>) -> (Re
     let calls = std.sync.Shared.new_mutex<Vec<system.ProgramCall>>([])
     defer std.sync.Shared.release_mutex(move calls)
     let stop = std.sync.Atomic.new(false)
-    let r = provide { system.Program.Memory(calls.share(), move answers) } { try look_up("C:\\tools\\yt-dlp.exe", url, proxy, stop) }
+    let r = provide { std.sys.MemFs, std.sys.Random.Fixed, system.Program.Memory(calls.share(), move answers) } {
+        try look_up("C:\\tools\\yt-dlp.exe", url, [], "/private", proxy, stop)
+    }
     let made: Vec<system.ProgramCall> = calls.with_mutex() { mut c => c.clone() }
     (r, made)
+}
+
+/// Reads the cookie file while the program "runs", and ends as `output` says.
+priv layer JarReader(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, move answer: system.Output): system.Program needs { std.sys.Fs } {
+    let output: std.sync.Mutex<system.Output> = std.sync.Mutex.new(move answer)
+
+    fn find(_name: str) -> Option<str> { .None }
+    fn start(_path: str, args: Vec<str>) -> u64 fails { system.ProgramError } {
+        for a in args { seen.with_mutex({ mut s => s.push(a.clone()) }) }
+        let at = args.find_index({ a => a == "--cookies" }) ?? args.len()
+        let text = if at < args.len() { std.sys.Fs.read_text(args[at + 1]) ?? "unreadable" } else { "no jar" }
+        seen.with_mutex({ mut s => s.push(text.clone()) })
+        0
+    }
+    fn read(_run: u64, _wait_ms: u32, mut out: std.bytes.Bytes) -> bool {
+        out.push_str(output.with({ mut o => o.text.clone() }))
+        false
+    }
+    fn close(_run: u64) -> system.Ran { output.with({ mut o => o.ran.clone() }) }
+}
+
+test "cookies go through a file that is gone afterwards, and nowhere else" {
+    let headers: Vec<engine.Header> = [
+        engine.Header { name: "cookie", value: "sid=secret1; bad\tname=x; empty=; =nameless; lone; __Secure-a=b=c" }
+        engine.Header { name: "User-Agent", value: "Browser 1" }
+        engine.Header { name: "Referer", value: "https://www.site.example/" }
+        engine.Header { name: "Authorization", value: "secret2" }
+    ]
+    let ends: Vec<system.Output> = [
+        system.Output { ran: system.Ran {}, text: TEST_FILM }
+        system.Output { ran: system.Ran { code: 1, errors: "ERROR: [a] b: it broke" }, text: "" }
+        system.Output { ran: system.Ran {}, text: "no JSON" }
+    ]
+    for end in ends {
+        let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { std.sys.MemFs, std.sys.Random.Fixed, JarReader(seen.share(), end.clone()) } {
+            let stop = std.sync.Atomic.new(false)
+            let r = try look_up("y.exe", "https://www.site.example/watch", headers, "/private", "", stop)
+            assert r.is_ok() == (end.text == TEST_FILM)
+            if r is .Err(e) { assert !"$e".contains("secret") && !"$e".contains("private") }
+            assert std.sys.Fs.list("/private")?.is_empty()
+        }
+        let all: Vec<str> = seen.with_mutex() { mut s => s.clone() }
+        let jar = all[all.len() - 1].clone()
+        assert jar == "# Netscape HTTP Cookie File\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\tsid\tsecret1\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\tempty\t\n.site.example\tTRUE\t/\tTRUE\t$JAR_EXPIRY\t__Secure-a\tb=c\n"
+        let line = std.text.join(all.slice(0, all.len() - 1), " ")
+        assert !line.contains("secret") && line.contains("--user-agent Browser 1 --referer https://www.site.example/ --cookies /private")
+    }
+}
+
+test "a cookie file that cannot be written, or a stop, leaves nothing behind" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let good = system.Output { ran: system.Ran {}, text: TEST_FILM }
+    let headers: Vec<engine.Header> = [engine.Header { name: "Cookie", value: "a=b" }]
+    provide { std.sys.MemFs, std.sys.Random.Fixed, JarReader(seen.share(), good.clone()) } {
+        std.sys.write_text("/file", "x")?
+        let stop = std.sync.Atomic.new(false)
+        assert (try look_up("y.exe", "https://a.b/c", headers, "/file", "", stop)).is_ok()
+        let jar: str = seen.with_mutex() { mut s => s[s.len() - 1].clone() }
+        assert jar == "no jar"
+        stop.store(true, .Release)
+        assert (try look_up("y.exe", "https://a.b/c", headers, "/private", "", stop)) == .Err(Error.Stopped)
+        assert std.sys.Fs.list("/private")?.is_empty()
+        std.sys.write_text("/private/old.txt", "x")?
+        clear_jars("/private")
+        clear_jars("/nowhere")
+        assert std.sys.Fs.list("/private")?.is_empty()
+    }
+    assert (jar_text("http://127.0.0.1:80/x", "a=b") ?? "").ends_with("\n127.0.0.1\tFALSE\t/\tFALSE\t$JAR_EXPIRY\ta\tb\n")
+    assert jar_text("https://a.b/", "x; =y").is_none()
+}
+
+test "a whole playlist is refused before yt-dlp starts" {
+    let (r, calls) = test_look("https://www.youtube.com/playlist?list=PL123", "", [])
+    assert r == .Err(Error.Playlist) && calls.is_empty()
 }
 
 test "the call of yt-dlp" {
@@ -153,7 +232,10 @@ test "the errors of yt-dlp" {
     let cases: Vec<(str, Error)> = [
         ("ERROR: [generic] Unsupported URL: https://a.b/c", .NotFound)
         ("ERROR: [Site] x-1: No video formats found!; please report this issue on  https://github.com/x , filling out", .NotFound)
-        ("ERROR: [Site] x-1: Requested format is not available. Use --list-formats for a list of available formats", .NotFound)
+        ("ERROR: [Site] x-1: Requested format is not available. Use --list-formats for a list of available formats", .NoFormats)
+        ("ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication", .NeedsLogin)
+        ("ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video", .NeedsLogin)
+        ("ERROR: 'C:\\private\\x.txt' does not look like a Netscape format cookies file", .NeedsLogin)
         ("ERROR: [Site:show] x-1: This video is DRM protected", .Drm)
         ("ERROR: [youtube] abc: Video unavailable. It is private\n\n", ext_failed("Video unavailable. It is private"))
         ("ERROR: [generic] Unable to download webpage: HTTP Error 404 (caused by <HTTPError 404>)", ext_failed("Unable to download webpage: HTTP Error 404 (caused by <HTTPError 404>)"))

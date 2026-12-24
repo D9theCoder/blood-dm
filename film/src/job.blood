@@ -39,14 +39,18 @@ pub fn Plan.encode(p: Plan) -> str { std.json.encode(p) }
 /// `.None` for text that is no plan, such as one of a newer version.
 pub fn Plan.decode(text: str) -> Option<Plan> { (try std.json.decode<Plan>(text)).ok() }
 
-/// What is behind an address that the user pasted.
+/// What is behind an address that the user pasted. `url` is the address that a download must use. It can differ from the
+/// pasted one, because the file can be inside of a page.
 @derive(Eq, Show)
 pub enum Offer {
-    /// An ordinary file. `name` is what the server or the address calls it.
-    File { name: str, size: Option<u64> }
-    Film { name: str, source: Source, videos: Vec<Version>, sounds: Vec<Version>, subtitles: Vec<Version> }
-    /// A web page without a video that can be found from outside of the browser.
-    Page
+    /// An ordinary file. `name` is what the server, the page or the address calls it.
+    File { url: str, name: str, size: Option<u64> }
+    Film { url: str, name: str, source: Source, videos: Vec<Version>, sounds: Vec<Version>, subtitles: Vec<Version> }
+    /// A web page that shows nothing to download. `links` are files that it links to. `no_yt_dlp`: yt-dlp is missing and
+    /// could find more. `note` is why yt-dlp found nothing, if it said so.
+    Page { title: str, links: Vec<webpage.Link>, no_yt_dlp: bool, note: str }
+    /// There is a video, and these programs are missing.
+    NeedsTools { yt_dlp: bool, ffmpeg: bool }
     /// The server refuses the address.
     Refused
     Failed { reason: str }

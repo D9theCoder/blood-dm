@@ -101,7 +101,11 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
         }
     }
-    let News { snapshot, running, settings, trouble } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, trouble, pages } = mail.with({ mut m => m.take_news() })
+    for page in pages {
+        let _ = system.Instance.show_window(TITLE)
+        on(mut d.model, .OfferPage(page.clone()), mut d.orders)
+    }
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)
         changed = true
@@ -117,7 +121,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     if move running is .Some(part) {
         let old = d.model.snapshot
-        if !part.items.is_empty() || part.answer != old.answer || part.limit_bps != old.limit_bps || part.on_battery != old.on_battery {
+        if !part.items.is_empty() || part.answer != old.answer || part.tools != old.tools || part.limit_bps != old.limit_bps || part.on_battery != old.on_battery {
             changed = true
         }
         on(mut d.model, .Moved(part), mut d.orders)

@@ -43,6 +43,10 @@ priv layer TestInbox: Inbox needs { TestProbe } {
         let id = TestProbe.change(.None, h)
         if h.url.ends_with("/busy") { 0 } else { id }
     }
+    fn open_page(h: Handoff) -> bool {
+        let _ = TestProbe.change(.None, h)
+        !h.url.ends_with("/busy")
+    }
     fn state(id: u64) -> Option<State> {
         TestProbe.look()
         match id {
@@ -199,6 +203,14 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("refresh without id", "404", test_request("POST /v1/refreshes/", good, "")),
         test_case("refresh id too large", "404", test_request("POST /v1/refreshes/99999999999999999999999", good, "")),
         test_case("get on a post route", "405", test_request("GET /v1/downloads", good, "")),
+        test_case("get on pages", "405", test_request("GET /v1/pages", good, "")),
+        test_case("delete on pages", "405", test_request("DELETE /v1/pages", good, "")),
+        test_case("page without token", "401", test_request("POST /v1/pages", "$host$json$sized", TEST_BODY)),
+        test_case("page from another host", "421", test_request("POST /v1/pages", "Host: evil.example\r\n$auth$json$sized", TEST_BODY)),
+        test_case("page from a web page", "403", test_request("POST /v1/pages", "${good}Origin: https://evil.example\r\n$json$sized", TEST_BODY)),
+        test_case("page as a form", "415", test_request("POST /v1/pages", "${good}Content-Type: text/plain\r\n$sized", TEST_BODY)),
+        test_case("page with broken json", "400", test_post("/v1/pages", port, "{\"url\":")),
+        test_case("page with a file url", "400", test_post("/v1/pages", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"headers\":[]}")),
         test_case("post on a get route", "405", test_request("POST /v1/refreshes", "$good$json$sized", TEST_BODY)),
         test_case("delete", "405", test_request("DELETE /v1/refreshes/7", good, "")),
         test_case("post on one download", "405", test_request("POST /v1/downloads/5", "$good$json$sized", TEST_BODY)),
@@ -369,6 +381,28 @@ test "the browser can ask for one download and take it back, and a busy app says
             assert test_status(film) == "201"
             let l = TestProbe.log()
             assert l.added.len() == 2 && !l.added[0].stream && l.added[1].stream
+        }
+    }
+}
+
+test "a page goes to the dialog of the app, and a busy app says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let body = "{\"url\":\"https://a.example/watch\",\"page_url\":\"https://a.example/watch\",\"file_name\":\"A film\",\"headers\":[{\"name\":\"Cookie\",\"value\":\"a=b\"}]}"
+            let shown = test_ask(port, test_post("/v1/pages", port, body))
+            let busy = test_ask(port, test_post("/v1/pages", port, "{\"url\":\"https://a.example/busy\",\"page_url\":\"\",\"file_name\":null}"))
+            let wrong = test_ask(port, test_request("GET /v1/pages", "Host: 127.0.0.1:$port\r\n${test_auth()}", ""))
+            stop.store(true, .Release)
+            server.join()?
+            assert test_status(shown) == "204" && shown.ends_with("\r\n\r\n") && test_status(busy) == "503"
+            assert test_status(wrong) == "405" && wrong.contains("\r\nAllow: POST\r\n")
+            let l = TestProbe.log()
+            assert l.added.len() == 2 && l.added[0].file_name == .Some("A film") && l.added[0].headers.len() == 1
         }
     }
 }

@@ -193,12 +193,12 @@ test "a look says what a manifest, a file and a page offer, and writes nothing" 
         transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}setup.exe", size: 50_000_000, bps: 100_000 })
         let file = Film.look(10, "${SITE}setup.exe", [], 5)
         drive(mut file, std.u64.MAX)
-        assert file.offer() == .Some(.File { name: "setup.exe", size: .Some(50_000_000) })
+        assert file.offer() == .Some(.File { url: "${SITE}setup.exe", name: "setup.exe", size: .Some(50_000_000) })
 
         serve("watch", "text/html; charset=utf-8", "<html>")
         let page = Film.look(11, "${SITE}watch", [], 6)
         drive(mut page, std.u64.MAX)
-        assert page.offer() == .Some(.Page)
+        assert page.offer() == .Some(.Page { title: "", links: [], no_yt_dlp: true, note: "" })
         transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}gone.m3u8", status: 403 })
         let gone = Film.look(12, "${SITE}gone.m3u8", [], 7)
         drive(mut gone, std.u64.MAX)
@@ -289,4 +289,196 @@ test "a choice that is gone becomes the nearest one of the right group" {
     assert find_tracks(m, c) == [1, 4]
     assert find_tracks(m, best_choice(m)) == [0, 2]
     assert versions(m, .Audio, best_choice(m)).len() == 2
+}
+
+// The look inside of web pages.
+
+priv fn found_clip(title: str, url: str) -> Answer {
+    let part = media.Track {
+        kind: .Video
+        id: "v0"
+        height: 720
+        bandwidth: 1000
+        segments: [media.Segment { data: media.Resource { url: url.clone() }, duration_ms: 1000 }]
+    }
+    .Found { found: extract.Found { title: title.clone(), headers: [], manifest: media.Manifest { tracks: [part], duration_ms: 1000 } } }
+}
+
+priv fn serve_at(url: str, kind: str, text: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: url.clone()
+        body: bytes_of(text)
+        headers: [engine.Header { name: "Content-Type", value: kind.clone() }]
+        ranges: false
+    })
+}
+
+priv fn login() -> Vec<engine.Header> {
+    [engine.Header { name: "Cookie", value: "sid=1" }, engine.Header { name: "Authorization", value: "x" }, engine.Header { name: "User-Agent", value: "B" }]
+}
+
+priv fn looked(url: str, headers: Vec<engine.Header>) -> Film needs { transport.Transport, disk.Disk, system.Cipher, Helper } {
+    let f = Film.look(9, url, headers, 4)
+    drive(mut f, 120_000)
+    f
+}
+
+priv fn sent(headers: Vec<engine.Header>, name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() } }
+    ""
+}
+
+test "a page that plays a file gives that file with the title of the page, and another origin sees no login" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve("watch", "text/html", "<title>My film</title><video src=\"https://cdn.example/v/video.mp4\"></video>")
+        serve_at("https://cdn.example/v/video.mp4", "video/mp4", "<clip>")
+        let f = looked("${SITE}watch", login())
+        assert f.offer() == .Some(.File { url: "https://cdn.example/v/video.mp4", name: "My film.mp4", size: .Some(6) })
+        assert f.page() == "${SITE}watch" && sent(f.headers(), "Referer") == "${SITE}watch" && sent(f.headers(), "User-Agent") == "B"
+        assert sent(f.headers(), "Cookie") == "" && sent(f.headers(), "Authorization") == ""
+        let seen = transport.scripted.Script.seen()
+        assert seen.len() == 2 && sent(seen[0].request.headers, "Cookie") == "sid=1" && sent(seen[1].request.headers, "Cookie") == ""
+        // The same origin still sees it.
+        serve("own", "text/html", "<video src=\"named.mp4\"></video>")
+        serve("named.mp4", "video/mp4", "<clip>")
+        let own = looked("${SITE}own", login())
+        assert own.offer() == .Some(.File { url: "${SITE}named.mp4", name: "named.mp4", size: .Some(6) }) && sent(own.headers(), "Cookie") == "sid=1"
+    }
+}
+
+test "a player that does not work gives way to the next one, and a manifest becomes a film" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve_show()
+        serve("drm.m3u8", "text/plain", "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n")
+        serve("sorry.mp4", "text/html", "<html>")
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}gone.m3u8", status: 403 })
+        serve("watch", "text/html", "<title>T</title><video><source src=\"drm.m3u8\"><source src=\"gone.m3u8\"><source src=\"sorry.mp4\"><source src=\"show.m3u8\"></video>")
+        let f = looked("${SITE}watch", [])
+        assert f.offer() is .Some(.Film { source: .Manifest, .. })
+        if f.offer() is .Some(.Film { url, name, videos, .. }) { assert url == "${SITE}show.m3u8" && name == "show" && videos[0].joins }
+        // Nothing but copy-protected players: that is the answer, and nothing else is tried.
+        serve("locked", "text/html", "<video src=\"drm.m3u8\"></video>")
+        assert looked("${SITE}locked", []).offer() == .Some(.Failed { reason: drm_reason("FairPlay") })
+    }
+}
+
+test "a page is read only up to a limit" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        transport.scripted.Script.page(transport.scripted.Page {
+            url: "${SITE}endless"
+            size: 5_000_000_000
+            bps: 1_000_000
+            headers: [engine.Header { name: "Content-Type", value: "text/html" }]
+        })
+        assert looked("${SITE}endless", []).offer() is .Some(.Page { .. })
+        // 512 KiB at 1 MB/s.
+        assert transport.scripted.Script.now_ns() < 2_000_000_000 && transport.scripted.Script.seen().len() == 1
+        serve("late", "text/html", "${" ".repeat(webpage.MAX_PREFIX)}<video src=\"a.mp4\"></video>")
+        assert looked("${SITE}late", []).offer() == .Some(.Page { title: "", links: [], no_yt_dlp: true, note: "" })
+    }
+}
+
+test "a page that sends the browser on is followed, but not forever" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve("start", "text/html", "<meta http-equiv=\"refresh\" content=\"0; url=https://files.example/setup.zip\">")
+        serve_at("https://files.example/setup.zip", "application/zip", "zip")
+        let f = looked("${SITE}start", login())
+        assert f.offer() == .Some(.File { url: "https://files.example/setup.zip", name: "setup.zip", size: .Some(3) })
+        assert sent(f.headers(), "Cookie") == ""
+        for i in 0..9 { serve("hop$i", "text/html", "<meta http-equiv=\"refresh\" content=\"0; url=hop${i + 1}\">") }
+        let before = transport.scripted.Script.seen().len()
+        assert looked("${SITE}hop0", []).offer() is .Some(.Page { .. })
+        assert transport.scripted.Script.seen().len() - before == 4
+    }
+}
+
+test "a video site goes to yt-dlp at once with the headers, or says which programs are missing" {
+    let m = std.sync.Mutex.new(Memory { ffmpeg: false })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        let link = "https://www.youtube.com/watch?v=abcdefghijk&list=PL1&index=3"
+        assert looked(link, []).offer() == .Some(.NeedsTools { yt_dlp: true, ffmpeg: true })
+        assert looked("https://www.youtube.com/playlist?list=PL1", []).offer() == .Some(.Failed { reason: PLAYLIST.clone() })
+        m.with({ mut s =>
+            s.page = .Some(found_clip("Clip", "${SITE}clip.mp4"))
+            s.ffmpeg = true
+        })
+        let f = looked(link, login())
+        assert f.offer() is .Some(.Film { source: .Page, .. })
+        if f.offer() is .Some(.Film { url, name, .. }) { assert url == "https://www.youtube.com/watch?v=abcdefghijk" && name == "Clip" }
+        assert transport.scripted.Script.seen().is_empty()
+        assert m.with({ mut s => s.pages.clone() }) == ["https://www.youtube.com/watch?v=abcdefghijk"]
+        assert m.with({ mut s => sent(s.page_headers[0], "Cookie") }) == "sid=1"
+        // The download asks again, with the same login.
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("clip.mp4", "video/mp4", "<clip>")
+        let d = film(Job { id: 7, url: "${SITE}watch", headers: login(), dir: DIR, name: "Clip", plan: Plan { source: .Page } })
+        drive(mut d, std.u64.MAX)
+        assert d.ended() is .Some(.Complete { .. }) && m.with({ mut s => sent(s.page_headers[1], "Cookie") }) == "sid=1"
+        let seen = transport.scripted.Script.seen()
+        assert sent(seen[seen.len() - 1].request.headers, "Cookie") == "sid=1"
+    }
+}
+
+test "when yt-dlp fails, the page itself is looked at" {
+    let m = std.sync.Mutex.new(Memory { page: .Some(.NotFound { error: .NoFormats }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve_at("https://vimeo.com/123", "text/html", "<title>V</title><video src=\"https://cdn.example/a.mp4\"></video>")
+        serve_at("https://cdn.example/a.mp4", "video/mp4", "<clip>")
+        assert looked("https://vimeo.com/123", []).offer() is .Some(.File { url: "https://cdn.example/a.mp4", .. })
+        let why = "yt-dlp found no version of this video that it can load"
+        serve_at("https://vimeo.com/124", "text/html", "<title>V</title><a href=\"/a.zip\">Extra</a>")
+        let links: Vec<webpage.Link> = [webpage.Link { url: "https://vimeo.com/a.zip", kind: .File, label: "Extra" }]
+        assert looked("https://vimeo.com/124", []).offer() == .Some(.Page { title: "V", links, no_yt_dlp: false, note: why.clone() })
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://vimeo.com/125", status: 403 })
+        assert looked("https://vimeo.com/125", []).offer() == .Some(.Failed { reason: why.clone() })
+        // The page of a video names its own player, which yt-dlp had already.
+        let watch = "https://www.youtube.com/watch?v=abcdefghijk"
+        serve_at(watch, "text/html", "<title>Y</title><meta property=\"og:video:url\" content=\"https://www.youtube.com/embed/abcdefghijk\"><iframe src=\"https://www.youtube.com/embed/abcdefghijk\"></iframe>")
+        let asked = m.with({ mut s => s.pages.len() })
+        assert looked(watch, []).offer() == .Some(.Page { title: "Y", links: [], no_yt_dlp: false, note: why.clone() })
+        assert m.with({ mut s => s.pages.len() }) == asked + 1
+        m.with({ mut s => s.page = .Some(.NotFound { error: .Drm }) })
+        assert looked("https://vimeo.com/123", []).offer() == .Some(.Failed { reason: drm_reason("DRM") })
+        // An ordinary page without a player: yt-dlp is asked once, and knows nothing.
+        m.with({ mut s => s.page = .Some(.NotFound { error: .NotFound }) })
+        serve("text", "text/html", "<title>Words</title>")
+        let before = m.with({ mut s => s.pages.len() })
+        assert looked("${SITE}text", []).offer() == .Some(.Page { title: "Words", links: [], no_yt_dlp: false, note: "" })
+        assert m.with({ mut s => s.pages.len() }) == before + 1
+    }
+}
+
+test "a player of a video site inside a page goes to yt-dlp" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve("blog", "text/html", "<title>Blog</title><iframe src=\"https://www.youtube.com/embed/abcdefghijk\"></iframe>")
+        assert looked("${SITE}blog", []).offer() == .Some(.NeedsTools { yt_dlp: true, ffmpeg: false })
+        m.with({ mut s => s.page = .Some(found_clip("Inside", "${SITE}clip.mp4")) })
+        let f = looked("${SITE}blog", login())
+        assert f.offer() is .Some(.Film { source: .Page, .. })
+        assert m.with({ mut s => s.pages.clone() }) == ["https://www.youtube.com/watch?v=abcdefghijk"]
+        assert m.with({ mut s => sent(s.page_headers[0], "Cookie") }) == "" && sent(f.headers(), "Referer") == "${SITE}blog"
+    }
+}
+
+test "a share link leads to the file, and a link that ends like a file is one" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve_at("https://www.dropbox.com/s/abc/a.zip?dl=1", "application/zip", "zip")
+        assert looked("https://www.dropbox.com/s/abc/a.zip?dl=0", []).offer() == .Some(.File { url: "https://www.dropbox.com/s/abc/a.zip?dl=1", name: "a.zip", size: .Some(3) })
+    }
+    for yes in ["https://h/a.zip", "https://h/x/A.MP4?t=1#x", " https://h/a.m3u8 "] { assert is_file_link(yes) }
+    for no in ["https://h/a", "https://h/", "https://h", "https://h/a.html", "https://h/a?f=b.zip", "https://h/.zip", "https://h.zip"] { assert !is_file_link(no) }
 }

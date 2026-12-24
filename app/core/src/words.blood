@@ -21,9 +21,13 @@ pub fn friendly(error: str) -> str {
         ("is not open", "Windows could not write the file. Check the drive, then press Try again.")
         ("does not match its checksum", "The file is damaged, or it is not the file you expected. Press Try again.")
         // Videos.
-        ("yt-dlp.exe is needed", "This page needs the program yt-dlp. Say where it is in Settings, then press Try again.")
-        ("ffmpeg.exe is needed", "This video needs the program ffmpeg. Say where it is in Settings, then press Try again.")
+        ("yt-dlp.exe is needed", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
+        ("ffmpeg.exe is needed", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
         ("ffmpeg could not join", "The parts of the video could not be joined. Press Try again.")
+        ("yt-dlp found no version", "yt-dlp found no version of this video that it can load. Update yt-dlp in Settings, or send the video from your browser.")
+        ("needs the login of the browser", "This site wants to see your login. Open the video in your browser and send it from there with the extension.")
+        ("a whole playlist", "This link is a whole playlist. Open one video of it and use that link.")
+        ("more than one film", "This page has more than one video. Open one of them and use that link.")
         ("yt-dlp could not read", "The video on this page could not be read. Check that it still plays in your browser.")
         ("there is no video on this page", "There is no video on this page any more.")
         ("copy-protected", "This video is copy-protected and cannot be downloaded.")
@@ -99,4 +103,36 @@ pub fn sentence(item: queue.Item) -> str {
 /// `on_battery`: the user wants no downloads until the PC is plugged in.
 pub fn waiting_text(status: store.Status, on_battery: bool) -> str {
     if status == .Queued && on_battery { "Waits until the PC is plugged in" } else { status_text(status) }
+}
+
+/// `version` is empty when blood-dm has not installed the program itself.
+pub fn tool_text(name: str, version: str, found: bool) -> str {
+    if !version.is_empty() { "$name $version, installed by blood-dm" } else if found { "$name, found on this PC" } else { "$name, not installed" }
+}
+
+pub fn work_text(work: kit.Status) -> str {
+    let name = tool_names(work.tool == .YtDlp, work.tool == .Ffmpeg)
+    match work.step {
+        .Listing => "Looking for the newest $name"
+        .Downloading => {
+            let done = done_text(work.done, work.size)
+            if done.is_empty() { "Downloading $name" } else { "Downloading $name, $done" }
+        }
+        .Checking => "Checking $name"
+        .Unpacking => "Unpacking $name"
+    }
+}
+
+/// Why the programs could not be installed, for a place with a button "Try again".
+pub fn install_trouble(error: str) -> str {
+    for (part, words) in [
+        ("checksum", "The downloaded program was damaged, so it was not installed.")
+        ("cannot replace", "The program is in use now. Wait until no video loads, then press Try again.")
+        ("cannot write to", "Windows does not let blood-dm write to its own folder. Check your virus scanner, then press Try again.")
+        ("disk is full", "The disk is full. Free some space, then press Try again.")
+    ] {
+        if contains_folded(error, part) { return words.clone() }
+    }
+    let text = friendly(error)
+    if text == "The download failed." { "The programs could not be installed. Check your internet connection, then press Try again." } else { text }
 }

@@ -8,6 +8,12 @@ pub enum Error {
     /// The page has no video that yt-dlp knows.
     NotFound
     Drm
+    /// yt-dlp knows the video, but no version of it that it can load. An old yt-dlp is the usual reason.
+    NoFormats
+    /// The site wants to see a login. The browser has one.
+    NeedsLogin
+    /// The address stands for many videos.
+    Playlist
     Stopped
     Failed { detail: str }
 }
@@ -22,9 +28,13 @@ pub struct Found {
 }
 
 /// Asks the yt-dlp at the full path `program` what is on the page `url`. It downloads nothing and reads no cookies
-/// of a browser. `proxy` is a checked address such as `socks5h://host:port`; when it is empty, yt-dlp decides itself.
-pub fn look_up(program: str, url: str, proxy: str, stop: std.sync.Atomic<bool>) -> Found needs { system.Program } fails { Error } {
+/// of a browser. `headers` are those that the page itself may see. Its cookies go through a file in `private_dir`,
+/// because other programs can read a command line. `proxy` is a checked address such as `socks5h://host:port`; when it
+/// is empty, yt-dlp decides itself.
+pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir: str, proxy: str, stop: std.sync.Atomic<bool>) -> Found
+    needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
     let page = ext_url(url, url) ?? fail ext_failed("the address is not HTTP or HTTPS")
+    if webpage.is_playlist(page) { fail .Playlist }
     let args: Vec<str> = [
         "-J", "--no-playlist", "--ignore-config", "--no-warnings",
         // A channel can have thousands of films. Two are enough to see that it is not one film.
@@ -33,6 +43,19 @@ pub fn look_up(program: str, url: str, proxy: str, stop: std.sync.Atomic<bool>) 
     if !proxy.is_empty() {
         args.push("--proxy")
         args.push(proxy.clone())
+    }
+    for (name, option) in [("user-agent", "--user-agent"), ("referer", "--referer")] {
+        let value = ext_header(headers, name)
+        if value.is_empty() || ext_breaks_line(value) { continue }
+        args.push(option.clone())
+        args.push(value)
+    }
+    let jar = jar_write(private_dir, page, ext_header(headers, "cookie")) ?? ""
+    // yt-dlp writes the file again when it ends, and `run_text` returns after that.
+    defer jar_remove(jar)
+    if !jar.is_empty() {
+        args.push("--cookies")
+        args.push(jar.clone())
     }
     args.push("--")
     args.push(page)
@@ -43,6 +66,11 @@ pub fn look_up(program: str, url: str, proxy: str, stop: std.sync.Atomic<bool>) 
     }
     if out.ran.code != 0 { fail ext_ended(out.ran) }
     parse_info(out.text)?
+}
+
+priv fn ext_header(headers: Vec<engine.Header>, name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.trim() } }
+    ""
 }
 
 priv fn ext_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
@@ -60,11 +88,12 @@ priv fn ext_ended(ran: system.Ran) -> Error {
     if error.is_empty() { error = last }
     if error.is_empty() { return ext_failed("yt-dlp ended with code ${ran.code}") }
     let text = ext_plain(error)
-    // Without a format for picture or sound, the default choice of yt-dlp does not exist: the page has images only.
-    for none in ["Unsupported URL", "No video formats found", "Requested format is not available"] {
-        if text.starts_with(none) { return .NotFound }
-    }
+    for none in ["Unsupported URL", "No video formats found"] { if text.starts_with(none) { return .NotFound } }
     if text.contains("DRM protected") { return .Drm }
+    if text.starts_with("Requested format is not available") { return .NoFormats }
+    let low = std.text.ascii_lower_str(text)
+    // The sentence of yt-dlp can go on with the place of a cookie file, so none of it is kept.
+    for login in ["sign in to confirm", "private video", "cookies"] { if low.contains(login) { return .NeedsLogin } }
     ext_failed(ext_cut(text, EXT_MAX_DETAIL))
 }
 

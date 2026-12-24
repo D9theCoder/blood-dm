@@ -73,13 +73,25 @@ priv fn add_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
         label(p, mut v, "url-label", "Link")
         v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
         v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
-        remark(p, mut v, "url-note", note, DIALOG_IN, if wrong { p.wait } else { p.quiet })
+        let ink = if wrong { p.wait } else { p.quiet }
+        if v.measure_text(note, font(p, WORDS, 13.0)) > DIALOG_IN { words(mut v, "url-note", note, DIALOG_IN, font(p, WORDS, 13.0), ink) } else {
+            remark(p, mut v, "url-note", note, DIALOG_IN, ink)
+        }
+        let (yt_dlp, ffmpeg) = wanted_tools(m)
+        if m.look.offer is .Some(.Film { .. }) && ffmpeg {
+            words(mut v, "join-note", "This video needs the free program ffmpeg, which joins picture and sound.", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
+        }
+        if yt_dlp || ffmpeg { tools_part(m, p, "Install ${tool_names(yt_dlp, ffmpeg)}", DIALOG_IN, mut v) }
+        page_links(m, p, mut v)
         quality_choice(m, p, mut v)
         label(p, mut v, "dir-label", "Save to")
         folder_field(p, mut v, "dir", m.add_dir, .Add, .ConfirmAdd)
         more_options(m, p, mut v)
     }
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
+        if can_add_anyway(m) {
+            button(p, mut v, "anyway", if m.look.offer is .Some(.Page { .. }) { "Download HTML page anyway" } else { "Add anyway" }, .Plain, true, .AddAnyway)
+        }
         button(p, mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
         button(p, mut v, "confirm", "Add Download", .Primary, can_add(m), .ConfirmAdd)
     }
@@ -244,6 +256,7 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
         group(p, mut v, "browser", "Browser", "One line that every request sends, for example Referer: https://example.com", w)
         setting(m, p, HEADERS_ROW, w, mut v)
         group(p, mut v, "videos", "Videos", "Two free programs for videos that come in parts. ffmpeg joins picture and sound, yt-dlp reads video pages.", w)
+        tools_state(m, p, w, mut v)
         for i in 6..8 { setting(m, p, i, w, mut v) }
         if !m.trouble.is_empty() {
             group(p, mut v, "trouble", "Problem", "", w)
@@ -254,6 +267,13 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
             v.row("crypt", ui.Box { w: .Fixed { pt: w }, justify: .Center, pad: ui.Insets { top: 8.0, bottom: 12.0 } }) { mut v => slab(m, 480.0, mut v) }
         }
     }
+}
+
+priv fn tools_state(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let t = m.snapshot.tools
+    line(mut v, "yt-dlp-state", tool_text("yt-dlp", t.installed.yt_dlp, t.yt_dlp), w, font(p, WORDS, 14.0), p.text)
+    line(mut v, "ffmpeg-state", tool_text("ffmpeg", t.installed.ffmpeg, t.ffmpeg), w, font(p, WORDS, 14.0), p.text)
+    tools_part(m, p, if t.yt_dlp && t.ffmpeg { "Update" } else { "Install" }, w, mut v)
 }
 
 priv fn group(p: Palette, mut v: ui.View<Msg>, key: str, title: str, hint: str, w: f32) {

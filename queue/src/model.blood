@@ -61,15 +61,29 @@ pub struct Snapshot {
     pub on_battery: bool = false
     /// For the newest question only.
     pub answer: Option<Answer> = .None
+    pub tools: Tools = Tools {}
+}
+
+/// The programs for videos: whether they are there, and how far their installation is.
+@derive(Eq, Show)
+pub struct Tools {
+    /// Found anywhere: at the place in the settings, installed by blood-dm, beside the app or in the PATH.
+    pub yt_dlp: bool = true
+    pub ffmpeg: bool = true
+    /// The versions that blood-dm has installed itself.
+    pub installed: kit.Installed = kit.Installed {}
+    /// The installation that runs, or how the last one ended.
+    pub work: kit.Status = kit.Status {}
 }
 
 /// Takes over what `Queue.running` shows. Returns whether a download got another name.
 pub fn Snapshot.update(mut s: Snapshot, move part: Snapshot) -> bool {
-    let Snapshot { items, bps, limit_bps, on_battery, answer } = move part
+    let Snapshot { items, bps, limit_bps, on_battery, answer, tools } = move part
     s.bps = bps
     s.limit_bps = limit_bps
     s.on_battery = on_battery
     s.answer = move answer
+    s.tools = move tools
     let renamed = false
     for item in move items {
         let at = s.items.find_index({ old => old.id == item.id }) ?? continue
@@ -95,9 +109,11 @@ pub enum Order {
     /// `film` for a video that comes in segments, with the tracks that the user chose from an `Answer`.
     /// `sha256` is the text that the user typed, see `system.parse_sha256`.
     Add { url: str, dir: str, name: Option<str>, film: Option<film.Plan>, sha256: str }
-    /// What is behind this address? See `Snapshot.answer`.
-    Ask { url: str }
+    /// What is behind this address? See `Snapshot.answer`. `headers` are those of the browser. They stay in memory.
+    Ask { url: str, headers: Vec<engine.Header>, page_url: str }
     ForgetQuestion
+    /// Installs the programs for videos that are missing. With both there, it updates them. See `Snapshot.tools`.
+    InstallTools
     Pause { id: i64 }
     Resume { id: i64 }
     /// Forgets the download. `delete_file` also deletes what is on disk.

@@ -91,6 +91,14 @@ pub struct Queue {
     priv next_check_ns: u64 = 0
     /// Its proxy also counts for the transport.
     priv tools: film.Tools = film.Tools {}
+    /// None or one.
+    priv kits: Vec<kit.Installer> = []
+    /// What the window sees of the programs. Its `work` is that of the last installation.
+    priv shown_tools: Tools = Tools {}
+    /// Counts the slow work of installations.
+    priv kit_job: u64 = 0
+    priv kit_waits: bool = false
+    priv next_kit_ns: u64 = 0
     priv batch: transport.Batch = transport.Batch {}
     priv now_ns: u64 = 0
     priv lane: u32 = 0
@@ -128,7 +136,7 @@ pub fn Queue.load(mut s: store.Store) -> Queue needs { Services } fails { bsqlit
     q.entries.sort_by { a, b =>
         if a.record.id < b.record.id { .Less } else if a.record.id > b.record.id { .Greater } else { .Equal }
     }
-    use_tools(q)
+    use_tools(mut q)
     // The app ended before these were compared.
     for i in 0..q.entries.len() { begin_check(mut q, i) }
     q
@@ -145,10 +153,16 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
         created_ms: now_ms()
     }
     let headers = a.headers.clone()
-    if headers.is_empty() && !q.questions.is_empty() && q.questions[0].url == a.url {
+    if headers.is_empty() && !q.questions.is_empty() {
         // The user chose from the answer to this question, so what the browser sent with it counts here too.
-        headers = q.questions[0].headers.clone()
-        if r.page_url.is_empty() { r.page_url = q.questions[0].page_url.clone() }
+        let question = q.questions[0]
+        if question.url == a.url {
+            headers = question.headers.clone()
+            if r.page_url.is_empty() { r.page_url = question.page_url.clone() }
+        } else if offered_url(question.film.offer()) == a.url {
+            headers = question.film.headers()
+            if r.page_url.is_empty() { r.page_url = if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() } }
+        }
     }
     if a.film is .Some(plan) {
         r.film = plan.encode()
@@ -160,6 +174,14 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     q.entries.push(Entry { record: move r, headers, done: engine.SpanSet.new() })
     q.changes += 1
     id
+}
+
+priv fn offered_url(offer: Option<film.Offer>) -> str {
+    match offer {
+        .Some(.File { url, .. }) => url.clone()
+        .Some(.Film { url, .. }) => url.clone()
+        _ => ""
+    }
 }
 
 /// Asks what is behind an address. The answer comes in the snapshots, and a new question replaces it.
@@ -186,8 +208,9 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
             let what = Addition { url: url.clone(), dir: dir.clone(), name: name.clone(), film: film.clone(), sha256: sha256.clone() }
             let _ = q.add(mut s, now_ns, what)?
         }
-        .Ask { url } => q.ask(now_ns, url, [], "")
+        .Ask { url, headers, page_url } => q.ask(now_ns, url, headers, page_url)
         .ForgetQuestion => q.forget_question()
+        .InstallTools => install(mut q, now_ns)
         .Pause { id } => pause(mut q, mut s, now_ns, id)
         .Resume { id } => resume(mut q, mut s, now_ns, id)
         .Remove { id, delete_file } => remove(mut q, mut s, now_ns, id, delete_file)
@@ -303,6 +326,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
         notice_restart(mut q, mut s, now, j)
     }
     for question in mut q.questions { question.film.on_time(now) }
+    install_turn(mut q, now)
     take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
@@ -338,7 +362,8 @@ pub fn Queue.running(q: Queue, now_ns: u64) -> Snapshot {
 pub fn Queue.changes(q: Queue) -> u64 { q.changes }
 
 priv fn head_of(q: Queue) -> Snapshot {
-    let snap = Snapshot { limit_bps: q.bucket.rate, on_battery: waits_for_power(q) }
+    let snap = Snapshot { limit_bps: q.bucket.rate, on_battery: waits_for_power(q), tools: q.shown_tools.clone() }
+    for i in q.kits { snap.tools.work = i.status() }
     for question in q.questions {
         snap.answer = .Some(Answer { no: question.no, url: question.url.clone(), offer: question.film.offer() })
     }
@@ -395,6 +420,7 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     let now = q.now_ns
     stop_all(mut q, mut s, now)
     q.forget_question()
+    install_stop(mut q)
     for id in q.checks.clone() { end_check(mut q, id) }
     // The last chance for everything that an earlier error kept out of the store.
     q.retry_ns = 0
@@ -419,8 +445,8 @@ priv fn stop_all(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services
     }
 }
 
-/// Whether any download runs or is compared, so that the app holds its power request.
-pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() }
+/// Whether any download runs or is compared, or programs are installed, so that the app holds its power request.
+pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() || !q.kits.is_empty() }
 
 /// Whether nothing happens before somebody orders something, or the PC gets its power back. `step` can wait until then.
 pub fn Queue.idle(q: Queue) -> bool {
@@ -520,6 +546,7 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
     }
     for question in q.questions { due = std.num.min(due, question.film.deadline_ns() ?? std.u64.MAX) }
     if !q.checks.is_empty() { due = std.num.min(due, q.next_check_ns) }
+    due = std.num.min(due, install_due_ns(q))
     if behind(q) { due = std.num.min(due, q.retry_ns) }
     std.num.min(due.saturating_sub(q.now_ns).saturating_add(999_999) / 1_000_000, timeout_ms)
 }
@@ -544,6 +571,7 @@ priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Eve
         return
     }
     for question in mut q.questions { if question.film.owns(id) { question.film.on_event(now_ns, ev, data) } }
+    for i in mut q.kits { if i.owns(id) { i.on_event(now_ns, ev, data) } }
 }
 
 /// When the driver started again from zero, the store must forget the old bytes before new ones
@@ -1106,13 +1134,14 @@ priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
     } else if !use_setting(mut q, key, value) {
         return
     }
-    if key == "proxy" || key == "ffmpeg" || key == "ytdlp" { use_tools(q) }
+    if key == "proxy" || key == "ffmpeg" || key == "ytdlp" { use_tools(mut q) }
     s.set_setting(key, value)?
 }
 
-priv fn use_tools(q: Queue) needs { Services } {
+priv fn use_tools(mut q: Queue) needs { Services } {
     transport.Transport.use_proxy(q.tools.proxy)
     film.Helper.use_tools(q.tools)
+    find_tools(mut q)
 }
 
 /// `http://host:port`, also with `https` or a SOCKS scheme. A name and password are refused, because the store would

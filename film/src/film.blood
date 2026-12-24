@@ -34,6 +34,7 @@ pub struct Film {
     priv job: Job
     /// Only finds out what the address offers.
     priv look: bool
+    priv hunt: Hunt = Hunt {}
     priv workers: engine.ConcurrencyOptions
     priv lane: u32
     priv fetches: u64 = 0
@@ -62,7 +63,9 @@ pub fn Film.new(move job: Job, workers: engine.ConcurrencyOptions, lane: u32) ->
 
 /// Finds out what is behind an address. `offer` has the answer.
 pub fn Film.look(id: u64, url: str, headers: Vec<engine.Header>, lane: u32) -> Film {
-    let f = Film.new(Job { id, url: url.clone(), headers: headers.clone(), dir: "", plan: Plan {} }, engine.ConcurrencyOptions {}, lane)
+    let target = webpage.single_video(webpage.direct_link(url) ?? url.clone())
+    let own = engine.redirect_headers(headers, url, target)
+    let f = Film.new(Job { id, url: target, headers: own, dir: "", plan: Plan {} }, engine.ConcurrencyOptions {}, lane)
     f.look = true
     f
 }
@@ -72,6 +75,12 @@ pub fn Film.owns(f: Film, id: u64) -> bool { id >> LANE_BITS == f.lane.to_u64() 
 pub fn Film.ended(f: Film) -> Option<download.End> { f.end.clone() }
 
 pub fn Film.offer(f: Film) -> Option<Offer> { f.offer.clone() }
+
+/// The headers for the address of the offer. They hold nothing that its server may not see.
+pub fn Film.headers(f: Film) -> Vec<engine.Header> { f.job.headers.clone() }
+
+/// The web page that led to the offer. Empty when there was none.
+pub fn Film.page(f: Film) -> str { f.hunt.page.clone() }
 
 pub fn Film.stage(f: Film) -> Stage { f.stage }
 
@@ -99,7 +108,10 @@ pub fn Film.active_workers(f: Film) -> u32 {
 }
 
 pub fn Film.begin(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
-    if f.job.plan.source == .Page { ask_page(mut f, now_ns) } else {
+    if f.look {
+        let (url, headers) = (f.job.url.clone(), f.job.headers.clone())
+        visit(mut f, now_ns, url, headers)
+    } else if f.job.plan.source == .Page { ask_page(mut f, now_ns) } else {
         f.first.time_ns = now_ns
     }
     f.on_time(now_ns)
@@ -225,13 +237,16 @@ priv fn stop(mut f: Film, move end: download.End) needs { transport.Transport, d
     f.end = .Some(end)
 }
 
-/// The film cannot be had. A look says so in its offer.
-priv fn give_up(mut f: Film, move end: download.End) needs { transport.Transport, disk.Disk, Helper } {
+/// The film cannot be had. A look goes on with the next place where one can be, or says so in its offer.
+priv fn give_up(mut f: Film, now_ns: u64, move end: download.End) needs { transport.Transport, disk.Disk, Helper } {
     if f.look {
-        f.offer = .Some(match end {
-            .NeedsRefresh => .Refused
-            .Failed { reason } => .Failed { reason: reason.clone() }
-            _ => .Failed { reason: "" }
+        if look_on(mut f, now_ns, end) { return }
+        f.offer = .Some(if !f.hunt.note.is_empty() { .Failed { reason: f.hunt.note.clone() } } else {
+            match end {
+                .NeedsRefresh => .Refused
+                .Failed { reason } => .Failed { reason: reason.clone() }
+                _ => .Failed { reason: "" }
+            }
         })
     }
     stop(mut f, move end)
@@ -239,12 +254,12 @@ priv fn give_up(mut f: Film, move end: download.End) needs { transport.Transport
 
 priv fn ask_page(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if !Helper.has_yt_dlp() {
-        give_up(mut f, .Failed { reason: "yt-dlp.exe is needed for this page and was not found" })
+        give_up(mut f, now_ns, .Failed { reason: "yt-dlp.exe is needed for this page and was not found" })
         return
     }
     f.stage = .Asking
     f.next_ask_ns = now_ns
-    Helper.look_up(f.job.id, f.job.url)
+    Helper.look_up(f.job.id, f.job.url, f.job.headers)
 }
 
 priv fn on_answer(mut f: Film, now_ns: u64, move answer: Answer) needs { transport.Transport, disk.Disk, Helper } {
@@ -260,26 +275,34 @@ priv fn on_answer(mut f: Film, now_ns: u64, move answer: Answer) needs { transpo
         .Found { found } => {
             f.job.plan.source = .Page
             f.headers = found.headers.clone()
-            if f.job.name.is_empty() { f.job.name = clean_name(found.title) }
+            // A site with a login mostly wants to see it for the parts too. Another origin never gets it.
+            for h in f.job.headers {
+                if engine.is_credential_header(h.name) && !found.headers.any({ o => std.text.eq_ignore_ascii_case(o.name, h.name) }) { f.headers.push(h.clone()) }
+            }
+            if f.job.name.is_empty() { f.job.name = clean_name(if found.title.trim().is_empty() { f.hunt.title } else { found.title }) }
             on_manifest(mut f, now_ns, found.manifest)
         }
         .NotFound { error } => {
             match error {
-                // Many pages have no video at all, which is no fault of anything.
-                .NotFound => if f.look { f.offer = .Some(.Page) } else {
-                    stop(mut f, .Failed { reason: "there is no video on this page any more" })
-                }
-                .Drm => give_up(mut f, .Failed { reason: drm_reason("DRM") })
-                .Stopped => give_up(mut f, .Paused)
-                .Failed { detail } => give_up(mut f, .Failed { reason: "yt-dlp could not read this page: $detail" })
+                .NotFound => give_up(mut f, now_ns, .Failed { reason: if f.look { NO_VIDEO.clone() } else { "there is no video on this page any more" } })
+                .Drm => give_up(mut f, now_ns, .Failed { reason: drm_reason("DRM") })
+                .Stopped => give_up(mut f, now_ns, .Paused)
+                .NoFormats => give_up(mut f, now_ns, .Failed { reason: "yt-dlp found no version of this video that it can load" })
+                .NeedsLogin => give_up(mut f, now_ns, .Failed { reason: "yt-dlp needs the login of the browser for this video" })
+                .Playlist => give_up(mut f, now_ns, .Failed { reason: PLAYLIST.clone() })
+                .Failed { detail } => give_up(mut f, now_ns, .Failed { reason: "yt-dlp could not read this page: $detail" })
             }
         }
         // A film never asks for these.
-        .Hashed { .. } | .NotHashed { .. } => ()
+        .Hashed { .. } | .NotHashed { .. } | .Unpacked | .NotUnpacked { .. } => ()
     }
 }
 
-priv fn drm_reason(system: str) -> str { "this video is copy-protected ($system) and cannot be downloaded" }
+priv const COPY_PROTECTED: str = "this video is copy-protected"
+priv const NO_VIDEO: str = "yt-dlp knows no video on this page"
+priv const PLAYLIST: str = "this link is a whole playlist"
+
+priv fn drm_reason(system: str) -> str { "$COPY_PROTECTED ($system) and cannot be downloaded" }
 
 priv fn media_reason(e: media.Error) -> str {
     match e {
@@ -297,18 +320,34 @@ priv fn clean_name(text: str) -> str {
     name[..std.text.floor_char_boundary(name, std.num.min(name.len(), MAX_NAME))].trim()
 }
 
+/// The part before the last dot, and the part after it.
+priv fn split_name(file: str) -> (str, str) {
+    for back in 0..file.len() {
+        let i = file.len() - 1 - back
+        if file.byte(i) == '.' { return (file[..i].clone(), file[i + 1..].clone()) }
+    }
+    (file.clone(), "")
+}
+
+priv fn says_nothing(stem: str) -> bool {
+    match std.text.ascii_lower_str(stem) {
+        "" | "master" | "index" | "playlist" | "manifest" | "main" | "stream" | "video" | "prog_index" | "chunklist" | "hls" | "dash" => return true
+        "videoplayback" | "file" | "download" | "play" | "source" | "media" | "output" | "movie" | "audio" | "get" => return true
+        _ => ()
+    }
+    // A number or a hash.
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if !(std.text.is_ascii_digit(b) || b == '-' || b == '_' || (stem.len() >= 16 && ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')))) { return false }
+    }
+    true
+}
+
 /// `film` for `https://a/b/film.m3u8`. Most players use the same few names for every manifest, so those say
 /// nothing about the film, and the page or the host does.
 priv fn name_from(url: str) -> str {
-    let file = engine.filename_from_url(url) ?? ""
-    let dot = file.len()
-    for i in 0..file.len() { if file.byte(i) == '.' { dot = i } }
-    let stem = file[..dot].clone()
-    let low = std.text.ascii_lower_str(stem)
-    match low {
-        "" | "master" | "index" | "playlist" | "manifest" | "main" | "stream" | "video" | "prog_index" | "chunklist" | "hls" | "dash" => ()
-        _ => return clean_name(stem)
-    }
+    let (stem, _) = split_name(engine.filename_from_url(url) ?? "")
+    if !says_nothing(stem) { return clean_name(stem) }
     let host = if engine.parse_origin(url) is .Some(o) { o.host.clone() } else { "" }
     clean_name("video from $host")
 }
@@ -318,17 +357,18 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
     let end = std.mem.replace(mut f.first.end, .None)
     let .Some(got) = move end else { return }
     match move got {
-        .Refused => give_up(mut f, .NeedsRefresh)
-        .Failed { reason } => give_up(mut f, .Failed { reason })
+        .Refused => give_up(mut f, now_ns, .NeedsRefresh)
+        .Failed { reason } => give_up(mut f, now_ns, .Failed { reason })
+        .Page { url, html } => on_page(mut f, now_ns, url, html)
         .Other { url, head } => on_other(mut f, now_ns, url, head)
         .Text { url, text } => {
             let read = try media.parse(text, url)
             match move read {
-                .Err(e) => give_up(mut f, .Failed { reason: media_reason(e) })
+                .Err(e) => give_up(mut f, now_ns, .Failed { reason: media_reason(e) })
                 .Ok(m) => {
                     // The segments belong to the address that the manifest really has.
                     f.headers = engine.redirect_headers(f.headers, f.job.url, url)
-                    if f.job.name.is_empty() { f.job.name = name_from(f.job.url) }
+                    if f.job.name.is_empty() { f.job.name = name_for(f, f.job.url) }
                     on_manifest(mut f, now_ns, m)
                 }
             }
@@ -338,18 +378,14 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
 
 priv fn on_other(mut f: Film, now_ns: u64, url: str, head: transport.Head)
     needs { transport.Transport, disk.Disk, Helper } {
-    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
-    let is_page = kind.starts_with("text/html") || kind.starts_with("application/xhtml")
-    if !f.look {
-        give_up(mut f, .Failed { reason: "the server sent no list of video parts" })
-    } else if !is_page {
-        let size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok()
-        f.offer = .Some(.File { name: engine.choose_filename(header(head, "content-disposition"), url), size })
-    } else if Helper.has_yt_dlp() {
-        ask_page(mut f, now_ns)
-    } else {
-        f.offer = .Some(.Page)
+    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "").trim()
+    // A player address that answers with text sends an error or an advertisement.
+    if !f.look || (f.hunt.trying && (kind.starts_with("text/") || kind.starts_with("application/json") || kind.starts_with("application/xhtml"))) {
+        give_up(mut f, now_ns, .Failed { reason: "the server sent no list of video parts" })
+        return
     }
+    let size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok()
+    f.offer = .Some(.File { url: f.job.url.clone(), name: file_name_for(f, head, url, kind), size })
 }
 
 /// Chooses the tracks and asks for the segment lists that are still missing.
@@ -359,7 +395,7 @@ priv fn on_manifest(mut f: Film, now_ns: u64, m: media.Manifest) needs { transpo
     let choice = f.job.plan.choice.clone() ?? best
     let places = find_tracks(m, choice)
     if places.is_empty() {
-        give_up(mut f, .Failed { reason: "the list of video parts has no tracks" })
+        give_up(mut f, now_ns, .Failed { reason: "the list of video parts has no tracks" })
         return
     }
     f.job.plan.choice = .Some(choice)
@@ -388,20 +424,20 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
         let _ = (try f.lists.swap_remove(i)).ok()
         match move got {
             .Refused => {
-                give_up(mut f, .NeedsRefresh)
+                give_up(mut f, now_ns, .NeedsRefresh)
                 return
             }
             .Failed { reason } => {
-                give_up(mut f, .Failed { reason })
+                give_up(mut f, now_ns, .Failed { reason })
                 return
             }
-            .Other { .. } => ()
+            .Other { .. } | .Page { .. } => ()
             .Text { url, text } => {
                 let read = try media.read_hls_segments(mut f.tracks[track], text, url)
                 match read {
                     .Ok(ms) => f.manifest.duration_ms = std.num.max(f.manifest.duration_ms, ms)
                     .Err(e) => {
-                        give_up(mut f, .Failed { reason: media_reason(e) })
+                        give_up(mut f, now_ns, .Failed { reason: media_reason(e) })
                         return
                     }
                 }
@@ -415,6 +451,7 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
 priv fn make_offer(mut f: Film) {
     let best = best_choice(f.manifest)
     f.offer = .Some(.Film {
+        url: f.job.url.clone()
         name: f.job.name.clone()
         source: f.job.plan.source
         videos: versions(f.manifest, .Video, best)

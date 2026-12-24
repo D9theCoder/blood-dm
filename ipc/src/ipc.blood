@@ -46,6 +46,8 @@ pub enum State {
 pub service Inbox {
     /// Returns the download id. 0: the app cannot take it now.
     fn add(h: Handoff) -> u64;
+    /// Shows a web page in the add dialog, where the user decides. `false`: the app cannot do that now.
+    fn open_page(h: Handoff) -> bool;
     fn state(id: u64) -> Option<State>;
     /// The browser keeps an unfinished download after all, so ours goes away with its parts. `false`: unknown id, or
     /// complete.
