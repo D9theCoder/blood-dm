@@ -186,8 +186,8 @@
     let best = null;
     let most = 0;
     for (const video of videos) {
-      // A player that loads nothing before Play is ready when its address is known.
-      if (video.readyState < 1 && !hasSources && sourcesOf([video]).length === 0) continue;
+      // A player that loads nothing before Play is ready when its address or post is known.
+      if (video.readyState < 1 && !hasSources && sourcesOf([video]).length === 0 && !postOf(video)) continue;
       const { width, height } = seenPart(video.getBoundingClientRect());
       if (video === pointed && width >= SMALLEST.width / 2 && height >= SMALLEST.height / 2) return video;
       const weight = width * height * (video.paused ? 1 : video.muted ? 2 : 4);

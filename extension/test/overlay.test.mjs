@@ -21,6 +21,9 @@ class Node {
   get isConnected() {
     return this.parentNode !== null;
   }
+  get parentElement() {
+    return this.parentNode;
+  }
   setAttribute(name, value) {
     this.attributes[name] = value;
   }
@@ -84,6 +87,9 @@ class Node {
     const names = selector.split(", ").map((name) => name.split("[")[0]);
     return this.all().filter(({ localName }) => selector === "*" || names.includes(localName));
   }
+  querySelector(selector) {
+    return this.querySelectorAll(selector).find((node) => !selector.includes("/status/") || node.href?.includes("/status/")) ?? null;
+  }
   all() {
     return this.children.flatMap((child) => [child, ...child.all()]);
   }
@@ -106,12 +112,12 @@ const tick = async () => {
 };
 
 /** A page with the content script. Its time runs only with `pass`. */
-async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
+async function run(media, { answers = {}, hidden = false, isTop = true, href = PAGE } = {}) {
   const html = new Node("html");
   html.append(...media);
   const document = new Node("document");
   document.append(html);
-  Object.assign(document, { documentElement: html, hidden, baseURI: PAGE, fullscreenElement: null, createElement: (name) => new Node(name), createElementNS: (_, name) => new Node(name) });
+  Object.assign(document, { documentElement: html, hidden, baseURI: href, fullscreenElement: null, createElement: (name) => new Node(name), createElementNS: (_, name) => new Node(name) });
   const timers = [];
   const page = { document, html, messages: [], now: 1000, storageListeners: [], timers };
   page.answers = { "overlay-state": { show: true }, "overlay-list": [], "overlay-seen": {}, "overlay-download": {}, "overlay-choose": {}, "overlay-hide": {}, ...answers };
@@ -122,7 +128,7 @@ async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
   const sandbox = {
     window,
     document,
-    location: { href: PAGE },
+    location: { href, hostname: new URL(href).hostname },
     performance: { now: () => page.now },
     setTimeout: (listener, time) => timer(listener, time),
     setInterval: (listener, time) => timer(listener, time, time),
@@ -292,6 +298,14 @@ test("a player that loads nothing before Play gets its button when its address i
   }
   assert.ok(!(await run([idle({}, { src: "blob:https://a.test/1" })])).shown());
   assert.ok(!(await run([idle({ "data-src": "javascript:alert(1)" })])).shown());
+  // On an X timeline, an unplayed blob video inside a status post already knows its post URL.
+  const article = new Node("article");
+  const statusLink = Object.assign(new Node("a"), { href: "https://x.com/SpaceX/status/1234567890" });
+  statusLink.attributes = { href: "/SpaceX/status/1234567890" };
+  const xVideo = idle({}, { currentSrc: "blob:https://x.com/1" });
+  article.append(statusLink, xVideo);
+  const xPage = await run([article], { href: "https://x.com/SpaceX" });
+  assert.ok(xPage.shown(), "X timeline video with known status post shows button before Play");
 });
 
 test("the words in the head name a video, and only for the page that they came with", async () => {
