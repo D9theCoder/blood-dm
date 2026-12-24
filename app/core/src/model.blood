@@ -121,6 +121,8 @@ pub struct Model {
     pub add_url: str = ""
     pub add_dir: str = ""
     pub add_name: str = ""
+    pub add_sum: str = ""
+    pub look: Look = Look {}
     pub more: bool = false
     pub limit_draft: str = ""
     pub fresh_draft: str = ""
@@ -168,6 +170,12 @@ pub enum Msg {
     AddUrl(str)
     AddDir(str)
     AddName(str)
+    /// The SHA-256 that the file must have.
+    AddSum(str)
+    /// Places in the lists of the offer.
+    Quality(u64)
+    Sound(u64)
+    Subtitle(Option<u64>)
     MoreOptions
     ConfirmAdd
     CloseDialog
@@ -234,7 +242,13 @@ pub fn Filter.place(f: Filter) -> u64 {
     }
 }
 
-pub fn can_add(m: Model) -> bool { is_web_link(m.add_url) }
+pub fn can_add(m: Model) -> bool { is_web_link(m.add_url) && sum_problem(m.add_sum).is_empty() }
+
+/// What is wrong with a checksum. Empty when it is one, or when there is none.
+pub fn sum_problem(text: str) -> str {
+    if text.trim().is_empty() || system.parse_sha256(text).is_some() { return "" }
+    "This is not a SHA-256 checksum. It has 64 digits and letters."
+}
 
 /// What is wrong with a link that the user typed. Empty while there is nothing to say.
 pub fn link_problem(text: str) -> str {
@@ -349,6 +363,7 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
     m.snapshot = snapshot
     refilter(mut m)
     remember_speeds(mut m)
+    take_answer(mut m)
     match m.dialog {
         .Remove { id } => if find(m, id).is_none() { m.dialog = .None }
         // The browser can bring the new link first.
@@ -452,6 +467,9 @@ priv fn ask_add(mut m: Model, url: str) {
     m.more = false
     m.add_url = url.clone()
     m.add_name = ""
+    m.add_sum = ""
+    // A link that is there already needs no rest.
+    m.look = Look { rested: REST_TICKS }
     m.add_dir = m.saved[0].clone()
     m.dialog = .Add
 }
@@ -459,6 +477,7 @@ priv fn ask_add(mut m: Model, url: str) {
 /// Applies one message. What the queue has to do goes into `orders`; nothing else happens here.
 pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
     apply(mut m, move msg, mut orders)
+    if m.dialog != .Add { stop_looking(mut m, mut orders) }
     // One link after the other: a second link must not replace what the user is typing.
     if m.dialog == .None && !m.offered.is_empty() {
         let url = m.offered.remove(0) ?? ""
@@ -471,9 +490,14 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Tick => {
             m.notice_ticks = m.notice_ticks.saturating_sub(1)
             if m.notice_ticks == 0 { m.notice = "" }
+            look_behind(mut m, mut orders)
         }
         .Arrived(snapshot) => arrive(mut m, move snapshot)
-        .Stored(values) => m.use_settings(values)
+        .Stored(values) => {
+            m.use_settings(values)
+            // A link from the start of the program can be here before the settings.
+            if m.dialog == .Add && m.add_dir.is_empty() { m.add_dir = m.saved[0].clone() }
+        }
         .Trouble(text) => m.trouble = text
         .Offer(url) => m.offered.push(url)
         .Open(page) => m.page = page
@@ -509,9 +533,16 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             m.dialog = .None
         }
         .AskAdd => ask_add(mut m, "")
-        .AddUrl(text) => m.add_url = text
+        .AddUrl(text) => {
+            look_again(mut m, text)
+            m.add_url = text
+        }
         .AddDir(text) => m.add_dir = text
         .AddName(text) => m.add_name = text
+        .AddSum(text) => m.add_sum = text
+        .Quality(at) => m.look.quality = .Some(at)
+        .Sound(at) => m.look.sound = .Some(at)
+        .Subtitle(at) => m.look.subtitle = at
         .MoreOptions => m.more = !m.more
         .Paste => if m.dialog == .None { m.asks.push(.ReadClipboard) }
         .Pasted(text) => if m.dialog == .None {
@@ -531,8 +562,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
                 url: m.add_url.trim()
                 dir: m.add_dir.trim()
                 name: if name.is_empty() { .None } else { .Some(name) }
-                film: .None
-                sha256: ""
+                film: film_of(m)
+                sha256: m.add_sum.trim()
             })
             m.dialog = .None
         }

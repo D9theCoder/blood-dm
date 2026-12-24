@@ -1,0 +1,151 @@
+namespace app.core
+
+const SHOW: str = "https://h.example/show.m3u8"
+
+priv fn picture(height: u32, frame_rate: f64, bandwidth: u64, is_default: bool) -> film.Version {
+    film.Version {
+        pick: film.Pick { id: "v$height", height, bandwidth }
+        frame_rate
+        is_default
+        size: .Some(bandwidth * 100)
+    }
+}
+
+priv fn voice(name: str, language: str, is_default: bool) -> film.Version {
+    film.Version { pick: film.Pick { id: "a$language", name: name.clone(), language: language.clone() }, is_default }
+}
+
+priv fn show_offer(languages: u64) -> film.Offer {
+    let tags = ["en", "de", "pt-BR", "ja", "id", "fr", "es", "it", "ko", "zh", "ru", "tr", "pl", "nl", "sv", "xx", "da", "fi", "cs", "el"]
+    let sounds: Vec<film.Version> = []
+    let subtitles: Vec<film.Version> = []
+    for i in 0..languages {
+        sounds.push(voice("", tags[i], i == 1))
+        subtitles.push(voice("", tags[i], false))
+    }
+    .Film {
+        name: "The show"
+        source: .Manifest
+        videos: [picture(1080, 60.0, 8_000_000, true), picture(1080, 25.0, 5_000_000, false), picture(1080, 25.0, 4_000_000, false), picture(720, 0.0, 2_000_000, false)]
+        sounds
+        subtitles
+    }
+}
+
+/// The add dialog with `link`, and the answer of the queue to it.
+priv fn offered(link: str, offer: film.Offer) -> Model {
+    let m = Model {}
+    let _ = send(mut m, .Offer(link.clone()))
+    let _ = send(mut m, .Tick)
+    let answer = queue.Answer { no: 1, url: link.clone(), offer: .Some(offer.clone()) }
+    let _ = send(mut m, .Arrived(queue.Snapshot { answer: .Some(answer) }))
+    m
+}
+
+test "a pasted link is asked about at once, a typed one after a rest, and each only once" {
+    let m = Model {}
+    let _ = send(mut m, .Offer("https://h/a"))
+    assert send(mut m, .Tick) == [.Ask { url: "https://h/a" }]
+    assert send(mut m, .Tick).is_empty()
+    for typed in ["https://h/ab", "https://h/abc"] {
+        let _ = send(mut m, .AddUrl(typed.clone()))
+        assert send(mut m, .Tick).is_empty()
+    }
+    assert send(mut m, .Tick) == [.Ask { url: "https://h/abc" }]
+    let _ = send(mut m, .AddUrl("ftp://h/a"))
+    for _ in 0..5 { assert send(mut m, .Tick).is_empty() }
+    assert send(mut m, .CloseDialog) == [.ForgetQuestion]
+    assert send(mut m, .Tick).is_empty()
+}
+
+test "an answer counts only for the link that is in the dialog now" {
+    let m = offered("https://h/a.zip", .File { name: "a.zip", size: .Some(3 * MB) })
+    assert offer_line(m) == ("a.zip, 3.0 MB", false) && film_of(m).is_none()
+    let _ = send(mut m, .AddUrl("https://h/b.zip"))
+    assert m.look.offer.is_none() && offer_line(m) == ("", false)
+    let old = queue.Answer { no: 1, url: "https://h/a.zip", offer: .Some(.Page) }
+    let _ = send(mut m, .Arrived(queue.Snapshot { answer: .Some(old) }))
+    assert m.look.offer.is_none()
+    let _ = send(mut m, .Tick)
+    let _ = send(mut m, .Tick)
+    assert offer_line(m) == ("Looking at this link", false)
+}
+
+test "a video without a choice gets the best tracks, and a choice names all its tracks" {
+    let m = offered(SHOW, show_offer(3))
+    assert offer_line(m) == ("Video, about 762.9 MB: The show", false)
+    assert film_of(m) == .Some(film.Plan {})
+    let offer = m.look.offer.clone()
+    let .Some(.Film { videos, sounds, subtitles, .. }) = offer else {
+        assert false
+        return
+    }
+    let pictures = qualities(videos)
+    assert labels_of(pictures) == ["1080p, 60 fps", "1080p", "720p"] && pictures[1].at == 1 && pictures[2].at == 3
+    assert labels_of(languages(sounds)) == ["English", "German", "Portuguese (BR)"]
+    assert option_at(pictures, videos, .None) == .Some(0) && option_at(languages(sounds), sounds, .None) == .Some(1)
+    let _ = send(mut m, .Quality(3))
+    let choice = film.Choice { video: .Some(videos[3].pick.clone()), audio: [sounds[1].pick.clone()] }
+    assert film_of(m) == .Some(film.Plan { choice: .Some(choice.clone()) })
+    let _ = send(mut m, .Sound(2))
+    let _ = send(mut m, .Subtitle(.Some(0)))
+    choice.audio = [sounds[2].pick.clone()]
+    choice.subtitles = [subtitles[0].pick.clone()]
+    let orders = send(mut m, .ConfirmAdd)
+    let plan = film.Plan { choice: .Some(choice) }
+    assert orders == [.Add { url: SHOW, dir: "", name: .None, film: .Some(plan), sha256: "" }, .ForgetQuestion]
+}
+
+test "a playlist is a video, also before the answer comes" {
+    for link in ["https://h/a.m3u8", "https://h/A.MPD?x=1", "https://h/a.m3u8#t"] {
+        assert film_of(Model { add_url: link.clone() }) == .Some(film.Plan {})
+    }
+    for link in ["https://h/a.mp4", "https://h/a?f=b.m3u8", "https://h/a.m3u8.zip"] { assert film_of(Model { add_url: link.clone() }).is_none() }
+}
+
+test "the dialog says what is wrong with a link in words without a button that it does not have" {
+    let refused = offered("https://h/a", .Refused)
+    assert offer_line(refused) == ("The server refuses this link. Copy it again from the page.", true) && can_add(refused)
+    for reason in ["yt-dlp.exe is needed for this page and was not found", "the server answered HTTP 503", "connect: refused", "strange"] {
+        let (text, wrong) = offer_line(offered("https://h/a", .Failed { reason: reason.clone() }))
+        assert wrong && !text.contains("Try again") && text.ends_with(".")
+    }
+}
+
+test "a checksum must be one" {
+    let m = Model { dialog: .Add, add_url: "https://h/a" }
+    let _ = send(mut m, .AddSum("abc"))
+    assert !can_add(m) && !sum_problem("abc").is_empty()
+    let sum = "0123456789ABCDEF".repeat(4)
+    let _ = send(mut m, .AddSum(" $sum "))
+    assert can_add(m)
+    assert send(mut m, .ConfirmAdd) == [.Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: sum }]
+}
+
+test "the dialog of a video with 20 languages fits into the smallest window, and each choice can be clicked" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    b.rig.model = offered(SHOW, show_offer(20))
+    settle(mut b)
+    let form = dialog_id().child("form")
+    click(mut b, form.child("quality").index(0).child("row").child("720p"))
+    assert b.rig.model.look.quality == .Some(3)
+    let _ = send(mut b.rig.model, .MoreOptions)
+    settle(mut b)
+    let panel = rect(b, dialog_id())
+    let confirm = rect(b, dialog_id().child("buttons").child("confirm"))
+    assert panel.y >= 0.0 && panel.y + panel.h <= 480.0 && confirm.y + confirm.h <= panel.y + panel.h
+    assert rect(b, form.child("sound")).h <= 120.0
+    click(mut b, dialog_id().child("buttons").child("confirm"))
+    assert b.rig.model.dialog == .None && b.rig.orders.len() > 0
+}
+
+test "a link from the start of the program gets the stored folder when the settings arrive" {
+    let m = Model {}
+    let _ = send(mut m, .Offer("https://h/a"))
+    assert m.dialog == .Add && m.add_dir == ""
+    let _ = send(mut m, .Stored(["D:\\Files"]))
+    assert m.add_dir == "D:\\Files"
+    let _ = send(mut m, .AddDir("E:\\Own"))
+    let _ = send(mut m, .Stored(["D:\\Other"]))
+    assert m.add_dir == "E:\\Own"
+}

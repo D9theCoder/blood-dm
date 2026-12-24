@@ -169,7 +169,7 @@ test "the add dialog takes a link, blocks the page behind it and closes on escap
     let confirm = dialog_id().child("buttons").child("confirm")
     click(mut b, confirm)
     assert b.rig.orders.is_empty() && b.rig.model.dialog == .Add
-    click(mut b, dialog_id().child("url"))
+    click(mut b, dialog_id().child("form").child("url"))
     input(mut b, .Commit { text: "https://h.example/f" })
     click(mut b, head("settings").child("press"))
     assert b.rig.model.page == .Downloads
@@ -184,9 +184,9 @@ test "the file name is under more options" {
     let b = open_bench(820.0, 480.0, queue.Snapshot {})
     click(mut b, head("add"))
     settle(mut b)
-    assert b.scene.rect_of(dialog_id().child("name")).is_none()
-    click(mut b, dialog_id().child("more-row").child("more"))
-    assert rect(b, dialog_id().child("name")).h > 0.0
+    assert b.scene.rect_of(dialog_id().child("form").child("name")).is_none()
+    click(mut b, dialog_id().child("form").child("more-row").child("more"))
+    assert rect(b, dialog_id().child("form").child("name")).h > 0.0
     // The dialog still fits into the smallest window.
     let all = rect(b, dialog_id())
     assert all.y >= 0.0 && all.bottom() <= 480.0

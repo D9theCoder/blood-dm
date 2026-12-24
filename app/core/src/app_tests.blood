@@ -474,7 +474,11 @@ test "a tick takes links from other starts, but only when the guard is on" {
         update(mut d, mail, .Tick, mut cmds)
         assert d.model.dialog == .Add && d.model.add_url == "https://h/a" && d.model.offered.is_empty()
         update(mut d, mail, .ConfirmAdd, mut cmds)
-        assert mail.with({ mut m => m.take_work() }).orders == [.Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: "" }]
+        assert mail.with({ mut m => m.take_work() }).orders == [
+            .Ask { url: "https://h/a" }
+            .Add { url: "https://h/a", dir: "", name: .None, film: .None, sha256: "" }
+            .ForgetQuestion
+        ]
         let _ = std.sync.Mutex.into_inner(move mail)
     }
     let _ = std.sync.Mutex.into_inner(move messages)
@@ -488,7 +492,7 @@ test "the first focus goes to the add dialog when a link is there, else to the l
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
     provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
         let mail = std.sync.Mutex.new(Mailbox.new())
-        for (link, want) in [("https://h/a", dialog_id().child("url")), ("", list_id())] {
+        for (link, want) in [("https://h/a", dialog_id().child("form").child("url")), ("", list_id())] {
             let d = Desktop {}
             if link != "" { on(mut d.model, .Offer(link.clone()), mut d.orders) }
             let cmds = ui.Cmds.new<Msg>()

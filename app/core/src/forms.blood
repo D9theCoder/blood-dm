@@ -42,10 +42,10 @@ priv fn label(mut v: ui.View<Msg>, key: str, text: str) {
     v.text(key, text, style)
 }
 
-/// What is wrong with a field. The line keeps its place, so nothing moves while the user types.
-priv fn problem(mut v: ui.View<Msg>, key: str, text: str, w: f32) {
+/// A line under a field. It keeps its place, so nothing moves while the user types.
+priv fn remark(mut v: ui.View<Msg>, key: str, text: str, w: f32, ink: ui.Color) {
     v.row(key, ui.Box { h: .Fixed { pt: 17.0 } }) { mut v =>
-        if !text.is_empty() { line(mut v, "text", text, w, font(SMALL, 12.0), Ink.wait()) }
+        if !text.is_empty() { line(mut v, "text", text, w, font(SMALL, 12.0), ink) }
     }
 }
 
@@ -54,15 +54,20 @@ priv fn add_dialog(m: Model, mut v: ui.View<Msg>) {
 }
 
 priv fn add_form(m: Model, mut v: ui.View<Msg>) {
-    let wrong = link_problem(m.add_url)
-    let url_spec = field_spec(mut v, .Fill, m.add_url, !wrong.is_empty())
-    label(mut v, "url-label", "Link")
-    v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
-    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
-    problem(mut v, "url-problem", wrong, DIALOG_IN)
-    label(mut v, "dir-label", "Save to")
-    folder_field(mut v, "dir", m.add_dir, .Add, .ConfirmAdd)
-    more_options(m, mut v)
+    // The title, the buttons and some air around the panel stay out of the part that scrolls.
+    let most = std.num.max(v.height() - 190.0, 200.0)
+    v.scroll("form", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: most, gap: 6.0 }) { mut v =>
+        let (note, wrong) = offer_line(m)
+        let url_spec = field_spec(mut v, .Fill, m.add_url, !link_problem(m.add_url).is_empty())
+        label(mut v, "url-label", "Link")
+        v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
+        v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+        remark(mut v, "url-note", note, DIALOG_IN, if wrong { Ink.wait() } else { Ink.quiet() })
+        quality_choice(m, mut v)
+        label(mut v, "dir-label", "Save to")
+        folder_field(mut v, "dir", m.add_dir, .Add, .ConfirmAdd)
+        more_options(m, mut v)
+    }
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
         button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
         button(mut v, "confirm", "Add Download", .Primary, can_add(m), .ConfirmAdd)
@@ -98,12 +103,20 @@ priv fn more_options(m: Model, mut v: ui.View<Msg>) {
         v.button_box("more", "More options", .Hug, .Fixed { pt: CONTROL_H }, style, .MoreOptions)
         if m.more { v.describe(ui.EXPANDED, "") }
     }
-    if m.more {
-        label(mut v, "name-label", "File name")
-        let spec = field_spec(mut v, .Fill, m.add_name, false)
-        v.field("name", "The name from the link", m.add_name, spec) { move text => .AddName(text) }
-        v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
-    }
+    if !m.more { return }
+    track_choices(m, mut v)
+    label(mut v, "name-label", "File name")
+    let spec = field_spec(mut v, .Fill, m.add_name, false)
+    v.field("name", "The name from the link", m.add_name, spec) { move text => .AddName(text) }
+    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    // The parts of a video have no checksum that anybody publishes.
+    if film_of(m).is_some() { return }
+    let wrong = sum_problem(m.add_sum)
+    label(mut v, "sum-label", "Checksum (SHA-256), to check the file at the end")
+    let sum_spec = field_spec(mut v, .Fill, m.add_sum, !wrong.is_empty())
+    v.field("sum", "Not needed", m.add_sum, sum_spec) { move text => .AddSum(text) }
+    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    remark(mut v, "sum-problem", wrong, DIALOG_IN, Ink.wait())
 }
 
 priv fn relink_dialog(m: Model, id: i64, mut v: ui.View<Msg>) {
@@ -120,7 +133,7 @@ priv fn relink_form(m: Model, item: queue.Item, mut v: ui.View<Msg>) {
     label(mut v, "fresh-label", "New link")
     v.field("fresh", "https://", m.fresh_draft, spec) { move text => .FreshText(text) }
     v.on_key(.Enter, ui.Mods {}, .ApplyFresh)
-    problem(mut v, "fresh-problem", wrong, DIALOG_IN)
+    remark(mut v, "fresh-problem", wrong, DIALOG_IN, Ink.wait())
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
         button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
         button(mut v, "confirm", "Use new link", .Primary, can_refresh(m), .ApplyFresh)
@@ -162,8 +175,8 @@ priv fn setting_words(row: u64) -> (str, str) {
         3 => ("At most", "Number")
         4 => ("Proxy server", "No proxy")
         5 => ("Extra header", "Name: value")
-        6 => ("Place of ffmpeg.exe", "Not set")
-        7 => ("Place of yt-dlp.exe", "Not set")
+        6 => ("Place of ffmpeg.exe", "blood-dm looks for it itself")
+        7 => ("Place of yt-dlp.exe", "blood-dm looks for it itself")
         _ => ("Limit for all downloads, in KB/s", "No limit")
     }
 }

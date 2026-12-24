@@ -19,6 +19,7 @@ pub fn friendly(error: str) -> str {
         ("(windows error ", "Windows could not write the file. Check the drive, then press Try again.")
         ("the volume took no bytes", "Windows could not write the file. Check the drive, then press Try again.")
         ("is not open", "Windows could not write the file. Check the drive, then press Try again.")
+        ("does not match its checksum", "The file is damaged, or it is not the file you expected. Press Try again.")
         // Videos.
         ("yt-dlp.exe is needed", "This page needs the program yt-dlp. Say where it is in Settings, then press Try again.")
         ("ffmpeg.exe is needed", "This video needs the program ffmpeg. Say where it is in Settings, then press Try again.")

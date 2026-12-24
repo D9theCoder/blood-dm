@@ -46,6 +46,7 @@ priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Ms
 priv fn caption(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let n = item.lanes.len()
     let text = match item.status {
+        .Active if item.film => if item.connections == 1 { "1 connection loads the video" } else { "${item.connections} connections load the video" }
         .Active => if n == 1 { "1 connection fills the file" } else { "$n connections fill the file" }
         .Complete => "Every part of the file is here"
         _ => "Parts of the file that are here"
@@ -73,6 +74,7 @@ priv fn facts(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
         fact(mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(DIGITS, 12.0), Ink.text()) }
     }
     plain_fact(mut v, "folder", "Folder", item.dir, rest)
+    if item.checked == .Right { plain_fact(mut v, "sum", "Checksum", "The file is complete and correct", rest) }
     plain_fact(mut v, "link", "Link", item.url, rest)
 }
 

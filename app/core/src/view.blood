@@ -18,7 +18,7 @@ pub fn dialog_id() -> ui.Id { ui.key("root").child("dialog").child("center").chi
 pub fn focus_id(m: Model) -> ui.Id {
     match m.dialog {
         .None => list_id()
-        .Add => dialog_id().child("url")
+        .Add => dialog_id().child("form").child("url")
         .Relink { .. } => dialog_id().child("fresh")
         .Remove { .. } => dialog_id().child("buttons").child("cancel")
     }
@@ -303,6 +303,9 @@ priv fn facts_line(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
             return
         }
         match item.status {
+            .Active if item.phase == .Preparing => line(mut v, "word", "Getting ready", rest, font(SMALL, 12.0), Ink.text())
+            .Active if item.phase == .Finishing => line(mut v, "word", "Putting the video together", rest, font(SMALL, 12.0), Ink.text())
+            .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(SMALL, 12.0), Ink.text())
             .Active => {
                 line(mut v, "word", status_text(item.status), 84.0, font(SMALL, 12.0), Ink.text())
                 line(mut v, "rate", speed_text(item.bps), 84.0, small, Ink.text())
