@@ -196,15 +196,21 @@ def handoffs(data, count):
 
 
 def finish(data, url):
-    """Seconds until a whole download is there."""
+    """Seconds until a whole download is there, and the longest time that the worker needed for an answer. It cannot
+    answer while Windows writes the file to the disk."""
     started = time.perf_counter()
     made = add(data, url, "whole.bin")
+    longest = 0.0
     while time.perf_counter() - started < 120:
+        asked = time.perf_counter()
         status, text = call(data, "GET", f"/v1/downloads/{made}")
-        if status != 200 or "refused" in text:
+        waited = time.perf_counter() - asked
+        longest = max(longest, waited)
+        # After 2 seconds the app gives up the question, not the download.
+        if (status != 200 and waited < 1.9) or "refused" in text:
             raise RuntimeError(f"the download failed: {status} {text}")
         if "complete" in text:
-            return time.perf_counter() - started
+            return time.perf_counter() - started, longest
         time.sleep(0.05)
     raise RuntimeError("the download did not end in 2 minutes")
 
@@ -256,7 +262,7 @@ def measure(exe, options):
             except RuntimeError as e:
                 print(f"{exe}: {e}", file=sys.stderr)
         if options.whole:
-            result["whole_s"] = finish(data, options.whole)
+            result["whole_s"], result["longest_s"] = finish(data, options.whole)
         user32.PostMessageW(hwnd, 0x0010, 0, 0)
         process.wait(15)
         return result
@@ -317,6 +323,8 @@ def main():
         times = [r["whole_s"] for r in results if "whole_s" in r]
         if times:
             print(f"  whole download: median {statistics.median(times):.2f} s, all {' '.join(f'{t:.2f}' for t in times)}")
+            waits = " ".join("%.2f" % r["longest_s"] for r in results)
+            print(f"  longest wait for the worker: {waits} s")
     return 0
 
 

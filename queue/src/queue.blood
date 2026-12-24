@@ -3,6 +3,10 @@ namespace queue
 priv const MAX_RUNNING: u64 = 3
 priv const MAX_WORKERS: u64 = 32
 priv const CHECKPOINT_NS: u64 = 5_000_000_000
+/// While Windows writes this many bytes to the disk, all downloads stand still for a second or more. So a fast download
+/// saves half as often.
+priv const CHECKPOINT_BIG: u64 = 268_435_456
+priv const CHECKPOINT_BIG_NS: u64 = 10_000_000_000
 /// Bytes per second of a limit for each connection.
 priv const LIMIT_PER_WORKER: u64 = 500_000
 /// Marks the helper's jobs that belong to a question or to the check of a finished file.
@@ -511,7 +515,7 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
     let due = std.u64.MAX
     for r in q.runs {
         due = std.num.min(due, work_deadline_ns(r.work) ?? std.u64.MAX)
-        if r.seen_total != r.saved_total { due = std.num.min(due, r.saved_ns + CHECKPOINT_NS) }
+        if r.seen_total != r.saved_total { due = std.num.min(due, r.saved_ns + save_after_ns(r.seen_total.saturating_sub(r.saved_total))) }
         if r.held_ns.is_some() { due = std.num.min(due, release_ns(q, r)) }
     }
     for question in q.questions { due = std.num.min(due, question.film.deadline_ns() ?? std.u64.MAX) }
@@ -601,6 +605,8 @@ priv fn save(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
     keep(mut q, mut s, now_ns, i)
 }
 
+priv fn save_after_ns(unsaved: u64) -> u64 { if unsaved < CHECKPOINT_BIG { CHECKPOINT_NS } else { CHECKPOINT_BIG_NS } }
+
 /// Saves the one download that has waited longest, so that flushes do not pile up in one turn.
 priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
     needs { Services } {
@@ -608,7 +614,7 @@ priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
     let oldest = std.u64.MAX
     for j in 0..q.runs.len() {
         let r = q.runs[j]
-        let due = now_ns - r.saved_ns >= CHECKPOINT_NS && r.seen_total != r.saved_total
+        let due = r.seen_total != r.saved_total && now_ns - r.saved_ns >= save_after_ns(r.seen_total.saturating_sub(r.saved_total))
         // After a restart the old name is there at once, but the new size and validator only come
         // with the first bytes.
         let new = !r.known && work_name(r.work).is_some() && (!r.restarted || r.seen_total > 0)

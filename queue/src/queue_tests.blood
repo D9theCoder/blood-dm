@@ -267,6 +267,32 @@ priv fn test_crash() -> engine.SpanSet
     done
 }
 
+test "a fast download waits longer between two saves, but never more than 10 seconds" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = test_page("a", 1, 64 * MIB)
+        p.bps = MIB / 4
+        transport.scripted.Script.page(p)
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = q.add(mut s, 0, test_add("a"))?
+        test_run_ms(mut q, mut s, 1000)?
+        let saved = q.runs[0].saved_ns
+        // As if this much had come since the last save.
+        q.runs[0].seen_total = q.runs[0].saved_total + CHECKPOINT_BIG
+        save_most_due(mut q, mut s, saved + CHECKPOINT_NS)
+        assert q.runs[0].saved_ns == saved
+        save_most_due(mut q, mut s, saved + CHECKPOINT_BIG_NS)
+        assert q.runs[0].saved_ns == saved + CHECKPOINT_BIG_NS
+        q.runs[0].seen_total += 1
+        save_most_due(mut q, mut s, saved + CHECKPOINT_BIG_NS + CHECKPOINT_NS)
+        assert q.runs[0].saved_ns == saved + CHECKPOINT_BIG_NS + CHECKPOINT_NS
+        q.shutdown(mut s)?
+    }
+}
+
 test "after a crash only the missing bytes are fetched" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all(DIR)?
