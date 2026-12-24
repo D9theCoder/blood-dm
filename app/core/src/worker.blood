@@ -1,6 +1,6 @@
 namespace app.core
 
-const PUBLISH_NS: u64 = 100_000_000
+const PUBLISH_NS: u64 = 250_000_000
 const STEP_MS: u64 = 100
 
 /// The folders the worker uses.

@@ -1,7 +1,7 @@
 namespace stream
 
 priv const REQUEST_BITS: u64 = 32
-priv const WRITE_BLOCK: u64 = 1_048_576
+priv const WRITE_BLOCK: u64 = 524_288
 priv const MAX_HOPS: u32 = 10
 /// Bytes that may wait in memory for an earlier segment.
 priv const WAITING_CAP: u64 = 67_108_864

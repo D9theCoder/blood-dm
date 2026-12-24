@@ -7,9 +7,9 @@ pub struct Coalescer {
     priv held: std.bytes.Bytes
 }
 
-/// `block` is the size and alignment of the writes, such as 1 MiB.
+/// `block` is the size and alignment of the writes, such as 1 MiB. The first bytes to hold take its memory.
 pub fn Coalescer.new(block: u64) -> Coalescer requires block > 0 && block % 65536 == 0 {
-    Coalescer { block, held: std.bytes.Bytes.with_capacity(block) }
+    Coalescer { block, held: std.bytes.Bytes.new() }
 }
 
 /// Bytes held in memory.
@@ -42,6 +42,7 @@ pub fn Coalescer.push(mut c: Coalescer, at: u64, data: [u8], write: (u64, [u8]) 
         if c.held.len() == 0 && take == room {
             coal_write_through(mut c, part, write)?
         } else {
+            if c.held.cap() < c.block { c.held.reserve(c.block - c.held.len()) }
             c.held.push_bytes(part)
             if take == room { c.flush(write)? }
         }

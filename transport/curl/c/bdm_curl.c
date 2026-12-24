@@ -8,13 +8,20 @@
 
 #include "bdm_curl.h"
 
-#define RING_BYTES ((size_t)2 * 1024 * 1024)
+#define RING_BYTES ((size_t)1024 * 1024)
+/* Also the most that a paused transfer keeps outside its ring. */
+#define RECEIVE_BYTES (256L * 1024L)
 #define HELD_BYTES ((size_t)256 * 1024)
 #define TOTAL_BYTES ((uint64_t)64 * 1024 * 1024)
 #define MAX_HEAD ((size_t)64 * 1024)
 #define MAX_PEER 64
 #define MAX_WAITFDS 256
 #define SECOND_POOL_WAIT_MS 10
+/* A round costs about the same for one packet as for many. When several transfers bring only a few
+ * packets in a round, the sockets may fill for NAP_MS before the next one. A single transfer never
+ * waits: on a fast line its socket buffer would be full long before. */
+#define TRICKLE_BYTES ((uint64_t)16 * 1024)
+#define NAP_MS 2
 
 typedef struct context context;
 
@@ -59,6 +66,9 @@ struct context {
     uint32_t running[2];
     transfer *first;
     uint64_t buffered;
+    /* NULL: no naps. */
+    HANDLE timer;
+    int trickle;
     struct curl_waitfd fds[MAX_WAITFDS];
 };
 
@@ -301,7 +311,7 @@ static int set_options(transfer *t, const char *url, int allow_compression) {
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, 15000L) == CURLE_OK &&
-           curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 512L * 1024L) == CURLE_OK &&
+           curl_easy_setopt(e, CURLOPT_BUFFERSIZE, RECEIVE_BYTES) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) == CURLE_OK &&
            (!allow_compression || curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "") == CURLE_OK) &&
            curl_easy_setopt(e, CURLOPT_PIPEWAIT, t->pool == BDM_CURL_MULTIPLEXED ? 1L : 0L) == CURLE_OK &&
@@ -317,6 +327,8 @@ uint64_t bdm_curl_open(void) {
     if (!InitOnceExecuteOnce(&global_once, global_start, NULL, NULL)) return 0;
     context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return 0;
+    /* Sleep would round NAP_MS up to a system tick of about 16 ms. */
+    ctx->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     ctx->multi[0] = curl_multi_init();
     ctx->multi[1] = curl_multi_init();
     if (!ctx->multi[0] || !ctx->multi[1] ||
@@ -339,6 +351,7 @@ void bdm_curl_close(uint64_t handle) {
     for (int i = 0; i < 2; i++) {
         if (ctx->multi[i]) curl_multi_cleanup(ctx->multi[i]);
     }
+    if (ctx->timer) CloseHandle(ctx->timer);
     free(ctx->proxy);
     free(ctx);
 }
@@ -489,6 +502,14 @@ static void wait_ready(context *ctx, int timeout_ms) {
     if (curl_multi_poll(first, ctx->fds, count, timeout_ms, NULL) != CURLM_OK) Sleep(1);
 }
 
+static void nap(context *ctx) {
+    LARGE_INTEGER due;
+    due.QuadPart = -10000LL * NAP_MS;
+    if (ctx->timer && SetWaitableTimer(ctx->timer, &due, 0, NULL, NULL, FALSE)) {
+        WaitForSingleObject(ctx->timer, NAP_MS * 10);
+    }
+}
+
 typedef struct {
     bdm_curl_event *events;
     size_t cap;
@@ -565,6 +586,8 @@ static void take_from(transfer *t, uint8_t *data, size_t len) {
     memcpy(data + t->announced_at + part, t->ring, count - part);
     t->ring_at = (t->ring_at + count) % RING_BYTES;
     t->ring_len -= count;
+    /* From the front again, so that a ring which never fills touches only a part of its memory. */
+    if (!t->ring_len) t->ring_at = 0;
     t->owner->buffered -= count;
 }
 
@@ -598,6 +621,7 @@ uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms, uint64_t data_cap,
     context *ctx = from_handle(handle);
     output out = {events, events_cap, 0, text, text_cap, 0, data_cap, 0};
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    if (ctx->trickle && timeout_ms > NAP_MS) nap(ctx);
     for (;;) {
         drive(ctx);
         for (transfer *t = ctx->first; t; t = t->next) t->reported = collect(t, &out);
@@ -609,6 +633,7 @@ uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms, uint64_t data_cap,
     rotate(ctx);
     sweep(ctx);
     *data_len = out.data_len;
+    ctx->trickle = out.data_len > 0 && out.data_len < TRICKLE_BYTES && ctx->running[0] + ctx->running[1] > 1;
     return (uint32_t)out.count;
 }
 

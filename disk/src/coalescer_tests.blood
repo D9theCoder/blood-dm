@@ -43,6 +43,15 @@ test "whole blocks are never held" {
     assert writes == 2 && c.pending() == 10
 }
 
+test "only bytes that must wait take memory" {
+    let c = Coalescer.new(COAL_BLOCK)
+    let src = coal_bytes(0, COAL_BLOCK)
+    c.push(0, src) { _, _ => {} }
+    assert c.held.cap() < COAL_BLOCK
+    c.push(COAL_BLOCK, src.view_of()[..10]) { _, _ => {} }
+    assert c.pending() == 10 && c.held.cap() >= COAL_BLOCK
+}
+
 test "a push elsewhere writes the held bytes first" {
     let c = Coalescer.new(COAL_BLOCK)
     let src = coal_bytes(0, 100)

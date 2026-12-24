@@ -1,7 +1,7 @@
 namespace transport.curl
 
 const TEST_LIMIT_NS: u64 = 10_000_000_000
-const TEST_RING_BYTES: u64 = 2_097_152
+const TEST_RING_BYTES: u64 = 1_048_576
 
 priv struct TestReply {
     priv status: u16 = 0
@@ -169,7 +169,7 @@ test "a full ring pauses the transfer and the rest arrives later" {
                 peak = std.num.max(peak, Native.buffered(s.ctx))
             }
             assert replies[0].status == 200 && replies[0].body_len == 0 && !replies[0].done
-            assert peak <= TEST_RING_BYTES && peak > TEST_RING_BYTES - 524_288
+            assert peak <= TEST_RING_BYTES && peak > TEST_RING_BYTES - 262_144
             assert Native.buffered(s.ctx) == peak
             let ended: u64 = 0
             while ended == 0 {
@@ -584,7 +584,7 @@ test "a held unlimited body leaves at most 256 KiB and one curl buffer in memory
                 peak = std.num.max(peak, Native.buffered(s.ctx))
             }
             assert replies[0].status == 200 && replies[0].events == 1
-            assert peak > 0 && peak <= 262_144 + 524_288
+            assert peak > 0 && peak <= 262_144 + 262_144
             curl_hold(mut s, 0, false)
             let ended: u64 = 0
             while ended == 0 {
@@ -596,6 +596,40 @@ test "a held unlimited body leaves at most 256 KiB and one curl buffer in memory
             stop.store(true, .Release)
             let _ = server.join()?
             assert replies[0].done && replies[0].body_len == 67_108_864 && replies[0].wrong == 0
+        }
+    }
+}
+
+test "slow bodies arrive in few rounds, however many packets they take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 1_048_576, paces: [loopback.Pace { bps: 5_000_000 }], link_bps: 30_000_000 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let batch = transport.Batch {}
+            let replies: Vec<TestReply> = []
+            let starts: Vec<u64> = Vec.filled(16, 0)
+            for id in 0..starts.len() {
+                replies.push(TestReply {})
+                transport.Transport.start(id, transport.Request { url: test_url(port) })
+            }
+            let begun = std.sys.Clock.now()
+            let ended: u64 = 0
+            let rounds: u64 = 0
+            while ended < starts.len() {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                transport.Transport.poll(100, mut batch)
+                if !batch.data.is_empty() { rounds += 1 }
+                ended += test_note(mut replies, starts, batch)
+            }
+            let ms = (std.sys.Clock.now() - begun) / 1_000_000
+            stop.store(true, .Release)
+            let _ = server.join()?
+            for r in replies { assert r.done && r.body_len == 1_048_576 && r.wrong == 0 }
+            // A round either brings 16 KiB or more, or a nap of 2 ms follows. Without naps there are over 30000.
+            assert rounds <= starts.len() * 1_048_576 / 16_384 + ms
         }
     }
 }

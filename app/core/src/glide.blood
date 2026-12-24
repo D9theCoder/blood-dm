@@ -66,9 +66,10 @@ pub fn Glides.aim(mut g: Glides, items: [queue.Item], chosen: Option<i64>, pixel
     g.beats = beats_for(most * pixels)
 }
 
-/// How many frames a way of `pixels` gets until the next snapshot: each frame moves at least half a pixel.
+/// How many frames a way of `pixels` gets until the next snapshot: each frame moves at least half a pixel, and
+/// 32 frames a second look smooth at the speed of a bar.
 pub fn beats_for(pixels: f32) -> u64 {
-    if !(pixels >= 1.0) { 0 } else if pixels < 2.0 { 2 } else if pixels < 4.0 { 4 } else if pixels < 16.0 { 8 } else { 16 }
+    if !(pixels >= 1.0) { 0 } else if pixels < 2.0 { 2 } else if pixels < 4.0 { 4 } else { 8 }
 }
 
 pub fn part_of(item: queue.Item) -> f32 {

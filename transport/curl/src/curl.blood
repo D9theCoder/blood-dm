@@ -1,6 +1,6 @@
 namespace transport.curl
 
-const CURL_BATCH_BYTES: u64 = 4_194_304
+const CURL_BATCH_BYTES: u64 = 2_097_152
 const CURL_TEXT_BYTES: u64 = 65_536
 const CURL_EVENTS: u64 = 64
 const CURL_MAX_WAIT_MS: u64 = 3_600_000
@@ -219,11 +219,13 @@ priv fn curl_error_kind(code: u32) -> transport.ErrorKind {
 }
 
 priv fn curl_poll(mut s: CurlState, timeout_ms: u64, mut out: transport.Batch) needs { Native, std.sys.Clock } {
-    out.clear()
+    // The old bytes stay for now: `curl_receive` then fills only what grows, and the C side writes over it.
+    out.events.clear()
     let pending = std.mem.take(mut s.pending)
     out.events.append_move(move pending)
     let wait = if out.events.is_empty() { std.num.min(timeout_ms, CURL_MAX_WAIT_MS) } else { 0 }
     if s.ctx == 0 {
+        out.data.clear()
         if wait > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000_000).to_i64() }) }
     } else {
         curl_receive(mut s, wait.to_u32(), CURL_BATCH_BYTES, mut out)
@@ -245,8 +247,8 @@ priv fn curl_receive(mut s: CurlState, wait_ms: u32, data_cap: u64, mut out: tra
         mut s.text.slice_mut(0, CURL_TEXT_BYTES),
         mut data_len,
     )
+    out.data.resize(data_len, 0)
     if data_len > 0 {
-        out.data.resize(data_len, 0)
         Native.take(s.ctx, mut out.data.slice_mut(0, data_len))
     }
     for i in 0..count.to_u64() {

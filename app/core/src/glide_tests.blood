@@ -38,7 +38,7 @@ test "a new snapshot goes on from the place that the user sees" {
     let m = Model { pixels: 1000.0 }
     let _ = send(mut m, .Arrived(moving(100)))
     let _ = send(mut m, .Arrived(moving(200)))
-    for _ in 0..8 { let _ = send(mut m, .Beat) }
+    for _ in 0..4 { let _ = send(mut m, .Beat) }
     let seen = m.glides.at(1, .None, 0.2)
     assert seen > 0.14 && seen < 0.16
     let _ = send(mut m, .Arrived(moving(300)))
@@ -75,7 +75,7 @@ test "a download that ends still fills its bar" {
     end.items[0].lanes = []
     let _ = send(mut m, .Arrived(end.clone()))
     assert m.glides.at(1, .None, 1.0) == 0.5 && m.glides.wait_ms().is_some()
-    for _ in 0..16 { let _ = send(mut m, .Beat) }
+    for _ in 0..8 { let _ = send(mut m, .Beat) }
     assert m.glides.at(1, .None, 1.0) == 1.0
     let _ = send(mut m, .Arrived(move end))
     assert m.glides == Glides {}
