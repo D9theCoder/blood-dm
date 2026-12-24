@@ -28,10 +28,11 @@ Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download 
   - Store download metadata, ETag/Last-Modified validators, completed byte ranges, and crash-safe resume state in `bsqlite` (`pkg/sql` + `pkg/bsqlite`) under `%LOCALAPPDATA%\blood-dm\`.
   - Default download destination: the user's Windows Downloads folder (resolved via Win32 Known Folder API, with fallback to `%USERPROFILE%\Downloads`).
 
-### 2.2 Thin Browser Integration (Manifest V3 Extension)
+### 2.2 Thin Browser Integration (Manifest V3 Extension — Chromium & Firefox)
 - **Passive Media & Playlist Sniffing:** Passively sniffs non-DRM embedded media and playlists (`.m3u8`, `.mpd`, active video/audio streams) from live browser traffic using read-only `webRequest`, and provides a minimal toolbar popup and badge count to send detected streams to the Blood desktop app over `127.0.0.1`.
-- **Download Interception (`downloads` API):** Intercepts standard browser file downloads via the Chrome/Edge `downloads` API behind a toggleable enable/disable switch, cancelling the browser's native transfer and forwarding the URL plus live `Cookie`, `Referer`, and `User-Agent` headers to the Blood desktop app.
+- **Download Interception (`downloads` API):** Intercepts standard browser file downloads via the Chromium/Firefox `downloads` API behind a toggleable enable/disable switch, cancelling the browser's native transfer and forwarding the URL plus live `Cookie`, `Referer`, and `User-Agent` headers to the Blood desktop app.
   - Skip non-network schemes (`blob:`, `data:`, `filesystem:`), support optional domain/size bypasses, and handle single-use or `POST`-triggered downloads gracefully (falling back to native browser download when a URL cannot be re-fetched via `GET`).
+- **Cross-browser support:** Support both Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera) and Gecko/Firefox browsers (Firefox, Zen, LibreWolf, Floorp) from one shared `extension/src/` codebase (using a Firefox MV3 manifest with `background.scripts` + `browser_specific_settings.gecko.id`, feature-detecting Chromium's `extraHeaders` in `webRequest`, and registering both Chromium and Mozilla Native Messaging host manifests).
 - **Silent Token Refresh:** Re-reads active stream URLs/headers from the originating tab when signed URLs expire mid-transfer.
 
 ### 2.3 Stream & Media Pipeline
@@ -108,9 +109,9 @@ Avoid wasting a round trip on a separate `HEAD` request before transferring, and
 ### 4.2 Local IPC Security & App Auto-Launch
 - Because `127.0.0.1` HTTP endpoints are reachable by local processes and vulnerable to browser DNS rebinding / CSRF if unauthenticated, the loopback IPC server must enforce:
   1. Strict `Host` header validation (`127.0.0.1:<port>` / `localhost:<port>`).
-  2. Strict `Origin` validation (allowed extension IDs only, or absent for native host).
+  2. Strict `Origin` validation (allowlisted `chrome-extension://` and `moz-extension://` extension origins only, or absent for native host).
   3. Per-install random bearer token stored with user-only ACLs under `%LOCALAPPDATA%\blood-dm\`.
-- Pair with a minimal **Chrome/Edge Native Messaging** bridge (or bootstrap command) so the extension can securely discover the active port/token and auto-launch `blood-dm.exe` when the desktop app is closed.
+- Pair with minimal **Chromium & Firefox Native Messaging** host manifests/registration (`HKCU\Software\Google\Chrome\NativeMessagingHosts\...`, Edge/Brave equivalents, and `HKCU\Software\Mozilla\NativeMessagingHosts\...` with `allowed_extensions`) so the extension can securely discover the active port/token, register its per-install `moz-extension://<uuid>` origin on Firefox, and auto-launch `blood-dm.exe` when the desktop app is closed.
 
 ### 4.3 Silent Token Refresh
 - When a signed URL expires mid-transfer (`403` / `410`), the Blood app requests a fresh URL/header tuple from the extension for the originating tab and hot-swaps credentials into the existing byte-range state without losing completed bytes.
@@ -143,4 +144,4 @@ Each phase must compile, pass tests, and be verified on Windows x86-64 before st
 - **Phase 2 — FFI Transport, NTFS Sparse I/O & `bsqlite`:** Wire up the isolated `libcurl` (`curl_multi`) transport package, the isolated Win32 NTFS sparse/offset disk I/O package (with non-NTFS fallback), and crash-safe `bsqlite` persistence.
 - **Phase 3 — Native `pkg/ui` Desktop App & Loopback IPC:** Build the D3D12 desktop interface (live chunk map, speed graphs, queue controls, settings) using `ui.inbox` for worker-to-UI telemetry, plus the authenticated `127.0.0.1` extension listener.
 - **Phase 4 — HLS/DASH & Remuxing Pipeline:** Add concurrent `.m3u8`/`.mpd` segment downloading orchestrated by Blood, lossless remuxing via `ffmpeg.exe`, and optional `yt-dlp.exe` fallback for manually pasted URLs.
-- **Phase 5 — Manifest V3 Browser Extension:** Implement read-only `webRequest` non-DRM media sniffing with minimal toolbar popup/badge, toggleable `downloads` API file interception, Native Messaging / authenticated `127.0.0.1` handoff, and silent token refresh.
+- **Phase 5 — Manifest V3 Browser Extension (Chromium & Firefox):** Implement read-only `webRequest` non-DRM media sniffing with minimal toolbar popup/badge, toggleable `downloads` API file interception, Chromium + Firefox manifests & Native Messaging / authenticated `127.0.0.1` handoff, and silent token refresh.

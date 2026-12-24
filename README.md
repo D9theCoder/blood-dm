@@ -46,7 +46,7 @@ blood build smoke.ui.main -o target\smoke-ui.exe
 2. **Phase 2 — FFI Transport, NTFS Sparse I/O & `bsqlite`:** `libcurl` (`curl_multi`) wrapper, Win32 sparse offset disk writer (with non-NTFS fallback), and crash-safe persistence.
 3. **Phase 3 — Native `pkg/ui` Desktop App & Local IPC:** D3D12 desktop interface, `ui.inbox` background telemetry bridge, and authenticated localhost IPC.
 4. **Phase 4 — HLS/DASH & Remuxing Pipeline:** Concurrent segment fetcher, `ffmpeg.exe` lossless remuxing, and optional `yt-dlp.exe` fallback.
-5. **Phase 5 — Manifest V3 Browser Extension:** Read-only `webRequest` media sniffer + minimal toolbar popup/badge, toggleable `downloads` API interception, Native Messaging / authenticated loopback handoff, and silent token refresh.
+5. **Phase 5 — Manifest V3 Browser Extension (Chromium & Firefox):** Read-only `webRequest` media sniffer + minimal toolbar popup/badge, toggleable `downloads` API interception, Chromium + Firefox Native Messaging / authenticated loopback handoff, and silent token refresh.
 
 ## Repository Layout (Planned)
 
