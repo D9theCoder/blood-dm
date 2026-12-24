@@ -1,0 +1,239 @@
+namespace cli
+
+priv const MIB: u64 = 1_048_576
+priv const SIZE: u64 = 67_108_864
+
+priv struct TestRun {
+    end: download.End
+    stats: loopback.ServerStats
+}
+
+priv fn test_options(url: str, dir: str) -> Options { Options { url: url.clone(), dir: dir.clone() } }
+
+/// One `fetch` with its own server run and store. The caller provides a new disk and client each
+/// time, so that nothing survives from one run to the next.
+priv fn test_fetch(listener: std.os.Fd, server: loopback.ServerOptions, o: Options, db: str) -> TestRun
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, transport.Transport, disk.Disk }
+    fails { std.sys.IoError, bsqlite.Error } {
+    let stop = std.sync.Atomic.new(false)
+    let s = store.Store.open(db)?
+    defer store.Store.close(move s)
+    scope {
+        let task = fork { loopback.serve(listener, server, stop)? }
+        let end = try { fetch(o, mut s) { _ => () }? } catch {
+            std.sys.IoError { path, .. } => .Failed { reason: "test: $path" }
+            e => .Failed { reason: "test: $e" }
+        }
+        stop.store(true, .Release)
+        TestRun { end, stats: task.join()? }
+    }
+}
+
+/// Runs `test_download_part` against its own server. `0` when the database fails.
+priv fn test_crash(listener: std.os.Fd, server: loopback.ServerOptions, o: Options, db: str, target: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, transport.Transport, disk.Disk }
+    fails { std.sys.IoError, bsqlite.Error } {
+    let stop = std.sync.Atomic.new(false)
+    let s = store.Store.open(db)?
+    defer store.Store.close(move s)
+    scope {
+        let task = fork { loopback.serve(listener, server, stop)? }
+        let saved = test_download_part(o, mut s, target) ?? 0
+        stop.store(true, .Release)
+        let _ = task.join()?
+        saved
+    }
+}
+
+/// Downloads until at least `target` bytes are in the store and 4 MiB more have arrived, then
+/// drops everything, as a killed process does. Returns the bytes that the store knows.
+priv fn test_download_part(o: Options, mut s: store.Store, target: u64) -> u64
+    needs { std.sys.Clock, std.sys.Fs, transport.Transport, disk.Disk }
+    fails { std.sys.IoError, bsqlite.Error } {
+    let r = find_or_insert(o, mut s)?
+    let d = prepare(o, mut s, mut r)?
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    d.begin(batch.now_ns)
+    let saved: u64 = 0
+    while saved == 0 || d.policy().done().total() < saved + 4 * MIB {
+        assert d.ended().is_none()
+        transport.Transport.poll(20, mut batch)
+        for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        d.on_time(batch.now_ns)
+        if saved == 0 && d.policy().done().total() >= target {
+            save(mut d, mut s, mut r)?
+            saved = s.ranges(r.id)?.total()
+        }
+    }
+    saved
+}
+
+priv fn test_wrong_bytes(path: str, size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len() == size
+    let wrong: u64 = 0
+    for i in 0..size {
+        if bytes[i] != loopback.body_byte(i) { wrong += 1 }
+    }
+    wrong
+}
+
+priv fn test_part_files(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".bloodpart") { n += 1 }
+    }
+    n
+}
+
+/// The only record in the database, with the size of its saved ranges.
+priv fn test_record(db: str) -> (store.Record, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = store.Store.open(db)?
+    defer store.Store.close(move s)
+    let all = s.list()?
+    assert all.len() == 1
+    (all[0].clone(), s.ranges(all[0].id)?.total())
+}
+
+priv fn test_paced() -> loopback.ServerOptions { loopback.ServerOptions { size: SIZE, link_bps: 20_000_000 } }
+
+test "a file arrives unchanged and the store says complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
+        defer dir.close_quiet()
+        let db = dir.join("dm.db")?
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let o = test_options("http://127.0.0.1:$port/file", dir.path())
+        o.name = .Some("a.bin")
+        let run = provide { disk.win32.Live, loopback.Client } {
+            test_fetch(listener, loopback.ServerOptions { size: SIZE }, o, db)?
+        }
+        let path = std.path.join(dir.path(), "a.bin")
+        assert run.end == .Complete { path: path.clone() }
+        assert exit_code(run.end) == 0
+        assert test_wrong_bytes(path, SIZE)? == 0
+        assert test_part_files(dir.path())? == 0
+        let (r, saved) = test_record(db)?
+        assert r.status == .Complete && r.size == .Some(SIZE) && r.finished_ms >= r.created_ms
+        assert r.name == "a.bin" && r.error == "" && saved == 0
+    }
+}
+
+test "a crashed download continues and fetches only the missing bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
+        defer dir.close_quiet()
+        let db = dir.join("dm.db")?
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let o = test_options("http://127.0.0.1:$port/file", dir.path())
+        let saved = provide { disk.win32.Live, loopback.Client } {
+            test_crash(listener, test_paced(), o, db, SIZE / 2)?
+        }
+        assert saved >= SIZE / 2 && saved < SIZE
+        let (before, ranges) = test_record(db)?
+        assert before.status == .Active && ranges == saved
+        assert test_part_files(dir.path())? == 1
+
+        let run = provide { disk.win32.Live, loopback.Client } {
+            test_fetch(listener, test_paced(), o, db)?
+        }
+        let path = std.path.join(dir.path(), "file")
+        assert run.end == .Complete { path: path.clone() }
+        assert test_wrong_bytes(path, SIZE)? == 0
+        let missing = SIZE - saved
+        std.sys.Stdio.eprintln("resume: $missing bytes missing, ${run.stats.body_bytes} sent")
+        assert run.stats.body_bytes <= missing + missing / 10
+        assert test_part_files(dir.path())? == 0
+        let (after, left) = test_record(db)?
+        assert after.id == before.id && after.status == .Complete && left == 0
+    }
+}
+
+test "a file that changed after the crash arrives complete in its new version" {
+    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
+        defer dir.close_quiet()
+        let db = dir.join("dm.db")?
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let o = test_options("http://127.0.0.1:$port/file", dir.path())
+        let saved = provide { disk.win32.Live, loopback.Client } {
+            test_crash(listener, test_paced(), o, db, SIZE / 4)?
+        }
+        assert saved >= SIZE / 4
+        let (before, _) = test_record(db)?
+        assert before.etag == .Some("\"v1\"")
+
+        // The server's content depends only on the position, so spoiled old bytes show a mix.
+        std.sys.Fs.write(before.part_path, std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(SIZE)))?
+
+        let size = SIZE - 5 * MIB - 3
+        let run = provide { disk.win32.Live, loopback.Client } {
+            test_fetch(listener, loopback.ServerOptions { size, etag: "\"v2\"" }, o, db)?
+        }
+        let path = std.path.join(dir.path(), "file")
+        assert run.end == .Complete { path: path.clone() }
+        assert test_wrong_bytes(path, size)? == 0
+        assert run.stats.body_bytes >= size
+        let (after, _) = test_record(db)?
+        assert after.status == .Complete && after.size == .Some(size) && after.etag == .Some("\"v2\"")
+        assert test_part_files(dir.path())? == 0
+    }
+}
+
+test "a missing page fails and the store keeps the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
+        defer dir.close_quiet()
+        let db = dir.join("dm.db")?
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let o = test_options("http://127.0.0.1:$port/nothing", dir.path())
+        let run = provide { disk.win32.Live, loopback.Client } {
+            test_fetch(listener, loopback.ServerOptions { size: MIB }, o, db)?
+        }
+        let reason = "the server answered HTTP 404"
+        assert run.end == .Failed { reason: reason.clone() }
+        assert exit_code(run.end) == 1
+        let (r, _) = test_record(db)?
+        assert r.status == .Failed && r.error == reason
+    }
+}
+
+priv fn test_refusal(args: Vec<str>) -> str {
+    try {
+        let _ = Options.parse(args)?
+        "accepted"
+    } catch { UsageError { reason } => reason }
+}
+
+// Blood starts a test with an empty environment unless it uses `Env`. The test program links
+// libcurl, which Windows finds through PATH, so the tests below ask for it.
+test "a command line sets every option" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH").is_some()
+        let o = Options.parse(["--dir", "D:\\x", "http://a/b", "--header", "Cookie: a=b: c", "--name", "n", "--header", "X:1", "--db", "q.db"])?
+        assert o.url == "http://a/b" && o.dir == "D:\\x"
+        assert o.name == .Some("n") && o.db == .Some("q.db")
+        assert o.headers.len() == 2
+        assert o.headers[0].name == "Cookie" && o.headers[0].value == "a=b: c"
+        assert o.headers[1].name == "X" && o.headers[1].value == "1"
+    }
+}
+
+test "a wrong command line is refused with a reason" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH").is_some()
+        assert test_refusal([]) == "the URL is missing"
+        assert test_refusal(["--dir", "x"]) == "the URL is missing"
+        assert test_refusal(["http://a", "--fast"]) == "unknown option --fast"
+        assert test_refusal(["http://a", "--dir"]) == "--dir needs a value"
+        assert test_refusal(["http://a", "http://b"]) == "more than one URL"
+        for bad in ["Cookie", ": x", ""] {
+            assert test_refusal(["http://a", "--header", bad.clone()]) == "a header needs the form \"Name: value\""
+        }
+    }
+}

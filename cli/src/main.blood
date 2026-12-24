@@ -1,0 +1,50 @@
+namespace cli
+
+priv fn print_progress(p: Progress) needs { std.sys.Stdio } {
+    let mib = p.done / 1_048_576
+    let size = if p.size is .Some(n) { "${n / 1_048_576}" } else { "?" }
+    let speed = (p.bps / 1.0e6).to_u64()
+    let line = "\r$mib / $size MiB  $speed MB/s  ${p.workers} workers    "
+    // A closed stderr must not stop the download.
+    let _ = try std.sys.Stdio.write_err_bytes(line)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let o = try { Options.parse(std.os.args())? } catch {
+        UsageError { reason } => {
+            std.sys.Stdio.eprintln("$reason\n$USAGE")
+            return 2
+        }
+    }
+    try {
+        provide { disk.win32.Native, disk.win32.Live, transport.curl.Native, transport.curl.Client } { run(mut o)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("database: $e")
+            1
+        }
+    }
+}
+
+priv fn run(mut o: Options) -> u8
+    needs { transport.Transport, disk.Disk, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.sys.IoError } {
+    // The store keeps this folder, so it must mean the same from any current folder.
+    o.dir = std.sys.Fs.resolve(o.dir)?
+    let s = store.Store.open(o.db.clone() ?? std.path.join(o.dir, "blood-dm.db"))?
+    defer store.Store.close(move s)
+    let end = fetch(o, mut s) { p => print_progress(p) }?
+    std.sys.Stdio.eprintln("")
+    match end {
+        .Complete { path } => std.sys.Stdio.write_out("$path\n")?
+        .Paused => std.sys.Stdio.eprintln("paused")
+        .DiskFull => std.sys.Stdio.eprintln("the disk is full")
+        .NeedsRefresh => std.sys.Stdio.eprintln("the server refuses the URL, a fresh one is needed")
+        .Failed { reason } => std.sys.Stdio.eprintln("failed: $reason")
+    }
+    exit_code(end)
+}

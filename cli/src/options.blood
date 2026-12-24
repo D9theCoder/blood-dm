@@ -1,0 +1,54 @@
+namespace cli
+
+pub const USAGE: str = "usage: cli URL [--dir DIR] [--name NAME] [--header \"Name: value\"]... [--db FILE]"
+
+@derive(Eq, Show)
+pub struct Options {
+    pub url: str
+    pub dir: str = "."
+    pub name: Option<str> = .None
+    pub headers: Vec<engine.Header> = []
+    /// `.None` means `blood-dm.db` in `dir`.
+    pub db: Option<str> = .None
+}
+
+/// The command line is wrong.
+@derive(Eq, Show)
+pub struct UsageError {
+    pub reason: str
+}
+
+pub fn Options.parse(args: Vec<str>) -> Options fails { UsageError } {
+    let o = Options { url: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") {
+            if !o.url.is_empty() { fail UsageError { reason: "more than one URL" } }
+            o.url = arg
+            continue
+        }
+        match arg {
+            "--dir" | "--name" | "--header" | "--db" => ()
+            _ => fail UsageError { reason: "unknown option $arg" }
+        }
+        if i == args.len() { fail UsageError { reason: "$arg needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--dir" => { o.dir = value }
+            "--name" => { o.name = .Some(value) }
+            "--db" => { o.db = .Some(value) }
+            _ => o.headers.push(opt_header(value)?)
+        }
+    }
+    if o.url.is_empty() { fail UsageError { reason: "the URL is missing" } }
+    o
+}
+
+priv fn opt_header(line: str) -> engine.Header fails { UsageError } {
+    let colon = line.find(":") ?? 0
+    if colon == 0 { fail UsageError { reason: "a header needs the form \"Name: value\"" } }
+    engine.Header { name: line[..colon].clone(), value: line[colon + 1..].trim() }
+}

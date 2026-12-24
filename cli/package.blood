@@ -1,0 +1,16 @@
+/// Headless test harness: downloads one URL with the real engine and continues after a crash.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [
+        Dep { name: "disk" }
+        Dep { name: "disk.win32", allow_ffi: true }
+        Dep { name: "download" }
+        Dep { name: "engine" }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "transport" }
+        Dep { name: "transport.curl", allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

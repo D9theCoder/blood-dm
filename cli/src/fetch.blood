@@ -1,0 +1,173 @@
+namespace cli
+
+priv const REPORT_NS: u64 = 250_000_000
+priv const CHECKPOINT_NS: u64 = 5_000_000_000
+
+@derive(Copy)
+pub struct Progress {
+    pub done: u64
+    pub size: Option<u64>
+    pub bps: f64
+    pub workers: u32
+}
+
+/// Downloads `o.url`, or continues it when the store has an unfinished record with the same
+/// source URL and folder.
+pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> download.End
+    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.sys.IoError } {
+    let r = find_or_insert(o, mut s)?
+    let d = prepare(o, mut s, mut r)?
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    let saved_ns = batch.now_ns
+    let reported_ns = batch.now_ns
+    let saved_total = d.policy().done().total()
+    let seen_total = saved_total
+    let known = false
+    let restarted = false
+    d.begin(batch.now_ns)
+    while d.ended().is_none() {
+        let wait_ns = std.num.min((d.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns), REPORT_NS)
+        transport.Transport.poll(wait_ns.saturating_add(999_999) / 1_000_000, mut batch)
+        let now = batch.now_ns
+        // The step after the last event is the timer.
+        for i in 0..=batch.events.len() {
+            if i < batch.events.len() {
+                d.on_event(now, batch.events[i], batch.data.view_of())
+            } else {
+                d.on_time(now)
+            }
+            let total = d.policy().done().total()
+            // The driver started again from zero. The store must forget the old bytes before new
+            // ones land under the same part name.
+            if total < seen_total && d.ended().is_none() {
+                save(mut d, mut s, mut r)?
+                saved_total = total
+                saved_ns = now
+                known = false
+                restarted = true
+            }
+            seen_total = total
+        }
+        if d.ended().is_some() { break }
+        let due = now - saved_ns >= CHECKPOINT_NS && seen_total != saved_total
+        // After a restart the old name is there at once, but the new size and validator only come
+        // with the first bytes.
+        if due || (!known && d.name().is_some() && (!restarted || seen_total > 0)) {
+            known = true
+            save(mut d, mut s, mut r)?
+            saved_total = seen_total
+            saved_ns = now
+        }
+        if now - reported_ns >= REPORT_NS {
+            reported_ns = now
+            report(progress(d, now))
+        }
+    }
+    save(mut d, mut s, mut r)?
+    let end = d.ended() ?? .Paused
+    finish(mut s, mut r, d.size(), end)?
+    end
+}
+
+/// The process exit status for `end`.
+pub fn exit_code(end: download.End) -> u8 {
+    if end is .Complete { .. } { 0 } else { 1 }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn find_or_insert(o: Options, mut s: store.Store) -> store.Record
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for r in s.list()? {
+        if r.status != .Complete && r.source_url == o.url && r.dir == o.dir { return r.clone() }
+    }
+    let r = store.Record {
+        source_url: o.url.clone()
+        dir: o.dir.clone()
+        name: o.name.clone() ?? ""
+        created_ms: now_ms()
+    }
+    r.id = s.insert(r)?
+    r
+}
+
+/// Marks the record as active and sets up its driver with the bytes that are still on disk.
+priv fn prepare(o: Options, mut s: store.Store, mut r: store.Record) -> download.Download<engine.Scheduler>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let done = s.ranges(r.id)?
+    if r.part_path.is_empty() || !std.sys.Fs.exists(r.part_path)? {
+        done.clear()
+        s.checkpoint(r.id, done)?
+    }
+    r.status = .Active
+    r.error = ""
+    s.update(r)?
+    let job = download.Job {
+        id: r.id.to_u64()
+        url: o.url.clone()
+        headers: o.headers.clone()
+        dir: o.dir.clone()
+        name: o.name.clone()
+    }
+    let options = engine.SchedulerOptions {}
+    if done.total() == 0 { return download.Download.new(move job, engine.Scheduler.new(options), 0) }
+    job.resume = .Some(download.Saved {
+        name: r.name.clone()
+        part_path: r.part_path.clone()
+        size: r.size
+        validator: engine.Validator { etag: r.etag.clone(), last_modified: r.last_modified.clone() }
+        done: done.clone()
+    })
+    download.Download.new(move job, engine.Scheduler.resume(options, r.size, move done), 0)
+}
+
+/// Flushes the file first, so the store never claims bytes that are not on disk.
+priv fn save(mut d: download.Download<engine.Scheduler>, mut s: store.Store, mut r: store.Record)
+    needs { transport.Transport, disk.Disk, std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(saved) = d.checkpoint() else { return }
+    r.name = saved.name.clone()
+    r.part_path = saved.part_path.clone()
+    r.size = saved.size
+    r.etag = saved.validator.etag.clone()
+    r.last_modified = saved.validator.last_modified.clone()
+    s.update(r)?
+    s.checkpoint(r.id, saved.done)?
+}
+
+priv fn progress(d: download.Download<engine.Scheduler>, now_ns: u64) -> Progress {
+    let bps = 0.0
+    let options = engine.ConcurrencyOptions {}
+    for w in 0..options.max { bps += d.policy().worker_bps(w, now_ns) }
+    Progress { done: d.policy().done().total(), size: d.size(), bps, workers: d.policy().active_workers() }
+}
+
+priv fn finish(mut s: store.Store, mut r: store.Record, size: Option<u64>, end: download.End)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match end {
+        .Complete { .. } => {
+            r.status = .Complete
+            r.size = size
+            r.finished_ms = now_ms()
+        }
+        .Paused => {
+            r.status = .Paused
+            r.error = "paused"
+        }
+        .DiskFull => {
+            r.status = .Paused
+            r.error = "the disk is full"
+        }
+        .NeedsRefresh => {
+            r.status = .NeedsRefresh
+            r.error = "the server refuses the URL"
+        }
+        .Failed { reason } => {
+            r.status = .Failed
+            r.error = reason.clone()
+        }
+    }
+    s.update(r)?
+    if r.status == .Complete { s.checkpoint(r.id, engine.SpanSet.new())? }
+}
