@@ -100,7 +100,7 @@ pub fn bench_speeds_stamp(mut b: std.perf.Bencher) -> u64 {
 priv fn bench_window(mut b: std.perf.Bencher, count: u64, awake: bool) -> u64 {
     let m = bench_model(count)
     refilter(mut m)
-    if awake { m.eclipse.restore(true, true) }
+    if awake { m.eclipse.restore(.Awake) }
     let scene = ui.Scene.open<Msg>(1024, 1100.0, 680.0)
     let shell = ui.FakeShell {}
     let sum: u64 = 0

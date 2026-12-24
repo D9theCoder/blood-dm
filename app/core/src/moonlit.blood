@@ -1,0 +1,329 @@
+namespace app.core
+
+// How the parts of the window look under the Blood Moon: ink on slate, hairlines, and rasters of dots.
+
+/// Text and controls of a theme change at once. The dark in front of the wave hides that moment.
+pub fn Palette.inked(p: Palette) -> bool { p.t >= 0.5 }
+
+/// The size of a dot that is a whole number of pixels, in points.
+priv fn dot_of(m: Model) -> f32 { std.num.max(std.f32.round(m.eclipse.scale), 1.0) / m.eclipse.scale }
+
+/// Thin lines at 45 degrees. They are rows of dots, each one shifted by a dot, as on a coarse screen.
+priv fn hatch(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, dot: f32, ink: ui.Color) {
+    let rows = (h / dot + 0.5).to_u64()
+    for i in 0..rows {
+        let shift = num((rows - 1 - i) % 6) * dot
+        if shift < w { dotted(mut c, x + shift, y + (num(i) + 0.5) * dot, x + w, dot, ink, dot * 6.0, 1.0 / 6.0) }
+    }
+}
+
+/// Every second dot of a box, like a chess board.
+priv fn checker(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, dot: f32, ink: ui.Color, tail: f32) {
+    for i in 0..(h / dot + 0.5).to_u64() {
+        let from = x + num(i % 2) * dot
+        if from >= x + w { continue }
+        c.line(at(from, y + (num(i) + 0.5) * dot), at(x + w, y + (num(i) + 0.5) * dot),
+            ui.canvas.StrokeStyle { width: dot, ink, tail_feather_px: tail, dash_period: dot * 2.0, dash_duty: 0.5, caps: ui.CAP_DASH })
+    }
+}
+
+/// The marker under the chosen tab: a red line with a wet edge. It glides to the next tab and leaves dots behind.
+priv fn tab_marker(m: Model, x: f32, w: f32, mut v: ui.View<Msg>) {
+    let (at_x, at_w) = (v.spring("mark-x", x, ui.motion.GLIDE), v.spring("mark-w", w, ui.motion.GLIDE))
+    let y = TABS_H - 3.0
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at_x, y, at_w, 3.0), fill: dye(INK_BLOOD, 1.0) })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at_x, y, at_w, 1.0), fill: dye(INK_WET, 1.0) })
+    let far = x - at_x
+    if std.f32.abs(far) < 1.0 { return }
+    // Boxes and not a canvas: the marker is in the row of the tabs, and a canvas there would push the tabs away.
+    let long = std.num.min(std.f32.abs(far), 90.0)
+    for i in 0..(long / 4.0).to_u64() {
+        let back = num(i) * 4.0 + 4.0
+        let left = if far > 0.0 { at_x - back } else { at_x + at_w + back - 2.0 }
+        for row in 0..3 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + num(row % 2) * 2.0, y + num(row), 2.0, 1.0), fill: dye(INK_BLOOD, 0.9 * (1.0 - back / (long + 4.0))) })
+        }
+    }
+}
+
+const CHIP_H: f32 = 18.0
+
+/// Words in black on a stamp of red ink. The edge of a stamp is never straight, and its ink has holes.
+priv fn chip(m: Model, mut v: ui.View<Msg>, key: str, text: str, seed: u64, age: f32) {
+    let (size, tilt) = if m.eclipse.still { (1.0f32, 0.0f32) } else { stamp_at(age) }
+    let w = std.f32.ceil(v.measure_text(text, font(STRONG, 12.0))) + 14.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CHIP_H } }) { mut v =>
+        blot(w, CHIP_H, seed, size, tilt, mut v)
+        v.row("mid", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            let style = v.style(ui.Style { font: ui.Font.aligned(12.0 * size, STRONG, .Center), color: .Some(dye(0x0A0A0A, 1.0)) })
+            v.text_box("text", text, .Fixed { pt: w }, .Hug, style)
+        }
+    }
+}
+
+/// Between -0.5 and 0.5, always the same for the same stamp.
+priv fn rough(seed: u64, k: u64) -> f32 { grain(seed * 97 + k) - 0.5 }
+
+/// The ink of a stamp, `w` by `h` points large.
+priv fn blot(w: f32, h: f32, seed: u64, size: f32, tilt: f32, mut v: ui.View<Msg>) {
+    let s = Spot.of(w / 2.0, h / 2.0, tilt, size)
+    let ink = dye(INK_BLOOD, 1.0)
+    let steps = std.num.clamp((w / 9.0).to_u64(), 5, 16)
+    let last = (s.put(-w / 2.0 + rough(seed, 1) * 2.0, -h / 2.0 + rough(seed, 2) * 1.6), s.put(-w / 2.0 + rough(seed, 3) * 2.0, h / 2.0 + rough(seed, 4) * 1.6))
+    for i in 1..=steps {
+        let x = w * (num(i) / num(steps) - 0.5) + (if i == steps { rough(seed, 5) * 2.0 } else { rough(seed, i * 3 + 10) * 3.0 })
+        let next = (s.put(x + rough(seed, i * 3 + 11), -h / 2.0 + rough(seed, i * 3 + 12) * 2.2), s.put(x, h / 2.0 + rough(seed, i * 3 + 40) * 2.2))
+        panel_of(mut v, last.0, next.0, last.1, next.1, ink, ink, ink, ink)
+        last = next
+    }
+    for i in 0..5 {
+        let (x, y) = s.put(rough(seed, i * 2 + 70) * w * 0.94, (if i % 2 == 0 { -0.40 } else { 0.40 }) * h + rough(seed, i * 2 + 71) * 2.0)
+        let hole = 0.7 + grain(seed + i) * 0.9
+        v.tri(ui.engine.tri_solid(x - hole, y, x + hole, y - hole * 0.6, x + hole * 0.4, y + hole, dye(0x2A0810, 0.8), 1.0, ui.engine.NO_CLIP, 0))
+    }
+}
+
+/// How a bar under the Blood Moon looks: its ink, whether blood still flows in it, and whether it died.
+@derive(Copy)
+priv struct Flow {
+    ink: ui.Color
+    runs: bool = false
+    dead: bool = false
+    fade: f32 = 1.0
+    seed: u64 = 0
+}
+
+/// A bar of `h` points: a track of thin lines, and ink with moving holes that ends in a wet star. `part` is how much of
+/// it is full.
+priv fn blood_bar(m: Model, p: Palette, w: f32, y: f32, h: f32, part: f32, f: Flow, mut v: ui.View<Msg>) {
+    let dot = dot_of(m)
+    let end = crisp(m, w * ui.clamp01(part))
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, h), fill: p.track.with_alpha(f.fade) })
+    if end > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, end, h), fill: f.ink.with_alpha(f.fade) }) }
+    let hole = dye(0x16080C, 0.85 * f.fade)
+    v.canvas("ink", ui.Size { w, h: y + h }) { mut c, _ =>
+        hatch(mut c, end, y, w - end, h, dot, p.hatch.with_alpha(f.fade))
+        for i in 0..(h / dot / 2.0).to_u64() {
+            let shift = if i % 2 == 0 { dot } else { dot * 3.0 }
+            if shift < end { dotted(mut c, shift, y + (num(i) * 2.0 + 0.5) * dot, end, dot, hole, dot * 4.0, 0.25) }
+        }
+        if f.runs {
+            // Waves of holes run to the end of the ink.
+            let waves: u64 = if end > 360.0 { 2 } else { 1 }
+            let turn = if m.eclipse.still { 0.35 } else { m.eclipse.turn_of(2.7) }
+            for i in 0..waves {
+                let go = turn + num(i) / num(waves) + grain(f.seed)
+                let to = (go - std.f32.floor(go)) * (end + 70.0)
+                let (from, stop) = (crisp(m, std.num.max(to - 70.0, 0.0)), std.num.min(to, end))
+                if stop - from > 4.0 { checker(mut c, from, y, stop - from, h, dot, hole, 26.0) }
+            }
+            // Fine drops in front of the ink.
+            for i in 0..(h / dot).to_u64() {
+                let long = std.num.min(8.0 + 20.0 * grain(f.seed * 7 + i), w - end)
+                if long > 2.0 { dotted(mut c, end + num(i % 3) * dot, y + (num(i) + 0.5) * dot, end + long, dot, f.ink.with_alpha(0.7 * f.fade), dot * 4.0, 0.25) }
+            }
+        }
+        if f.dead {
+            let (x, mid) = (end + 0.5, y + h / 2.0)
+            let reach = h * 0.62 + 1.6 * m.eclipse.pulse()
+            for side in [-1.0f32, 1.0] { hair(mut c, x - reach, mid - reach * side, x + reach, mid + reach * side, 1.3, dye(INK_LIT, f.fade)) }
+        }
+    }
+    if !f.runs { return }
+    v.stack("tip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: y + h } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.num.max(end - dot * 2.0, 0.0), y, dot * 2.0, h), fill: dye(INK_WET, f.fade) })
+        let beat = if m.eclipse.still { 0.4 } else { 0.5 + 0.5 * m.eclipse.sway(1.6, grain(f.seed)) }
+        star(m, end, y + h / 2.0, 3.0 + 4.0 * beat, dye(0xFFD5DA, f.fade * (0.7 + 0.3 * beat)), mut v)
+    }
+}
+
+/// A star of four hairlines whose middle is one dot of the screen.
+priv fn star(m: Model, x: f32, y: f32, long: f32, ink: ui.Color, mut v: ui.View<Msg>) {
+    let dot = dot_of(m)
+    let (cx, cy) = (crisp(m, x), crisp(m, y - dot / 2.0))
+    let arm = std.f32.round(long / dot) * dot
+    let short = std.f32.round(long * 0.5 / dot) * dot
+    for (reach, dim) in [(arm, 0.45f32), (short, 1.0)] {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx - reach, cy, reach * 2.0 + dot, dot), fill: ink.with_alpha(ink.a * dim) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx, cy - reach, dot, reach * 2.0 + dot), fill: ink.with_alpha(ink.a * dim) })
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx - dot, cy - dot, dot * 3.0, dot * 3.0), fill: ink })
+}
+
+/// A small triangle that points at something to do.
+priv fn cue(mut v: ui.View<Msg>, key: str, size: f32) {
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.tri(ui.engine.tri_solid(1.0, 0.5, size - 1.0, size / 2.0, 1.0, size - 0.5, dye(INK_BLOOD, 1.0), 1.0, ui.engine.NO_CLIP, 0))
+        v.decorative()
+    }
+}
+
+/// A strand as a stream of fine drops along a hair.
+priv fn stream(m: Model, s: Strand, i: u64, floor: f32, mut c: ui.canvas.Ctx) {
+    let drop = floor - s.y
+    let bend = std.num.min(s.x, drop * 1.1)
+    let from = s.x - bend
+    let turn = if m.eclipse.still { 0.0 } else { m.eclipse.turn_of(0.16 + 0.24 * (1.0 - s.pace).to_f64()) }
+    let shift = (turn + grain(i + 60) - std.f32.floor(turn + grain(i + 60))) * 6.0
+    let (a, b, d, e) = (at(from, s.y), at(from + bend * 0.7, s.y), at(s.x, s.y + drop * 0.35), at(s.x, floor))
+    let thread = pen(1.0, dye(INK_RUST, 0.30 + 0.45 * s.pace))
+    if from > 0.0 { c.line(at(0.0, s.y), a, ui.canvas.StrokeStyle { tail_feather_px: from, ..thread }) }
+    c.cubic_bezier(a, b, d, e, thread)
+    let drops = ui.canvas.StrokeStyle { width: 0.9 + 0.5 * s.pace, ink: tinge(dye(INK_BLOOD, 1.0), dye(INK_WET, 1.0), s.pace), dash_period: 6.0, dash_duty: 0.24 + 0.16 * s.pace, caps: ui.CAP_DASH }
+    if from > shift { c.line(at(shift, s.y), a, ui.canvas.StrokeStyle { tail_feather_px: from, ..drops }) }
+    c.cubic_bezier(a, b, d, e, drops)
+}
+
+// The slab in the settings.
+
+const SLAB_W: f32 = 300.0
+const SLAB_IN: f32 = SLAB_W - 48.0
+/// The slab beside the settings needs a window of this width, and this height below the header. In a smaller one it is
+/// at the end of the settings, where the user scrolls to it.
+const SLAB_ROOM: f32 = 1040.0
+const SLAB_LEAST: f32 = 470.0
+
+priv fn slab_beside(m: Model, w: f32, h: f32) -> bool { w >= SLAB_ROOM && h - HEADER_H - notice_height(m) >= SLAB_LEAST + 56.0 }
+
+/// A line that cracked: dark at its ends, and red in its middle.
+priv fn crack(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, beat: f32) {
+    let long = std.f32.hypot(bx - ax, by - ay)
+    if long < 1.0 { return }
+    let (dx, dy) = ((bx - ax) / long, (by - ay) / long)
+    let steps: u64 = 44
+    let last = (ax, ay)
+    for i in 1..=steps {
+        let u = num(i) / num(steps)
+        let off = if i == steps { 0.0 } else { (grain(i + 5400) - 0.5) * 7.0 }
+        let next = (ax + dx * long * u - dy * off, ay + dy * long * u + dx * off)
+        let mid = ui.clamp01(1.0 - std.f32.abs(u - 0.5) * 2.0)
+        let ink = tinge(dye(0x5A1220, 0.35 + 0.65 * mid), dye(INK_BLOOD, 1.0), mid * mid * beat)
+        hair(mut c, last.0, last.1, next.0, next.1, 1.0, ink)
+        if grain(i + 5500) > 0.72 {
+            let side: f32 = if grain(i + 5600) < 0.5 { -1.0 } else { 1.0 }
+            let twig = 5.0 + 11.0 * grain(i + 5700)
+            hair(mut c, next.0, next.1, next.0 + dx * twig * 0.7 - dy * twig * side, next.1 + dy * twig * 0.7 + dx * twig * side, 0.7, ink.with_alpha(ink.a * 0.7))
+        }
+        last = next
+    }
+}
+
+/// Vessels under the surface of the slab. They climb from its lower corners, and the heart is in them.
+priv fn roots(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    for i in 0..6 {
+        let left = i % 2 == 0
+        let aim = if left { -1.15 + 0.32 * num(i / 2) } else { -1.98 - 0.32 * num(i / 2) }
+        let (x, y) = (if left { 6.0 + 30.0 * num(i / 2) } else { w - 6.0 - 30.0 * num(i / 2) }, h - 1.0)
+        let turn = aim
+        let wide: f32 = 1.3
+        for k in 0..9 {
+            let seed = i * 53 + k * 7 + 6100
+            let next_turn = mix(turn, aim, 0.3) + (grain(seed) - 0.5) * 1.3
+            let long = h * 0.045 * (0.6 + grain(seed + 1))
+            let (s, k0) = std.f32.sin_cos(turn)
+            let bend = (x + k0 * long * 0.5, y + s * long * 0.5)
+            let (s1, k1) = std.f32.sin_cos(next_turn)
+            let to = (bend.0 + k1 * long * 0.5, bend.1 + s1 * long * 0.5)
+            let hot = if m.eclipse.still { 0.2 } else { vein_heat(num(k) / 9.0, m.eclipse.heart * 1.25, 0.3) }
+            let ink = tinge(dye(0x4A0E1A, 0.85 - 0.07 * num(k)), dye(INK_RUST, 0.95), hot)
+            c.quad_bezier(at(x, y), at(bend.0, bend.1), at(to.0, to.1), pen(wide, ink))
+            if grain(seed + 2) > 0.45 {
+                let side: f32 = if grain(seed + 3) < 0.5 { -0.9 } else { 0.9 }
+                let (s2, k2) = std.f32.sin_cos(next_turn + side)
+                let (s3, k3) = std.f32.sin_cos(next_turn + side * 0.4)
+                let twig = long * 0.55
+                c.quad_bezier(at(to.0, to.1), at(to.0 + k2 * twig, to.1 + s2 * twig), at(to.0 + (k2 + k3) * twig, to.1 + (s2 + s3) * twig), pen(wide * 0.6, ink.with_alpha(ink.a * 0.8)))
+            }
+            x = to.0
+            y = to.1
+            turn = next_turn
+            wide *= 0.9
+        }
+    }
+}
+
+/// The slab of the ritual. Whoever found it cannot get rid of it any more: it is there in both themes, and always black.
+priv fn slab(m: Model, h: f32, mut v: ui.View<Msg>) {
+    let p = Palette.at(1.0)
+    let awake = m.eclipse.awake
+    let beat = if m.eclipse.still { 0.5 } else { m.eclipse.pulse() }
+    let all = ui.Size { w: SLAB_W, h }
+    v.stack("slab", ui.Box { w: .Fixed { pt: SLAB_W }, h: .Fixed { pt: h } }) { mut v =>
+        v.stack("stone", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(dye(0x101013, 1.0)), clip_children: true }) }) { mut v =>
+            v.stack("depth", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                fall_off(mut v, 0.0, 0.0, SLAB_W, h * 0.5, dye(0x1A0C11, 0.9), dye(0x101013, 0.0))
+                fall_off(mut v, 0.0, h * 0.6, SLAB_W, h * 0.4, dye(0x060608, 0.0), dye(0x060608, 0.95))
+                soft_spot(mut v, SLAB_W / 2.0, CHARM_Y, 150.0, 128.0, 36, dye(0x4E1822, 0.25 + 0.22 * m.eclipse.eclipse() + 0.10 * beat))
+                // The switch glows as long as the storm is awake.
+                if m.eclipse.wave > 0.0 { soft_spot(mut v, SLAB_W - 42.0, h - 84.0, 92.0, 58.0, 28, dye(INK_RUST, m.eclipse.wave * (0.15 + 0.15 * beat))) }
+            }
+            v.canvas_static("grit", all) { mut c =>
+                for i in 0..(h / 6.0).to_u64() { dotted(mut c, num(i % 2) * 3.0, num(i) * 6.0 + 0.5, SLAB_W, 1.0, dye(INK_BONE, 0.045), 6.0, 1.0 / 6.0) }
+            }
+            v.canvas("roots", all) { mut c, _ => roots(m, SLAB_W, h, mut c) }
+            charm(m, mut v)
+            v.canvas("threads", all) { mut c, _ =>
+                dotted(mut c, 0.0, 1.5, SLAB_W, 1.0, dye(INK_BLOOD, 0.8), 71.0, 0.62)
+                dotted(mut c, 13.0, 2.5, SLAB_W, 1.0, dye(INK_RUST, 0.8), 43.0, 0.4)
+                for i in 0..m.eclipse.curtain.len() { thread(m.eclipse.curtain[i], i + 40, m.eclipse.curtain[i].at * SLAB_W, 1.0, 1.0, 0.7 + 0.3 * beat, mut c) }
+            }
+            v.stack("beads", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in 0..m.eclipse.curtain.len() { bead(m.eclipse.curtain[i], i + 40, m.eclipse.curtain[i].at * SLAB_W, 1.0, 1.0, mut v) }
+            }
+            v.decorative()
+        }
+        v.stack("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let edge = tinge(dye(0x5A1220, 1.0), dye(0xB81B34, 1.0), beat * 0.7)
+            for (x, y, a, b) in [(0.0f32, 0.0f32, SLAB_W, 1.0f32), (0.0, h - 1.0, SLAB_W, 1.0), (0.0, 0.0, 1.0, h), (SLAB_W - 1.0, 0.0, 1.0, h)] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, a, b), fill: edge })
+            }
+            // A cross on each corner, as on a plate for a printer.
+            for (x, y) in [(0.0f32, 0.0f32), (SLAB_W - 1.0, 0.0), (0.0, h - 1.0), (SLAB_W - 1.0, h - 1.0)] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 8.0, y, 17.0, 1.0), fill: dye(INK_LIT, 0.95) })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y - 8.0, 1.0, 17.0), fill: dye(INK_LIT, 0.95) })
+            }
+            v.decorative()
+        }
+        // The stamp is half on the moon, as on a photo in a file.
+        v.row("seal", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: CHARM_Y + 40.0, right: 24.0 } }) { mut v => chip(m, mut v, "ban", "FORBIDDEN", 41, STAMP_S) }
+        v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 24.0, right: 24.0, top: CHARM_Y + CHARM_R + 38.0, bottom: 24.0 } }) { mut v =>
+            line(mut v, "title", "Blood Moon", SLAB_IN, font(STRONG, 24.0), dye(0xF6E8EA, 1.0))
+            words(mut v, "tale", if awake { MOON_ON } else { MOON_OFF }, SLAB_IN, font(WORDS, 13.0), p.quiet)
+            v.space()
+            switch(p, mut v, "wake", "Awaken Blood Moon", if awake { "It is awake." } else { "It sleeps." }, awake, SLAB_IN, .FlipMoon)
+            v.button_box("again", "Replay the ritual", .Fixed { pt: SLAB_IN }, .Fixed { pt: CONTROL_H }, v.style(face_of(p, .Danger)), .ReplayRitual)
+            takes_paste(mut v)
+        }
+    }
+}
+
+pub const MOON_OFF: str = "The eclipse awaits your call. Turn on the Blood Moon theme and let the crimson storm descend?"
+pub const MOON_ON: str = "The Blood Moon watches over every transfer. Keep the storm alive, or return to the quiet dark."
+
+const CHARM_Y: f32 = 128.0
+
+/// The small moon of the slab. It is pale while the storm sleeps, and the shadow goes over it when it wakes.
+priv fn charm(m: Model, mut v: ui.View<Msg>) {
+    let g = m.eclipse.charm
+    if g.no == 0 { return }
+    let (x, y) = (SLAB_W / 2.0, CHARM_Y)
+    let shadow = m.eclipse.eclipse()
+    let size = ui.Size { w: SLAB_W, h: CHARM_Y + CHARM_R + 24.0 }
+    if v.begin_memo("charm", ui.Stamp.stamp((g.no, shadow, m.eclipse.scale))) is .Some(group) {
+        v.stack("charm", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+            globe(g, Shades.of(shadow, 0.0, 1.0), x, y, CHARM_R, 1.0 / m.eclipse.scale, size.w, size.h, mut v)
+        }
+        v.end_memo(move group)
+    }
+    v.canvas("sight", size) { mut c, _ =>
+        let turn = m.eclipse.turn_of(120.0) * ui.motion.TAU
+        let ink = dye(0xC22238, 0.85)
+        circle_of(mut c, x, y, CHARM_R + 9.0, 1.0, 0.0, 0.0, ink.with_alpha(0.35))
+        circle_of(mut c, x, y, CHARM_R + 12.0, 4.0, turn, 72.0, ink.with_alpha(0.55))
+        for i in 0..4 {
+            let (s, k) = std.f32.sin_cos(num(i) * ui.motion.TAU / 4.0)
+            let near = CHARM_R - 5.0
+            hair(mut c, x + k * near, y + s * near, x + k * (CHARM_R + 19.0), y + s * (CHARM_R + 19.0), 1.0, ink)
+        }
+    }
+}

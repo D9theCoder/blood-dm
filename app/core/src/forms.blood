@@ -16,7 +16,8 @@ priv fn dialog(p: Palette, mut v: ui.View<Msg>, title: str, body: (mut ui.View<M
             v.row("middle", ui.Box { justify: .Center }) { mut v =>
                 let panel = v.style(ui.Style {
                     overlay: true
-                    bg: .Some(p.panel)
+                    // The Blood Moon shines through its panels, but nothing may be behind a question.
+                    bg: .Some(p.panel.with_alpha(1.0))
                     border_w: 1.0
                     border: .Some(p.line)
                     radius: p.round(8.0)
@@ -27,12 +28,22 @@ priv fn dialog(p: Palette, mut v: ui.View<Msg>, title: str, body: (mut ui.View<M
                 })
                 v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, gap: 6.0, style: panel }) { mut v =>
                     v.describe_dialog()
+                    if p.inked() { corners(mut v) }
                     v.key(.Escape, ui.Mods {}, .CloseDialog)
                     line(mut v, "title", title, DIALOG_IN, font(STRONG, 20.0), p.text)
                     body(mut v)
                 }
             }
         }
+    }
+}
+
+/// Red ticks on the corners of a dialog. They are behind its words.
+priv fn corners(mut v: ui.View<Msg>) {
+    let ink = dye(INK_BLOOD, 1.0)
+    for (pin_x, pin_y, x, y) in [(ui.Pin.Start, ui.Pin.Start, -1.0f32, -1.0f32), (.End, .Start, 1.0, -1.0), (.Start, .End, -1.0, 1.0), (.End, .End, 1.0, 1.0)] {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 14.0, 2.0), fill: ink, pin_x, pin_y })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 2.0, 14.0), fill: ink, pin_x, pin_y })
     }
 }
 
@@ -99,7 +110,7 @@ priv fn more_options(m: Model, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(0.0, 6.0)
     })
     v.row("more-row", ui.Box { pad: ui.Insets { top: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
-        icon(mut v, "icon", if m.more { "chevron.down" } else { "chevron.right" }, 12.0, p.quiet)
+        icon(mut v, "icon", if m.more { "chevron.down" } else { "chevron.right" }, 12.0, if p.inked() { p.lit } else { p.quiet })
         v.button_box("more", "More options", .Hug, .Fixed { pt: CONTROL_H }, style, .MoreOptions)
         if m.more { v.describe(ui.EXPANDED, "") }
     }
@@ -193,8 +204,23 @@ priv fn setting_words(row: u64) -> (str, str) {
 
 const SETTING_LABEL: f32 = 216.0
 
+/// The settings, and beside them the slab of the ritual for those who found it.
 priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
-    let w = std.num.min(v.width() - PAD * 2.0, 720.0)
+    if !m.eclipse.unlocked || !slab_beside(m, v.width(), v.height()) {
+        settings_list(m, std.num.min(v.width() - PAD * 2.0, 720.0), mut v)
+        return
+    }
+    let h = v.height() - HEADER_H - notice_height(m)
+    let tall = std.num.min(h - 56.0, 660.0)
+    let w = std.num.min(v.width() - PAD * 2.0 - SLAB_W - 52.0, 720.0)
+    v.row("hall", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("left", ui.Box { w: .Fixed { pt: PAD + w }, h: .Fill }) { mut v => settings_list(m, w, mut v) }
+        v.canvas("crack", ui.Size { w: 32.0, h }) { mut c, _ => crack(mut c, 16.0, 16.0, 16.0, std.num.min(tall + 40.0, h - 8.0), 0.6 + 0.4 * m.eclipse.pulse()) }
+        v.col("right", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 28.0 } }) { mut v => slab(m, tall, mut v) }
+    }
+}
+
+priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(m.eclipse.h * 0.45)
     v.key(.Escape, ui.Mods {}, .Open(.Downloads))
     v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
@@ -222,6 +248,10 @@ priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
         if !m.trouble.is_empty() {
             group(p, mut v, "trouble", "Problem", "", w)
             words(mut v, "trouble-text", m.trouble, w, font(WORDS, 13.0), p.text)
+        }
+        if m.eclipse.unlocked && !slab_beside(m, v.width(), v.height()) {
+            v.canvas("crack", ui.Size { w, h: 48.0 }) { mut c, _ => crack(mut c, 0.0, 28.0, w, 28.0, 0.6 + 0.4 * m.eclipse.pulse()) }
+            v.row("crypt", ui.Box { w: .Fixed { pt: w }, justify: .Center, pad: ui.Insets { top: 8.0, bottom: 12.0 } }) { mut v => slab(m, 480.0, mut v) }
         }
     }
 }

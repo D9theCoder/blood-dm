@@ -22,8 +22,6 @@ pub const SHADE_STROKES: [u64; 7] = [0, 1, 1, 2, 1, 0, 0]
 /// A globe has at most this many rows of dots, and at most this many runs in them.
 const MOST_ROWS: u64 = 256
 const MOST_RUNS: u64 = 4400
-/// The strokes that a picture of the moon should have. `ui` draws 4096 in one frame, with the rain and the text.
-const GOAL_STROKES: u64 = 2400
 /// What a dot pays when it does not look like the one above it.
 const TIE: f32 = 0.004
 
@@ -234,6 +232,8 @@ pub struct Halftone {
     priv strokes: u64 = 0
     priv row: u64 = 0
     priv due: f32 = 0.0
+    /// The strokes that a picture should have. `ui` draws 4096 in one frame, with the rain and everything else.
+    pub goal: u64 = 2300
     /// What a new run has to be worth. More of it makes fewer strokes.
     priv thrift: f32 = 0.016
     priv from: Vec<u8> = []
@@ -322,7 +322,7 @@ priv fn Halftone.show(mut h: Halftone) {
     h.of = h.r
     h.no += 1
     h.row = 0
-    let goal = std.num.min(GOAL_STROKES, h.half * h.half)
+    let goal = std.num.min(h.goal, h.half * h.half)
     if h.strokes > goal { h.thrift = std.num.min(h.thrift * 1.12, 0.09) } else if h.strokes * 10 < goal * 9 { h.thrift = std.num.max(h.thrift * 0.94, 0.007) }
 }
 

@@ -49,10 +49,21 @@ priv fn strand_map(m: Model, p: Palette, item: queue.Item, w: f32, h: f32, mut v
     let room = std.num.max(h - MAP_H, 0.0)
     let found = if item.status == .Active { strands(item.lanes.view_of(), item.size, w) } else { [] }
     v.stack("strands", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-        file_map(p, item, w, room, mut v)
+        file_map(m, p, item, w, room, mut v)
         if !found.is_empty() {
             for i in 0..found.len() { found[i].x = m.glides.at(item.id, .Some(i), found[i].x / w) * w }
-            v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(p, s, room + 1.0, mut c) } }
+            // A canvas takes 256 strokes, and a stream of drops needs six.
+            if p.inked() && found.len() <= 40 {
+                v.canvas("streams", ui.Size { w, h: room + 1.0 }) { mut c, _ => for i in 0..found.len() { stream(m, found[i], i, room + 1.0, mut c) } }
+                v.stack("stars", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                    for i in 0..found.len() {
+                        let beat = if m.eclipse.still { 0.4 } else { 0.5 + 0.5 * m.eclipse.sway(1.1 + grain(i + 80).to_f64(), grain(i + 90)) }
+                        star(m, found[i].x, room + 1.0, 2.0 + 3.0 * beat * (0.4 + 0.6 * found[i].pace), dye(0xFFD5DA, 0.85), mut v)
+                    }
+                }
+            } else {
+                v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(p, s, room + 1.0, mut c) } }
+            }
         }
         v.decorative()
     }
@@ -77,16 +88,25 @@ priv fn strand(p: Palette, s: Strand, floor: f32, mut c: ui.canvas.Ctx) {
     )
 }
 
-priv fn file_map(p: Palette, item: queue.Item, w: f32, y: f32, mut v: ui.View<Msg>) {
+priv fn file_map(m: Model, p: Palette, item: queue.Item, w: f32, y: f32, mut v: ui.View<Msg>) {
     let count = cell_count(item.size, w)
     let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), count)
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, MAP_H), fill: p.hover })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, MAP_H), fill: if p.inked() { p.track } else { p.hover } })
     if count == 0 { return }
     let step = w / count.to_f64().to_f32()
     for r in runs(cells.view_of()) {
         let x = r.from.to_f64().to_f32() * step
         let end = r.to.to_f64().to_f32() * step
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, end - x, MAP_H), fill: cell_ink(p, item.status, r.cell) })
+        // Cells that are still empty show the lines of the track.
+        if p.inked() && r.cell == .Lane { continue }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, end - x, MAP_H), fill: if p.inked() && r.cell == .Done && item.status == .Active { p.blood } else { cell_ink(p, item.status, r.cell) } })
+    }
+    if !p.inked() { return }
+    v.canvas_static("grid", ui.Size { w, h: y + MAP_H }) { mut c =>
+        // Dark holes in the ink and light lines on the track: the same raster does both.
+        let dot = dot_of(m)
+        hatch(mut c, 0.0, y, w, MAP_H, dot, p.hatch.with_alpha(0.75))
+        for i in 0..(MAP_H / dot / 2.0).to_u64() { dotted(mut c, dot * (if i % 2 == 0 { 1.0 } else { 3.0 }), y + (num(i) * 2.0 + 0.5) * dot, w, dot, p.track, dot * 4.0, 0.25) }
     }
 }
 

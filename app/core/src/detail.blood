@@ -133,8 +133,8 @@ priv fn speed_curve(p: Palette, mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32
     let size = ui.Size { w, h }
     let n = s.len()
     let step = w / (HISTORY - 1).to_f64().to_f32()
-    let fill = p.lit.with_alpha(mix(0.16, 0.34, p.t))
-    let foot = p.lit.with_alpha(mix(0.16, 0.02, p.t))
+    let fill = p.lit.with_alpha(mix(0.16, 0.62, p.t))
+    let foot = p.lit.with_alpha(mix(0.16, 0.04, p.t))
     v.stack("curve", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         // The Blood Moon draws more than the usual theme, so its graph takes every second point for the ground.
         let skip: u64 = if p.t > 0.0 { 2 } else { 1 }
@@ -151,7 +151,12 @@ priv fn speed_curve(p: Palette, mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32
             v.tri(ui.engine.tri_inst(x1, y1, x1, h, x0, h, fill, foot, foot, 1.0, ui.engine.NO_CLIP, RIGHT_SHARED))
         }
         v.canvas_static("line", size) { mut c =>
-            let pen = ui.canvas.StrokeStyle { width: 1.5, ..ui.canvas.StrokeStyle.plain(p.lit) }
+            if p.inked() {
+                // The ground in every second dot makes a print of the area under the line.
+                let dot: f32 = if h > 200.0 { 2.0 } else { 1.0 }
+                checker(mut c, 0.0, 0.0, w, h, dot, p.ground, 0.0)
+            }
+            let pen = ui.canvas.StrokeStyle { width: 1.5, ..ui.canvas.StrokeStyle.plain(if p.inked() { p.wet } else { p.lit }) }
             for i in 1..std.num.max(n, 1) {
                 let x0 = w - (n - i).to_f64().to_f32() * step
                 let a = ui.canvas.Pt.new(x0, h - s.at(i - 1) / top * h)

@@ -11,6 +11,8 @@ const GAP: f32 = 14.0
 const WELCOME_H: f32 = 173.0
 /// `ui` gives 24 points for a notch of the wheel. Three lines, as in other programs, are more.
 const WHEEL_GAIN: f32 = 4.0
+/// For so long a completed download keeps its stamp under the Blood Moon.
+const FRESH_MS: i64 = 120_000
 
 pub fn list_id() -> ui.Id { ui.key("root").child("main").child("list") }
 
@@ -114,30 +116,50 @@ priv fn tabs(m: Model, mut v: ui.View<Msg>) {
     let style = bar(mut v, p.panel)
     v.row("tabs", ui.Box { h: .Fixed { pt: TABS_H }, gap: 24.0, align: .Center, style }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 1.0, v.width(), 1.0), fill: p.line })
-        tab(m, p, "all", "All", .All, mut v)
-        tab(m, p, "active", "Active", .Active, mut v)
-        tab(m, p, "completed", "Completed", .Completed, mut v)
+        if p.inked() {
+            let x = PAD
+            for filter in [Filter.All, .Active, .Completed] {
+                let w = tab_w(mut v, tab_text(m, p, filter))
+                if filter == m.filter { tab_marker(m, x, w, mut v) }
+                x += w + 24.0
+            }
+        }
+        tab(m, p, "all", .All, mut v)
+        tab(m, p, "active", .Active, mut v)
+        tab(m, p, "completed", .Completed, mut v)
         v.space()
         let running = m.snapshot.items.any({ item => item.status == .Active })
         if running {
-            v.row("total", ui.Box { w: .Hug, align: .Baseline }) { mut v =>
-                line(mut v, "label", "Total speed", 80.0, font(WORDS, 13.0), p.quiet)
+            v.row("total", ui.Box { w: .Hug, align: if p.inked() { .Center } else { .Baseline } }) { mut v =>
+                if p.inked() { chip(m, mut v, "stamp", "Total speed", 77, STAMP_S) } else { line(mut v, "label", "Total speed", 80.0, font(WORDS, 13.0), p.quiet) }
                 number(mut v, "rate", speed_text(m.snapshot.bps), 84.0, 14.0, p.text)
             }
         }
     }
 }
 
-priv fn tab(m: Model, p: Palette, key: str, label: str, filter: Filter, mut v: ui.View<Msg>) {
+priv fn tab_text(m: Model, p: Palette, filter: Filter) -> str {
+    let label = match filter {
+        .All => "All"
+        .Active => "Active"
+        .Completed => "Completed"
+    }
+    let count = m.counts[filter.place()]
+    if p.inked() { "$label [$count]" } else { "$label $count" }
+}
+
+priv fn tab(m: Model, p: Palette, key: str, filter: Filter, mut v: ui.View<Msg>) {
     let on = m.filter == filter
-    let text = "$label ${m.counts[filter.place()]}"
+    let text = tab_text(m, p, filter)
+    // The number of running downloads has its own color, so the words are beside the button and not in it.
+    let split = p.inked() && filter == .Active && m.counts[filter.place()] > 0
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: TABS_H } }) { mut v =>
-        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 2.0, tab_w(mut v, text), 2.0), fill: p.lit }) }
+        if on && !p.inked() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 2.0, tab_w(mut v, text), 2.0), fill: p.lit }) }
         let style = v.style(ui.Style {
             font: font(if on { STRONG } else { WORDS }, 14.0)
-            color: .Some(if on { p.text } else { p.quiet })
-            hover_color: .Some(p.text)
-            pressed_color: .Some(p.text)
+            color: .Some(if split { ui.Color.clear() } else if on { p.text } else { p.quiet })
+            hover_color: .Some(if split { ui.Color.clear() } else { p.text })
+            pressed_color: .Some(if split { ui.Color.clear() } else { p.text })
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(ui.Color.clear())
             pressed_bg: .Some(ui.Color.clear())
@@ -151,6 +173,19 @@ priv fn tab(m: Model, p: Palette, key: str, label: str, filter: Filter, mut v: u
             if on { v.describe(ui.SELECTED, "") }
             takes_paste(mut v)
         }
+        if split { split_words(p, on, text, w, mut v) }
+    }
+}
+
+/// The words of a tab with the number in red.
+priv fn split_words(p: Palette, on: bool, text: str, w: f32, mut v: ui.View<Msg>) {
+    let face = font(if on { STRONG } else { WORDS }, 14.0)
+    let cut = text.find("[") ?? text.len()
+    let all = v.measure_text(text, face)
+    v.row("over", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: (w - all) / 2.0 } }) { mut v =>
+        v.text("word", text[0..cut], v.style(ui.Style { font: face, color: .Some(if on { p.text } else { p.quiet }) }))
+        v.text("count", text[cut..text.len()], v.style(ui.Style { font: face, color: .Some(p.lit) }))
+        v.decorative()
     }
 }
 
@@ -254,7 +289,10 @@ priv fn empty(m: Model, view_h: f32, mut v: ui.View<Msg>) {
             let head = v.style(ui.Style { font: font(STRONG, 20.0), color: .Some(p.text) })
             v.text("title", "Paste a link to start downloading", head)
             let quiet = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(p.quiet) })
-            v.text("hint", "or send downloads here from your browser with the blood-dm extension", quiet)
+            v.row("hint-row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if p.inked() { cue(mut v, "cue", 8.0) }
+                v.text("hint", "or send downloads here from your browser with the blood-dm extension", quiet)
+            }
             v.spacer("gap-2", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
             button(p, mut v, "add", "+ Add Download", .Primary, true, .AskAdd)
         } else {
@@ -293,7 +331,13 @@ priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, mut v: ui.View<Msg>)
     let mid = std.num.max(v.width() - PAD * 2.0 - TILE - GAP - DEEDS_W - GAP, 120.0)
     v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP, align: .Center, style }) { mut v =>
         if chosen { v.describe(ui.SELECTED, "") }
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ROW_H - 1.0, v.width(), 1.0), fill: p.raised })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ROW_H - 1.0, v.width(), 1.0), fill: if p.inked() { p.line } else { p.raised } })
+        if chosen && p.inked() {
+            for (x, y, a, b) in [(0.0f32, 0.0f32, v.width(), 1.0f32), (0.0, ROW_H - 1.0, v.width(), 1.0), (v.width() - 1.0, 0.0, 1.0, ROW_H)] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, a, b), fill: dye(0x7A1426, 0.9) })
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, ROW_H), fill: p.blood })
+        }
         tile(p, item, mut v)
         v.col("mid", ui.Box { w: .Fixed { pt: mid }, gap: 3.0 }) { mut v =>
             line(mut v, "name", title_text(item), mid, font(STRONG, 14.0), p.text)
@@ -306,7 +350,7 @@ priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, mut v: ui.View<Msg>)
 
 priv fn tile(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     let failed = item.status == .Failed
-    let style = v.style(ui.Style { bg: .Some(if failed { p.text } else { p.hover }), radius: p.round(4.0) })
+    let style = v.style(ui.Style { bg: .Some(if failed { if p.inked() { p.blood } else { p.text } } else { p.hover }), radius: p.round(4.0) })
     v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style }) { mut v =>
         let kind = kind_text(item.name)
         if failed {
@@ -326,27 +370,33 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
     let small = font(DIGITS, 13.0)
     let quiet = p.quiet
     let rest = std.num.max(w - 160.0, 0.0)
-    v.row("facts", ui.Box { h: .Fixed { pt: 18.0 }, align: .Baseline }) { mut v =>
+    let fresh = item.status == .Complete && item.finished_ms > 0 && m.now.ms - item.finished_ms < FRESH_MS
+    let stamped = p.inked() && sentence(item).is_empty() && (item.status == .Active || (fresh && item.phase != .Checking))
+    v.row("facts", ui.Box { h: .Fixed { pt: 18.0 }, align: if stamped { .Center } else { .Baseline } }) { mut v =>
         let say = sentence(item)
         if !say.is_empty() {
             line(mut v, "word", say, w, font(WORDS, 13.0), if item.status == .Failed { p.text } else { p.wait })
             return
         }
         match item.status {
-            .Active if item.phase == .Preparing => line(mut v, "word", "Getting ready", rest, font(WORDS, 13.0), p.text)
-            .Active if item.phase == .Finishing => line(mut v, "word", "Putting the video together", rest, font(WORDS, 13.0), p.text)
+            .Active if item.phase == .Preparing => state(m, p, item, "Getting ready", rest, mut v)
+            .Active if item.phase == .Finishing => state(m, p, item, "Putting the video together", rest, mut v)
             .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(WORDS, 13.0), p.text)
             .Active => {
-                line(mut v, "word", status_text(item.status), 96.0, font(WORDS, 13.0), p.text)
+                state(m, p, item, status_text(item.status), if stamped { 104.0 } else { 96.0 }, mut v)
                 line(mut v, "rate", speed_text(item.bps), 84.0, small, p.text)
                 let left = seconds_left(item.done, item.size, item.bps)
-                line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - 180.0, small, quiet)
+                line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - (if stamped { 188.0 } else { 180.0 }), small, quiet)
             }
             .Complete => {
-                icon(mut v, "icon", "checkmark", 12.0, p.good)
-                v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
                 let when = when_text(item.finished_ms, m.now)
-                line(mut v, "word", if when.is_empty() { status_text(item.status) } else { when }, rest - 20.0, font(WORDS, 13.0), quiet)
+                if stamped {
+                    state(m, p, item, status_text(item.status), 92.0, mut v)
+                } else {
+                    icon(mut v, "icon", "checkmark", 12.0, p.good)
+                    v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                }
+                line(mut v, "when", if when.is_empty() { status_text(item.status) } else { when }, rest - (if stamped { 92.0 } else { 20.0 }), font(WORDS, 13.0), quiet)
             }
             .Paused => line(mut v, "word", status_text(item.status), rest, font(WORDS, 13.0), p.wait)
             _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(WORDS, 13.0), quiet)
@@ -355,12 +405,22 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
     }
 }
 
+/// What a download does now. Under the Blood Moon it is a stamp.
+priv fn state(m: Model, p: Palette, item: queue.Item, text: str, w: f32, mut v: ui.View<Msg>) {
+    if !p.inked() {
+        line(mut v, "word", text, w, font(WORDS, 13.0), p.text)
+        return
+    }
+    v.row("word", ui.Box { w: .Fixed { pt: w } }) { mut v => chip(m, mut v, "stamp", text, item.id.to_u64(), m.eclipse.stamp_age(item.id)) }
+}
+
 /// The bar eases between two snapshots. When a download completes it fills, turns green and goes.
 priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let complete = item.status == .Complete
     let shown = m.glides.at(item.id, .None, part_of(item))
-    let ended = v.spring("ended", if complete { 1.0 } else { 0.0 }, ui.motion.DRIFT)
-    if item.status == .Failed || ended >= 1.0 { return }
+    // The name has the download in it: a row that shows another download now has no bar that goes.
+    let ended = v.spring("ended-${item.id}", if complete { 1.0 } else { 0.0 }, ui.motion.DRIFT)
+    if (item.status == .Failed && !p.inked()) || ended >= 1.0 { return }
     let ink = match item.status {
         .Active | .Complete => p.fresh
         .Queued => p.disabled
@@ -371,6 +431,13 @@ priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<
     let track = if item.status == .Active { p.track } else { p.hover }
     v.stack("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 6.0 + 4.0 * fade } }) { mut v =>
         let y = 4.0 * fade
+        if p.inked() {
+            let dead = item.status == .Failed
+            let ink = if dead { dye(0x5A1220, 1.0) } else if item.status == .Active || complete { ui.Color.mix_srgb(p.blood, p.good, std.num.min(ended * 2.0, 1.0)) } else { ink }
+            blood_bar(m, p, w, y - 2.0 * fade, 8.0, shown, Flow { ink, runs: item.status == .Active, dead, fade, seed: item.id.to_u64() }, mut v)
+            v.decorative()
+            return
+        }
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, 6.0), fill: track.with_alpha(fade), radius: 3.0 })
         if shown > 0.0 {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, std.num.max(w * shown, 6.0), 6.0), fill: green.with_alpha(fade), radius: 3.0 })

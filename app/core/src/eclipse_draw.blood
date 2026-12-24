@@ -7,7 +7,7 @@ const GRIP: f32 = 34.0
 
 /// Where a pose puts the points around the middle of a logo.
 @derive(Copy)
-priv struct Spot {
+pub struct Spot {
     x: f32
     y: f32
     sin: f32
@@ -15,12 +15,12 @@ priv struct Spot {
     scale: f32
 }
 
-priv fn Spot.of(x: f32, y: f32, tilt: f32, scale: f32) -> Spot {
+pub fn Spot.of(x: f32, y: f32, tilt: f32, scale: f32) -> Spot {
     let (sin, cos) = std.f32.sin_cos(tilt)
     Spot { x, y, sin, cos, scale }
 }
 
-priv fn Spot.put(s: Spot, x: f32, y: f32) -> (f32, f32) {
+pub fn Spot.put(s: Spot, x: f32, y: f32) -> (f32, f32) {
     (s.x + (x * s.cos - y * s.sin) * s.scale, s.y + (x * s.sin + y * s.cos) * s.scale)
 }
 
@@ -130,7 +130,6 @@ priv const INK_WET: u32 = 0xF46876
 priv const INK_LIT: u32 = 0xFF4258
 priv const INK_RUST: u32 = 0x9E1126
 priv const INK_DEEP: u32 = 0x5A0F1C
-priv const INK_NIGHT: u32 = 0x08080B
 priv const INK_VOID: u32 = 0x0C0A0D
 priv const INK_BONE: u32 = 0xE9E1D6
 /// The Blood Moon in the shades of `Halftone`, and the moon before the shadow of the earth is on it.
@@ -332,14 +331,14 @@ priv fn bolt(m: Model, w: f32, h: f32, glare: f32, mut c: ui.canvas.Ctx) {
 // The moon.
 
 /// The colors of a globe of dots.
-priv struct Shades {
+pub struct Shades {
     red: [ui.Color; 7]
     pale: [ui.Color; 7]
     /// How far the shadow of the earth has gone over it, from 0 to 1.
     shadow: f32
 }
 
-priv fn Shades.of(shadow: f32, glare: f32, a: f32) -> Shades {
+pub fn Shades.of(shadow: f32, glare: f32, a: f32) -> Shades {
     let none = ui.Color.clear()
     let s = Shades { red: [none; 7], pale: [none; 7], shadow }
     let flash = dye(0xFFF0EE, 1.0)
@@ -351,14 +350,14 @@ priv fn Shades.of(shadow: f32, glare: f32, a: f32) -> Shades {
 }
 
 /// The ink at a place of the globe: pale before the shadow, almost nothing in it, and red after it.
-priv fn Shades.ink(s: Shades, shade: u64, x: f32, y: f32) -> ui.Color {
+pub fn Shades.ink(s: Shades, shade: u64, x: f32, y: f32) -> ui.Color {
     if s.shadow >= 1.0 { return s.red[shade] }
     let past = mix(-1.5, 1.7, s.shadow) - (x * 0.94 + y * 0.34)
     let ink = tinge(s.pale[shade], s.red[shade], ease(part(past, -0.12, 0.34)))
     tinge(ink, dye(0x1A0408, 1.0), std.f32.exp(past * past * -7.0) * 0.85)
 }
 
-priv fn Shades.tone(s: Shades, n: Dots, half: f32) -> ui.Color {
+pub fn Shades.tone(s: Shades, n: Dots, half: f32) -> ui.Color {
     s.ink(n.shade.to_u64(), (num((n.from + n.to).to_u64()) * 0.5 - half) / half, (num(n.row.to_u64()) + 0.5 - half) / half)
 }
 

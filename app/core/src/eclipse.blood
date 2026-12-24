@@ -47,7 +47,7 @@ const MOON_DAY_S: f64 = 240.0
 const PLATE_S: f32 = 0.15
 const QUICK_PLATE_S: f32 = 0.05
 /// The radius of the small moon in the settings.
-pub const CHARM_R: f32 = 47.0
+pub const CHARM_R: f32 = 68.0
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Idle, Holding, Transforming, Active, Banishing }
@@ -398,10 +398,14 @@ priv fn Eclipse.rest(mut e: Eclipse) {
     e.since = 0.0
 }
 
+/// What the store knows of the ritual: nobody found it, or the Blood Moon sleeps, or it is over the window.
+@derive(Copy, Eq, Show)
+pub enum Omen { Hidden, Asleep, Awake }
+
 /// What the store has, at the start of the program. No storm: the theme is simply there.
-pub fn Eclipse.restore(mut e: Eclipse, unlocked: bool, awake: bool) {
-    e.unlocked = unlocked || awake
-    if !awake || e.awake { return }
+pub fn Eclipse.restore(mut e: Eclipse, omen: Omen) {
+    e.unlocked = omen != .Hidden
+    if omen != .Awake || e.awake { return }
     e.fill()
     e.awake = true
     e.wave = 1.0
@@ -484,8 +488,7 @@ priv fn Eclipse.hang(mut e: Eclipse) {
 }
 
 /// What the window looks like now. `top` is where the list begins, and `ledge` is the edge of the detail panel, or 0.
-pub fn Eclipse.watch(mut e: Eclipse, still: bool, card: bool, top: f32, ledge: f32) {
-    e.still = still
+pub fn Eclipse.watch(mut e: Eclipse, card: bool, top: f32, ledge: f32) {
     e.card = card && e.unlocked
     e.top = top
     e.ledges = [HEADER_H, HEADER_H + TABS_H, ledge, std.num.max(e.h - 6.0, 0.0)]
@@ -495,8 +498,8 @@ pub fn Eclipse.watch(mut e: Eclipse, still: bool, card: bool, top: f32, ledge: f
         e.charm.fit(CHARM_R * e.scale)
     }
     if e.awake || e.phase == .Holding { e.globe.fit(e.moon_at().2 * e.scale) }
-    if still && !e.relief.is_blank() { e.settle() }
-    if still {
+    if e.still && !e.relief.is_blank() { e.settle() }
+    if e.still {
         e.rain = 0.0
         for d in mut e.drops { d.falls = false }
     }
@@ -747,6 +750,8 @@ priv fn Eclipse.develop(mut e: Eclipse, dt: f32) {
     for _ in 0..2 { e.relief.work() }
     let spin = e.moon_turn()
     if e.awake || e.hold > 0.0 || e.phase == .Banishing {
+        // The storm needs many strokes for itself.
+        e.globe.goal = if e.phase == .Active { 2300 } else { 1900 }
         e.globe.work(e.relief, spin, dt, if e.phase == .Active { PLATE_S } else { QUICK_PLATE_S })
         if e.globe.no > 0 { e.film = std.num.min(e.film + dt / 0.9, 1.0) }
     }
@@ -1143,7 +1148,6 @@ priv fn ooze_one(mut d: Drip, dt: f32, luck: f32) {
 }
 
 /// The colors of the window, from the usual dark (`t` is 0) to the Blood Moon (`t` is 1).
-@derive(Copy)
 pub struct Palette {
     pub t: f32
     pub ground: ui.Color
@@ -1181,7 +1185,7 @@ pub fn Palette.at(t: f32) -> Palette {
         t: u
         ground: blend(0x0E0B0C, 1.0, 0x141519, 1.0, u)
         panel: blend(0x171314, 1.0, 0x1A1B20, 0.82, u)
-        row: blend(0x0E0B0C, 0.0, 0x17181C, 0.60, u)
+        row: blend(0x0E0B0C, 0.0, 0x17181C, 0.66, u)
         row_hover: blend(0x171314, 1.0, 0x24252C, 0.80, u)
         raised: blend(0x221C1E, 1.0, 0x1F2026, 0.94, u)
         hover: blend(0x2C2427, 1.0, 0x282A32, 0.96, u)

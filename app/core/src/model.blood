@@ -317,7 +317,7 @@ pub fn can_limit(m: Model) -> bool {
 /// the default. The total speed limit comes with each snapshot, so it is not part of `values`. After the rows come
 /// the texts of `MOON_UNLOCKED` and `MOON_ACTIVE`.
 pub fn Model.use_settings(mut m: Model, values: Vec<str>) {
-    if values.len() >= LIMIT_ROW + 2 { m.eclipse.restore(values[LIMIT_ROW] == "on", values[LIMIT_ROW + 1] == "on") }
+    if values.len() >= LIMIT_ROW + 2 { m.eclipse.restore(if values[LIMIT_ROW + 1] == "on" { .Awake } else if values[LIMIT_ROW] == "on" { .Asleep } else { .Hidden }) }
     for row in 0..std.num.min(values.len(), LIMIT_ROW) {
         if values[row].is_empty() { continue }
         m.saved[row] = values[row].clone()
@@ -569,7 +569,8 @@ priv fn show_moon(mut m: Model) {
     let at = m.selected_at()
     let open = m.page == .Downloads && m.panel && at.is_some()
     let ledge = if open { m.eclipse.h - panel_height(m, m.eclipse.h) } else { 0.0 }
-    m.eclipse.watch(m.still, m.page == .Settings, HEADER_H + TABS_H + notice_height(m), ledge)
+    m.eclipse.still = m.still
+    m.eclipse.watch(m.page == .Settings, HEADER_H + TABS_H + notice_height(m), ledge)
 }
 
 /// Whether the hidden theme needs its clock. Nobody sees a minimized window.

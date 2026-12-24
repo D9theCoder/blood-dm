@@ -357,3 +357,160 @@ test "a minimized window holds its breath, and goes on from the same place" {
     play(mut m, mut [], 60, 0.1)
     assert m.eclipse.clock - clock < 0.2
 }
+
+/// One picture of a moon with a radius of `r` pixels.
+priv fn printed(r: f32, spin: f32) -> Halftone {
+    let map = Relief {}
+    map.fill()
+    while !map.ready() { map.work() }
+    let h = Halftone {}
+    h.fill()
+    h.fit(r)
+    // The number of strokes settles over a few pictures.
+    for _ in 0..12 { h.finish(map, spin) }
+    h
+}
+
+test "the moon is a globe of dots, bright on the side of the sun and black on the other" {
+    for r in [8.0f32, 68.0, 163.0, 259.0, 518.0] {
+        let h = printed(r, 0.4)
+        assert h.is_done() && h.count > 0 && h.cell % 2 == 0
+        // A whole number of cells covers the globe, and not more than one cell over its edge.
+        assert num(h.half * h.cell) >= r && num(h.half * h.cell) < r + num(h.cell)
+        let (sun, dark, strokes): (f32, f32, u64) = (0.0, 0.0, 0)
+        for i in 0..h.count {
+            let n = h.run(i)
+            assert n.from < n.to && n.to.to_u64() <= h.half * 2 && n.row.to_u64() < h.half * 2 && n.shade >= 1 && n.shade.to_u64() < SHADES
+            strokes += SHADE_STROKES[n.shade.to_u64()]
+            let light = num((n.to - n.from).to_u64()) * num(n.shade.to_u64())
+            if (n.from + n.to).to_u64() < h.half * 2 { sun += light } else { dark += light }
+        }
+        assert strokes < 2900 && sun > dark * 2.0
+    }
+}
+
+test "the moon turns, and the same place looks the same after a whole turn" {
+    let (a, b, c) = (printed(100.0, 0.5), printed(100.0, 1.2), printed(100.0, 0.5 + ui.motion.TAU))
+    assert a.count == c.count && a.count != b.count
+    // A large crater goes from the sun into the dark, and the reticle finds one at any time.
+    for i in 0..60 {
+        let spin = num(i) / 60.0 * ui.motion.TAU
+        let best: f32 = 0.0
+        for k in 0..MAJORS { best = std.num.max(best, prey_light(k, spin)) }
+        assert best > 0.0
+    }
+}
+
+test "the settings show the slab of the ritual only to those who found it, in both themes" {
+    for (w, h) in [(820.0f32, 480.0f32), (1039.0, 700.0), (1040.0, 480.0), (1100.0, 680.0), (1920.0, 1080.0)] {
+        let b = open_bench(w, h, samples())
+        on(mut b.rig.model, .Sized { w, h, scale: 1.0 }, mut b.rig.orders)
+        on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+        settle(mut b)
+        let usual = ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len()
+        assert b.scene.rect_of(slab_id(w, h)).is_none()
+        for active in ["off", "on"] {
+            on(mut b.rig.model, .Stored(stored("on", active)), mut b.rig.orders)
+            assert watch_frames(mut b, 1.5, usual).2 < 4096
+            let r = rect(b, slab_id(w, h))
+            assert r.w == SLAB_W && r.x + r.w <= w && r.h >= SLAB_LEAST && (w < SLAB_ROOM || h < 600.0 || r.y + r.h <= h)
+            assert shows(b, MOON_ON) == (active == "on") && shows(b, MOON_OFF) == (active == "off")
+        }
+    }
+}
+
+/// Whether the window has this text now.
+priv fn shows(b: Bench, text: str) -> bool {
+    let all = std.text.from_utf8(b.scene.slab.v.decl.bytes) ?? ""
+    all.contains(text)
+}
+
+/// Beside the settings, or at their end in a window without room for it.
+priv fn slab_id(w: f32, h: f32) -> ui.Id {
+    if w < SLAB_ROOM || h < 600.0 { main_id().child("settings").child("crypt").child("slab") } else { main_id().child("hall").child("right").child("slab") }
+}
+
+test "the switch of the slab calls and banishes the storm, and its button shows all of it again" {
+    let b = open_bench(1100.0, 680.0, samples())
+    on(mut b.rig.model, .Stored(stored("on", "off")), mut b.rig.orders)
+    on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+    settle(mut b)
+    let words = slab_id(1100.0, 680.0).child("words")
+    b.rig.orders.clear()
+    click(mut b, words.child("wake").child("press"))
+    assert b.rig.model.eclipse.phase == .Transforming && b.rig.model.eclipse.rite == .Swift && b.rig.orders == kept(true)
+    let _ = watch_frames(mut b, 2.6, 100)
+    assert b.rig.model.eclipse.phase == .Active && b.rig.model.page == .Settings
+    b.rig.orders.clear()
+    click(mut b, words.child("wake").child("press"))
+    assert b.rig.model.eclipse.phase == .Banishing && b.rig.orders == kept(false)
+    let _ = watch_frames(mut b, 1.6, 100)
+    assert b.rig.model.eclipse.phase == .Idle && b.scene.rect_of(words).is_some()
+    click(mut b, words.child("again"))
+    assert b.rig.model.page == .Downloads && b.rig.model.eclipse.rite == .Grand && b.rig.model.eclipse.awake
+}
+
+test "without animations the moon and the slab are there at once, and no frame follows" {
+    let m = Model { still: true }
+    on(mut m, .Sized { w: 1100.0, h: 680.0, scale: 1.0 }, mut [])
+    on(mut m, .Stored(stored("on", "on")), mut [])
+    assert m.eclipse.globe.is_done() && m.eclipse.film == 1.0 && !m.moon_beats()
+    on(mut m, .Open(.Settings), mut [])
+    assert m.eclipse.charm.is_done() && !m.moon_beats()
+    // A new size brings a new picture without any clock.
+    on(mut m, .Sized { w: 1920.0, h: 1080.0, scale: 1.0 }, mut [])
+    assert m.eclipse.globe.is_done() && num(m.eclipse.globe.half * m.eclipse.globe.cell) > 250.0
+}
+
+test "a window without the ritual has no memory and no picture of the moon" {
+    let m = Model {}
+    on(mut m, .Sized { w: 1100.0, h: 680.0, scale: 1.0 }, mut [])
+    on(mut m, .Stored(stored("on", "off")), mut [])
+    assert m.eclipse.relief.is_blank() && m.eclipse.drops.is_empty() && m.eclipse.globe.no == 0
+}
+
+test "the counts of the tabs are in brackets under the Blood Moon, and the words of the rows are stamps" {
+    let dark = open_bench(1100.0, 680.0, samples())
+    assert tab_text(dark.rig.model, Palette.at(0.0), .Active) == "Active 7" && tab_text(dark.rig.model, Palette.at(1.0), .Active) == "Active [7]"
+    let word = list_id().child("rows").index(0).child("mid").child("facts").child("word")
+    assert dark.scene.rect_of(word.child("stamp")).is_none()
+    for (w, h) in [(820.0f32, 480.0f32), (1100.0, 680.0)] {
+        let b = open_bench(w, h, samples())
+        settle(mut b)
+        let usual = ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len()
+        on(mut b.rig.model, .Stored(stored("on", "on")), mut b.rig.orders)
+        settle(mut b)
+        assert ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len() <= usual
+        let r = rect(b, word.child("stamp"))
+        assert r.h == CHIP_H && r.w <= 104.0
+        // The marker and the rows do not move the rest of the window.
+        assert rect(b, list_id()) == rect(open_bench(w, h, samples()), list_id())
+    }
+}
+
+test "the tabs keep their place while the marker goes from one to the next" {
+    let b = open_bench(1100.0, 680.0, samples())
+    on(mut b.rig.model, .Stored(stored("on", "on")), mut b.rig.orders)
+    settle(mut b)
+    let (all, done) = (main_id().child("tabs").child("all"), main_id().child("tabs").child("completed"))
+    let (a, d) = (rect(b, all), rect(b, done))
+    click(mut b, done)
+    assert b.rig.model.filter == .Completed
+    for i in 0..12 {
+        input(mut b, .Tick { now_ns: 2_000_000_000 + i * 16_000_000 })
+        assert rect(b, all) == a && rect(b, done) == d
+    }
+}
+
+test "a row that shows another download now has no bar of the last one" {
+    for active in ["off", "on"] {
+        let b = open_bench(1100.0, 680.0, samples())
+        on(mut b.rig.model, .Stored(stored("on", active)), mut b.rig.orders)
+        settle(mut b)
+        let bar = list_id().child("rows").index(0).child("mid").child("bar")
+        assert b.scene.rect_of(bar).is_some()
+        click(mut b, main_id().child("tabs").child("completed"))
+        input(mut b, .Tick { now_ns: 2_000_000_000 })
+        assert b.scene.rect_of(list_id().child("rows").index(0)).is_some() && b.scene.rect_of(bar).is_none()
+    }
+}
