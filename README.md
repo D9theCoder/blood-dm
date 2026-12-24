@@ -47,7 +47,7 @@ pwsh -File tools/setup-inno.ps1     # once, only to package a release (pinned In
 blood pkg fetch                     # once per fresh clone
 blood check
 blood lint
-blood test                          # 536 tests across all 28 Blood packages
+blood test                          # 707 tests across all Blood packages
 blood test --skip-tag slow          # The same without the one test that builds and compiles for 15 s
 pwsh -File tools/test-fast.ps1      # Only packages that changed since origin/main, and those that use them
 blood bench queue app/core          # Microbenchmarks of the queue and the window's model

@@ -101,6 +101,7 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     let settings: Vec<str> = []
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
     for key in [MOON_UNLOCKED, MOON_ACTIVE] { settings.push(s.get_setting(key)? ?? "") }
+    for row in LATE_ROWS { settings.push(s.get_setting(setting_key(row))? ?? "") }
     let browser = load_browser(mut s)?
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
@@ -187,19 +188,12 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
             continue
         }
         if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
-        let done = if o is .Add { url, dir, name, film, sha256 } {
-            let placed = queue.Order.Add {
-                url: url.clone()
-                dir: place(dir, w.folder)
-                name: name.clone()
-                film: film.clone()
-                sha256: sha256.clone()
-            }
-            try w.q.order(mut s, w.now, placed)
+        let trouble = if o is .Add { url, dir, name, film, sha256 } {
+            (try add_placed(mut w, mut s, queue.Addition { url: url.clone(), dir: dir.clone(), name: name.clone(), film: film.clone(), sha256: sha256.clone() })).err()
         } else {
-            try w.q.order(mut s, w.now, o)
+            (try w.q.order(mut s, w.now, o)).err()
         }
-        if done is .Err(e) { failure = .Some("$e") }
+        if trouble is .Some(e) { failure = .Some("$e") }
     }
     for c in work.calls {
         let done = try grant(mut w, mut s, mail, c.wish)
@@ -211,6 +205,23 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     failure
 }
 
+/// Adds a download with a full path. Only those for the default folder can go into its subfolders.
+priv fn add_placed(mut w: Worker, mut s: store.Store, move what: queue.Addition) -> i64 needs { queue.Services } fails { bsqlite.Error } {
+    let usual = place("", w.folder)
+    what.dir = place(what.dir, w.folder)
+    what.own_folder = !same_folder(what.dir, usual)
+    w.q.add(mut s, w.now, what)?
+}
+
+/// Windows ignores case, and a stroke at the end.
+priv fn same_folder(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(without_stroke(a), without_stroke(b)) }
+
+priv fn without_stroke(dir: str) -> str {
+    let end = dir.len()
+    while end > 1 && (dir.byte(end - 1) == '/' || dir.byte(end - 1) == '\\') { end -= 1 }
+    dir[..end].clone()
+}
+
 priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
         .Probe { what, title } => {
@@ -220,14 +231,11 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
         .Add { what, format } if !format.is_empty() => {
             let answer = w.q.probed(what.url) ?? return .Refused
             let chosen = quality_addition(what, answer, format) ?? return .Refused
-            chosen.dir = place(chosen.dir, w.folder)
-            .Done { id: w.q.add(mut s, w.now, chosen)? }
+            .Done { id: add_placed(mut w, mut s, chosen)? }
         }
         .Add { what, .. } => {
             if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }
-            let placed = what.clone()
-            placed.dir = place(placed.dir, w.folder)
-            .Done { id: w.q.add(mut s, w.now, placed)? }
+            .Done { id: add_placed(mut w, mut s, what.clone())? }
         }
         .Refresh { id, what } => if w.q.refresh(mut s, w.now, id, what.url, what.headers)? { .Done { id } } else { .Refused }
         .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state, had_before(w, id) ?? 0) } } else { .Refused }

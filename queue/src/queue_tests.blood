@@ -52,7 +52,7 @@ priv fn test_fault(q: Queue) -> str {
         if lanes > 0.0 && lanes < item.bps * 0.999 - 1.0 { return "download ${item.id}: lanes are too slow" }
         if item.status != .Active && (item.bps > 0.0 || !item.lanes.is_empty()) { return "download ${item.id}: idle but fast" }
     }
-    if running > 3 { return "$running downloads run" }
+    if running > q.max_running { return "$running downloads run" }
     if running != q.runs.len() { return "$running active, ${q.runs.len()} running" }
     if std.f64.abs(bps - snap.bps) > 1.0 { return "the total speed is wrong" }
     ""
@@ -716,7 +716,7 @@ priv fn test_draw(mut state: u64, below: u64) -> u64 {
 priv fn test_random_order(mut rng: u64, count: u64) -> Order {
     // One more than there are, for unknown ids.
     let id = (test_draw(mut rng, count + 1) + 1).to_i64()
-    match test_draw(mut rng, 7) {
+    match test_draw(mut rng, 10) {
         0 | 1 => .Pause { id }
         2 | 3 => .Resume { id }
         4 => .Prioritize { id, priority: test_draw(mut rng, 5).to_i64() - 2 }
@@ -724,6 +724,9 @@ priv fn test_random_order(mut rng: u64, count: u64) -> Order {
             let bps = test_draw(mut rng, 3) * 700_000
             if test_draw(mut rng, 2) == 0 { .Limit { id: .None, bps } } else { .Limit { id: .Some(id), bps } }
         }
+        6 => .PauseAll
+        7 => .ResumeAll
+        8 => .Setting { key: "max_concurrent", value: "${1 + test_draw(mut rng, 5)}" }
         _ => .Refresh { id, url: test_url("f${id - 1}?new") }
     }
 }

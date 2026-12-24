@@ -253,6 +253,8 @@ test "the tray gives each choice once and in order" {
         // Explorer started again. A PC without a taskbar has no icon before and none after.
         Native.test_tray(tray, 1)
         assert Native.tray_there(tray) == there
+        Native.test_tray(tray, 3)
+        assert w32_tray_event(tray) == .Some(system.TrayEvent.Open)
         for _ in 0..40 { Native.test_tray(tray, 0) }
         let most: u64 = 0
         while w32_tray_event(tray).is_some() { most += 1 }

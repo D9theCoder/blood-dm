@@ -127,3 +127,14 @@ test "strange texts stay whole, line for line" {
         assert taken(mut b) == [text.clone()]
     }
 }
+
+test "a problem can be copied under every tab of the settings" {
+    let b = open_bench(1284.0, 1200.0, queue.Snapshot {})
+    let _ = send(mut b.rig.model, .Trouble("The browser cannot send downloads: access denied"))
+    for tab in [SettingsTab.General, .Files, .Queue, .Network, .Video] {
+        let _ = send(mut b.rig.model, .OpenTab(tab))
+        settle(mut b)
+        click(mut b, main_id().child("settings").child("trouble-text").child("copy"))
+        assert taken(mut b) == ["The browser cannot send downloads: access denied"]
+    }
+}

@@ -1,0 +1,95 @@
+namespace app.core
+
+priv const EVERY_KEY: [(SettingsTab, str); 9] = [
+    (.General, "tray"), (.General, "startup"), (.General, "notify"), (.General, "mark"), (.Files, "auto-sort")
+    (.Queue, "limiter"), (.Queue, "power"), (.Network, "take-over"), (.Network, "button")
+]
+
+priv fn rail_id(t: SettingsTab) -> ui.Id { ui.key("root").child("rail").child(t.label()) }
+
+priv fn pill_id(t: SettingsTab) -> ui.Id { main_id().child("settings").child("pills").child("tabs").child(t.label()) }
+
+test "each setting is on one tab, with its rail or its pills, in every window and both themes" {
+    for (w, h) in [(820.0f32, 480.0f32), (859.0, 700.0), (1100.0, 1200.0), (1920.0, 1080.0)] {
+        for moon in [false, true] {
+            let b = open_bench(w, h, samples())
+            if moon { on(mut b.rig.model, .Stored(stored("on", "on")), mut b.rig.orders) }
+            on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
+            settle(mut b)
+            let beside = moon && slab_beside(b.rig.model, w, h)
+            let rail = b.scene.rect_of(rail_id(.General)).is_some()
+            assert rail == (w >= 860.0 && !beside)
+            let page = if beside { main_id().child("hall").child("left").child("settings") } else { main_id().child("settings") }
+            for tab in TABS {
+                let id = if rail { rail_id(tab) } else { page.child("pills").child("tabs").child(tab.label()) }
+                let r = rect(b, id)
+                assert r.x >= 0.0 && r.right() <= w - PAD
+                click(mut b, id)
+                assert b.rig.model.tab == tab && b.scene.a11y.speak(id).contains("selected")
+                if rail { assert r.right() < rect(b, page.child("title")).x }
+                for (home, key) in EVERY_KEY { assert b.scene.rect_of(page.child(key)).is_some() == (home == tab) }
+                for (home, row) in [(SettingsTab.Files, 0u64), (.Queue, CONCURRENT_ROW), (.Queue, LIMIT_ROW), (.Queue, 1), (.Queue, 2), (.Queue, 3), (.Network, 4), (.Network, HEADERS_ROW), (.Network, SMALLEST_ROW), (.Network, NOT_FROM_ROW), (.Network, HIDDEN_ROW), (.Video, 6), (.Video, 7)] {
+                    assert b.scene.rect_of(page.index(row)).is_some() == (home == tab)
+                }
+                assert shows(b, "blood-dm v${engine.VERSION}")
+            }
+        }
+    }
+}
+
+test "the slab of the ritual is on every tab" {
+    for tab in TABS {
+        let b = open_bench(820.0, 480.0, samples())
+        on(mut b.rig.model, .Stored(stored("on", "off")), mut b.rig.orders)
+        on(mut b.rig.model, .OpenTab(tab), mut b.rig.orders)
+        settle(mut b)
+        assert b.scene.rect_of(slab_id(820.0, 480.0)).is_some()
+    }
+}
+
+test "the new settings are saved with their keys" {
+    let m = Model {}
+    assert !switch_on(m, AUTO_SORT_ROW) && switch_on(m, NOTIFY_ROW) && m.saved[CONCURRENT_ROW] == "3"
+    assert send(mut m, .Flip(AUTO_SORT_ROW)) == [.Setting { key: "auto_sort_folders", value: "on" }]
+    for bad in ["0", "17", "x", ""] {
+        let _ = send(mut m, .SettingText { row: CONCURRENT_ROW, text: bad.clone() })
+        assert send(mut m, .ApplySetting(CONCURRENT_ROW)).is_empty() && setting_problem(m, CONCURRENT_ROW) == "Use a number from 1 to 16."
+    }
+    let _ = send(mut m, .SettingText { row: CONCURRENT_ROW, text: " 16 " })
+    assert send(mut m, .ApplySetting(CONCURRENT_ROW)) == [.Setting { key: "max_concurrent", value: "16" }]
+    let values = stored("", "")
+    for text in ["on", "7", "off"] { values.push(text.clone()) }
+    let next = Model {}
+    let _ = send(mut next, .Stored(values))
+    assert switch_on(next, AUTO_SORT_ROW) && next.saved[CONCURRENT_ROW] == "7" && next.drafts[CONCURRENT_ROW] == "7" && !switch_on(next, NOTIFY_ROW)
+}
+
+test "new downloads for the usual folder are sorted, and the settings come back after a restart" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/other", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for (key, value) in [("auto_sort_folders", "on"), ("max_concurrent", "2"), ("notify_on_complete", "off")] { put(mail, .Setting { key: key.clone(), value: value.clone() }) }
+        for dir in ["", "/dl/", "/other"] { put(mail, .Add { url: "https://cdn.example/a.zip", dir: dir.clone(), name: .None, film: .None, sha256: "" }) }
+        let _ = mail.with({ mut m => m.call(add("https://cdn.example/b.mp4")) })
+        worker_turn(mut w, mut s, mail, bells)
+        let dirs: Vec<str> = []
+        for item in (news(mail).snapshot ?? queue.Snapshot {}).items { dirs.push(item.dir.clone()) }
+        assert dirs == ["/dl/Compressed", "/dl/Compressed", "/other", "/dl/Videos"]
+        worker_end(mut w, mut s, mail, bells)?
+
+        let next = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move next)
+        let again = worker_open(next, mut s, test_places())?
+        let m = Model {}
+        m.use_settings(news(next).settings ?? [])
+        assert switch_on(m, AUTO_SORT_ROW) && m.saved[CONCURRENT_ROW] == "2" && !switch_on(m, NOTIFY_ROW)
+        worker_end(mut again, mut s, next, bells)?
+    }
+}

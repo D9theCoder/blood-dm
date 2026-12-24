@@ -1,0 +1,104 @@
+namespace engine
+
+/// How many links one batch can have.
+pub const MAX_BATCH: u64 = 200
+
+/// What a text with many links holds.
+@derive(Eq, Show)
+pub struct Batch {
+    /// Each link once, in the order of the text.
+    pub urls: Vec<str> = []
+    /// Lines that are no web link.
+    pub skipped: u64 = 0
+    /// The text has more links than a batch can have.
+    pub full: bool = false
+}
+
+/// The links in `raw`, one on each line. See `Batch.read`.
+pub fn expand_batch_input(raw: str, max_urls: u64) -> Vec<str> {
+    let Batch { urls, .. } = Batch.read(raw, max_urls)
+    urls
+}
+
+/// Reads one link from each line. Empty lines and those that start with `#` do not count. One range of numbers in a link
+/// stands for one link per number: `[1..10]`, or `[01..12]` with zeros in front. It never makes more than `max_urls`.
+pub fn Batch.read(raw: str, max_urls: u64) -> Batch {
+    let out = Batch {}
+    for whole in raw.split("\n") {
+        let text = whole.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        if out.full { break }
+        if !batch_line(mut out, text, max_urls) { out.skipped += 1 }
+    }
+    out
+}
+
+/// A range in a link: the numbers, how many digits each has at least, and where it is.
+@derive(Copy)
+priv struct NumberRange {
+    priv first: u64
+    priv last: u64
+    priv digits: u64
+    priv from: u64
+    priv to: u64
+}
+
+/// `false` when the line is no link.
+priv fn batch_line(mut out: Batch, text: str, max_urls: u64) -> bool {
+    let .Some(range) = batch_range(text, 0) else {
+        if !batch_is_link(text) { return false }
+        batch_push(mut out, text.clone(), max_urls)
+        return true
+    }
+    // Two ranges could mean pairs or all combinations, and a wrong guess floods the list.
+    if batch_range(text, range.to).is_some() || !batch_is_link(batch_url(text, range, range.first)) { return false }
+    let n = range.first
+    while !out.full {
+        batch_push(mut out, batch_url(text, range, n), max_urls)
+        if n == range.last { break }
+        if n < range.last { n += 1 } else { n -= 1 }
+    }
+    true
+}
+
+priv fn batch_push(mut out: Batch, move url: str, max_urls: u64) {
+    if out.urls.contains(url) { return }
+    if out.urls.len() >= max_urls { out.full = true } else { out.urls.push(move url) }
+}
+
+priv fn batch_is_link(url: str) -> bool {
+    for i in 0..url.len() { if std.text.is_ascii_space(url.byte(i)) { return false } }
+    parse_origin(url).is_some()
+}
+
+priv fn batch_url(text: str, r: NumberRange, n: u64) -> str {
+    let out = text[..r.from].clone()
+    let number = "$n"
+    for _ in number.len()..std.num.max(r.digits, number.len()) { out.push("0") }
+    out.push(number)
+    out.push(text[r.to..])
+    out
+}
+
+/// The first `[a..b]` with whole numbers from place `from` on.
+priv fn batch_range(text: str, from: u64) -> Option<NumberRange> {
+    for at in from..text.len() {
+        if text.byte(at) != '[' { continue }
+        let mid = batch_digits(text, at + 1)
+        if mid == at + 1 || !std.text.matches_at(text, mid, "..") { continue }
+        let end = batch_digits(text, mid + 2)
+        if end == mid + 2 || end >= text.len() || text.byte(end) != ']' { continue }
+        let first = (try std.num.parse_u64(text[at + 1..mid])).ok() ?? continue
+        let last = (try std.num.parse_u64(text[mid + 2..end])).ok() ?? continue
+        let padded = text.byte(at + 1) == '0'
+        return .Some(NumberRange { first, last, digits: if padded { mid - at - 1 } else { 1 }, from: at, to: end + 1 })
+    }
+    .None
+}
+
+/// Where the digits that begin at `from` end.
+priv fn batch_digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    at
+}

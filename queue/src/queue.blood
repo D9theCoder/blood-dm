@@ -1,6 +1,8 @@
 namespace queue
 
-priv const MAX_RUNNING: u64 = 3
+/// How many downloads can run at the same time, and how many do when the user says nothing.
+pub const MAX_CONCURRENT: u64 = 16
+pub const DEFAULT_CONCURRENT: u64 = 3
 priv const MAX_WORKERS: u64 = 32
 priv const CHECKPOINT_NS: u64 = 5_000_000_000
 /// While Windows writes this many bytes to the disk, all downloads stand still for a second or more. So a fast download
@@ -28,6 +30,8 @@ pub struct Addition {
     pub film: Option<film.Plan> = .None
     /// The expected SHA-256. Text that is none counts as empty.
     pub sha256: str = ""
+    /// The user chose `dir` for this download, so it is not sorted into a subfolder.
+    pub own_folder: bool = false
 }
 
 /// A download that needs a fresh address from the page it came from.
@@ -104,7 +108,14 @@ pub struct Queue {
     priv batch: transport.Batch = transport.Batch {}
     priv now_ns: u64 = 0
     priv lane: u32 = 0
+    /// Lets `limit` through while `limiter` is on, and else everything.
     priv bucket: Bucket = Bucket {}
+    /// The speed that the user wants for all downloads together. It stays when the limiter is off.
+    priv limit: u64 = 0
+    priv limiter: bool = false
+    priv max_running: u64 = DEFAULT_CONCURRENT
+    /// New downloads go into the subfolder of their kind.
+    priv auto_sort: bool = false
     priv workers: engine.ConcurrencyOptions = engine.ConcurrencyOptions {}
     priv headers: Vec<engine.Header> = []
     /// Tell Windows that a finished file comes from the internet.
@@ -125,9 +136,12 @@ pub struct Queue {
 pub fn Queue.load(mut s: store.Store) -> Queue needs { Services } fails { bsqlite.Error } {
     let _ = s.begin_session()?
     let q = Queue {}
-    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "battery", "proxy", "ffmpeg", "ytdlp"] {
+    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "battery", "proxy", "ffmpeg", "ytdlp", "auto_sort_folders", "max_concurrent", "speed_limiter_on"] {
         if s.get_setting(key)? is .Some(value) { let _ = use_setting(mut q, key, value) }
     }
+    // An older version had no switch, and its limit always counted.
+    if s.get_setting("speed_limiter_on")?.is_none() { q.limiter = q.limit > 0 }
+    use_limit(mut q, 0)
     for r in s.list()? {
         let e = Entry { record: r.clone(), done: s.ranges(r.id)? }
         if s.get_setting("limit.${r.id}")? is .Some(value) {
@@ -150,7 +164,7 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     let r = store.Record {
         source_url: a.url.clone()
         page_url: a.page_url.clone()
-        dir: a.dir.clone()
+        dir: if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
         name: a.name.clone() ?? ""
         created_ms: now_ms()
     }
@@ -179,6 +193,30 @@ priv fn question_loan(question: Question, url: str) -> Option<(Vec<engine.Header
     if question.url == url { return .Some((question.headers.clone(), question.page_url.clone())) }
     if offered_url(question.film.offer()) != url { return .None }
     .Some((question.film.headers(), if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() }))
+}
+
+/// The subfolder of `a.dir` for the kind of the file, or `a.dir` itself.
+priv fn sorted_dir(q: Queue, a: Addition) -> str needs { std.sys.Fs } {
+    let dir = engine.resolve_category_dir(a.dir, telling_name(q, a), true)
+    // A folder that is gone is an error that the user has to see, so it does not come back with a new subfolder in it.
+    if dir == a.dir || !there(a.dir) || (try std.sys.Fs.make_dir_all(dir)).is_err() { return a.dir.clone() }
+    dir
+}
+
+/// The name that says best what kind of file this will be. The names of videos have no ending yet.
+priv fn telling_name(q: Queue, a: Addition) -> str {
+    let offer: Option<film.Offer> = .None
+    if !q.questions.is_empty() {
+        offer = q.questions[0].film.offer()
+        if q.questions[0].url != a.url && offered_url(offer) != a.url { offer = .None }
+    }
+    if a.film is .Some(plan) {
+        let silent = if plan.choice is .Some(c) { c.video.is_none() && !c.audio.is_empty() } else if offer is .Some(.Film { videos, sounds, .. }) { videos.is_empty() && !sounds.is_empty() } else { false }
+        return if silent { "a.m4a" } else { "a.mp4" }
+    }
+    if a.name is .Some(name) && engine.Category.of(name) != .Other { return name.clone() }
+    if offer is .Some(.File { name, .. }) && engine.Category.of(name) != .Other { return name.clone() }
+    a.url.clone()
 }
 
 priv fn offered_url(offer: Option<film.Offer>) -> str {
@@ -222,6 +260,9 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
         .InstallTools => install(mut q, now_ns)
         .Pause { id } => pause(mut q, mut s, now_ns, id)
         .Resume { id } => resume(mut q, mut s, now_ns, id)
+        .PauseAll => for id in ids_of(q, { status => status == .Active || status == .Queued }) { pause(mut q, mut s, now_ns, id) }
+        .ResumeAll => for id in ids_of(q, { status => status == .Paused }) { resume(mut q, mut s, now_ns, id) }
+        .ClearCompleted => for id in ids_of(q, { status => status == .Complete }) { remove(mut q, mut s, now_ns, id, false) }
         .Remove { id, delete_file } => remove(mut q, mut s, now_ns, id, delete_file)
         .Prioritize { id, priority } => {
             if entry_of(q, id) is .Some(i) {
@@ -241,6 +282,12 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
         .Setting { key, value } => set(mut q, mut s, now_ns, key, value)?
     }
     report(mut q)?
+}
+
+priv fn ids_of(q: Queue, wanted: store.Status -> bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for e in q.entries { if wanted(e.record.status) { out.push(e.record.id) } }
+    out
 }
 
 /// A fresh URL and headers for a download that waits for one; it goes on from its saved bytes.
@@ -344,6 +391,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
     if waits_for_power(q) { stop_all(mut q, mut s, now) }
+    fit_running(mut q, mut s, now)
     fit_workers(mut q, now)
     start_waiting(mut q, mut s, now)
     apply_limits(mut q, now)
@@ -377,7 +425,7 @@ pub fn Queue.tools(q: Queue) -> Tools { q.shown_tools.clone() }
 pub fn Queue.changes(q: Queue) -> u64 { q.changes }
 
 priv fn head_of(q: Queue) -> Snapshot {
-    let snap = Snapshot { limit_bps: q.bucket.rate, on_battery: waits_for_power(q), tools: q.shown_tools.clone() }
+    let snap = Snapshot { limit_bps: q.limit, limiter: q.limiter, on_battery: waits_for_power(q), tools: q.shown_tools.clone() }
     for i in q.kits { snap.tools.work = i.status() }
     for question in q.questions {
         snap.answer = .Some(Answer { no: question.no, url: question.url.clone(), offer: question.film.offer() })
@@ -452,14 +500,31 @@ priv fn waits_for_power(q: Queue) -> bool { q.saver && q.battery }
 
 /// Stops every transfer. The downloads go on by themselves later.
 priv fn stop_all(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services } {
-    while !q.runs.is_empty() {
-        let id = q.runs[0].id
-        stop_run(mut q, mut s, now_ns, 0)
-        if entry_of(q, id) is .Some(i) && q.entries[i].record.status == .Paused && q.entries[i].record.error.is_empty() {
-            enqueue(mut q, mut s, now_ns, i)
-        }
+    while !q.runs.is_empty() { wait_again(mut q, mut s, now_ns, 0) }
+}
+
+/// Stops run `j`, which goes on by itself later.
+priv fn wait_again(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64) needs { Services } {
+    let id = q.runs[j].id
+    stop_run(mut q, mut s, now_ns, j)
+    if entry_of(q, id) is .Some(i) && q.entries[i].record.status == .Paused && q.entries[i].record.error.is_empty() {
+        enqueue(mut q, mut s, now_ns, i)
     }
 }
+
+/// When the user wants fewer downloads at the same time, the least important and newest ones wait again.
+priv fn fit_running(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services } {
+    while q.runs.len() > q.max_running {
+        let last: u64 = 0
+        for j in 1..q.runs.len() {
+            let (a, b) = (rank_of(q, q.runs[j].id), rank_of(q, q.runs[last].id))
+            if a.0 < b.0 || (a.0 == b.0 && a.1 > b.1) { last = j }
+        }
+        wait_again(mut q, mut s, now_ns, last)
+    }
+}
+
+priv fn rank_of(q: Queue, id: i64) -> (i64, i64) { (if entry_of(q, id) is .Some(i) { q.entries[i].record.priority } else { 0 }, id) }
 
 /// Whether any download runs or is compared, or programs are installed, so that the app holds its power request.
 pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() || !q.kits.is_empty() }
@@ -554,7 +619,7 @@ priv fn forget(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64) needs { s
 
 /// How long `step` may sleep.
 priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
-    if q.now_ns == 0 || (q.runs.len() < MAX_RUNNING && next_waiting(q).is_some()) { return 0 }
+    if q.now_ns == 0 || (q.runs.len() < q.max_running && next_waiting(q).is_some()) { return 0 }
     let due = std.u64.MAX
     for r in q.runs {
         due = std.num.min(due, work_deadline_ns(r.work) ?? std.u64.MAX)
@@ -788,7 +853,7 @@ priv fn next_waiting(q: Queue) -> Option<u64> {
 
 priv fn start_waiting(mut q: Queue, mut s: store.Store, now_ns: u64)
     needs { Services } {
-    while q.runs.len() < MAX_RUNNING {
+    while q.runs.len() < q.max_running {
         let .Some(i) = next_waiting(q) else { return }
         start_run(mut q, mut s, now_ns, i)
         // A download whose bytes were all there ends at once.
@@ -1144,7 +1209,11 @@ priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
     if key == "limit" || key.starts_with("limit.") {
         let .Some(bps) = (try std.num.parse_u64(value.trim())).ok() else { return }
         if key == "limit" {
-            q.bucket = bucket_new(bps, now_ns)
+            q.limit = bps
+            // A new limit counts at once.
+            q.limiter = bps > 0
+            use_limit(mut q, now_ns)
+            s.set_setting("speed_limiter_on", if q.limiter { "on" } else { "off" })?
         } else {
             let .Some(id) = (try std.num.parse_i64(key[6..])).ok() else { return }
             let .Some(i) = entry_of(q, id) else { return }
@@ -1154,9 +1223,12 @@ priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
     } else if !use_setting(mut q, key, value) {
         return
     }
+    if key == "speed_limiter_on" { use_limit(mut q, now_ns) }
     if key == "proxy" || key == "ffmpeg" || key == "ytdlp" { use_tools(mut q) }
     s.set_setting(key, value)?
 }
+
+priv fn use_limit(mut q: Queue, now_ns: u64) { q.bucket = bucket_new(if q.limiter { q.limit } else { 0 }, now_ns) }
 
 priv fn use_tools(mut q: Queue) needs { Services } {
     transport.Transport.use_proxy(q.tools.proxy)
@@ -1189,7 +1261,7 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
         }
         "limit" => {
             let .Some(bps) = (try std.num.parse_u64(value.trim())).ok() else { return false }
-            q.bucket = bucket_new(bps, 0)
+            q.limit = bps
         }
         "headers" => {
             let headers: Vec<engine.Header> = []
@@ -1201,6 +1273,17 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
                 if !name.is_empty() { headers.push(engine.Header { name, value: line[at + 1..].trim() }) }
             }
             q.headers = headers
+        }
+        "speed_limiter_on" | "auto_sort_folders" | "notify_on_complete" => {
+            let on = value.trim() == "on"
+            if !on && value.trim() != "off" { return false }
+            if key == "speed_limiter_on" { q.limiter = on }
+            if key == "auto_sort_folders" { q.auto_sort = on }
+        }
+        "max_concurrent" => {
+            let n = (try std.num.parse_u64(value.trim())).ok() ?? 0
+            if n == 0 || n > MAX_CONCURRENT { return false }
+            q.max_running = n
         }
         "mark" => q.mark = value.trim() != "off"
         "battery" => q.saver = value.trim() == "pause"

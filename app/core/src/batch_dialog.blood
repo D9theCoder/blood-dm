@@ -1,0 +1,126 @@
+namespace app.core
+
+/// More text than this is no list of links that somebody wants.
+const MOST_BATCH_TEXT: u64 = 262_144
+const BATCH_LIST_H: f32 = 128.0
+
+/// The dialog for many links.
+@derive(Eq, Show)
+pub struct BatchForm {
+    /// The lines so far.
+    pub raw: str = ""
+    /// The line that the user types.
+    pub draft: str = ""
+    pub dir: str = ""
+    /// What both of them hold.
+    pub found: engine.Batch = engine.Batch {}
+}
+
+priv fn ask_batch(mut m: Model) {
+    m.batch = BatchForm { dir: m.saved[0].clone() }
+    m.dialog = .Batch
+}
+
+/// A field has one line, so `ui` makes spaces from the breaks of a pasted list. No link has a space.
+priv fn type_batch(mut m: Model, text: str) {
+    if text.trim().contains(" ") {
+        m.batch.draft = ""
+        take_batch(mut m, text.replace(" ", "\n"))
+        return
+    }
+    m.batch.draft = text.clone()
+    read_batch(mut m)
+}
+
+priv fn take_batch_line(mut m: Model) {
+    let text = m.batch.draft.trim()
+    m.batch.draft = ""
+    take_batch(mut m, text)
+}
+
+/// Adds lines, for example from the clipboard.
+priv fn take_batch(mut m: Model, text: str) {
+    let room = MOST_BATCH_TEXT.saturating_sub(m.batch.raw.len())
+    m.batch.raw.push(text[..text.floor_char_boundary(std.num.min(room, text.len()))])
+    m.batch.raw.push("\n")
+    read_batch(mut m)
+}
+
+priv fn read_batch(mut m: Model) {
+    // Half a link is no mistake yet.
+    let draft = if is_web_link(m.batch.draft) { m.batch.draft.clone() } else { "" }
+    m.batch.found = engine.Batch.read("${m.batch.raw}$draft", engine.MAX_BATCH)
+}
+
+priv fn empty_batch(mut m: Model) { m.batch = BatchForm { dir: m.batch.dir.clone() } }
+
+/// Orders a download for each link, and closes the dialog.
+priv fn add_batch(mut m: Model, mut orders: Vec<queue.Order>) {
+    if m.dialog != .Batch || m.batch.found.urls.is_empty() { return }
+    for url in m.batch.found.urls {
+        orders.push(.Add { url: webpage.direct_link(url) ?? url.clone(), dir: m.batch.dir.trim(), name: .None, film: batch_film(url), sha256: "" })
+    }
+    let n = m.batch.found.urls.len()
+    tell_user(mut m, if n == 1 { "1 download was added." } else { "$n downloads were added." })
+    m.batch = BatchForm {}
+    m.dialog = .None
+}
+
+/// Nobody looks behind the links of a batch first, so the link has to say whether it is a video in parts.
+priv fn batch_film(url: str) -> Option<film.Plan> {
+    if is_playlist_link(url) { return .Some(film.Plan {}) }
+    if webpage.is_video_site(url) && !film.is_file_link(url) { return .Some(film.Plan { source: .Page }) }
+    .None
+}
+
+/// What the lines hold, and whether a line needs a look.
+pub fn batch_line_text(b: engine.Batch) -> (str, bool) {
+    if b.full { return ("Only the first ${engine.MAX_BATCH} links fit into one batch.", true) }
+    if b.skipped == 1 { return ("1 line is not a web link and is left out.", true) }
+    if b.skipped > 1 { return ("${b.skipped} lines are not web links and are left out.", true) }
+    let pages = b.urls.count({ url => batch_film(url).is_none() && !film.is_file_link(webpage.direct_link(url) ?? url.clone()) })
+    if pages > 0 { return ("$pages of them may be a web page. A page is saved as it is.", false) }
+    ("One link can have a range of numbers, such as [01..12].", false)
+}
+
+pub fn batch_count_text(b: engine.Batch) -> str { if b.urls.len() == 1 { "Found 1 link" } else { "Found ${b.urls.len()} links" } }
+
+priv fn batch_dialog(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    dialog(p, mut v, "Batch add") { mut v => batch_form(m, p, mut v) }
+}
+
+priv fn batch_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let found = m.batch.found
+    label(p, mut v, "url-label", "Links, one on each line")
+    let spec = field_spec(p, mut v, .Fill, m.batch.draft, !link_problem(m.batch.draft).is_empty() && m.batch.draft.len() > 8)
+    v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.field("url", "https://example.com/ep_[01..12].mp4", m.batch.draft, spec) { move text => .BatchText(text) }
+        v.on_key(.Enter, ui.Mods {}, .TakeBatchLine)
+        button(p, mut v, "paste", "Paste links", .Plain, true, .Paste)
+    }
+    let ground = v.style(ui.Style { bg: .Some(p.ground), border_w: 1.0, border: .Some(p.line), radius: p.round(6.0), clip_children: true })
+    v.stack("found", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Fixed { pt: BATCH_LIST_H }, style: ground }) { mut v =>
+        if found.urls.is_empty() {
+            v.row("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                let quiet = v.style(ui.Style { font: aligned(p, WORDS, 13.0, .Center), color: .Some(p.disabled) })
+                v.text_box("text", "Copy a list of links and press Paste links", .Fixed { pt: DIALOG_IN - 24.0 }, .Hug, quiet)
+            }
+        } else {
+            v.scroll("links", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                for i in 0..found.urls.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 18.0 } }) { mut v => line(mut v, "text", found.urls[i], DIALOG_IN - 24.0, font(p, WORDS, 13.0), p.text) }
+                }
+            }
+        }
+    }
+    let (note, wrong) = batch_line_text(found)
+    remark(p, mut v, "count", if found.urls.is_empty() { "" } else { batch_count_text(found) }, DIALOG_IN, p.text)
+    remark(p, mut v, "note", note, DIALOG_IN, if wrong { p.wait } else { p.quiet })
+    label(p, mut v, "dir-label", "Save to")
+    folder_field(p, mut v, "dir", m.batch.dir, .Batch, .ConfirmBatch)
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        if !m.batch.raw.is_empty() { button(p, mut v, "empty", "Clear list", .Plain, true, .EmptyBatch) }
+        button(p, mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+        button(p, mut v, "confirm", "Add all", .Primary, !found.urls.is_empty(), .ConfirmBatch)
+    }
+}

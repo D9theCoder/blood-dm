@@ -1,0 +1,203 @@
+namespace queue
+
+/// How many downloads have this status now.
+priv fn test_count(q: Queue, status: store.Status) -> u64 {
+    q.snapshot(q.now_ns).items.count({ it => it.status == status })
+}
+
+priv fn test_set(mut q: Queue, mut s: store.Store, key: str, value: str) needs { Services } fails { bsqlite.Error } {
+    q.order(mut s, q.now_ns, .Setting { key: key.clone(), value: value.clone() })?
+}
+
+/// `count` downloads of 20 MiB, with `bps` for each connection.
+priv fn test_many(mut q: Queue, mut s: store.Store, count: u64, bps: u64) -> Vec<i64> needs { Services, transport.scripted.Script } fails { bsqlite.Error } {
+    let ids: Vec<i64> = []
+    for i in 1..=count {
+        let p = test_page("f$i", i, 20 * MIB)
+        p.bps = bps
+        transport.scripted.Script.page(p)
+        ids.push(q.add(mut s, q.now_ns, test_add("f$i"))?)
+    }
+    ids
+}
+
+priv fn test_until_failed(mut q: Queue, mut s: store.Store, id: i64) needs { Services } fails { bsqlite.Error } {
+    for _ in 0..2000 {
+        if test_status(q, id) == .Some(.Failed) { return }
+        test_step(mut q, mut s, 50)?
+    }
+    assert test_status(q, id) == .Some(.Failed)
+}
+
+test "only as many downloads run as the user wants, and the others start as places become free" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        assert q.max_running == DEFAULT_CONCURRENT
+        for bad in ["0", "17", "x", "", "-1"] { test_set(mut q, mut s, "max_concurrent", bad)? }
+        assert q.max_running == DEFAULT_CONCURRENT && s.get_setting("max_concurrent")?.is_none()
+        test_set(mut q, mut s, "max_concurrent", "2")?
+        let ids = test_many(mut q, mut s, 6, MIB / 8)?
+        test_run_ms(mut q, mut s, 1000)?
+        assert test_count(q, .Active) == 2 && test_count(q, .Queued) == 4
+        test_set(mut q, mut s, "max_concurrent", "5")?
+        test_run_ms(mut q, mut s, 200)?
+        assert test_count(q, .Active) == 5
+
+        // The most important one stays, whatever its age, and the others keep their bytes.
+        q.order(mut s, q.now_ns, .Prioritize { id: ids[3], priority: 1 })?
+        test_set(mut q, mut s, "max_concurrent", "1")?
+        test_step(mut q, mut s, 0)?
+        assert test_status(q, ids[3]) == .Some(.Active) && test_count(q, .Active) == 1 && test_count(q, .Queued) == 5
+        assert s.ranges(ids[0])?.total() > 0 && test_item(q, ids[0])?.error == ""
+
+        // Only one runs in every step until the end, see `test_fault`.
+        test_drain(mut q, mut s)?
+        for i in 1u64..=6 { assert test_holds("/dl/f$i", i, 20 * MIB) }
+        assert Queue.load(mut s)?.max_running == 1
+    }
+}
+
+test "the limiter turns off without forgetting the speed, also after a restart" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        assert !q.snapshot(0).limiter
+        let id = test_many(mut q, mut s, 1, MIB)?[0]
+        q.order(mut s, 0, .Limit { id: .None, bps: 60_000 })?
+        assert q.snapshot(0).limiter && s.get_setting("speed_limiter_on")? == .Some("on")
+        test_run_ms(mut q, mut s, 4000)?
+        assert test_item(q, id)?.done < 2 * MIB
+
+        test_set(mut q, mut s, "speed_limiter_on", "maybe")?
+        assert q.snapshot(0).limiter
+        test_set(mut q, mut s, "speed_limiter_on", "off")?
+        assert !q.snapshot(0).limiter && q.snapshot(0).limit_bps == 60_000
+        let next = Queue.load(mut s)?
+        assert !next.snapshot(0).limiter && next.snapshot(0).limit_bps == 60_000 && next.bucket.rate == 0
+        test_run_ms(mut q, mut s, 4000)?
+        let free = test_item(q, id)?.done
+        assert free > 8 * MIB
+
+        test_set(mut q, mut s, "speed_limiter_on", "on")?
+        assert q.bucket.rate == 60_000
+        test_run_ms(mut q, mut s, 4000)?
+        assert test_item(q, id)?.done < free + 2 * MIB
+
+        q.order(mut s, q.now_ns, .Limit { id: .None, bps: 0 })?
+        assert !q.snapshot(0).limiter && s.get_setting("speed_limiter_on")? == .Some("off")
+        test_drain(mut q, mut s)?
+    }
+}
+
+test "a limit from a version without the switch still counts" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        s.set_setting("limit", "70000")?
+        let q = Queue.load(mut s)?
+        assert q.snapshot(0).limiter && q.bucket.rate == 70_000
+    }
+}
+
+test "pause all stops what runs and what waits, and resume all goes on with it" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let gone_page = test_page("gone", 9, 0)
+        gone_page.status = 404
+        transport.scripted.Script.page(gone_page)
+        let gone = q.add(mut s, 0, test_add("gone"))?
+        let ids = test_many(mut q, mut s, 5, MIB / 8)?
+        test_until_failed(mut q, mut s, gone)?
+        test_run_ms(mut q, mut s, 1500)?
+        assert test_count(q, .Active) == 3
+
+        q.order(mut s, q.now_ns, .PauseAll)?
+        assert !q.busy() && test_count(q, .Paused) == 5 && test_status(q, gone) == .Some(.Failed)
+        test_run_ms(mut q, mut s, 1000)?
+        assert !q.busy() && Queue.load(mut s)?.entries.count({ e => e.record.status == .Paused }) == 5
+
+        let done = s.ranges(ids[0])?
+        let asked = transport.scripted.Script.seen().len()
+        q.order(mut s, q.now_ns, .ResumeAll)?
+        assert test_count(q, .Queued) == 5 && test_status(q, gone) == .Some(.Failed)
+        test_run_ms(mut q, mut s, 500)?
+        assert test_count(q, .Active) == 3 && done.total() > 0 && test_item(q, ids[0])?.done >= done.total()
+        assert transport.scripted.Script.seen().len() > asked
+        test_drain(mut q, mut s)?
+        for i in 1u64..=5 { assert test_holds("/dl/f$i", i, 20 * MIB) }
+    }
+}
+
+test "clear completed empties the list of finished downloads and keeps every file" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = test_many(mut q, mut s, 2, MIB)?
+        test_drain(mut q, mut s)?
+        transport.scripted.Script.page(test_page("big", 9, 40 * MIB))
+        let big = q.add(mut s, q.now_ns, test_add("big"))?
+        test_until(mut q, mut s, big, MIB)?
+        q.order(mut s, q.now_ns, .ClearCompleted)?
+        let left = q.snapshot(q.now_ns).items
+        assert left.len() == 1 && left[0].id == big && left[0].status == .Active && s.list()?.len() == 1
+        assert test_holds("/dl/f1", 1, 20 * MIB) && test_holds("/dl/f2", 2, 20 * MIB)
+        q.order(mut s, q.now_ns, .Pause { id: big })?
+        q.order(mut s, q.now_ns, .ClearCompleted)?
+        assert test_status(q, big) == .Some(.Paused)
+    }
+}
+
+test "auto-sort puts a new download into the folder of its kind, but not one with a folder of its own" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for (i, name) in [(1u64, "a.zip"), (2, "b.zip"), (3, "c.jpg"), (4, "get?id=4"), (5, "d.mp4")] { transport.scripted.Script.page(test_page(name, i, MIB)) }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let plain = q.add(mut s, 0, test_add("a.zip"))?
+        test_set(mut q, mut s, "auto_sort_folders", "yes")?
+        assert !q.auto_sort
+        test_set(mut q, mut s, "auto_sort_folders", "on")?
+        let own = test_add("b.zip")
+        own.own_folder = true
+        let b = q.add(mut s, 0, own)?
+        let c = q.add(mut s, 0, test_add("c.jpg"))?
+        let named = test_add("get?id=4")
+        named.name = .Some("song.mp3")
+        let song = q.add(mut s, 0, named)?
+        let again = Queue.load(mut s)?
+        assert again.auto_sort
+        q.order(mut s, 0, .Add { url: test_url("d.mp4"), dir: DIR, name: .None, film: .None, sha256: "" })?
+        for (id, dir) in [(plain, DIR), (b, DIR), (c, DIR), (song, "/dl/Music"), (5, "/dl/Videos")] { assert test_item(q, id)?.dir == dir }
+        test_drain(mut q, mut s)?
+        assert test_holds("/dl/a.zip", 1, MIB) && test_holds("/dl/b.zip", 2, MIB) && test_holds("/dl/Music/song.mp3", 4, MIB) && test_holds("/dl/Videos/d.mp4", 5, MIB)
+
+        // A drive that is gone gets no new folders.
+        let lost = test_add("a.zip")
+        lost.dir = "/gone"
+        let id = q.add(mut s, q.now_ns, lost)?
+        assert test_item(q, id)?.dir == "/gone" && !std.sys.Fs.exists("/gone")?
+        // The tracks of a video say what it is, because its name has no ending yet.
+        let film_add = test_add("watch")
+        film_add.film = .Some(film.Plan {})
+        assert telling_name(q, film_add) == "a.mp4"
+        film_add.film = .Some(film.Plan { choice: .Some(film.Choice { audio: [film.Pick { id: "en" }] }) })
+        assert telling_name(q, film_add) == "a.m4a"
+    }
+}

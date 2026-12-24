@@ -318,7 +318,7 @@ test "stored settings fill the page, and an empty text keeps the default" {
     let m = Model {}
     m.use_settings(["E:\\Files", "", "6", "", "http://p:1", "A: b", "", "C:\\y.exe"])
     let top = "${engine.ConcurrencyOptions {}.max}"
-    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", "on", "on", "on", "", "on", "on", "", "", ""]
+    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", "on", "on", "on", "", "on", "on", "", "", "", "off", "3", "on", "off"]
     assert m.saved == want && m.drafts == want
     for row in 0..SETTINGS { assert !can_save(m, row) }
     let _ = send(mut m, .AskAdd)
@@ -363,12 +363,12 @@ test "search and filter work together and ignore case" {
 
 test "the tabs count every download, whatever the search says" {
     let m = Model {}
-    assert m.counts == [0, 0, 0]
+    assert m.counts == [0, 0, 0, 0, 0]
     let _ = send(mut m, .Arrived(six()))
-    assert m.counts == [6, 5, 1]
+    assert m.counts == [6, 5, 1, 1, 2]
     let _ = send(mut m, .Search("zeta"))
     let _ = send(mut m, .Show(.Active))
-    assert m.shown.is_empty() && m.counts == [6, 5, 1]
+    assert m.shown.is_empty() && m.counts == [6, 5, 1, 1, 2]
 }
 test "the selection follows its download when a snapshot reorders or removes items" {
     let m = with(3)
@@ -619,7 +619,7 @@ test "what runs changes its rows only, and a new name can end a match" {
     let m = Model {}
     let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "a.bin", .Complete), item(2, "b.bin", .Active)] }))
     let _ = send(mut m, .Search("b.b"))
-    assert m.shown == [1] && m.counts == [2, 1, 1]
+    assert m.shown == [1] && m.counts == [2, 1, 1, 0, 0]
     let moved = item(2, "b.bin", .Active)
     moved.done += 1
     let _ = send(mut m, .Moved(queue.Snapshot { items: [moved.clone()], bps: 7.0 }))

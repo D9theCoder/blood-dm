@@ -324,7 +324,7 @@ test "the dialog of a page shows its files and fits into the smallest window" {
 test "the settings show both programs and one button" {
     let b = open_bench(1100.0, 1600.0, queue.Snapshot { tools: missing(false, true, kit.Status {}) })
     b.rig.model.snapshot.tools.installed.yt_dlp = "2026.12.12"
-    let _ = send(mut b.rig.model, .Open(.Settings))
+    let _ = send(mut b.rig.model, .OpenTab(.Video))
     settle(mut b)
     assert shows(b, "yt-dlp 2026.12.12, installed by blood-dm") && shows(b, "ffmpeg, not installed") && shows(b, "Install")
     b.rig.model.snapshot.tools.ffmpeg = true

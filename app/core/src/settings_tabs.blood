@@ -1,0 +1,148 @@
+namespace app.core
+
+/// The parts of the settings page.
+@derive(Copy, Eq, Show)
+pub enum SettingsTab { General, Files, Queue, Network, Video }
+
+priv const TABS: [SettingsTab; 5] = [.General, .Files, .Queue, .Network, .Video]
+priv const RAIL_W: f32 = 176.0
+priv const RAIL_GAP: f32 = 28.0
+/// So much room beside each other need the rail and the settings.
+priv const RAIL_ROOM: f32 = 820.0
+
+pub fn SettingsTab.label(t: SettingsTab) -> str {
+    match t {
+        .General => "General"
+        .Files => "Files & folders"
+        .Queue => "Queue & speed"
+        .Network => "Network & browser"
+        .Video => "Video & tools"
+    }
+}
+
+priv fn SettingsTab.place(t: SettingsTab) -> u64 { TABS.find_index({ other => other == t }) ?? 0 }
+
+/// How far the settings move to the right for the rail. 0: the tabs are pills over the settings.
+priv fn rail_shift(m: Model, w: f32, h: f32) -> f32 {
+    let slab = m.eclipse.unlocked && slab_beside(m, w, h)
+    if !slab && w - PAD * 2.0 >= RAIL_ROOM { RAIL_W + RAIL_GAP } else { 0.0 }
+}
+
+/// The tabs at the left of the settings. They are beside the page and not in it, so they stay while it scrolls.
+priv fn settings_rail(m: Model, mut v: ui.View<Msg>) {
+    if m.page != .Settings || rail_shift(m, v.width(), v.height()) == 0.0 { return }
+    let p = m.eclipse.inks(m.eclipse.h * 0.45)
+    v.col("rail", ui.Box { w: .Fixed { pt: PAD + RAIL_W }, h: .Hug, gap: 4.0, pad: ui.Insets { left: PAD, top: HEADER_H + 20.0 } }) { mut v =>
+        for t in TABS {
+            let on = m.tab == t
+            let style = v.style(ui.Style {
+                font: aligned(p, if on { STRONG } else { WORDS }, 14.0, .Left)
+                color: .Some(if on { p.text } else { p.quiet })
+                hover_color: .Some(p.text)
+                pressed_color: .Some(p.text)
+                bg: .Some(if on { p.selected } else { ui.Color.clear() })
+                hover_bg: .Some(if on { p.selected } else { p.hover })
+                pressed_bg: .Some(p.line)
+                radius: p.round(6.0)
+                pad: ui.Insets.xy(12.0, 6.0)
+                transition: QUICK
+            })
+            v.button_box(t.label(), t.label(), .Fixed { pt: RAIL_W }, .Fixed { pt: 34.0 }, style, .OpenTab(t))
+            if on { v.describe(ui.SELECTED, "") }
+            takes_paste(mut v)
+        }
+    }
+}
+
+priv fn settings_pills(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let labels: Vec<str> = []
+    for t in TABS { labels.push(t.label()) }
+    v.row("pills", ui.Box { w: .Hug, pad: ui.Insets { top: 12.0 } }) { mut v => choices(p, mut v, "tabs", labels.view_of(), .Some(m.tab.place())) { i => .OpenTab(TABS[i]) } }
+}
+
+/// The settings of the open tab.
+priv fn settings_groups(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    match m.tab {
+        .General => general_tab(m, p, w, mut v)
+        .Files => files_tab(m, p, w, mut v)
+        .Queue => queue_tab(m, p, w, mut v)
+        .Network => network_tab(m, p, w, mut v)
+        .Video => video_tab(m, p, w, mut v)
+    }
+}
+
+priv fn general_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "windows", "Windows", "", w)
+    switch(p, mut v, "tray", "Hide to system tray when closing",
+        "Downloads go on. To quit, right-click the icon near the clock.", switch_on(m, TRAY_ROW), w, .Flip(TRAY_ROW))
+    switch(p, mut v, "startup", "Start blood-dm when Windows starts",
+        "It starts without a window, as an icon near the clock.", m.startup, w, .FlipStartup)
+    switch(p, mut v, "notify", "Tell me when a download is completed",
+        "Windows shows a notification and plays its sound.", switch_on(m, NOTIFY_ROW), w, .Flip(NOTIFY_ROW))
+    group(p, mut v, "safety", "Safety", "", w)
+    switch(p, mut v, "mark", "Warn before opening files from the internet",
+        "Windows asks you first when you open a downloaded file that could harm your PC.", switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
+}
+
+priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "folder", "Folder", "", w)
+    setting(m, p, 0, w, mut v)
+    group(p, mut v, "sorting", "Sorting", "", w)
+    switch(p, mut v, "auto-sort", "Sort new downloads into folders by file type",
+        "Files in a folder that you choose for one download stay there.", switch_on(m, AUTO_SORT_ROW), w, .Flip(AUTO_SORT_ROW))
+    let on = switch_on(m, AUTO_SORT_ROW)
+    let base = if m.saved[0].is_empty() { "Downloads" } else { m.saved[0].clone() }
+    v.col("preview", ui.Box { w: .Fixed { pt: w }, gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        for kind in engine.CATEGORIES {
+            v.row(kind.folder(), ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, "icon", "folder", 14.0, if on { p.lit } else { p.disabled })
+                line(mut v, "path", "${without_stroke(base)}\\${kind.folder()}", w - 160.0, font(p, WORDS, 13.0), if on { p.text } else { p.disabled })
+                line(mut v, "example", kind_examples(kind), 120.0, font(p, WORDS, 13.0), if on { p.quiet } else { p.disabled })
+            }
+        }
+    }
+}
+
+priv fn kind_examples(kind: engine.Category) -> str {
+    match kind {
+        .Video => "mp4, mkv, webm"
+        .Music => "mp3, m4a, flac"
+        .Archive => "zip, 7z, rar"
+        .Program => "exe, msi, apk"
+        .Document => "pdf, docx, txt"
+        .Other => ""
+    }
+}
+
+priv fn queue_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "queue", "Queue", "The others wait, and start by themselves.", w)
+    setting(m, p, CONCURRENT_ROW, w, mut v)
+    group(p, mut v, "speed", "Speed", "", w)
+    switch(p, mut v, "limiter", "Limit the speed of all downloads",
+        if wanted_limit(m) == 0 { "Write a limit below to turn this on." } else { "blood-dm remembers the limit while this is off." }, switch_on(m, LIMITER_ROW), w, .Flip(LIMITER_ROW))
+    setting(m, p, LIMIT_ROW, w, mut v)
+    group(p, mut v, "battery", "Battery", "", w)
+    switch(p, mut v, "power", "Pause downloads on battery power",
+        "Downloads wait until the PC is plugged in, and the PC can go to sleep.", switch_on(m, BATTERY_ROW), w, .Flip(BATTERY_ROW))
+    group(p, mut v, "connections", "Connections for one file", "blood-dm finds the best number itself, between these bounds.", w)
+    for i in 1..4 { setting(m, p, i, w, mut v) }
+}
+
+priv fn network_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "extension", "Browser integration", "The browser extension has these settings too. A change here or there counts in both.", w)
+    switch(p, mut v, "take-over", "Use blood-dm as default browser downloader",
+        "blood-dm gets the files that you download in your browser.", switch_on(m, TAKE_OVER_ROW), w, .Flip(TAKE_OVER_ROW))
+    switch(p, mut v, "button", "Show download button on videos",
+        "The button lies on the video in your browser.", switch_on(m, BUTTON_ROW), w, .Flip(BUTTON_ROW))
+    for i in SMALLEST_ROW..=HIDDEN_ROW { setting(m, p, i, w, mut v) }
+    group(p, mut v, "network", "Network", "", w)
+    setting(m, p, 4, w, mut v)
+    group(p, mut v, "browser", "Requests", "One line that every request sends, for example Referer: https://example.com", w)
+    setting(m, p, HEADERS_ROW, w, mut v)
+}
+
+priv fn video_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "videos", "Videos", "Two free programs for videos that come in parts. ffmpeg joins picture and sound, yt-dlp reads video pages.", w)
+    tools_state(m, p, w, mut v)
+    for i in 6..8 { setting(m, p, i, w, mut v) }
+}
