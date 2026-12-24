@@ -56,32 +56,38 @@ Every animation in `blood-lang.org` feels **tactile, inked, and kinetic** — ne
 
 When the Easter egg completes, `blood-dm`'s solid pitch-black obsidian canvas dissolves into a **menacing dark greyish-slate nocturnal sky** illuminated by a looming **Blood Moon** behind translucent charcoal-slate UI chrome — combining the atmospheric gothic menace of a Blood Moon eclipse (moon, corona, drifting storm mist, flapping bats, diagonal blood rain, dripping crimson veins) with the crisp editorial craft of `blood-lang.org`.
 
+### 2.0 Art Direction: Eerie, Never Cartoon
+
+`ref-07` gives the idea, but its flat, thick shapes are **not** the target. The look comes from the real captures `ref-01` … `ref-06`:
+
+- **The moon is a globe, not a disc.** A height map (seas, hills, 190 craters, 6 of them large) turns slowly under a low light from the left. The light is printed as a halftone in 7 shades, with a black far side, a ring of measuring ticks, and a reticle that follows the large crater in the light.
+- **Thin, not thick.** Rain, drips, cracks and veins are hairlines. A drop of blood is a point of light at the end of a thread.
+- **Gaunt, not cute.** Bats are thin 3D bodies with bent wing fingers and dark, backlit skin. They fly toward the viewer and lose their light with distance.
+- **Matte, not glossy.** Slate surfaces, `1 px` lines, sharp corners, stippled and hatched fills. Red is only ink, light or damage.
+- **Everything is drawn in code each frame.** No image file is in the feature.
+
 ### 2.1 Smoothly Interpolated Palette (`t = 0.0` Default Dark → `t = 1.0` Blood Moon)
 
 All UI surfaces and inks must resolve through a `Palette` computed from `eclipse_t: f32` (`0.0..=1.0`) via `ui.Color.mix_srgb`, so the transformation sweeps across the UI smoothly without a jarring color pop.
 
-| Semantic Token | Default Dark (`t = 0.0`) | Blood Moon (`t = 1.0`) | Notes |
+| Token of `Palette` | Default Dark (`t = 0.0`) | Blood Moon (`t = 1.0`) | Notes |
 |---|---|---|---|
-| `ground` (window base) | `#0E0B0C` (`1.00`) | `#15161B` (`1.00`) | Shifts from obsidian black to dark greyish-slate night sky |
-| `list_bg` (list viewport) | `#0E0B0C` (`1.00`) | `#15161B` (`0.00`) | Transparent in Blood Moon so the sky, Blood Moon, mist, and bats shine behind rows |
-| `panel` (header, tabs, detail) | `#171314` (`1.00`) | `#1B1C22` (`0.84`) | Translucent dark-grey slate so crimson moon aura bleeds softly through |
-| `row_idle` | transparent | `#1D1F26` (`0.68`) | Subtle floating charcoal-slate cards over the nocturnal sky |
-| `row_hover` | `#171314` (`1.00`) | `#252730` (`0.84`) | Crisp slate lift with subtle crimson border hint |
-| `selected` | `#2B161B` (`1.00`) | `#2E161E` (`0.88`) | Deep crimson-tinted slate + `2 px` `#DC1F3A` left spine |
-| `raised` (buttons, fields) | `#221C1E` (`1.00`) | `#23252E` (`0.90`) | Cool charcoal-slate controls |
-| `hover` | `#2C2427` (`1.00`) | `#2E303B` (`0.94`) | Subtle cool-grey hover |
-| `line` (1px borders/rules) | `#3A2E32` (`1.00`) | `#383A45` (`0.90`) | Editorial hairline rules (`blood-lang.org` crispness) |
-| `text` | `#F6F0F0` (`1.00`) | `#F2F0EC` (`1.00`) | Warm paper-white ink (`blood-lang.org`) |
-| `quiet` | `#B3A6A9` (`1.00`) | `#9C9A96` (`1.00`) | Muted ash grey |
-| `disabled` | `#85777B` (`1.00`) | `#6D6B68` (`1.00`) | Dimmed ash |
-| `blood` (primary fill / stamp) | `#C81E3A` (`1.00`) | `#DC1F3A` (`1.00`) | Exact `blood-lang.org` `INK` crimson |
-| `fresh` / `wet` (leading tip) | `#D8324C` (`1.00`) | `#F46876` (`1.00`) | Exact `blood-lang.org` `WET` crimson highlight |
-| `dark` (deep crimson) | `#A5162F` (`1.00`) | `#8E1126` (`1.00`) | Deep blood shadow / moon rim |
-| `lit` (focus, accents, sparks) | `#FF6176` (`1.00`) | `#FF4258` (`1.00`) | Exact `blood-lang.org` electric red |
-| `track` (bar track) | `#3A151C` (`1.00`) | `#242429` (`0.92`) | Cool slate track (`--rd-bar-dim`) overlaid with 45° `#3A2830` diagonal hatches |
-| `stamp_ink` (text on stamp) | `#FFFFFF` (`1.00`) | `#0A0A0A` (`1.00`) | Dark ink inside crimson highlight stamps (`blood-lang.org` signature!) |
-| `good` | `#4DBD83` (`1.00`) | `#56C78A` (`1.00`) | Crisp emerald checkmark/complete glow |
-| `wait` | `#E8A93E` (`1.00`) | `#E6A844` (`1.00`) | Warm amber warning |
+| `ground` | `#0E0B0C` | `#141519` | The base of the window. In the Blood Moon the sky is over it |
+| `panel` (header, tabs, detail) | `#171314` | `#1A1B20` @ `0.82` | The red light of the moon comes through |
+| `row` | transparent | `#17181C` @ `0.66` | The moon and the bats are visible behind the rows |
+| `row_hover` | `#171314` | `#24252C` @ `0.80` | |
+| `selected` | `#2B161B` | `#26151B` @ `0.92` | With a `2 px` red spine at the left and a dark red hairline |
+| `raised` (buttons, fields) | `#221C1E` | `#1F2026` @ `0.94` | |
+| `hover` | `#2C2427` | `#282A32` @ `0.96` | |
+| `line` | `#3A2E32` | `#2B2D35` | |
+| `text` / `quiet` / `disabled` | `#F6F0F0` / `#B3A6A9` / `#85777B` | `#F2F0EC` / `#AEABA6` / `#6D6B68` | `quiet` is lighter than on the site, so that it is readable over the moon |
+| `blood` / `fresh` | `#C81E3A` / `#D8324C` | `#DC1F3A` | `INK` of `blood-lang.org` |
+| `wet` | `#D8324C` | `#F46876` | `WET` of `blood-lang.org` |
+| `dark` | `#A5162F` | `#8E1126` | |
+| `lit` | `#FF6176` | `#FF4258` | |
+| `track` / `hatch` | `#3A151C` / none | `#17181C` / `#34363F` | Stripes at 45° over the empty part of a bar |
+| `stamp_ink` | `#FFFFFF` | `#0A0A0A` | Dark ink in a red stamp |
+| `good` / `wait` | `#4DBD83` / `#E8A93E` | `#56C78A` / `#E6A844` | |
 
 ---
 
@@ -109,24 +115,15 @@ Rendered in a full-window non-blocking overlay (`overlay: true, blocks_input: fa
    - The Crimson Drop Arrow and tray **disperse completely** (header logo becomes hidden while dispersed) into **48–64 ballistic crimson shards & droplets** (`v.tri` sharp crimson wedges + `#F46876` glowing cores) exploding radially from the exact logo screen position with outward burst velocity, gravity, air drag, and per-shard spin.
    - An intense crimson-white eclipse flash (`#FF4258` @ `0.34` alpha → `0.0` over `0.35 s`) + two concentric expanding shockwave rings sweep across the entire window, plus a brief `0.25 s` subtle camera shake (`±4 pt` decaying exponentially).
 2. **`T + 0.20 s – T + 3.20 s` — Torrential Heavy Blood Rain & Surface Splashes:**
-   - **90–120 heavy diagonal blood rain streaks** (angled ~`17°`, varying lengths `28–95 pt`, widths `1.2–2.6 pt`, Gouraud-shaded from transparent tail → `#DC1F3A` body → `#F46876` glowing wet tip) pour across the ENTIRE UI window at high speed (`900–1,600 pt/s`).
-   - **Collision Splash Crowns:** Whenever streaks cross key horizontal chrome lines (`y = HEADER_H`, `y = HEADER_H + TABS_H`, `y = window_h - 6`, or active panel top), spawn **2–4 tiny ballistic splash droplets + expanding flat elliptical ripple arcs** so the rain physically interacts with the UI!
+   - **Up to 200 razor-thin diagonal blood rain streaks** (angled ~`17°`, hairlines that fade from nothing at the tail to `#DC1F3A` and a wet `#F46876` point at the tip) pour across the ENTIRE UI window at high speed (`900–1,600 pt/s`).
+   - **Collision Splash Crowns:** Whenever streaks cross key horizontal chrome lines (`y = HEADER_H`, `y = HEADER_H + TABS_H`, `y = window_h - 6`, or active panel top), spawn **2–4 tiny ballistic splash droplets + short glints that run along the edge** so the rain physically interacts with the UI!
    - **Top-to-Bottom Wet-Front Transformation Wave (`T + 0.40 s – T + 2.60 s`):**
      - A jagged, dripping crimson wet-frontier sweeps smoothly from top (`y = 0`) to bottom (`y = window_h`), trailing long oozing crimson drips and driving `eclipse_t: 0.0 → 1.0`.
      - As the wave passes, the solid black ground shifts into the dark greyish-slate Blood Moon sky, borders sharpen into editorial hairlines, tabs gain their glowing crimson underline, and progress bars morph into `blood-lang.org` diagonal-hatched crimson ink bars!
 3. **`T + 1.00 s – T + 4.00 s` — Blood Moon Ascension & Bat Swarm:**
    - Behind the translucent slate UI, a **large menacing cratered Blood Moon** (`radius ≈ min(w, h) * 0.24`, anchored upper-right around `(w * 0.80, h * 0.30)`) rises up through drifting charcoal-crimson storm clouds!
-   - **Gouraud-Shaded Blood Moon Construction (pure `v.tri`, zero external bitmaps!):**
-     - Multi-ring atmospheric eclipse corona (soft crimson radial falloff `#DC1F3A` @ `0.28 → 0.0` out to `2.4×` radius).
-     - Dark outer limb darkening (`#5A0A18` → `#B51B32` → `#E84A5F` lit upper-left terminator) across a 36–48-gon radial fan.
-     - **6–8 procedural craters & dark maria patches** (`ref-02` + `ref-07` style: dark recessed bowl + subtle lit `#F46876` far rim!) with slow atmospheric shimmer.
-     - Faint drifting ash-white starfield in the dark slate sky (`24–32` subtle twinkling diamond stars).
-   - **Swarm of Animated Bats (8–12 bats during storm → 4–5 ambient patrols):**
-     - Drawn with articulated **6–8 triangle silhouettes** per bat (pointed ears, tapered body, inner + outer articulated left/right wing segments that flap smoothly via `sin(phase)` with wingtip bend, vertical bobbing, and banking tilt along curved flight paths!).
-     - **3 Parallax Depth Layers:**
-       - *Far layer:* small dark-obsidian bats gliding directly across the glowing red Blood Moon face (maximum gothic silhouette contrast!).
-       - *Mid layer:* medium charcoal-black bats cruising behind the translucent download list & mist.
-       - *Near foreground pass:* 1–2 larger, swift silhouette bats swooping dramatically across the non-blocking overlay during the storm climax (and rare occasional ambient swoop)!
+   - **Halftone Moon (`app/core/src/moon.blood`, no bitmap):** see 2.0. The height map is made in about 148 small steps while the logo is held, so no frame has to wait for it. A picture of the globe is a list of runs of dots; a new one is made in small steps too, about 7 times a second. The number of strokes per picture adapts to a goal, so the moon keeps the same cost in every size.
+   - **15 bats in 3 depths** (8 far, 5 middle, 2 near): the far ones stay near the lit face of the moon, and the near ones cross the window in front of the content only now and then.
    - **Atmospheric Crimson Lightning:** 2 staggered soft storm-cloud illumination flickers (`T + 1.5 s` and `T + 2.7 s`) briefly highlighting the cloud ridges and moon craters.
 4. **`T + 3.40 s – T + 4.50 s` — Re-Coalescence & Ambient Settle:**
    - Rain density smoothly eases from torrential deluge (`110` streaks) into hypnotic ambient Blood Moon rainfall (`28–40` lighter streaks + gentle periodic header-edge splashes & slow oozing crimson drips along the header/tab divider).
@@ -138,23 +135,24 @@ Rendered in a full-window non-blocking overlay (`overlay: true, blocks_input: fa
 While Blood Moon mode is active (`t == 1.0`):
 
 1. **Living Nocturnal Backdrop:**
-   - Dark greyish-slate vertical gradient sky (`#121318` top → `#1A1B22` mid → `#141319` bottom) with subtle crimson glow bleeding from the Blood Moon in the upper-right.
-   - Breathing Blood Moon corona (`~0.25 Hz` slow ominous pulse), drifting layered charcoal-crimson cloud wisps, subtle twinkling stars, and **4–5 patrolling flapping bats** crossing the moon and sky.
-   - Subtle ambient diagonal blood rain (`28–40` streaks) with occasional delicate splash arcs on the header bottom border, plus **4–6 slow-growing crimson blood drips** hanging along the header/tabs seam.
+   - Dark slate sky with a fine grid of points, bands of mist, and a red glow around the moon in the upper-right.
+   - Breathing Blood Moon corona (`~0.25 Hz` slow ominous pulse), drifting layered charcoal-crimson cloud wisps, subtle twinkling stars, and bats crossing the moon and sky.
+   - Subtle ambient diagonal blood rain (about 42 streaks) with occasional delicate splash arcs on the header bottom border, plus **7 slow-growing threads of blood** hanging along the header/tabs seam.
 2. **`blood-lang.org`-Inspired UI Elements (Inter + Tabular Segoe UI kept!):**
-   - **Header & Wordmark:** Subtle glowing crimson rim on the Drop Arrow logo; a subtle crimson heartbeat kick (`scale 1.04`) when downloads are actively transferring; bracketed crimson accent or subtle `BLOOD MOON` / eclipse glint without cluttering navigation.
-   - **Gliding Tab Indicator (`bs-mark`):** The `All` / `Active` / `Completed` active tab underline (`2.5 px` `#DC1F3A` + `1 px` `#F46876` specular top edge) smoothly **glides in X and morphs width** via spring physics when switching tabs! Tab counts render in `blood-lang.org`'s crisp `[N]` bracket aesthetic (active count tinted `#FF4258`).
+   - **Header & Wordmark:** Subtle glowing crimson rim on the Drop Arrow logo; a subtle crimson heartbeat kick (`scale 1.04`) when downloads are actively transferring. No extra words.
+   - **Gliding Tab Indicator (`bs-mark`):** The `All` / `Active` / `Completed` active tab underline (`3 px` `#DC1F3A` with a `1 px` `#F46876` top edge, and a stippled trail while it moves) smoothly **glides in X and morphs width** via spring physics when switching tabs! Tab counts render in `blood-lang.org`'s crisp `[N]` bracket aesthetic (active count tinted `#FF4258`).
    - **Stamped Crimson Highlight Chips (`bs-stamp-ink`):**
      - Active status labels (e.g. `Downloading`, `Finishing`, or `Total speed` badge) and primary highlights can render on **organic jagged-edge crimson ink stamps** (`#DC1F3A` polygon built from 8–10 subtly displaced vertices via `v.tri`, with `#0A0A0A` dark ink text on top!) — slamming in subtly when an item transitions to active/complete.
      - Active selected download row gets a crisp `2 px` `#DC1F3A` vertical left accent bar and subtle `#383A45` hairline border.
    - **Hatched Crimson Progress Bars (`ref-01`, `ref-05`, `ref-07`):**
-     - Unfilled bar track: cool dark slate (`#242429`) overlaid with **45° diagonal hatched stripes** (`v.tri` or clipped canvas lines at `6–8 pt` pitch in `#33343E`).
+     - Unfilled bar track: dark slate (`#17181C`) with **45° hatched stripes** in `#34363F`. A failed download keeps its bar in dark dried red, with a `×` at the place where it stopped.
      - Filled progress bar: vibrant `#DC1F3A` crimson with subtle diagonal sheen bands + a bright `#F46876` **wet leading tip** + a **4-point star flare** (`v.tri` diamond cross) pulsing at the live download frontier!
    - **Detail Panel Chunk Map & Speed Graph:**
      - Chunk map uses dark-slate hatched empty cells, `#DC1F3A` completed spans, `#F46876` active worker frontiers, and tiny 4-point star flares where live strands touch down onto the map!
-     - Speed graph fills under the curve with a **vertical Gouraud crimson gradient** (`#DC1F3A` @ `0.32` alpha at curve → `#DC1F3A` @ `0.02` alpha at floor) and a `#F46876` glowing stroke!
+     - The speed graph is a halftone: the dots under the curve get thinner toward the floor, and the curve is a wet `#F46876` line.
    - **Sharp Editorial Controls & Dialogs:**
-     - Crisp `1 px` `#383A45` borders, `4 px` tighter editorial corner radii (`ref-04`, `ref-06`), subtle crimson corner ticks on modal dialogs, and crimson play-triangle cues (`▸`) on interactive hints.
+     - Crisp `1 px` borders, `2 px` corners (`ref-04`, `ref-06`), crimson corner ticks on modal dialogs, and crimson play-triangle cues (`▸`) on interactive hints.
+     - Switches (in both themes): a slim track of `40 × 18 pt` with a soft shade, and a wide knob of `24 × 16 pt` that fills the track up to its `1 px` edge.
 
 ### 3.4 Act IV: The Menacing "BLOOD MOON" Settings Menu
 
@@ -162,17 +160,16 @@ Once unlocked (`bloodmoon.unlocked == "on"`), a dedicated **menacing, bloody-sca
 
 - **Never Shown Before Unlock:** Completely absent from Settings until the user discovers the 5-second logo hold ritual (keeping the Easter egg truly secret!).
 - **Unmistakably Menacing Design (Even in Default Dark Mode — see `ref-07` inset!):**
-  - Preceded by a subtle crimson-cracked hairline separator (`#5A1220` → `#DC1F3A` → `#5A1220`).
-  - **Cursed Ritual Card Container:**
-    - Dark ominous sunken surface (`#140C0F` in Default Dark; `#1A1116` @ `0.94` in Blood Moon), `1.5 px` crimson-lit border (`#B81B34` pulsing gently to `#FF4258`), sharp gothic corner brackets (`v.tri` / `paint_rect` L-ticks in `#FF4258`), subtle red bottom drop shadow.
-    - **Animated Dripping Blood Curtain along Top Edge:** 7–11 organic crimson blood tendrils (`v.tri` tapered drips + rounded teardrop tips in `#8E1126` → `#DC1F3A` → `#F46876` specular dot) slowly oozing down from the card's top border, with occasional micro-drops detaching and falling inside the clipped card!
-    - **Mini Glowing Blood Moon Emblem** (with tiny silhouetted bat wing!) beside the section title.
-    - **Stamped Eyebrow Tag:** `FORBIDDEN` (or `ECLIPSE RITUAL`) in `#0A0A0A` ink on a jagged `#DC1F3A` ink stamp!
+  - **A tall slab (`300 pt`) beside the settings**, behind a cracked red line. In a window that is narrower than `1040 pt` or too low, the slab is at the end of the settings, below the crack.
+  - **The slab:** cold stone (`#101013`) in both themes, a dark red hairline frame that beats slowly, and a cross on each corner as on a plate for a printer.
+    - **Seepage along the top edge:** 10 hairline threads of blood that grow slowly, each with a bead at its end. Fine red roots grow up from the floor of the slab.
+    - **A small halftone moon with a reticle.** It is pale grey while the storm sleeps, and the red shadow goes over it when the storm wakes.
+    - **`FORBIDDEN`** in `#0A0A0A` ink on a torn `#DC1F3A` stamp, half on the moon, as on a photo in a file.
     - **Title:** **`Blood Moon`** in crisp bold `#F6E8EA` / `#FF4258`-accented text.
     - **Inviting Sinister Copy:**
       - When currently **OFF** (in Default Dark): *"The eclipse awaits your call. Turn on the Blood Moon theme and let the crimson storm descend?"*
       - When currently **ON** (in Blood Moon): *"The Blood Moon watches over every transfer. Keep the storm alive, or return to the quiet dark."*
-    - **Controls Inside the Card:**
+    - **Controls Inside the Slab:**
       1. **Menacing Crimson Switch (`Awaken Blood Moon`):** Clicking toggles Blood Moon ON (launching a snappy 2.4 s rain-wipe awakening!) or OFF (launching a clean 1.4 s eclipse banishment fade!), persisted immediately to `bloodmoon.active`.
       2. **Secondary Action Button (`Replay the ritual`):** When Blood Moon is ON (or unlocked), lets the user replay the full dramatic Act II Logo Shatter + Heavy Blood Rain + Bat Swarm transformation right on the Downloads screen (switches to `.Downloads` and triggers the full cataclysm!).
 
@@ -189,19 +186,22 @@ Once unlocked (`bloodmoon.unlocked == "on"`), a dedicated **menacing, bloody-sca
      - `"bloodmoon.active"` (`""` or `"on"`)
    - Load them in `worker_open` and deliver via `Stored(values)` so the app reopens directly into Blood Moon mode if active, and always shows the menacing Settings card if unlocked.
 2. **Rendering & GPU Budget (`pkg/ui` on D3D12):**
-   - **Avoid `ui.canvas.Ctx` hard caps (`CTX_STROKES = 256`, `CTX_TRIS = 128`):** Draw multi-element effects (Blood Moon fan + craters + corona, bat flock, heavy blood rain streaks, splash droplets, logo shatter shards, dripping tendrils, hatched bars) primarily using **`View.tri(ui.engine.tri_inst(...))` and `View.paint_rect(...)`** directly on dedicated containers/overlays! `View.tri` has no 128-triangle cap and supports full per-vertex Gouraud color gradients on D3D12.
+   - **Limits:** a canvas takes 256 strokes and 128 triangles, and a frame takes 4096 boxes, 4096 triangles and 4096 strokes. Anything over that is dropped without an error. Hairlines and halftone rows are strokes in several canvases, solid bodies are `View.tri`, and flat parts are `View.paint_rect`. A test plays the whole storm at 820 × 480, 1920 × 1080 and 3840 × 2160 and counts what each frame needs.
+   - **Dots:** a stroke needs `caps: ui.CAP_DASH`, or `ui` draws its dashes as a solid line. A dashed stroke of 1 pixel on the middle of a pixel row gives exact halftone dots.
    - **Non-blocking Overlays:** Use `ui.Style { overlay: true, blocks_input: false, clip_children: true }` for the rain/shatter/foreground-bat overlay so downloads, tabs, search, and dialogs remain 100% interactive even mid-storm!
-   - **Zero-Allocation Hot Loop:** Pre-size fixed-capacity particle pools (`Vec` reused in place, never allocated per frame) in a pure deterministic `Eclipse` state struct (`app/core/src/eclipse.blood`), stepped with fixed/clamped `dt_ms` using a fast deterministic PRNG (`xorshift64` / `splitmix64`) so every animation state is **100% unit-testable**!
+   - **Zero-Allocation Hot Loop:** Pre-size fixed-capacity particle pools (`Vec` reused in place, never allocated per frame) in a pure deterministic `Eclipse` state struct (`app/core/src/eclipse.blood`), stepped with the real time since the last frame (never more than `100 ms`) using a fast deterministic PRNG (`xorshift64` / `splitmix64`) so every animation state is **100% unit-testable**!
 3. **Zero-Idle Preservation & Accessibility (`app/core/src/desktop.blood`):**
-   - Add a `16 ms` (~60 FPS) timer `sh.every("eclipse", std.time.millis(16), .EclipseBeat)` **ONLY** when `!d.model.away && d.model.eclipse.needs_beat()`.
+   - The loop asks for a frame and does not wait **ONLY** when `!d.model.away && d.model.eclipse.needs_beat()`. `ui` ends each frame at the next refresh of the screen, so the theme is as fast as the screen (60, 144, 240 Hz). A timer of `16 ms` would beat against the screen.
    - When Blood Moon is **OFF** and the user is **not holding the logo**, `needs_beat()` is `false` (except when the user is viewing the Settings page with the unlocked dripping card!) → **0 extra frames, 0 extra idle CPU** on the default Downloads screen, preserving `v0.3.0`'s `0.3 Mcycles/s` idle benchmark!
-   - When the window is **minimized** (`d.model.away == true`), pause `.EclipseBeat` completely (`1.3 Mcycles/s`).
+   - When the window is **minimized** (`d.model.away == true`), there is no beat at all.
    - When **Reduced Motion** (`d.model.still == true`) is enabled in Windows:
      - Holding the logo for 5 s still unlocks & toggles Blood Moon cleanly with a smooth static charge ring and gentle crossfade (no violent screen shake, no lightning strobe, no torrential rain).
      - Blood Moon theme renders the static Blood Moon, static silhouetted bats, static crimson drips, hatched bars, and stamped chips with calm elegance (`needs_beat()` becomes `false` once settled!).
 4. **Module Structure (`app/core/src/`):**
-   - `app/core/src/eclipse.blood` — Pure state machine (`Idle`, `Holding`, `Transforming`, `Active`, `Banishing`), deterministic particle systems (logo shards, blood raindrops, splash crowns, articulated bats, crimson drips, lightning envelope, sliding tab marker, stamp slam springs), and `Palette` interpolation (`Default Dark ↔ Blood Moon`).
-   - `app/core/src/eclipse_draw.blood` — All D3D12 visual rendering: nocturnal sky + starfield + storm mist + Blood Moon (corona, limb-darkened disc, craters), articulated flapping bats, diagonal blood rain + surface splashes, logo charge ritual + shatter burst, dripping crimson curtains, jagged stamped highlight chips, diagonal-hatched progress bars with 4-point star flare, and the menacing Settings Ritual Card.
+   - `app/core/src/eclipse.blood` — the state machine (`Idle`, `Holding`, `Transforming`, `Active`, `Banishing`), the particles, and `Palette`.
+   - `app/core/src/moon.blood` — the height map of the moon, and its halftone picture for any size and turn.
+   - `app/core/src/eclipse_draw.blood` — the sky, the moon with its reticle, bats, lightning, rain, the ritual on the logo and the wave of blood.
+   - `app/core/src/moonlit.blood` — the parts of the window in the theme: tab marker, stamps, bars, stars, streams, and the slab in the settings.
    - `app/core/src/eclipse_tests.blood` — Deterministic tests covering:
      - 5-second hold progression, early-release reset, and exact 5.0 s unlock trigger,
      - State transitions (`Idle → Holding → Transforming → Active → Holding → Banishing → Idle`),
