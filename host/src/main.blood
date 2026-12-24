@@ -1,0 +1,123 @@
+namespace host
+
+priv const HOST_APP: str = "blood-dm.exe"
+priv const HOST_START_NS: u64 = 15_000_000_000
+priv const HOST_AGAIN_MS: i64 = 100
+priv const HOST_BROKEN: u8 = 1
+
+/// Runs once for each connection of the extension, with stdin and stdout as pipes to the browser. Nothing but answers
+/// may go to stdout.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let args = std.os.args()
+    let caller = host_caller(args) ?? return HOST_BROKEN
+    let own = (try std.sys.Process.self_path()).ok() ?? return HOST_BROKEN
+    provide {
+        system.win32.Native
+        system.win32.Folders
+        system.win32.Launcher
+        ipc.win32.Native
+        ipc.win32.Win32
+    } { host_serve(caller, host_data(args), "${own[..host_name_at(own)]}$HOST_APP") }
+}
+
+/// The browsers name the caller in different ways.
+@derive(Copy, Eq, Show)
+priv enum Caller { Chromium, Firefox }
+
+/// What the extension wants. Firefox gives each installation an origin of its own, so there the request names it.
+@derive(Eq, Show)
+priv struct Request {
+    start: bool
+    origin: str = ""
+}
+
+/// The browser whose copy of our extension calls. `.None` for any other caller.
+priv fn host_caller(args: Vec<str>) -> Option<Caller> {
+    if args.any({ a => a == "chrome-extension://${ipc.EXTENSION_ID}/" }) { return .Some(.Chromium) }
+    if args.any({ a => a == ipc.FIREFOX_ID }) { return .Some(.Firefox) }
+    .None
+}
+
+/// The data folder of the app. `--data` is for tests, as in the app; a browser gives no such argument.
+priv fn host_data(args: Vec<str>) -> str needs { system.Folders } {
+    for i in 1..args.len() {
+        if args[i - 1] == "--data" { return args[i].clone() }
+    }
+    if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }
+}
+
+/// Where the file name starts.
+priv fn host_name_at(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '\\' && path.byte(at - 1) != '/' { at -= 1 }
+    at
+}
+
+/// Answers every message until the browser closes stdin. Gives the exit code.
+priv fn host_serve(caller: Caller, data: str, app: str) -> u8
+    needs { ipc.Vault, system.Launcher, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let input = std.bytes.Bytes.new()
+    while true {
+        match frame_take(mut input) {
+            .TooLong => return HOST_BROKEN
+            .Body { bytes } => {
+                let request = host_request(caller, bytes) ?? return HOST_BROKEN
+                let answer = host_answer(data, app, request)
+                if (try std.sys.Stdio.write_out(frame_of(answer))).is_err() { return HOST_BROKEN }
+            }
+            .More => {
+                let got = (try std.sys.Stdio.read_in(mut input)).ok() ?? return HOST_BROKEN
+                if got == 0 { return if input.is_empty() { 0 } else { HOST_BROKEN } }
+            }
+        }
+    }
+    0
+}
+
+/// Reads a `connect` request. `.None` for any other message.
+priv fn host_request(caller: Caller, bytes: [u8]) -> Option<Request> {
+    let v = (try std.json.Value.parse_bytes(bytes)).ok()?
+    let kind = v.get_view("type")?
+    if (kind.as_str() ?? "") != "connect" { return .None }
+    let flag = v.get_view("start")?
+    let start = flag.as_bool()?
+    let given = v.get_view("origin")
+    if caller == .Chromium { return if given.is_none() { .Some(Request { start }) } else { .None } }
+    let field = given?
+    let origin = field.as_str()?
+    if host_is_origin(origin) { .Some(Request { start, origin }) } else { .None }
+}
+
+/// `moz-extension://` and a UUID in lower case.
+priv fn host_is_origin(origin: str) -> bool {
+    let scheme = "moz-extension://"
+    if !origin.starts_with(scheme) || origin.len() != scheme.len() + 36 { return false }
+    for i in 0u64..36 {
+        let b = origin.byte(scheme.len() + i)
+        let good = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+        if !good { return false }
+    }
+    true
+}
+
+priv fn host_answer(data: str, app: str, request: Request) -> str
+    needs { ipc.Vault, system.Launcher, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if probe_app(data) is .Some(place) { return host_place(place, request) }
+    if !request.start { return host_error("not_running") }
+    if !((try std.sys.Fs.exists(app)).ok() ?? false) { return host_error("not_installed") }
+    let end = std.sys.Clock.now() + HOST_START_NS
+    if !system.Launcher.start(app) { return host_error("not_started") }
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(HOST_AGAIN_MS))
+        if probe_app(data) is .Some(place) { return host_place(place, request) }
+    }
+    host_error("not_started")
+}
+
+priv fn host_place(p: Place, request: Request) -> str needs { std.sys.Net, std.sys.Clock } {
+    if !request.origin.is_empty() && !probe_register(p, request.origin) { return host_error("not_started") }
+    "{\"port\":${p.port},\"token\":\"${p.token}\"}"
+}
+
+priv fn host_error(name: str) -> str { "{\"error\":\"$name\"}" }

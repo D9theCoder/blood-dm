@@ -495,3 +495,11 @@ test "reduced motion is what Windows says" {
         assert system.Look.reduced_motion() == (test_script("x", code)? == "0")
     }
 }
+
+test "the launcher starts only .exe files with a full path" {
+    provide { Native, Launcher } {
+        for path in ["", "where.exe", ".\\where.exe", "C:\\Windows\\none.exe", "C:\\Windows\\win.ini", "C:\\x.bat", "C:\\a\0.exe"] {
+            assert !system.Launcher.start(path)
+        }
+    }
+}

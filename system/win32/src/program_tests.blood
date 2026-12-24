@@ -49,9 +49,26 @@ test "a program has no window and no input" {
     }
 }
 
-/// Whether a process with this id runs.
-priv fn test_runs(pid: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    test_script("x", "@(Get-Process | ? Id -eq $pid).Count")? != "0"
+/// Whether a program of `test_family` still runs. Windows gives an id to a new process again, and lists an ended one
+/// as long as somebody has a handle to it. So this looks at more than the id. `stop_ms` is the wall time of the stop.
+priv fn test_runs(pid: str, stop_ms: i64) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let ours = "$$_.Id -eq $pid -and $$_.Name -in 'powershell', 'ping' -and -not $$_.HasExited -and $$_.StartTime -le $$stop"
+    test_script("x", "$$stop = [DateTimeOffset]::FromUnixTimeMilliseconds($stop_ms).LocalDateTime; @(Get-Process | ? { $ours }).Count")? != "0"
+}
+
+test "the check for a running program sees one that runs" {
+    provide { std.sys.Host, Native } {
+        let command = std.sys.command("ping.exe")
+        command.args = ["-n", "60", "127.0.0.1"]
+        let ping = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        let pid = "${std.sys.IoChild.pid(ping)}"
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000 + 1000
+        let seen: Option<bool> = try test_runs(pid, now_ms)
+        let early: Option<bool> = try test_runs(pid, now_ms - 3_600_000)
+        std.sys.IoChild.abort(move ping)
+        assert seen == .Some(true) && early == .Some(false)
+        assert !test_runs(pid, now_ms)?
+    }
 }
 
 /// Runs a script that writes the ids of itself and of a child that lives for a minute, and then does `after`.
@@ -82,16 +99,18 @@ test "a stop ends the program and its children" {
     provide { std.sys.Host, Native, Program } {
         let (ids, stopped, spent) = test_family("Start-Sleep 60", true)?
         std.sys.Stdio.eprintln("stopped after ${spent / TEST_MS} ms")
+        let stop_ms = std.sys.Clock.wall().ns / 1_000_000
         assert stopped && spent < 200 * TEST_MS && ids.len() == 2
-        for id in ids { assert !test_runs(id)? }
+        for id in ids { assert !test_runs(id, stop_ms)? }
     }
 }
 
 test "a child that lives on does not keep the program open" {
     provide { std.sys.Host, Native, Program } {
         let (ids, stopped, spent) = test_family("exit 0", false)?
+        let stop_ms = std.sys.Clock.wall().ns / 1_000_000
         assert !stopped && spent < 3000 * TEST_MS && ids.len() == 2
-        for id in ids { assert !test_runs(id)? }
+        for id in ids { assert !test_runs(id, stop_ms)? }
     }
 }
 

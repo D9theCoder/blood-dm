@@ -1,0 +1,197 @@
+namespace host
+
+// The real host.exe, built here, between a stand-in for the browser and a stand-in for the app.
+
+/// Two small programs in one file. As `blood-dm.exe` it writes who it is beside itself and lives on for a minute, as
+/// the app does. As `browser.exe` it does what a browser does: puts itself and the host into a job, talks to the host
+/// over pipes, and ends. A ping in the same job shows whether the job kills.
+priv const REAL_PROGRAM: str = r#"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+class Real {
+  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObjectW(IntPtr a, IntPtr n);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr j, int c, int[] i, int n);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+
+  static int Main(string[] args) {
+    string dir = AppDomain.CurrentDomain.BaseDirectory;
+    if (Process.GetCurrentProcess().ProcessName == "browser") { return Browser(args); }
+    bool own = Environment.CurrentDirectory.TrimEnd((char)92) == dir.TrimEnd((char)92);
+    File.WriteAllText(dir + "started.tmp", Process.GetCurrentProcess().Id + "|" + args.Length + "|" + own);
+    File.Move(dir + "started.tmp", dir + "started.txt");
+    System.Threading.Thread.Sleep(60000);
+    return 0;
+  }
+
+  static Process Start(string exe, string args) {
+    ProcessStartInfo start = new ProcessStartInfo(exe, args);
+    start.UseShellExecute = false;
+    start.RedirectStandardInput = true;
+    start.RedirectStandardOutput = true;
+    return Process.Start(start);
+  }
+
+  static byte[] Read(Stream from, int count) {
+    byte[] data = new byte[count];
+    for (int at = 0; at < count; ) {
+      var task = from.ReadAsync(data, at, count - at);
+      if (!task.Wait(20000)) throw new Exception("no answer");
+      if (task.Result == 0) throw new Exception("the answer ends early");
+      at += task.Result;
+    }
+    return data;
+  }
+
+  static int Browser(string[] args) {
+    IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+    int[] info = new int[36];
+    info[4] = int.Parse(args[3]);
+    if (!SetInformationJobObject(job, 9, info, 144)) return 10;
+    if (!AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) return 11;
+    Console.WriteLine("ping=" + Start("ping.exe", "-n 60 127.0.0.1").Id);
+    Process host = Start(args[0], args[2] + " --data \"" + args[1] + "\"");
+    Stream input = host.StandardInput.BaseStream;
+    Stream output = host.StandardOutput.BaseStream;
+    string more = args.Length > 4 ? ",\"origin\":\"" + args[4] + "\"" : "";
+    foreach (string text in new[] { "{\"type\":\"connect\",\r\n\"start\":false" + more + "}", "{\"type\":\"connect\",\"start\":true" + more + "}" }) {
+      byte[] body = Encoding.UTF8.GetBytes(text);
+      input.Write(BitConverter.GetBytes(body.Length), 0, 4);
+      input.Write(body, 0, body.Length);
+      input.Flush();
+      Console.WriteLine("answer=" + Encoding.UTF8.GetString(Read(output, BitConverter.ToInt32(Read(output, 4), 0))));
+    }
+    input.Close();
+    if (!host.WaitForExit(3000)) throw new Exception("the host does not end");
+    Console.WriteLine("code=" + host.ExitCode);
+    var rest = output.ReadAsync(new byte[1], 0, 1);
+    if (!rest.Wait(3000)) throw new Exception("somebody holds the pipe open");
+    Console.WriteLine("rest=" + rest.Result);
+    return 0;
+  }
+}
+"#
+
+priv const JOB_BREAKAWAY_OK: u64 = 0x800
+priv const JOB_KILL_ON_CLOSE: u64 = 0x2000
+
+priv fn real_command(script: str) -> std.sys.Command {
+    let command = std.sys.command("powershell.exe")
+    command.args = ["-NoProfile", "-NonInteractive", "-Command", script.clone()]
+    command
+}
+
+/// Which of the programs `name id` still run, by name. Ends them: this test started them.
+priv fn real_end(programs: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let list = "'${std.text.join(programs, "', '")}'"
+    std.sys.Process.run(real_command("$$p = @(Get-Process | ? { ($$_.Name + ' ' + $$_.Id) -in $list -and -not $$_.HasExited } | sort Name); ($$p.Name -join ' ').ToLower(); $$p | Stop-Process -Force"))?.stdout.trim()
+}
+
+priv fn real_lines(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.trim().starts_with("$name=") { out.push(line.trim()[name.len() + 1..].clone()) }
+    }
+    out
+}
+
+/// Runs the stand-in for the browser outside of any job of this test. Gives its output.
+priv fn real_browser(exe: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.detached = true
+    let command = std.sys.command(exe)
+    command.args = args.clone()
+    std.sys.IoChild.close(std.sys.spawn_io(command, options)?)?
+}
+
+/// Waits for the stand-in of the app, at most 20 s.
+priv fn real_started(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    while std.sys.Clock.now() - from < 20_000 * TEST_MS {
+        if (try std.sys.Fs.read_text(path)).ok() is .Some(text) { return text.clone() }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+/// A caller with another origin gets code 1 and not a byte.
+priv fn real_stranger(exe: str, origin: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(exe)
+    command.args = [origin.clone()]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    // It may have ended before it reads this.
+    let _ = try std.sys.IoChild.write_all(mut child, frame_of(test_connect(false)).view_of())
+    let out = std.sys.IoChild.close(move child)?
+    out.status == std.sys.Exit.Code { code: 1 } && out.stdout == "" && out.stderr == ""
+}
+
+// One test, because two builds at the same time disturb each other.
+test "the real host starts the app, and the app outlives the browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestInbox, ipc.win32.Native, ipc.win32.Win32 } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-host ü")?
+        defer dir.close_quiet()
+        let folder = dir.path().replace("/", "\\")
+        let exe = "$folder\\blood-dm-host.exe"
+        let build = std.sys.command("blood")
+        build.args = ["build", "host.main", "-o", exe.clone()]
+        std.sys.write_text("$folder\\real.cs", REAL_PROGRAM)?
+        scope {
+            let built = fork { std.sys.Process.run_status(build)? }
+            let made = fork { std.sys.Process.run_status(real_command("Add-Type -Path '$folder\\real.cs' -OutputAssembly '$folder\\blood-dm.exe' -OutputType ConsoleApplication; Copy-Item '$folder\\blood-dm.exe' '$folder\\browser.exe'"))? }
+            let first = try { built.join()? }
+            let second = try { made.join()? }
+            let ok = std.sys.Exit.Code { code: 0 }
+            assert first?.status == ok && second?.status == ok
+        }
+        assert real_stranger(exe, "")? && real_stranger(exe, "chrome-extension://abcdefghijklmnopabcdefghijklmnop/")?
+
+        // The same without the right to leave the job, but then without the kill, or the app could not live on.
+        let chromium: Vec<str> = ["chrome-extension://${ipc.EXTENSION_ID}/ --parent-window=0", "${JOB_KILL_ON_CLOSE | JOB_BREAKAWAY_OK}"]
+        let firefox: Vec<str> = ["C:\\none.json ${ipc.FIREFOX_ID}", "0", TEST_ORIGIN]
+        for caller in [chromium, firefox] {
+            let flags = std.num.parse_u64(caller[1])?
+            let data = "$folder\\data$flags"
+            std.sys.Fs.make_dir_all(data)?
+            let token = ipc.load_token(data)?
+            // Once with the port file of an earlier run.
+            if flags != 0 {
+                let (gone, old_port) = ipc.listen()?
+                std.sys.Net.close_quiet(move gone)
+                ipc.save_port(data, old_port)?
+            }
+
+            let stop = std.sync.Atomic.new(false)
+            let (listener, port) = ipc.listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = ipc.Options { token: token.clone(), extension_ids: [ipc.EXTENSION_ID] }
+            let args: Vec<str> = [exe.clone(), data.clone()]
+            for a in caller { args.push(a.clone()) }
+            scope {
+                let server = fork { ipc.serve(listener, port, options, stop)? }
+                let browser = fork { real_browser("$folder\\browser.exe", args)? }
+                let app = real_started("$folder\\started.txt").split("|")
+                let saved = try ipc.save_port(data, port)
+                let result = try { browser.join()? }
+                stop.store(true, .Release)
+                server.join()?
+                saved?
+                let out = result?
+                let programs: Vec<str> = []
+                if app.len() == 3 { programs.push("blood-dm ${app[0]}") }
+                for id in real_lines(out.stdout, "ping") { programs.push("ping $id") }
+                let alive = real_end(programs)?
+                std.sys.Fs.remove("$folder\\started.txt")?
+
+                if out.stderr != "" { std.sys.Stdio.eprintln(out.stderr) }
+                assert real_lines(out.stdout, "answer") == ["{\"error\":\"not_running\"}", "{\"port\":$port,\"token\":\"$token\"}"]
+                assert real_lines(out.stdout, "code") == ["0"] && real_lines(out.stdout, "rest") == ["0"]
+                // No arguments, and its own folder.
+                assert app[1] == "0" && app[2] == "True"
+                assert programs.len() == 2 && alive == (if flags == 0 { "blood-dm ping" } else { "blood-dm" })
+            }
+        }
+    }
+}

@@ -48,6 +48,9 @@ pub shareable extern service Native {
     /// Ends the program and everything that it started. `errors` gets the end of stderr. Must come last.
     fn program_close(run: u64, mut errors: [u8], mut len: u64) -> u32 = "bdm_system_program_close";
 
+    /// `line` is the whole command line. Answers 0 or a Win32 error code.
+    fn launch(path: [u8], line: [u8]) -> u32 = "bdm_system_launch";
+
     /// For tests: a minimized window on the calling thread.
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
     fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
@@ -130,6 +133,13 @@ pub layer Program: system.Program needs { Native } {
     fn start(path: str, args: Vec<str>) -> u64 fails { system.ProgramError } { w32_program_start(path, args)? }
     fn read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool { w32_program_read(run, wait_ms, mut out) }
     fn close(run: u64) -> system.Ran { w32_program_close(run) }
+}
+
+/// `Launcher` over `CreateProcessW`.
+pub layer Launcher: system.Launcher needs { Native } {
+    fn start(path: str) -> bool {
+        w32_is_program(path) && Native.launch(path, std.sys.win_build_command_line(path, [])) == 0
+    }
 }
 
 priv fn w32_open(name: str) -> u64 needs { Native } { Native.open(name) }
@@ -264,9 +274,13 @@ priv fn w32_program_find(name: str) -> Option<str> needs { Native } {
     .Some(std.bytes.Bytes.into_str_lossy(move path))
 }
 
+/// Windows gives a `.bat` file to cmd.exe, which reads the arguments in its own way and can run parts of them.
+priv fn w32_is_program(path: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(".exe") && std.path.is_fully_qualified_win(path)
+}
+
 priv fn w32_program_start(path: str, args: Vec<str>) -> u64 needs { Native } fails { system.ProgramError } {
-    // Windows gives a `.bat` file to cmd.exe, which reads the arguments in its own way and can run parts of them.
-    if !std.text.ascii_lower_str(path).ends_with(".exe") || !std.path.is_fully_qualified_win(path) {
+    if !w32_is_program(path) {
         fail .NotStarted { detail: "not the full path of an .exe file" }
     }
     for arg in args {

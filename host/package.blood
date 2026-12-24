@@ -1,0 +1,11 @@
+/// The native messaging host: tells the browser extension where the app listens, and starts the app.
+Package {
+    name: "host"
+    entry: "host.main"
+    deps: [
+        Dep { name: "ipc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ipc.win32", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "system" }
+        Dep { name: "system.win32", allow_ffi: true }
+    ]
+}

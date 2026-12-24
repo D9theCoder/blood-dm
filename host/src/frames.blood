@@ -1,0 +1,32 @@
+namespace host
+
+/// The longest message that the extension sends. Anything longer is no message of ours.
+priv const FRAME_MAX: u64 = 4_096
+priv const FRAME_HEAD: u64 = 4
+
+@derive(Eq, Show)
+priv enum Frame {
+    /// The rest has not arrived yet.
+    More
+    TooLong
+    Body { bytes: Vec<u8> }
+}
+
+/// Takes the first frame out of `data`: 4 bytes with the length, the lowest byte first, and then the message.
+priv fn frame_take(mut data: std.bytes.Bytes) -> Frame {
+    if data.len() < FRAME_HEAD { return .More }
+    let len: u64 = 0
+    for i in 0..FRAME_HEAD { len = len | data.byte(i).to_u64() << (i * 8) }
+    if len > FRAME_MAX { return .TooLong }
+    if data.len() < FRAME_HEAD + len { return .More }
+    let bytes = data.view_range(FRAME_HEAD, FRAME_HEAD + len).to_vec()
+    data.consume(FRAME_HEAD + len)
+    .Body { bytes }
+}
+
+priv fn frame_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEAD + text.len())
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    out
+}

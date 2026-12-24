@@ -1,0 +1,94 @@
+namespace host
+
+priv const PROBE_NS: u64 = 1_000_000_000
+priv const PROBE_NAP_MS: i64 = 5
+priv const PROBE_MAX_BYTES: u64 = 4_096
+priv const PROBE_BODY: str = "{\"app\":\"blood-dm\"}"
+priv const PROBE_TOKEN_CHARS: u64 = 64
+
+/// Where the running app listens.
+priv struct Place {
+    port: u16
+    token: str
+}
+
+/// The place of the running app. `.None` when the files in `data` are missing or when nobody there answers like the
+/// app: the port file stays behind when the app ends, and another program can have the port now.
+priv fn probe_app(data: str) -> Option<Place> needs { ipc.Vault, std.sys.Net, std.sys.Clock } {
+    let port = probe_port(data)?
+    let token = probe_token(data)?
+    if (try probe_ping(port, token)) != .Ok(true) { return .None }
+    .Some(Place { port, token })
+}
+
+priv fn probe_file(data: str, name: str) -> Option<str> needs { ipc.Vault } {
+    if data.is_empty() { return .None }
+    let bytes = (try ipc.Vault.read_private(std.path.join(data, name))).ok()?
+    (try std.bytes.to_str(bytes)).ok()
+}
+
+priv fn probe_port(data: str) -> Option<u16> needs { ipc.Vault } {
+    let text = probe_file(data, "port")?
+    let n = (try std.num.parse_u64(text)).ok()?
+    if n == 0 || n > 65_535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Only reads. `ipc.load_token` would replace a missing or exposed token, and that would lock us out of an app that
+/// runs with the old one.
+priv fn probe_token(data: str) -> Option<str> needs { ipc.Vault } {
+    let text = probe_file(data, "token")?
+    if text.len() != PROBE_TOKEN_CHARS { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(text)
+}
+
+/// Whether the app answers on this port of 127.0.0.1.
+priv fn probe_ping(port: u16, token: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    probe_is_app(probe_ask(port, probe_request("GET /v1/ping", port, token, ""))?)
+}
+
+/// Tells the running app that requests with this origin come from our extension. The app forgets it when it ends.
+priv fn probe_register(p: Place, origin: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let answer = (try probe_ask(p.port, probe_request("POST /v1/origins", p.port, p.token, "{\"origin\":\"$origin\"}"))).ok()
+    (answer ?? "").starts_with("HTTP/1.1 204 ")
+}
+
+priv fn probe_request(what: str, port: u16, token: str, body: str) -> str {
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n" }
+    "$what HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $token\r\n${kind}Connection: close\r\n\r\n$body"
+}
+
+/// Sends `request` to this port of 127.0.0.1 and gives everything that comes back until the other side closes. Empty
+/// when that takes longer than a second or is too long for an answer of the app.
+priv fn probe_ask(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + PROBE_NS
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(request)
+    let sent: u64 = 0
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < end && rx.len() <= PROBE_MAX_BYTES {
+        let step = try {
+            if sent < tx.len() {
+                sent += std.sys.Net.send_from(fd, tx, sent)?
+            } else if std.sys.Net.recv_upto(fd, mut rx, PROBE_MAX_BYTES)? == 0 {
+                return std.bytes.Bytes.into_str_lossy(move rx)
+            }
+        }
+        if step is .Err(e) {
+            if !(e.kind is .WouldBlock) { fail e.clone() }
+            std.sys.Clock.sleep(std.time.millis(PROBE_NAP_MS))
+        }
+    }
+    ""
+}
+
+priv fn probe_is_app(text: str) -> bool {
+    let head = text.find("\r\n\r\n") ?? return false
+    text.starts_with("HTTP/1.1 200 ") && text[head + 4..] == PROBE_BODY
+}

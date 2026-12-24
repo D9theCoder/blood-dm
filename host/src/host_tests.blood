@@ -1,0 +1,301 @@
+namespace host
+
+priv const TEST_TOKEN: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const TEST_ORIGIN: str = "moz-extension://01234567-89ab-cdef-0123-456789abcdef"
+priv const TEST_MS: u64 = 1_000_000
+
+/// The private files of the app, in memory.
+priv layer TestVault(files: view std.sync.Mutex<Vec<(str, str)>>): ipc.Vault {
+    fn read_private(path: str) -> Vec<u8> fails { ipc.VaultError } {
+        let text: Option<str> = files.with { mut all =>
+            let found: Option<str> = .None
+            for (name, value) in all {
+                if name == path { found = .Some(value.clone()) }
+            }
+            found
+        }
+        std.bytes.of_str(text ?? fail .Missing)
+    }
+    fn write_private(path: str, bytes: [u8]) -> () fails { ipc.VaultError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        files.with { mut all => all.push((path.clone(), text.clone())) }
+    }
+}
+
+/// Starts nothing. The app is then there with this port, or not at all when it is 0.
+priv layer TestStarter(started: view std.sync.Mutex<Vec<str>>, port: u16): system.Launcher needs { ipc.Vault } {
+    fn start(path: str) -> bool {
+        started.with { mut s => s.push(path.clone()) }
+        port == 0 || (try test_install("d", port)).is_ok()
+    }
+}
+
+/// A clock that only runs while somebody sleeps.
+priv layer TestSleeper: std.sys.Clock {
+    let slept: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn now() -> u64 { slept.with { mut n => n } }
+    fn sleep(d: std.time.Duration) -> () { slept.with { mut n => n += d.ns.to_u64() } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+}
+
+priv layer TestInbox: ipc.Inbox {
+    fn add(_h: ipc.Handoff) -> u64 { 0 }
+    fn state(_id: u64) -> Option<ipc.State> { .None }
+    fn give_back(_id: u64) -> bool { false }
+    fn refreshes() -> Vec<ipc.Refresh> { [] }
+    fn refreshed(_id: u64, _h: ipc.Handoff) -> bool { false }
+}
+
+priv fn test_install(data: str, port: u16) needs { ipc.Vault } fails { ipc.VaultError } {
+    ipc.Vault.write_private(std.path.join(data, "token"), std.bytes.of_str(TEST_TOKEN))?
+    ipc.save_port(data, port)?
+}
+
+priv fn test_firefox(start: bool, origin: str) -> str { "{\"type\":\"connect\",\"start\":$start,\"origin\":\"$origin\"}" }
+
+priv fn test_connect(start: bool) -> str { "{\"type\":\"connect\",\"start\":$start}" }
+
+priv fn test_frames(texts: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for t in texts { out.push_bytes(frame_of(t).view_of()) }
+    out
+}
+
+test "frames come out whole, whatever way the bytes arrive" {
+    let whole = test_frames(["{}", "", "ü\r\n\n", "x".repeat(4096)])
+    let want: Vec<Vec<u8>> = [std.bytes.of_str("{}"), [], std.bytes.of_str("ü\r\n\n"), std.bytes.of_str("x".repeat(4096))]
+    for step in [1u64, 3, 5, 4099, 100_000] {
+        let data = std.bytes.Bytes.new()
+        let got: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at < whole.len() {
+            let end = std.num.min(at + step, whole.len())
+            data.push_bytes(whole.view_range(at, end))
+            at = end
+            while frame_take(mut data) is .Body { bytes } { got.push(bytes.clone()) }
+        }
+        assert got == want && data.is_empty() && frame_take(mut data) == .More
+    }
+    for head in [[0x01u8, 0x10, 0, 0], [0, 0, 0, 0x80], [0xff, 0xff, 0xff, 0xff]] {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(head)
+        assert frame_take(mut data) == .TooLong
+    }
+}
+
+test "only our extension may call" {
+    let own = "chrome-extension://${ipc.EXTENSION_ID}/"
+    assert host_caller(["host.exe", own.clone()]) == .Some(.Chromium)
+    assert host_caller(["host.exe", own.clone(), "--parent-window=0"]) == .Some(.Chromium)
+    assert host_caller(["host.exe", "C:\\x\\com.blood_dm.host.firefox.json", ipc.FIREFOX_ID]) == .Some(.Firefox)
+    let others: Vec<Vec<str>> = [
+        [], ["host.exe"], ["host.exe", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"], ["host.exe", "${own}x"], ["host.exe", " $own"],
+        ["host.exe", "chrome-extension://${ipc.EXTENSION_ID}"], ["host.exe", ipc.EXTENSION_ID], ["host.exe", "https://${ipc.EXTENSION_ID}/"],
+        ["host.exe", "x.json", "other@blood-dm.local"], ["host.exe", "x.json", "${ipc.FIREFOX_ID}/"], ["host.exe", "chrome-extension://${ipc.FIREFOX_ID}/"],
+    ]
+    for args in others { assert host_caller(args) is .None }
+}
+
+test "only a connect request with a bool is taken" {
+    assert host_request(.Chromium, std.bytes.of_str(test_connect(true))) == .Some(Request { start: true })
+    assert host_request(.Chromium, std.bytes.of_str("\r\n{ \"start\" : false, \"type\" : \"connect\", \"x\": 1 }")) == .Some(Request { start: false })
+    let bad = ["", "{", "[]", "null", "{}", "{\"type\":\"connect\"}", "{\"type\":\"connect\",\"start\":1}", "{\"type\":\"ping\",\"start\":true}", "{\"type\":5,\"start\":true}", "{\"start\":true}", "${test_connect(true)}x", "[".repeat(4096)]
+    for text in bad { assert host_request(.Chromium, std.bytes.of_str(text)) is .None }
+    assert host_request(.Chromium, [0xff, 0xfe]) is .None
+}
+
+test "Firefox must name its origin, and Chromium must not" {
+    let good = test_firefox(true, TEST_ORIGIN)
+    assert host_request(.Firefox, std.bytes.of_str(good)) == .Some(Request { start: true, origin: TEST_ORIGIN })
+    assert host_request(.Chromium, std.bytes.of_str(good)) is .None
+    assert host_request(.Chromium, std.bytes.of_str("{\"type\":\"connect\",\"start\":true,\"origin\":null}")) is .None
+    assert host_request(.Firefox, std.bytes.of_str(test_connect(true))) is .None
+    let wrong = [
+        "", "${TEST_ORIGIN}/", " $TEST_ORIGIN", TEST_ORIGIN.replace("moz", "chrome"), TEST_ORIGIN.replace("abcdef", "ABCDEF"), TEST_ORIGIN.replace("-89ab", "a89ab"),
+        TEST_ORIGIN.replace("01234567-", "0123456-7"), TEST_ORIGIN.replace("cdef-", "cdeg-"), TEST_ORIGIN[..TEST_ORIGIN.len() - 1].clone(), "${TEST_ORIGIN}0",
+    ]
+    for origin in wrong { assert host_request(.Firefox, std.bytes.of_str(test_firefox(true, origin))) is .None }
+    for value in ["null", "5", "[\"$TEST_ORIGIN\"]"] {
+        assert host_request(.Firefox, std.bytes.of_str("{\"type\":\"connect\",\"start\":true,\"origin\":$value}")) is .None
+    }
+}
+
+/// Runs the host with `input` as stdin and gives its exit code and its answers.
+priv fn test_host(input: std.bytes.Bytes) -> (u8, Vec<str>)
+    needs { ipc.Vault, system.Launcher, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input.view_of())
+        let code = host_serve(.Chromium, "d", "/app/blood-dm.exe")
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(std.sys.Stdio.Capture.stdout_bytes())
+        let answers: Vec<str> = []
+        while frame_take(mut out) is .Body { bytes } { answers.push(std.text.from_utf8_lossy(bytes)) }
+        assert out.is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        (code, answers)
+    }
+}
+
+test "each message gets its answer, and a wrong one ends the host" {
+    let files = std.sync.Mutex.new<Vec<(str, str)>>([])
+    let started = std.sync.Mutex.new<Vec<str>>([])
+    defer test_drop(move files)
+    defer test_drop(move started)
+    provide { std.sys.MemFs, std.sys.Net.Live, TestSleeper, TestVault(files), TestStarter(started, 0) } {
+        assert test_host(test_frames([])) == (0, [])
+        let not_running = "{\"error\":\"not_running\"}"
+        assert test_host(test_frames([test_connect(false), test_connect(false)])) == (0, [not_running.clone(), not_running.clone()])
+        assert test_host(test_frames([test_connect(true)])) == (0, ["{\"error\":\"not_installed\"}"])
+        assert started.with({ mut s => s.is_empty() }) && std.sys.Clock.now() == 0
+
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/blood-dm.exe", "x")?
+        assert test_host(test_frames([test_connect(true)])) == (0, ["{\"error\":\"not_started\"}"])
+        assert started.with({ mut s => s.clone() }) == ["/app/blood-dm.exe"]
+        assert std.sys.Clock.now() == 15_000 * TEST_MS
+
+        assert test_host(test_frames([test_connect(false), "{}", test_connect(false)])) == (1, [not_running.clone()])
+        for cut in [1u64, 4, 20] {
+            let input = test_frames([test_connect(false)])
+            input.truncate(cut)
+            assert test_host(input) == (1, [])
+        }
+        assert test_host(test_frames(["x".repeat(4097)])) == (1, [])
+        // Looking for the app never writes its files.
+        assert files.with({ mut f => f.is_empty() })
+    }
+    let refuses = std.sync.Mutex.new<Vec<str>>([])
+    defer test_drop(move refuses)
+    provide { std.sys.MemFs, std.sys.Net.Live, TestSleeper, TestVault(files), system.Launcher.Memory(refuses, false) } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/blood-dm.exe", "x")?
+        assert test_host(test_frames([test_connect(true)])) == (0, ["{\"error\":\"not_started\"}"])
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+priv fn test_drop<T>(move m: std.sync.Mutex<T>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+test "a damaged port or token file means that the app does not run" {
+    for (port, token) in [("", TEST_TOKEN), ("0", TEST_TOKEN), ("65536", TEST_TOKEN), ("-1", TEST_TOKEN), ("80 ", "x"), ("80", ""), ("80", "${TEST_TOKEN[..63]}\n"), ("80", "${TEST_TOKEN[..63]}G")] {
+        let files = std.sync.Mutex.new<Vec<(str, str)>>([("d/port", port.clone()), ("d/token", token.clone())])
+        defer test_drop(move files)
+        provide { TestVault(files) } { assert probe_port("d") is .None || probe_token("d") is .None }
+    }
+}
+
+test "a running app is found, also right after its start" {
+    let files = std.sync.Mutex.new<Vec<(str, str)>>([])
+    let started = std.sync.Mutex.new<Vec<str>>([])
+    defer test_drop(move files)
+    defer test_drop(move started)
+    provide { std.sys.Host, std.tasks.PoolTasks, TestInbox, TestVault(files) } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-host")?
+        defer dir.close_quiet()
+        let app = dir.join("blood-dm.exe")?
+        std.sys.write_text(app, "x")?
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = ipc.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = ipc.Options { token: TEST_TOKEN, extension_ids: [ipc.EXTENSION_ID] }
+        scope {
+            let server = fork { ipc.serve(listener, port, options, stop)? }
+            let (first, second) = provide { TestStarter(started, port) } { (host_answer("d", app, Request { start: true }), host_answer("d", app, Request { start: false })) }
+            // The token of another installation.
+            let foreign = probe_ping(port, "f".repeat(64)) ?? true
+            stop.store(true, .Release)
+            server.join()?
+            assert first == "{\"port\":$port,\"token\":\"$TEST_TOKEN\"}" && second == first
+            assert started.with({ mut s => s.len() }) == 1 && !foreign
+        }
+    }
+}
+
+test "a port without the app never fools the host, and never holds it longer than a second" {
+    let files = std.sync.Mutex.new<Vec<(str, str)>>([])
+    defer test_drop(move files)
+    provide { std.sys.Host, TestVault(files) } {
+        // It takes the connection and stays silent.
+        let (silent, silent_port) = ipc.listen()?
+        defer std.sys.Net.close_quiet(move silent)
+        // Nobody listens there any more.
+        let (gone, gone_port) = ipc.listen()?
+        std.sys.Net.close_quiet(move gone)
+        for port in [silent_port, gone_port] {
+            test_install("d", port)?
+            let from = std.sys.Clock.now()
+            assert probe_app("d") is .None
+            let spent = std.sys.Clock.now() - from
+            assert spent < 1500 * TEST_MS
+        }
+    }
+}
+
+test "only the exact answer of the app counts" {
+    let good = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"app\":\"blood-dm\"}"
+    assert probe_is_app(good)
+    let others = [
+        "", "HTTP/1.1 200 OK\r\n\r\n", "{\"app\":\"blood-dm\"}", "${good}\n", good.replace("200", "401"), good.replace("200", "2000"),
+        good.replace("blood-dm", "other"), good.replace("HTTP/1.1", "HTTP/1.0"), good.replace("\r\n\r\n", "\r\n\r\n "),
+    ]
+    for text in others { assert !probe_is_app(text) }
+}
+
+/// Answers one connection after the other with `answers`, and gives what arrived.
+priv fn test_fake_app(listener: std.os.Fd, answers: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    let end = std.sys.Clock.now() + 10_000 * TEST_MS
+    for answer in answers {
+        while std.sys.Clock.now() < end {
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match move accepted {
+                .Ok(fd) => {
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.set_nonblocking(fd, false)?
+                    let rx = std.bytes.Bytes.new()
+                    while !test_complete(rx.view_of()) && std.sys.Net.recv_upto(fd, mut rx, 4096)? > 0 {}
+                    seen.push(std.bytes.Bytes.into_str_lossy(move rx))
+                    std.sys.Net.send(fd, std.bytes.of_str(answer))?
+                    break
+                }
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    seen
+}
+
+/// A request without a body ends with an empty line, and the one with a body ends with `}`.
+priv fn test_complete(bytes: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("GET ") { text.ends_with("\r\n\r\n") } else { text.ends_with("}") }
+}
+
+test "Firefox gets the port only after the app knows its origin" {
+    let files = std.sync.Mutex.new<Vec<(str, str)>>([])
+    let started = std.sync.Mutex.new<Vec<str>>([])
+    defer test_drop(move files)
+    defer test_drop(move started)
+    provide { std.sys.Host, std.tasks.PoolTasks, TestVault(files), system.Launcher.Memory(started, true) } {
+        let ping = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"app\":\"blood-dm\"}"
+        for (status, works) in [("204 No Content", true), ("200 OK", false), ("404 Not Found", false), ("401 Unauthorized", false)] {
+            let (listener, port) = ipc.listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            test_install("d", port)?
+            scope {
+                let fake = fork { test_fake_app(listener, [ping.clone(), "HTTP/1.1 $status\r\n\r\n"])? }
+                let answer = host_answer("d", "none", Request { start: false, origin: TEST_ORIGIN })
+                let seen = fake.join()?
+                assert answer == (if works { "{\"port\":$port,\"token\":\"$TEST_TOKEN\"}" } else { "{\"error\":\"not_started\"}" })
+                let head = "Host: 127.0.0.1:$port\r\nAuthorization: Bearer $TEST_TOKEN\r\n"
+                assert seen == [
+                    "GET /v1/ping HTTP/1.1\r\n${head}Connection: close\r\n\r\n",
+                    "POST /v1/origins HTTP/1.1\r\n${head}Content-Type: application/json\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{\"origin\":\"$TEST_ORIGIN\"}",
+                ]
+            }
+        }
+        assert started.with({ mut s => s.is_empty() })
+    }
+}
