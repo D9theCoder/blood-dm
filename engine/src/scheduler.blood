@@ -144,6 +144,9 @@ pub fn Scheduler.worker_bps(s: Scheduler, worker: u32, now_ns: u64) -> f64 {
     s.workers[worker].meter.fast_bps(now_ns)
 }
 
+/// Leases are this many times smaller than an equal share, so that the last ones end together.
+priv const PARTS: u64 = 2
+
 priv fn align_up(at: u64) -> u64 { (at + ALIGN - 1) / ALIGN * ALIGN }
 
 priv fn remaining(w: Worker) -> u64 { if w.end > w.pos { w.end - w.pos } else { 0 } }
@@ -213,11 +216,13 @@ priv fn fair_share(rest: u64, victim_bps: f64, thief_bps: f64, delay_ns: f64) ->
     if ahead <= 0.0 { 0 } else { (ahead * thief_bps / (victim_bps + thief_bps)).to_u64() }
 }
 
-/// About `lease_ms` of work, and enough that the round trip between leases stays below 4%.
-priv fn lease_len(s: Scheduler, thief_bps: f64) -> u64 {
+/// About `lease_ms` of work, and enough that the round trip between leases stays below 4%. A fair part of `rest` is
+/// the limit for both: when others must cut a request short later, what the server has already sent is lost.
+priv fn lease_len(s: Scheduler, rest: u64, thief_bps: f64) -> u64 {
     let wanted = (thief_bps * s.options.lease_ms.to_f64() / 1000.0).to_u64()
     let worth_a_trip = (thief_bps * open_ns(s, true) / 1.0e9 * 25.0).to_u64()
-    std.num.clamp(wanted, s.options.min_lease, std.num.max(s.options.max_lease, worth_a_trip))
+    let fair = rest / (PARTS * std.num.max(s.concurrency.target(), 1).to_u64())
+    std.num.clamp(std.num.min(wanted, fair), s.options.min_lease, std.num.max(s.options.max_lease, worth_a_trip))
 }
 
 priv fn start(mut s: Scheduler, i: u64, now_ns: u64, span: Span, role: Role, open_ended: bool, mut out: Vec<Command>) {
@@ -342,7 +347,7 @@ priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Ve
     let delay = lead_ns(s, s.workers[thief].warm, thief_bps)
 
     if unclaimed(s, size) is .Some(gap) {
-        let len = lease_len(s, thief_bps)
+        let len = lease_len(s, gap.len(), thief_bps)
         // A leftover smaller than half a lease would cost another request for little work.
         let cut = if s.solo || gap.len() <= len + len / 2 { gap.start } else { align_up(gap.end - len) }
         start(mut s, thief, now_ns, Span { start: cut, end: gap.end }, .Owner, cut == gap.start && gap.end == size && s.solo, mut out)
@@ -357,7 +362,7 @@ priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Ve
     let victim_bps = v_rest.to_f64() / std.num.max(eta_ns(s, victim, now_ns), 1.0) * 1.0e9
     let share = fair_share(v_rest, victim_bps, thief_bps, delay)
     // An open-ended request loses nothing when its end moves, so it gives out lease-sized pieces.
-    let len = if s.workers[victim].open_ended { std.num.min(share, lease_len(s, thief_bps)) } else { share }
+    let len = if s.workers[victim].open_ended { std.num.min(share, lease_len(s, v_rest, thief_bps)) } else { share }
     let cut = align_up(v_end - len)
     if len >= s.options.min_split && cut > v_pos && cut < v_end {
         s.workers[victim].end = cut

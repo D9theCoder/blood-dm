@@ -41,7 +41,16 @@ priv struct Conn {
     ramp_ms: u64 = 0
     demand: u64 = 0
     grant: u64 = 0
+    /// What the last tick moved.
+    moved: u64 = 0
     carry: u64 = 0
+}
+
+/// What the server sent before it heard that nobody wants the rest. It uses the link for one more RTT.
+@derive(Copy)
+priv struct Stale {
+    until_ms: u64
+    per_tick: u64
 }
 
 @derive(Copy, Eq)
@@ -55,6 +64,7 @@ priv struct Sim {
     now_ms: u64 = 0
     status: Status = .Running
     conns: Vec<Conn> = []
+    stale: Vec<Stale> = []
     /// Sorted, with a gap between neighbours.
     covered: Vec<engine.Span> = []
     begin_at_ms: Option<u64> = .Some(0)
@@ -159,12 +169,20 @@ priv fn shrink(mut sim: Sim, worker: u32, end: u64) {
     sim.conns[w].end = end
 }
 
+/// The current request ends before its response does.
+priv fn cut(mut sim: Sim, net: Net, w: u64) {
+    if sim.conns[w].moved > 0 { sim.stale.push(Stale { until_ms: sim.now_ms + net.rtt_ms, per_tick: sim.conns[w].moved }) }
+}
+
 priv fn execute(mut sim: Sim, net: Net, cmd: engine.Command, edge: Option<u32>) {
     match cmd {
         .Start { worker, span, open_ended } => start(mut sim, net, worker, span, open_ended, edge)
         .Shrink { worker, end } => shrink(mut sim, worker, end)
         .Cancel(worker) => {
-            if worker.to_u64() < sim.conns.len() { sim.conns[worker.to_u64()] = Conn {} }
+            if worker.to_u64() < sim.conns.len() {
+                cut(mut sim, net, worker.to_u64())
+                sim.conns[worker.to_u64()] = Conn {}
+            }
         }
         .Restart => { sim.covered = [] }
         .Refresh => { sim.begin_at_ms = .Some(sim.now_ms + net.rtt_ms) }
@@ -237,8 +255,12 @@ priv fn transfer(mut sim: Sim, net: Net) {
         let want = demand(c, net.paths[c.path], net, now_ms)
         c.demand = want
     }
-    share_link(mut sim.conns, net.link_bps.saturating_mul(TICK_MS))
+    sim.stale.retain({ s => s.until_ms >= now_ms })
+    let link = net.link_bps.saturating_mul(TICK_MS)
+    for s in sim.stale { link = link.saturating_sub(s.per_tick) }
+    share_link(mut sim.conns, link)
     for c in mut sim.conns {
+        c.moved = c.grant
         if c.active && c.refusal.is_none() && c.first_byte_ms < sim.now_ms {
             c.ramp_ms += std.num.min(TICK_MS, sim.now_ms - c.first_byte_ms)
         }
@@ -281,6 +303,7 @@ priv fn deliver<P: engine.Policy>(mut sim: Sim, net: Net, mut policy: P, w: u64)
     let pos = sim.conns[w].pos
     if pos >= sim.conns[w].end {
         let warm = pos == sim.conns[w].natural_end
+        if !warm { cut(mut sim, net, w) }
         let Conn { path, ramp_ms, .. } = sim.conns[w]
         sim.conns[w] = Conn { warm, path, ramp_ms }
         send(mut sim, net, mut policy, .Finished(worker))

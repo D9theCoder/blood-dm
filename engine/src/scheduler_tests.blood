@@ -39,6 +39,23 @@ test "a large file adds leases backward from its end while worker 0 keeps stream
     assert s.worker_span(0) == .Some(Span { start: 0, end: edge })
 }
 
+test "the first leases leave room for later workers, so nobody has to cut a running request short" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let out = send(mut s, 100, opened(0, 32 * SCHED_MIB))
+    let starts: u64 = 0
+    for c in out {
+        if c is .Start { span, .. } {
+            assert span.len() <= 4 * SCHED_MIB
+            starts += 1
+        }
+        if c is .Shrink { worker, .. } { assert worker == 0 }
+    }
+    assert starts == 3
+    let first = s.worker_span(0) ?? Span { start: 0, end: 0 }
+    assert first.len() >= 20 * SCHED_MIB
+}
+
 test "a small file finishes on worker 0 alone" {
     let s = Scheduler.new(SchedulerOptions {})
     let _ = send(mut s, 0, .Begin)

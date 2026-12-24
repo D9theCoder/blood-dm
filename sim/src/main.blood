@@ -36,6 +36,7 @@ priv fn measure<P: engine.Policy>(s: Scenario, label: str, move policy: P) -> st
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(table_row(["scenario", "policy", "seconds", "overhead %", "requests"]))?
     for s in scenarios() {
+        std.sys.Stdio.write_out(measure(s, "one connection", StaticChunks.new(1)))?
         std.sys.Stdio.write_out(measure(s, "StaticChunks(8)", StaticChunks.new(8)))?
         std.sys.Stdio.write_out(measure(s, "HalfSplit(8, 1 MiB)", HalfSplit.new(8, MIB)))?
         std.sys.Stdio.write_out(measure(s, "HalfSplit(16, 1 MiB)", HalfSplit.new(16, MIB)))?

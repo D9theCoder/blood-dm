@@ -104,5 +104,9 @@ pub fn scenarios() -> Vec<Scenario> {
         name: "link 5 MB/s"
         net: Net { size: 64 * MIB, paths: [Path { bps: 20 * MB }], link_bps: 5 * MB }
     })
+    list.push(Scenario {
+        name: "home line 100 Mbit/s"
+        net: Net { size: 34 * MIB, paths: [Path { bps: 60 * MB }], link_bps: 12_500_000, rtt_ms: 60 }
+    })
     list
 }

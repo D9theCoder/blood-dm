@@ -121,6 +121,16 @@ test "streams share the link" {
     assert o.peak_workers == 4
 }
 
+test "what a server has sent for a request that ends early still uses the link" {
+    let net = Net { size: 40 * MB, paths: [Path { bps: 1000 * MB }], link_bps: 10 * MB, rtt_ms: 200 }
+    let spans: Vec<engine.Span> = [engine.Span { start: 0, end: 10 * MB }, engine.Span { start: 10 * MB, end: 40 * MB }]
+    let whole = run(net, mut Queue { spans: spans.clone(), workers: 2 }, 60_000)
+    let cut = run(net, mut Queue { spans, workers: 2, open_ended: true }, 60_000)
+    assert whole.ok && cut.ok && cut.fetched == net.size
+    // Half of the link for one round trip, minus the last tick, which was not full.
+    assert cut.finish_ms > whole.finish_ms + 75 && cut.finish_ms <= whole.finish_ms + 100
+}
+
 test "a slow stream leaves its unused share to the others" {
     let paths: Vec<Path> = [Path { bps: 10 * MB }, Path { bps: 50 * MB }]
     let net = Net { size: 80 * MB, paths, link_bps: 40 * MB, rtt_ms: 1 }
