@@ -3,6 +3,7 @@ namespace ipc
 priv const TEST_TOKEN: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 priv const TEST_ID: str = "abcdefghijklmnopabcdefghijklmnop"
 priv const TEST_BODY: str = "{\"url\":\"https://a.example/f.zip\",\"page_url\":\"https://a.example/\",\"headers\":[]}"
+priv const TEST_MOZ: str = "moz-extension://01234567-89ab-cdef-0123-456789abcdef"
 priv const TEST_SECOND_NS: u64 = 1_000_000_000
 
 priv struct TestLog {
@@ -205,6 +206,17 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("state id that is no number", "404", test_request("GET /v1/downloads/5a", good, "")),
         test_case("delete with a body", "400", test_request("DELETE /v1/downloads/5", "${good}Content-Length: 2\r\n", "{}")),
         test_case("delete without token", "401", test_request("DELETE /v1/downloads/5", host, "")),
+        test_case("origin that is not registered", "403", test_request(get, "${good}Origin: $TEST_MOZ\r\n", "")),
+        test_case("extension that names an origin", "403", test_request(
+            "POST /v1/origins", "${good}Origin: chrome-extension://$TEST_ID\r\n$json$sized", TEST_BODY,
+        )),
+        test_case("origin without token", "401", test_request("POST /v1/origins", "$host$json$sized", TEST_BODY)),
+        test_case("get on origins", "405", test_request("GET /v1/origins", good, "")),
+        test_case("wildcard origin", "400", test_post("/v1/origins", port, "{\"origin\":\"moz-extension://*\"}")),
+        test_case("origin of a page", "400", test_post("/v1/origins", port, "{\"origin\":\"https://a.example\"}")),
+        test_case("origin with a path", "400", test_post("/v1/origins", port, "{\"origin\":\"$TEST_MOZ/\"}")),
+        test_case("origin in capitals", "400", test_post("/v1/origins", port, "{\"origin\":\"moz-extension://0123456A-89ab-cdef-0123-456789abcdef\"}")),
+        test_case("origin without dashes", "400", test_post("/v1/origins", port, "{\"origin\":\"moz-extension://0123456789ab0cdef001230456789abcdef00\"}")),
         test_case("unknown method", "405", test_request("STEAL /v1/refreshes", good, "")),
         test_case("preflight", "405", test_request(
             "OPTIONS /v1/downloads",
@@ -361,6 +373,35 @@ test "the browser can ask for one download and take it back, and a busy app says
     }
 }
 
+test "a registered origin of Firefox gets in, and only that one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let head = "Host: 127.0.0.1:$port\r\n${test_auth()}"
+            let register = test_post("/v1/origins", port, "{\"origin\":\"$TEST_MOZ\"}")
+            let first = test_status(test_ask(port, register))
+            let again = test_status(test_ask(port, register))
+            let known = test_status(test_ask(port, test_request("GET /v1/ping", "${head}Origin: $TEST_MOZ\r\n", "")))
+            let other = test_status(test_ask(port, test_request("GET /v1/ping", "${head}Origin: ${TEST_MOZ[0..TEST_MOZ.len() - 1]}0\r\n", "")))
+            let thief = test_status(test_ask(port, test_request("GET /v1/ping", "Host: 127.0.0.1:$port\r\nOrigin: $TEST_MOZ\r\n", "")))
+            stop.store(true, .Release)
+            server.join()?
+            assert first == "204" && again == "204" && known == "200" && other == "403" && thief == "401"
+        }
+    }
+}
+
+test "the oldest origin goes when there are too many" {
+    let origins: Vec<str> = []
+    for i in 0..SRV_MAX_ORIGINS + 3 { srv_register(mut origins, "o$i") }
+    srv_register(mut origins, "o5")
+    assert origins.len() == SRV_MAX_ORIGINS && origins[0] == "o3" && origins[SRV_MAX_ORIGINS - 1] == "o5"
+}
+
 test "a body of 1 MiB in small parts arrives whole" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
         let stop = std.sync.Atomic.new(false)
@@ -428,7 +469,7 @@ test "without a full token nobody gets in" {
     let head = "GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1:9\r\nAuthorization: Bearer "
     for token in ["", "abc"] {
         let scan_at: u64 = 0
-        let verdict = gate_decide("$head$token\r\n\r\n", mut scan_at, 9, Options { token: token.clone(), extension_ids: [] })
+        let verdict = gate_decide("$head$token\r\n\r\n", mut scan_at, 9, Options { token: token.clone(), extension_ids: [] }, [])
         assert verdict == Verdict.Refuse { status: 401, allow: "" }
     }
 }
@@ -436,6 +477,6 @@ test "without a full token nobody gets in" {
 test "a head without an end is refused at the limit" {
     let scan_at: u64 = 0
     let head = "GET /v1/ping HTTP/1.1\r\nA: ${"a".repeat(GATE_MAX_HEAD)}"
-    let verdict = gate_decide(head, mut scan_at, 9, test_options())
+    let verdict = gate_decide(head, mut scan_at, 9, test_options(), [])
     assert verdict == Verdict.Refuse { status: 431, allow: "" }
 }

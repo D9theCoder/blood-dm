@@ -3,6 +3,10 @@ namespace ipc
 /// The browser derives this id from `key` in `extension/manifest.json`, so it is the same on every PC.
 pub const EXTENSION_ID: str = "jfkpkoffdaclggofoacehilaefkdgjib"
 
+/// The id of the extension in Firefox and its relatives, from `extension/manifest.firefox.json`. Requests from there
+/// carry a random origin instead, which the native host registers.
+pub const FIREFOX_ID: str = "blood-dm@blood-dm.local"
+
 /// A download as the browser had it.
 @derive(Eq, Show)
 pub struct Handoff {

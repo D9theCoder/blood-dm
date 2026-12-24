@@ -4,9 +4,10 @@ priv const GATE_MAX_HEAD: u64 = 16_384
 priv const GATE_MAX_FIELDS: u64 = 64
 priv const GATE_MAX_BODY: u64 = 1_048_576
 priv const GATE_MAX_HANDOFF_HEADERS: u64 = 100
+priv const GATE_MOZ: str = "moz-extension://"
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Add, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 } }
+priv enum Route { Ping, Origin, Add, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 } }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -28,8 +29,8 @@ priv struct GateFields {
 priv fn gate_refuse(status: u16) -> Verdict { Verdict.Refuse { status, allow: "" } }
 
 /// Decides about a request from its head alone. The checks run in a fixed order, so a caller
-/// without the token learns nothing about routes and bodies.
-priv fn gate_decide(rx: [u8], mut scan_at: u64, port: u16, options: Options) -> Verdict {
+/// without the token learns nothing about routes and bodies. `origins` are the registered ones of Firefox.
+priv fn gate_decide(rx: [u8], mut scan_at: u64, port: u16, options: Options, origins: Vec<str>) -> Verdict {
     let limits = http.ConnLimits { max_head: GATE_MAX_HEAD, max_headers: GATE_MAX_FIELDS }
     match http.next_head(rx, mut scan_at, limits) {
         .More => .More,
@@ -39,14 +40,14 @@ priv fn gate_decide(rx: [u8], mut scan_at: u64, port: u16, options: Options) -> 
             let end = http.scan_head(rx[..std.num.min(rx.len(), GATE_MAX_HEAD)], mut from) ?? return gate_refuse(status)
             let text = std.bytes.to_str(rx[..end]) ?? return gate_refuse(400)
             let f = gate_fields(text)
-            if gate_caller(f, port, options) is .Some(refusal) { return gate_refuse(refusal) }
+            if gate_caller(f, port, options, origins) is .Some(refusal) { return gate_refuse(refusal) }
             if status != 501 { return gate_refuse(status) }
             gate_refuse(if f.transfer_encoding > 0 { 400 } else { 405 })
         },
         .Whole { head, end } => {
             let text = std.bytes.to_str(rx[..end]) ?? return gate_refuse(400)
             let f = gate_fields(text)
-            if gate_caller(f, port, options) is .Some(refusal) { return gate_refuse(refusal) }
+            if gate_caller(f, port, options, origins) is .Some(refusal) { return gate_refuse(refusal) }
             let from = head.target.off.to_u64()
             gate_request(f, head, text[from..from + head.target.len.to_u64()], end)
         },
@@ -80,14 +81,14 @@ priv fn gate_trim(value: str) -> str {
 }
 
 /// Host, Origin and token. `.None` lets the caller pass.
-priv fn gate_caller(f: GateFields, port: u16, options: Options) -> Option<u16> {
+priv fn gate_caller(f: GateFields, port: u16, options: Options, origins: Vec<str>) -> Option<u16> {
     // A page that rebinds its own name to 127.0.0.1 still sends that name here.
     if f.host.len() != 1 { return .Some(421) }
     if f.host[0] != "127.0.0.1:$port" && f.host[0] != "localhost:$port" { return .Some(421) }
 
     if f.origin.len() > 1 { return .Some(403) }
     if f.origin.len() == 1 {
-        let known = false
+        let known = origins.contains(f.origin[0])
         for id in options.extension_ids {
             if !id.is_empty() && f.origin[0] == "chrome-extension://$id" { known = true }
         }
@@ -105,7 +106,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     let download = gate_id(target, "/v1/downloads/")
     let allow = if target == "/v1/ping" || target == "/v1/refreshes" { "GET" }
         else if download.is_some() { "GET, DELETE" }
-        else if target == "/v1/downloads" || refresh.is_some() { "POST" }
+        else if target == "/v1/downloads" || target == "/v1/origins" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
     let is_post = head.method is .Post
     let may = match head.method {
@@ -123,11 +124,13 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
         } else if target == "/v1/ping" { .Ping } else { .List }
         return Verdict.Accept { route, body_at: end, body_len: 0 }
     }
+    // Only the native host may name an origin, never a page or an extension.
+    if target == "/v1/origins" && !f.origin.is_empty() { return gate_refuse(403) }
     if f.content_type.len() != 1 || !gate_is_json(f.content_type[0]) { return gate_refuse(415) }
     if f.content_length == 0 { return gate_refuse(411) }
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
-    let route: Route = if refresh is .Some(id) { .Refreshed { id } } else { .Add }
+    let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if target == "/v1/origins" { .Origin } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 
@@ -143,6 +146,25 @@ priv fn gate_id(target: str, prefix: str) -> Option<u64> {
 priv fn gate_is_json(value: str) -> bool {
     let cut = value.find(";") ?? value.len()
     gate_trim(value[..cut]).eq_ignore_ascii_case("application/json")
+}
+
+@derive(std.Json)
+priv struct WireOrigin {
+    origin: str
+}
+
+/// The origin of one installation in Firefox: `moz-extension://` and a UUID. `.None` for anything else.
+priv fn gate_origin(body: [u8]) -> Option<str> {
+    let decoded = try std.json.decode_bytes<WireOrigin>(body)
+    let .Ok(wire) = decoded else { return .None }
+    if !wire.origin.starts_with(GATE_MOZ) || wire.origin.len() != GATE_MOZ.len() + 36 { return .None }
+    for i in 0..36 {
+        let b = wire.origin.byte(GATE_MOZ.len() + i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        let good = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { hex }
+        if !good { return .None }
+    }
+    .Some(wire.origin)
 }
 
 @derive(std.Json)

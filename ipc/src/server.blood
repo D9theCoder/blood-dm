@@ -8,6 +8,8 @@ priv const SRV_ANSWER_NS: u64 = 2_000_000_000
 /// The longest wait, and so the time until `stop` is seen.
 priv const SRV_TICK_NS: u64 = 100_000_000
 priv const SRV_READ_BYTES: u64 = 65_536
+/// Firefox and its relatives, with several profiles each.
+priv const SRV_MAX_ORIGINS: u64 = 32
 
 @derive(Copy, Eq)
 priv enum SrvPhase { Head, Body, Sending, Draining, Dead }
@@ -37,6 +39,8 @@ priv struct SrvState {
     listening: bool = false
     /// No accepts before this time, after Windows refused one.
     accept_at_ns: u64 = 0
+    /// What the native host registered, the oldest first.
+    origins: Vec<str> = []
 }
 
 /// Binds 127.0.0.1 only, on a port chosen by the OS. The caller closes the socket.
@@ -104,7 +108,7 @@ priv fn srv_loop(
             }
             for i in 0..s.conns.len() {
                 if s.conns[i].token != ev.token.raw { continue }
-                srv_ready(mut s.conns[i], port, options, now)
+                srv_ready(mut s.conns[i], port, options, mut s.origins, now)
                 break
             }
         }
@@ -177,9 +181,9 @@ priv fn srv_watch(mut p: std.sys.Poller, mut c: SrvConn) needs { std.sys.Poll } 
     }
 }
 
-priv fn srv_ready(mut c: SrvConn, port: u16, options: Options, now: u64) needs { Inbox, std.sys.Net } {
+priv fn srv_ready(mut c: SrvConn, port: u16, options: Options, mut origins: Vec<str>, now: u64) needs { Inbox, std.sys.Net } {
     match c.phase {
-        .Head | .Body => srv_read(mut c, port, options, now),
+        .Head | .Body => srv_read(mut c, port, options, mut origins, now),
         .Sending => srv_send(mut c),
         .Draining => {
             c.rx.clear()
@@ -204,10 +208,10 @@ priv fn srv_receive(mut c: SrvConn) -> bool needs { std.sys.Net } {
     }
 }
 
-priv fn srv_read(mut c: SrvConn, port: u16, options: Options, now: u64) needs { Inbox, std.sys.Net } {
+priv fn srv_read(mut c: SrvConn, port: u16, options: Options, mut origins: Vec<str>, now: u64) needs { Inbox, std.sys.Net } {
     if !srv_receive(mut c) { return }
     if c.phase is .Head {
-        match gate_decide(c.rx.view_of(), mut c.scan_at, port, options) {
+        match gate_decide(c.rx.view_of(), mut c.scan_at, port, options, origins) {
             .More => return,
             .Refuse { status, allow } => {
                 srv_answer(mut c, status, if allow.is_empty() { "" } else { "Allow: $allow\r\n" }, "", now)
@@ -221,7 +225,7 @@ priv fn srv_read(mut c: SrvConn, port: u16, options: Options, now: u64) needs { 
             },
         }
     }
-    if c.rx.len() - c.body_at >= c.body_len { srv_act(mut c, now) }
+    if c.rx.len() - c.body_at >= c.body_len { srv_act(mut c, mut origins, now) }
 }
 
 @derive(std.Json, Copy)
@@ -229,7 +233,7 @@ priv struct SrvCreated {
     id: u64
 }
 
-priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
+priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, std.sys.Net } {
     if c.route is .Ping {
         srv_answer(mut c, 200, "", "{\"app\":\"blood-dm\"}", now)
         return
@@ -250,6 +254,12 @@ priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
         srv_answer(mut c, if Inbox.give_back(id) { 204 } else { 404 }, "", "", now)
         return
     }
+    if c.route is .Origin {
+        let named = gate_origin(c.rx.view_range(c.body_at, c.body_at + c.body_len))
+        if named is .Some(origin) { srv_register(mut origins, origin) }
+        srv_answer(mut c, if named.is_some() { 204 } else { 400 }, "", "", now)
+        return
+    }
     let .Some(handoff) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
         srv_answer(mut c, 400, "", "", now)
         return
@@ -264,6 +274,12 @@ priv fn srv_act(mut c: SrvConn, now: u64) needs { Inbox, std.sys.Net } {
         return
     }
     srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now)
+}
+
+priv fn srv_register(mut origins: Vec<str>, origin: str) {
+    origins.retain({ o => o != origin })
+    if origins.len() >= SRV_MAX_ORIGINS { let _ = origins.remove(0) ?? "" }
+    origins.push(origin.clone())
 }
 
 priv fn srv_state(state: State) -> str {
