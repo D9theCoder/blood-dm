@@ -249,11 +249,13 @@ void bdm_system_tray_close(uint64_t tray) {
     free(t);
 }
 
-/* For tests: what Windows sends for a click (0), for a new taskbar (1) and for a choice in the menu (10 and more). */
+/* For tests: what Windows sends for a click (0), for a new taskbar (1) and for a choice in the menu (10 and more).
+   2 returns when the icon is up to date: a sent message overtakes the one that bdm_system_tray_show has posted. */
 void bdm_system_test_tray(uint64_t tray, uint32_t what) {
     bdm_tray *t = bdm_tray_of(tray);
     if (t == NULL || t->window == NULL) return;
     if (what == 0) SendMessageW(t->window, BDM_TRAY_CALL, 0, MAKELPARAM(NIN_SELECT, BDM_TRAY_ICON));
     if (what == 1) SendMessageW(t->window, t->created, 0, 0);
+    if (what == 2) SendMessageW(t->window, BDM_TRAY_UPDATE, 0, 0);
     if (what >= 10) SendMessageW(t->window, WM_COMMAND, what - 10, 0);
 }
