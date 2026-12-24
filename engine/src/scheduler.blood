@@ -217,11 +217,13 @@ priv fn fair_share(rest: u64, victim_bps: f64, thief_bps: f64, delay_ns: f64) ->
 }
 
 /// About `lease_ms` of work, and enough that the round trip between leases stays below 4%. A fair part of `rest` is
-/// the limit for both: when others must cut a request short later, what the server has already sent is lost.
+/// the limit for both: when others must cut a request short later, what the server has already sent is lost. But a
+/// lease of only a few round trips would mostly wait.
 priv fn lease_len(s: Scheduler, rest: u64, thief_bps: f64) -> u64 {
     let wanted = (thief_bps * s.options.lease_ms.to_f64() / 1000.0).to_u64()
-    let worth_a_trip = (thief_bps * open_ns(s, true) / 1.0e9 * 25.0).to_u64()
-    let fair = rest / (PARTS * std.num.max(s.concurrency.target(), 1).to_u64())
+    let trip = thief_bps * open_ns(s, true) / 1.0e9
+    let worth_a_trip = (trip * 25.0).to_u64()
+    let fair = std.num.max(rest / (PARTS * std.num.max(s.concurrency.target(), 1).to_u64()), (trip * 8.0).to_u64())
     std.num.clamp(std.num.min(wanted, fair), s.options.min_lease, std.num.max(s.options.max_lease, worth_a_trip))
 }
 

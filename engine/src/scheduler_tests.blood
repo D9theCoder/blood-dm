@@ -56,6 +56,18 @@ test "the first leases leave room for later workers, so nobody has to cut a runn
     assert first.len() >= 20 * SCHED_MIB
 }
 
+test "a lease lasts for several round trips, also when the rest of the file is short" {
+    let s = Scheduler.new(SchedulerOptions {})
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 32 * SCHED_MIB))
+    let bps = (10 * SCHED_MIB).to_f64()
+    s.warm_open_ns = 0.1e9
+    assert lease_len(s, 8 * SCHED_MIB, bps) == 8 * SCHED_MIB
+    s.warm_open_ns = 0.01e9
+    assert lease_len(s, 8 * SCHED_MIB, bps) == SCHED_MIB
+    assert lease_len(s, 800 * SCHED_MIB, bps) == 30 * SCHED_MIB
+}
+
 test "a small file finishes on worker 0 alone" {
     let s = Scheduler.new(SchedulerOptions {})
     let _ = send(mut s, 0, .Begin)
