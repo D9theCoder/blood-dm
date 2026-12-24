@@ -1,0 +1,97 @@
+namespace app.core
+
+/// A file of 4 GB in `count` parts, each with some of its bytes, and a connection behind every eighth.
+priv fn bench_item(count: u64) -> queue.Item {
+    let size: u64 = 4_000_000_000
+    let item = queue.Item { id: 1, name: "big.iso", url: "https://downloads.example.com/big.iso", dir: "D:\\Downloads", status: .Active, size: .Some(size) }
+    let part = size / count
+    for i in 0..count {
+        let at = part * i + part / 3
+        item.spans.push(engine.Span { start: part * i, end: at })
+        item.done += part / 3
+        if i % 8 == 0 { item.lanes.push(queue.Lane { start: at, end: part * (i + 1), bps: 1.0e6 + i.to_f64() }) }
+    }
+    item
+}
+
+/// A list of `finished` downloads and one that runs.
+priv fn bench_model(finished: u64) -> Model {
+    let m = Model {}
+    for i in 0..finished {
+        m.snapshot.items.push(queue.Item {
+            id: i.to_i64() + 2
+            name: "archive-$i-windows-x64.zip"
+            url: "https://downloads.example.com/releases/2026/archive-$i.zip?token=0123456789abcdef"
+            dir: "D:\\Downloads"
+            status: .Complete
+            size: .Some(700_000_000)
+            done: 700_000_000
+            spans: [engine.Span { start: 0, end: 700_000_000 }]
+        })
+    }
+    m.snapshot.items.push(bench_item(64))
+    m
+}
+
+/// The cells of the file map and their runs, for a wide window.
+pub fn bench_file_map(mut b: std.perf.Bencher) -> u64 {
+    let item = bench_item(64)
+    let sum: u64 = 0
+    while b.step() {
+        let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), cell_count(item.size, 640.0f32.black_box()))
+        sum = sum.wrapping_add(runs(cells.view_of()).len())
+    }
+    sum
+}
+
+pub fn bench_file_map_1000_spans(mut b: std.perf.Bencher) -> u64 {
+    let item = bench_item(1000)
+    let sum: u64 = 0
+    while b.step() {
+        let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), cell_count(item.size, 640.0f32.black_box()))
+        sum = sum.wrapping_add(runs(cells.view_of()).len())
+    }
+    sum
+}
+
+pub fn bench_strands(mut b: std.perf.Bencher) -> u64 {
+    let item = bench_item(256)
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(strands(item.lanes.view_of(), item.size, 640.0f32.black_box()).len()) }
+    sum
+}
+
+/// A whole new list with 500 finished downloads.
+pub fn bench_refilter_500(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model(500)
+    let sum: u64 = 0
+    while b.step() {
+        refilter(mut m)
+        sum = sum.wrapping_add(m.shown.len())
+    }
+    sum
+}
+
+/// Four times a second while something runs, with 500 finished downloads.
+pub fn bench_move_on_500(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model(500)
+    refilter(mut m)
+    let part = queue.Snapshot { items: [bench_item(64)], bps: 1.0e6 }
+    let sum: u64 = 0
+    while b.step() {
+        move_on(mut m, part.clone())
+        sum = sum.wrapping_add(m.histories.len())
+    }
+    sum
+}
+
+/// The key of the speed graph, for every frame with the panel open.
+pub fn bench_speeds_stamp(mut b: std.perf.Bencher) -> u64 {
+    let s = Speeds {}
+    for i in 0..HISTORY { s.add(1.0e6 + i.to_f64() * 5000.0) }
+    let sum: u64 = 0
+    while b.step() {
+        sum = sum.wrapping_add(ui.Stamp.stamp(s))
+    }
+    sum
+}

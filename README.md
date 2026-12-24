@@ -51,6 +51,9 @@ blood check
 blood lint
 blood test                          # 536 tests across all 28 Blood packages
 blood test --skip-tag slow          # The same without the one test that builds and compiles for 15 s
+pwsh -File tools/test-fast.ps1      # Only packages that changed since origin/main, and those that use them
+blood bench queue app/core          # Microbenchmarks of the queue and the window's model
+python tools/measure-app.py EXE     # CPU cycles of the running app, and how fast it answers the browser
 node --test "extension/test/*.test.mjs"  # Chromium & Firefox MV3 extension tests
 python tools/check-guardrails.py    # LF & architectural boundary checks
 
