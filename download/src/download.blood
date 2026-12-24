@@ -48,6 +48,7 @@ pub struct Download<P> {
     priv size: Option<u64> = .None
     priv validator: engine.Validator
     priv done: engine.SpanSet
+    priv repr_digest: Option<str> = .None
     /// What the disk held at the last successful flush.
     priv saved: Option<Saved> = .None
     /// Since when a bandwidth cap holds the download.
@@ -93,6 +94,9 @@ pub fn Download.policy<P>(d: Download<P>) -> view P { d.policy }
 pub fn Download.policy_ns<P>(d: Download<P>, now_ns: u64) -> u64 { (d.held_ns ?? now_ns) - d.skipped_ns }
 
 pub fn Download.size<P>(d: Download<P>) -> Option<u64> { d.size }
+
+/// The header `Repr-Digest` of the newest confirmed answer.
+pub fn Download.repr_digest<P>(d: Download<P>) -> Option<str> { d.repr_digest.clone() }
 
 /// The file name, once the server's first answer has settled it.
 pub fn Download.name<P>(d: Download<P>) -> Option<str> { d.name.clone() }
@@ -360,6 +364,7 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     if !d.pinned {
         d.pinned = true
         d.peer_ip = head.peer_ip.clone()
+        d.repr_digest = header(head, "repr-digest")
         use_addresses(mut d)
         if d.done.total() == 0 { d.validator = validator }
         if size.is_some() { d.size = size }
