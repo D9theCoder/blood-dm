@@ -1,0 +1,297 @@
+namespace transport.curl
+
+const CURL_BATCH_BYTES: u64 = 4_194_304
+const CURL_TEXT_BYTES: u64 = 65_536
+const CURL_EVENTS: u64 = 64
+const CURL_MAX_WAIT_MS: u64 = 3_600_000
+
+const CURL_HEAD: u32 = 0
+const CURL_BODY: u32 = 1
+const CURL_DONE: u32 = 2
+
+/// `bdm_curl_event` in `c/bdm_curl.h`.
+@repr(C)
+@derive(Copy)
+pub struct CurlEvent {
+    priv id: u64 = 0
+    priv kind: u32 = 0
+    priv code: u32 = 0
+    priv from: u64 = 0
+    priv len: u64 = 0
+    priv http_version: u64 = 0
+}
+
+/// The C side. Public only because a program has to provide it; nothing else should call it.
+pub extern service Native {
+    fn open() -> u64 = "bdm_curl_open";
+    fn close(ctx: u64) -> () = "bdm_curl_close";
+    fn set_workers(ctx: u64, workers: u32) -> () = "bdm_curl_set_workers";
+    fn running(ctx: u64, pool: u32) -> u32 = "bdm_curl_running";
+    fn buffered(ctx: u64) -> u64 = "bdm_curl_buffered";
+    fn start(
+        ctx: u64,
+        id: u64,
+        pool: u32,
+        url: [u8],
+        headers: [u8],
+        has_range: u32,
+        start: u64,
+        end: u64,
+        if_range: [u8],
+        edge_ip: [u8],
+        allow_compression: u32,
+    ) -> u32 = "bdm_curl_start";
+    fn cancel(ctx: u64, id: u64) -> () = "bdm_curl_cancel";
+    fn poll(
+        ctx: u64,
+        timeout_ms: u32,
+        data_cap: u64,
+        mut events: [CurlEvent],
+        mut text: [u8],
+        mut data_len: u64,
+    ) -> u32 = "bdm_curl_poll";
+    fn take(ctx: u64, mut data: [u8]) -> () = "bdm_curl_take";
+}
+
+priv struct CurlState {
+    /// The C context, or 0 before the first request.
+    priv ctx: u64 = 0
+    priv workers: u32 = 0
+    /// Failures found by `start`, delivered by the next `poll`.
+    priv pending: Vec<transport.Event> = []
+    priv raw: Vec<CurlEvent> = []
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// HTTP version of the newest response: 10, 11, 20 or 30.
+    priv http_version: u64 = 0
+}
+
+/// HTTP and HTTPS through libcurl. Provide it together with `Native`.
+pub layer Client: transport.Transport needs { Native, std.sys.Clock } {
+    let store: std.sync.Mutex<CurlState> = std.sync.Mutex.new(CurlState {})
+    defer curl_shutdown(move store)
+
+    fn start(id: u64, req: transport.Request) -> () {
+        std.sync.Mutex.with(store, { mut s => curl_start(mut s, id, req) })
+    }
+    fn cancel(id: u64) -> () {
+        std.sync.Mutex.with(store, { mut s => curl_cancel(mut s, id) })
+    }
+    fn poll(timeout_ms: u64, mut out: transport.Batch) -> () {
+        std.sync.Mutex.with(store, { mut s => curl_poll(mut s, timeout_ms, mut out) })
+    }
+}
+
+priv fn curl_shutdown(move store: std.sync.Mutex<CurlState>) needs { Native } {
+    let s = std.sync.Mutex.into_inner(move store)
+    curl_close(mut s)
+}
+
+priv fn curl_close(mut s: CurlState) needs { Native } {
+    Native.close(s.ctx)
+    s.ctx = 0
+}
+
+priv fn curl_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == '\r' || text.byte(i) == '\n' || text.byte(i) == 0 { return false }
+    }
+    true
+}
+
+/// One line per header. `.None` when a header would break the request apart.
+priv fn curl_header_lines(headers: Vec<engine.Header>) -> Option<std.bytes.Bytes> {
+    let lines = std.bytes.Bytes.new()
+    for h in headers {
+        if h.name.is_empty() || h.name.contains(":") || !curl_safe(h.name) || !curl_safe(h.value) { return .None }
+        lines.push_str(h.name)
+        // libcurl reads "Name:" as "do not send this header" and "Name;" as an empty one.
+        if h.value.trim_view().is_empty() {
+            lines.push_str(";\n")
+        } else {
+            lines.push_str(": ")
+            lines.push_str(h.value)
+            lines.push_str("\n")
+        }
+    }
+    .Some(lines)
+}
+
+priv fn curl_failed(id: u64, kind: transport.ErrorKind, detail: str) -> transport.Event {
+    .Failed { id, error: transport.Error { kind, detail: detail.clone() } }
+}
+
+priv fn curl_start(mut s: CurlState, id: u64, req: transport.Request) needs { Native } {
+    if !curl_safe(req.url) {
+        s.pending.push(curl_failed(id, .BadUrl, "control character in the URL"))
+        return
+    }
+    let if_range = req.if_range ?? ""
+    let edge_ip = req.edge_ip ?? ""
+    let span = req.range ?? engine.Span { start: 0, end: engine.UNKNOWN_END }
+    let lines = curl_header_lines(req.headers)
+    if lines.is_none() || !curl_safe(if_range) || !curl_safe(edge_ip) || span.is_empty() {
+        s.pending.push(curl_failed(id, .Protocol, "bad request header or empty range"))
+        return
+    }
+    if s.ctx == 0 { s.ctx = Native.open() }
+    if s.ctx == 0 {
+        s.pending.push(curl_failed(id, .Protocol, "libcurl did not start"))
+        return
+    }
+    let pool: u32 = if req.pool is .Dedicated { 0 } else { 1 }
+    let code = Native.start(
+        s.ctx,
+        id,
+        pool,
+        req.url,
+        lines ?? std.bytes.Bytes.new(),
+        if req.range.is_some() { 1 } else { 0 },
+        span.start,
+        span.end,
+        if_range,
+        edge_ip,
+        if req.allow_compression { 1 } else { 0 },
+    )
+    if code != 0 {
+        s.pending.push(curl_failed(id, curl_error_kind(code), "libcurl refused the request"))
+        return
+    }
+    let running = Native.running(s.ctx, 0)
+    if running > s.workers {
+        s.workers = running
+        Native.set_workers(s.ctx, running)
+    }
+}
+
+priv fn curl_event_id(ev: transport.Event) -> u64 {
+    match ev {
+        .Head { id, .. } => id,
+        .Body { id, .. } => id,
+        .Done(id) => id,
+        .Failed { id, .. } => id,
+    }
+}
+
+priv fn curl_cancel(mut s: CurlState, id: u64) needs { Native } {
+    s.pending.retain({ ev => curl_event_id(ev) != id })
+    if s.ctx != 0 { Native.cancel(s.ctx, id) }
+}
+
+/// The values of `BDM_CURL_BAD_URL` and up.
+priv fn curl_error_kind(code: u32) -> transport.ErrorKind {
+    match code {
+        1 => .BadUrl,
+        2 => .Resolve,
+        3 => .Connect,
+        4 => .Tls,
+        5 => .Timeout,
+        6 => .Reset,
+        _ => .Protocol,
+    }
+}
+
+priv fn curl_poll(mut s: CurlState, timeout_ms: u64, mut out: transport.Batch) needs { Native, std.sys.Clock } {
+    out.clear()
+    let pending = std.mem.take(mut s.pending)
+    out.events.append_move(move pending)
+    let wait = if out.events.is_empty() { std.num.min(timeout_ms, CURL_MAX_WAIT_MS) } else { 0 }
+    if s.ctx == 0 {
+        if wait > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000_000).to_i64() }) }
+    } else {
+        curl_receive(mut s, wait.to_u32(), CURL_BATCH_BYTES, mut out)
+    }
+    out.now_ns = std.sys.Clock.now()
+}
+
+priv fn curl_receive(mut s: CurlState, wait_ms: u32, data_cap: u64, mut out: transport.Batch) needs { Native } {
+    if s.raw.is_empty() {
+        s.raw = Vec.filled(CURL_EVENTS, CurlEvent {})
+        s.text.resize(CURL_TEXT_BYTES, 0)
+    }
+    let data_len: u64 = 0
+    let count = Native.poll(
+        s.ctx,
+        wait_ms,
+        data_cap,
+        mut s.raw.slice_mut(0, CURL_EVENTS),
+        mut s.text.slice_mut(0, CURL_TEXT_BYTES),
+        mut data_len,
+    )
+    if data_len > 0 {
+        out.data.resize(data_len, 0)
+        Native.take(s.ctx, mut out.data.slice_mut(0, data_len))
+    }
+    for i in 0..count.to_u64() {
+        let ev = s.raw[i]
+        match ev.kind {
+            CURL_HEAD => {
+                s.http_version = ev.http_version
+                out.events.push(.Head { id: ev.id, head: curl_head(ev.code, curl_text(s.text, ev)) })
+            },
+            CURL_BODY => out.events.push(.Body { id: ev.id, from: ev.from, len: ev.len }),
+            CURL_DONE => out.events.push(.Done(ev.id)),
+            _ => out.events.push(curl_failed(ev.id, curl_error_kind(ev.code), curl_text(s.text, ev))),
+        }
+    }
+}
+
+priv fn curl_text(text: std.bytes.Bytes, ev: CurlEvent) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(text.view_range(ev.from, ev.from + ev.len))
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// `text` is the peer address on one line, then one line per header.
+priv fn curl_head(status: u32, text: str) -> transport.Head {
+    let lines = text.lines()
+    let head = transport.Head { status: status.to_u16(), peer_ip: lines[0].clone() }
+    for k in 1..lines.len() {
+        let line: view str = lines[k].trim_view()
+        let colon = line.find(":") ?? continue
+        let name: view str = line[..colon]
+        let field: view str = line[colon + 1..]
+        head.headers.push(engine.Header { name: name.to_owned(), value: field.trim_view().to_owned() })
+    }
+    head
+}
+/// Gets one URL (default `https://curl.se/`), discards the body and prints what happened.
+/// A second argument is the address to connect to.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let url = if args.is_empty() { "https://curl.se/" } else { args[0].clone() }
+    let s = CurlState {}
+    let batch = transport.Batch {}
+    let status: u16 = 0
+    let bytes: u64 = 0
+    let peer = ""
+    let problem = ""
+    let open = true
+    let begun = std.sys.Clock.now()
+    provide { Native } {
+        curl_start(mut s, 1, transport.Request {
+            url,
+            edge_ip: if args.len() > 1 { .Some(args[1].clone()) } else { .None },
+        })
+        while open {
+            curl_poll(mut s, 1000, mut batch)
+            for ev in batch.events {
+                match ev {
+                    .Head { head, .. } => {
+                        status = head.status
+                        peer = head.peer_ip.clone()
+                    },
+                    .Body { len, .. } => { bytes += len },
+                    .Done(_) => { open = false },
+                    .Failed { error, .. } => {
+                        problem = "${error.kind}: ${error.detail}"
+                        open = false
+                    },
+                }
+            }
+        }
+        curl_close(mut s)
+    }
+    let ms = std.num.max((batch.now_ns - begun) / 1_000_000, 1)
+    std.sys.Stdio.eprintln("status=$status http=${s.http_version} peer=$peer bytes=$bytes ms=$ms mib_per_s=${bytes * 1000 / ms / 1_048_576} $problem")
+    if status == 200 && problem.is_empty() { 0 } else { 1 }
+}

@@ -1,0 +1,50 @@
+namespace transport.curl
+
+const DNS_LIMIT_NS: u64 = 15_000_000_000
+
+priv fn dns_wait(host: str) -> Vec<str> needs { transport.Resolver, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    let found = transport.Resolver.addresses(host)
+    while found.is_none() {
+        assert std.sys.Clock.now() - begun < DNS_LIMIT_NS
+        found = transport.Resolver.addresses(host)
+    }
+    found ?? []
+}
+
+test "localhost resolves and names compare without case" {
+    provide { std.sys.Host, NativeDns, Dns } {
+        assert transport.Resolver.addresses("localhost").is_none()
+        transport.Resolver.lookup("localhost")
+        transport.Resolver.lookup("localhost")
+        let found = dns_wait("localhost")
+        assert found.contains("127.0.0.1") || found.contains("::1")
+        for i in 0..found.len() {
+            for k in 0..i { assert found[i] != found[k] }
+        }
+        let upper = transport.Resolver.addresses("LOCALHOST") ?? []
+        assert upper.len() == found.len() && upper[0] == found[0]
+    }
+}
+
+test "hosts that do not exist and bad names give an empty list" {
+    provide { std.sys.Host, NativeDns, Dns } {
+        for host in ["no-such-host.invalid", "", "localhost\0.example", "a b"] {
+            transport.Resolver.lookup(host)
+            assert dns_wait(host).is_empty()
+        }
+    }
+}
+
+test "closing during 100 lookups returns at once and frees everything" {
+    provide { std.sys.Host, NativeDns } {
+        let begun = std.sys.Clock.now()
+        provide { Dns } {
+            for i in 0..100 { transport.Resolver.lookup("host-$i.invalid") }
+            assert NativeDns.alive() > 0
+        }
+        assert std.sys.Clock.now() - begun < 1_000_000_000
+        // Each running lookup holds the context, so 0 also means that no worker is left.
+        while NativeDns.alive() > 0 { assert std.sys.Clock.now() - begun < DNS_LIMIT_NS }
+    }
+}

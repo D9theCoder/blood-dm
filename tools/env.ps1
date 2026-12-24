@@ -35,3 +35,15 @@ if (Test-Path -LiteralPath (Join-Path $sdk ".version")) {
     $env:INCLUDE = @("$msvc\include", "$sdk\Include\ucrt", "$sdk\Include\um", "$sdk\Include\shared", "$sdk\Include\winrt") -join ";"
     $env:LIB = @("$msvc\lib\x64", "$sdk\Lib\ucrt\x64", "$sdk\Lib\um\x64") -join ";"
 }
+
+# transport.curl needs this libcurl to compile, to link and to run. A Blood manifest cannot name
+# folders outside its package. INCLUDE and LIB replace the default folders when they are set, so
+# this works only together with the SDK from setup-winsdk.ps1.
+$curl = Join-Path (Split-Path -Parent $PSScriptRoot) "third_party\build\curl"
+if (Test-Path -LiteralPath (Join-Path $curl ".version")) {
+    if ($env:INCLUDE -and $env:LIB) {
+        if (($env:INCLUDE -split ";") -notcontains "$curl\include") { $env:INCLUDE = "$env:INCLUDE;$curl\include" }
+        if (($env:LIB -split ";") -notcontains "$curl\lib") { $env:LIB = "$env:LIB;$curl\lib" }
+    }
+    if (($env:Path -split ";") -notcontains "$curl\dll") { $env:Path = "$curl\dll;$env:Path" }
+}

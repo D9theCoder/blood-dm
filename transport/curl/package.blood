@@ -1,0 +1,16 @@
+/// The `Transport` service over libcurl, and the `Resolver` service over the DNS of Windows. Run tools/setup-curl.ps1 once before you build it.
+/// tools/env.ps1 tells the compiler and linker where that copy of libcurl is.
+Package {
+    name: "transport.curl"
+    entry: "transport.curl.main"
+    deps: [Dep { name: "engine" }, Dep { name: "transport" }]
+    test_deps: [Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["bdm_curl_*", "bdm_dns_*"]
+        windows: Link {
+            c_sources: ["c/bdm_curl.c", "c/bdm_dns.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["libcurl", "kernel32", "ws2_32"]
+        }
+    }
+}

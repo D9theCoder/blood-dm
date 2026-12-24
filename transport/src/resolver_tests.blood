@@ -1,0 +1,12 @@
+namespace transport
+
+test "a fixed resolver answers every host at once" {
+    let list: Vec<str> = ["192.0.2.1", "2001:db8::1"]
+    provide { Resolver.Fixed(list) } {
+        for host in ["a.example", "b.example"] {
+            Resolver.lookup(host)
+            let found = Resolver.addresses(host) ?? []
+            assert found.len() == 2 && found[0] == "192.0.2.1" && found[1] == "2001:db8::1"
+        }
+    }
+}

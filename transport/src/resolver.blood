@@ -1,0 +1,15 @@
+namespace transport
+
+/// Finds the addresses of a host without blocking the download loop.
+pub service Resolver {
+    /// Starts a lookup, or does nothing when `host` is known or in progress.
+    fn lookup(host: str) -> ();
+    /// `.None` while the lookup runs. Empty when it failed.
+    fn addresses(host: str) -> Option<Vec<str>>;
+}
+
+/// Gives every host the same addresses at once. For tests.
+pub layer Resolver.Fixed(list: view Vec<str>): Resolver {
+    fn lookup(host: str) -> () {}
+    fn addresses(host: str) -> Option<Vec<str>> { .Some(list.to_owned()) }
+}

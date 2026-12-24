@@ -22,13 +22,14 @@ See [PRODUCT.md](PRODUCT.md) for the full specification, design tradeoffs, and p
 - **Visual Studio Build Tools:** C++ desktop workload
 - **Windows SDK:** `10.0.26100` or newer. `pkg/ui` in Blood `0.0.21` does not compile against `10.0.19041` (its `d3d12.h` has the old C signature of `ID3D12DescriptorHeap_Get*HandleForHeapStart`). `tools/setup-winsdk.ps1` installs a pinned, hash-checked copy inside the repository without admin rights.
 - **Runtime Media Tools (for Phase 4+):** `ffmpeg.exe` (required for HLS/DASH remuxing), `yt-dlp.exe` (optional fallback)
-- **Transport Library (for Phase 2+):** `libcurl` (x64 Windows build + headers; BoringSSL/OpenSSL + `nghttp3`/`ngtcp2` for HTTP/3)
+- **Transport Library:** the official `libcurl` build for Windows x64 from curl.se (HTTP/2, HTTP/3). `tools/setup-curl.ps1` installs a pinned, hash-checked copy inside the repository without admin rights.
 
 ## Build & Test
 
 ```powershell
 pwsh -File tools/setup-winsdk.ps1   # once; skip if SDK 10.0.26100+ is your default
-. .\tools\env.ps1                   # each session: puts Blood, LLVM and that SDK in the environment
+pwsh -File tools/setup-curl.ps1     # once
+. .\tools\env.ps1                   # each session: puts Blood, LLVM, that SDK and libcurl in the environment
 
 blood check
 blood lint

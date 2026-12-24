@@ -1,0 +1,399 @@
+namespace transport.curl
+
+const TEST_LIMIT_NS: u64 = 10_000_000_000
+const TEST_RING_BYTES: u64 = 2_097_152
+
+priv struct TestReply {
+    priv status: u16 = 0
+    priv headers: Vec<engine.Header> = []
+    priv peer_ip: str = ""
+    priv body_len: u64 = 0
+    priv wrong: u64 = 0
+    priv done: bool = false
+    priv failed: Option<transport.ErrorKind> = .None
+    priv detail: str = ""
+    priv events: u64 = 0
+}
+
+priv fn test_url(port: u16) -> str { "http://127.0.0.1:$port/file" }
+
+priv fn test_header(r: TestReply, name: str) -> str {
+    for h in r.headers {
+        if h.name.eq_ignore_ascii_case(name) { return h.value.clone() }
+    }
+    ""
+}
+
+/// Compares body bytes with the served file as they arrive. Request `i` starts at `starts[i]`.
+priv fn test_note(mut replies: Vec<TestReply>, starts: Vec<u64>, batch: transport.Batch) -> u64 {
+    let ended: u64 = 0
+    for ev in batch.events {
+        let id = curl_event_id(ev)
+        assert id < replies.len() && !replies[id].done && replies[id].failed.is_none()
+        replies[id].events += 1
+        match ev {
+            .Head { head, .. } => {
+                assert replies[id].events == 1
+                replies[id].status = head.status
+                replies[id].headers = head.headers.clone()
+                replies[id].peer_ip = head.peer_ip.clone()
+            },
+            .Body { from, len, .. } => {
+                assert replies[id].events > 1 && len > 0
+                let bytes = batch.data.view_range(from, from + len)
+                let at = starts[id] + replies[id].body_len
+                let wrong: u64 = 0
+                for i in 0..len {
+                    if bytes[i] != loopback.body_byte(at + i) { wrong += 1 }
+                }
+                replies[id].wrong += wrong
+                replies[id].body_len += len
+            },
+            .Done(_) => {
+                assert replies[id].events > 1
+                replies[id].done = true
+                ended += 1
+            },
+            .Failed { error, .. } => {
+                replies[id].failed = .Some(error.kind)
+                replies[id].detail = error.detail.clone()
+                ended += 1
+            },
+        }
+    }
+    ended
+}
+
+/// Polls until one request per start offset, numbered from 0, has ended.
+priv fn test_collect(starts: Vec<u64>) -> Vec<TestReply> needs { transport.Transport, std.sys.Clock } {
+    let replies: Vec<TestReply> = []
+    for _ in starts { replies.push(TestReply {}) }
+    let batch = transport.Batch {}
+    let begun = std.sys.Clock.now()
+    let last = begun
+    let ended: u64 = 0
+    while ended < starts.len() {
+        assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+        transport.Transport.poll(100, mut batch)
+        assert batch.data.len() <= CURL_BATCH_BYTES && batch.now_ns >= last
+        last = batch.now_ns
+        ended += test_note(mut replies, starts, batch)
+    }
+    replies
+}
+
+test "a whole file arrives unchanged from both pools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 5_000_003 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            transport.Transport.start(1, transport.Request { url: test_url(port), pool: .Multiplexed })
+            let r = test_collect([0, 0])
+            stop.store(true, .Release)
+            let stats = server.join()?
+            for reply in r {
+                assert reply.status == 200 && reply.done
+                assert reply.peer_ip == "127.0.0.1"
+                assert test_header(reply, "etag") == "\"v1\""
+                assert test_header(reply, "content-length") == "5000003"
+                assert reply.body_len == 5_000_003 && reply.wrong == 0
+            }
+            assert stats.requests == 2 && stats.connections == 2
+        }
+    }
+}
+
+test "parallel ranges use their own connections and later requests use them again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 4_000_000, first_byte_ms: 50 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            for round in 0..3 {
+                for i in 0..4 {
+                    let start = i * 1_000_000
+                    transport.Transport.start(i, transport.Request {
+                        url: test_url(port),
+                        range: .Some(engine.Span {
+                            start,
+                            end: if i == 3 { engine.UNKNOWN_END } else { start + 1_000_000 },
+                        }),
+                        if_range: if round == 0 { .Some("\"v1\"") } else { .None },
+                    })
+                }
+                let r = test_collect([0, 1_000_000, 2_000_000, 3_000_000])
+                for reply in r {
+                    assert reply.status == 206 && reply.done
+                    assert reply.body_len == 1_000_000 && reply.wrong == 0
+                }
+                assert test_header(r[1], "content-range") == "bytes 1000000-1999999/4000000"
+                assert test_header(r[3], "content-range") == "bytes 3000000-3999999/4000000"
+            }
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert stats.requests == 12 && stats.connections == 4 && stats.peak_active == 4
+        }
+    }
+}
+
+test "a full ring pauses the transfer and the rest arrives later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 67_108_864 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let s = CurlState {}
+            let batch = transport.Batch {}
+            let replies: Vec<TestReply> = [TestReply {}]
+            curl_start(mut s, 0, transport.Request { url: test_url(port) })
+            let begun = std.sys.Clock.now()
+            let peak: u64 = 0
+            // Room for no body bytes: libcurl keeps running while nobody reads.
+            while std.sys.Clock.now() - begun < 1_000_000_000 {
+                batch.clear()
+                curl_receive(mut s, 50, 0, mut batch)
+                let _ = test_note(mut replies, [0], batch)
+                peak = std.num.max(peak, Native.buffered(s.ctx))
+            }
+            assert replies[0].status == 200 && replies[0].body_len == 0 && !replies[0].done
+            assert peak <= TEST_RING_BYTES && peak > TEST_RING_BYTES - 524_288
+            assert Native.buffered(s.ctx) == peak
+            let ended: u64 = 0
+            while ended == 0 {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                curl_poll(mut s, 100, mut batch)
+                ended = test_note(mut replies, [0], batch)
+                assert Native.buffered(s.ctx) <= TEST_RING_BYTES
+            }
+            curl_close(mut s)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            assert replies[0].done && replies[0].body_len == 67_108_864 && replies[0].wrong == 0
+        }
+    }
+}
+
+test "each edge address has its own connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (one, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move two)
+        std.sys.Net.set_nonblocking(two, true)?
+        let options = loopback.ServerOptions { size: 100 }
+        scope {
+            let first = fork { loopback.serve(one, options, stop)? }
+            let second = fork { loopback.serve(two, options, stop)? }
+            // Both run at once, because the pool keeps as many idle connections as it had workers.
+            let ips = ["127.0.0.1", "127.0.0.2"]
+            for _ in 0..3 {
+                for id in 0..2 {
+                    transport.Transport.start(id, transport.Request {
+                        url: "http://bücher.invalid:$port/file",
+                        edge_ip: .Some(ips[id].clone()),
+                    })
+                }
+                let r = test_collect([0, 0])
+                for id in 0..2 {
+                    assert r[id].status == 200 && r[id].done && r[id].peer_ip == ips[id]
+                }
+            }
+            transport.Transport.start(0, transport.Request { url: "http://bücher.invalid:$port/file" })
+            let without = test_collect([0])
+            stop.store(true, .Release)
+            let first_ended = first.join()
+            let b = second.join()?
+            let a = first_ended?
+            assert a.requests == 3 && b.requests == 3
+            assert a.connections == 1 && b.connections == 1
+            assert without[0].failed == .Some(.Resolve)
+        }
+    }
+}
+test "redirects are not followed and an old validator gets the whole file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 5000, etag: "\"v2\"" }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            transport.Transport.start(0, transport.Request { url: "http://127.0.0.1:$port/redirect" })
+            transport.Transport.start(1, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 100, end: 200 }),
+                if_range: .Some("\"v1\""),
+            })
+            let r = test_collect([0, 0])
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert r[0].status == 302 && r[0].done && test_header(r[0], "location") == "/file"
+            assert r[1].status == 200 && r[1].done && test_header(r[1], "etag") == "\"v2\""
+            assert r[1].body_len == 5000 && r[1].wrong == 0
+            assert stats.requests == 2
+        }
+    }
+}
+
+test "requests above max_active get a 429 with Retry-After" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions {
+            size: 1_048_576,
+            paces: [loopback.Pace { bps: 2_097_152 }],
+            max_active: 2,
+            retry_after_s: .Some(3),
+        }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            for id in 0..3 { transport.Transport.start(id, transport.Request { url: test_url(port) }) }
+            let replies = test_collect([0, 0, 0])
+            stop.store(true, .Release)
+            let stats = server.join()?
+            let busy: u64 = 0
+            for r in replies {
+                assert r.done
+                if r.status == 429 {
+                    busy += 1
+                    assert test_header(r, "retry-after") == "3"
+                } else {
+                    assert r.status == 200 && r.body_len == 1_048_576 && r.wrong == 0
+                }
+            }
+            assert busy == 1 && stats.busy == 1
+        }
+    }
+}
+
+test "a refused port fails with Connect" {
+    provide { std.sys.Host, Native, Client } {
+        let (listener, port) = loopback.listen()?
+        std.sys.Net.close_quiet(move listener)
+        transport.Transport.start(0, transport.Request { url: test_url(port) })
+        let r = test_collect([0])
+        assert r[0].events == 1 && r[0].failed == .Some(.Connect)
+        assert !r[0].detail.is_empty()
+    }
+}
+
+test "after a cancel nothing more arrives and new requests work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions {
+            size: 50_000_000,
+            paces: [loopback.Pace { bps: 10_000_000 }, loopback.Pace {}],
+        }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            transport.Transport.start(9, transport.Request { url: test_url(port) })
+            let batch = transport.Batch {}
+            let begun = std.sys.Clock.now()
+            let got: u64 = 0
+            while got == 0 {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                transport.Transport.poll(100, mut batch)
+                got = batch.data.len()
+            }
+            transport.Transport.cancel(9)
+            transport.Transport.poll(100, mut batch)
+            assert batch.events.is_empty()
+            transport.Transport.start(0, transport.Request {
+                url: test_url(port),
+                range: .Some(engine.Span { start: 1000, end: 2_001_000 }),
+            })
+            let r = test_collect([1000])
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert r[0].status == 206 && r[0].body_len == 2_000_000 && r[0].wrong == 0
+            // The cancelled connection was closed, not kept for the next request.
+            assert stats.connections == 2 && stats.body_bytes < 20_000_000
+        }
+    }
+}
+
+test "bad requests are refused before they reach a server" {
+    provide { std.sys.Host, Native, Client } {
+        let bad = [
+            engine.Header { name: "X-A", value: "1\r\nX-B: 2" },
+            engine.Header { name: "X-A\nX-B", value: "1" },
+            engine.Header { name: "X-A", value: "1\0" },
+            engine.Header { name: "X-A: 1", value: "2" },
+        ]
+        let n = bad.len()
+        for i in 0..n {
+            transport.Transport.start(i, transport.Request { url: "http://127.0.0.1:1/", headers: [bad[i].clone()] })
+        }
+        transport.Transport.start(n, transport.Request { url: "http://127.0.0.1:1/", if_range: .Some("a\r\nb") })
+        transport.Transport.start(n + 1, transport.Request {
+            url: "http://127.0.0.1:1/",
+            range: .Some(engine.Span { start: 5, end: 5 }),
+        })
+        transport.Transport.start(n + 2, transport.Request { url: "ftp://127.0.0.1/file" })
+        transport.Transport.start(n + 3, transport.Request { url: "http://127.0.0.1:1/a b" })
+        transport.Transport.start(n + 4, transport.Request { url: "http://127.0.0.1:1/\r\nX: 1" })
+        transport.Transport.start(99, transport.Request { url: "a\nb" })
+        transport.Transport.cancel(99)
+        let starts = Vec.filled(n + 5, 0u64)
+        let r = test_collect(starts)
+        for i in 0..n + 5 {
+            assert r[i].events == 1
+            assert r[i].failed == .Some(if i < n + 2 { .Protocol } else { .BadUrl })
+        }
+    }
+}
+
+/// Answers one request with `reply`, closes the connection and returns the request.
+priv fn test_answer_once(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 65_536)?
+    std.sys.Net.send(fd, std.bytes.of_str(reply))?
+    std.bytes.Bytes.into_str_lossy(move rx)
+}
+
+test "the wire request is exact, 1xx heads are skipped and a short body fails with Reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let early = "HTTP/1.1 103 Early Hints\r\nX-Early: 1\r\n\r\n"
+        let reply = "${early}HTTP/1.1 200 OK\r\nX-Late:  2 \r\nContent-Length: 10\r\n\r\n"
+        scope {
+            let server = fork { test_answer_once(listener, reply)? }
+            transport.Transport.start(0, transport.Request {
+                // Only edge_ip can make this name work.
+                url: "http://edge.invalid:$port/file",
+                headers: [
+                    engine.Header { name: "X-One", value: "a b" },
+                    engine.Header { name: "X-Empty", value: "" },
+                ],
+                range: .Some(engine.Span { start: 7, end: engine.UNKNOWN_END }),
+                if_range: .Some("\"v1\""),
+                edge_ip: .Some("127.0.0.1"),
+            })
+            let r = test_collect([0])
+            let sent = server.join()?
+            assert sent.starts_with("GET /file HTTP/1.1\r\nHost: edge.invalid:$port\r\n")
+            assert sent.contains("\r\nX-One: a b\r\n") && sent.contains("\r\nX-Empty:\r\n")
+            assert sent.contains("\r\nRange: bytes=7-\r\n") && sent.contains("\r\nIf-Range: \"v1\"\r\n")
+            assert sent.contains("\r\nAccept-Encoding: identity\r\n")
+            assert r[0].status == 200 && r[0].peer_ip == "127.0.0.1"
+            assert test_header(r[0], "x-late") == "2" && test_header(r[0], "x-early") == ""
+            assert r[0].failed == .Some(.Reset)
+        }
+    }
+}

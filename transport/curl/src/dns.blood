@@ -1,0 +1,38 @@
+namespace transport.curl
+
+/// Room for 16 addresses, one per line.
+const DNS_TEXT_BYTES: u64 = 1088
+
+/// The C side. Public only because a program has to provide it; nothing else should call it.
+pub extern service NativeDns {
+    fn open() -> u64 = "bdm_dns_open";
+    fn close(ctx: u64) -> () = "bdm_dns_close";
+    fn lookup(ctx: u64, host: [u8]) -> () = "bdm_dns_lookup";
+    fn get(ctx: u64, host: [u8], mut text: [u8]) -> i64 = "bdm_dns_get";
+    fn alive() -> u32 = "bdm_dns_alive";
+}
+
+/// The DNS of Windows, on worker threads. An answer, also an empty one, is known for 60 seconds;
+/// then `addresses` gives `.None` until the next `lookup`. Provide it together with `NativeDns`.
+pub layer Dns: transport.Resolver needs { NativeDns } {
+    let ctx: u64 = dns_open()
+    defer dns_close(ctx)
+
+    fn lookup(host: str) -> () { NativeDns.lookup(ctx, host) }
+    fn addresses(host: str) -> Option<Vec<str>> { dns_addresses(ctx, host) }
+}
+
+// A layer step cannot call a foreign service itself.
+priv fn dns_open() -> u64 needs { NativeDns } { NativeDns.open() }
+
+priv fn dns_close(ctx: u64) needs { NativeDns } { NativeDns.close(ctx) }
+
+priv fn dns_addresses(ctx: u64, host: str) -> Option<Vec<str>> needs { NativeDns } {
+    let text = std.bytes.Bytes.zeroed(DNS_TEXT_BYTES)
+    let len = NativeDns.get(ctx, host, mut text.slice_mut(0, DNS_TEXT_BYTES))
+    if len < 0 { return .None }
+    text.truncate(len.to_u64())
+    let lines = std.bytes.Bytes.into_str_lossy(move text).lines()
+    lines.retain({ line => !line.is_empty() })
+    .Some(lines)
+}
