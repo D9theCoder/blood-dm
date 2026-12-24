@@ -254,6 +254,27 @@ test "a lower maximum stops surplus workers at once and loses no byte range" {
     assert s.active_workers() == 1 && more.is_empty()
 }
 
+test "the unclaimed span is the last gap between saved bytes and running workers" {
+    verify.property(seed: 31, trials: 400) { mut t =>
+        let s = Scheduler.new(SchedulerOptions {})
+        let claimed = SpanSet.new()
+        for _ in 0..t.pick(6) {
+            let start = t.uint_span(0, 100)
+            let span = Span { start, end: start + t.uint_span(0, 25) }
+            let _ = s.done.add(span)
+            let _ = claimed.add(span)
+        }
+        for _ in 0..t.pick(6) {
+            let pos = t.uint_span(0, 100)
+            let role: Role = if t.pick(4) == 0 { .Idle } else { .Owner }
+            let w = Worker { role, pos, end: pos + t.uint_span(0, 25), meter: Meter.new(0) }
+            if role != .Idle { let _ = claimed.add(Span { start: w.pos, end: w.end }) }
+            s.workers.push(w)
+        }
+        unclaimed(s, 100) == claimed.last_gap(100)
+    }
+}
+
 test "fair shares let both workers finish together" {
     // 9 MiB left, 1 and 2 MiB/s: the thief takes 6 MiB and both need 3 s.
     let share = fair_share(9 * SCHED_MIB, SCHED_MIB.to_f64(), (2 * SCHED_MIB).to_f64(), 0.0)

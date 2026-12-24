@@ -605,6 +605,21 @@ priv fn file_name(path: str) -> str {
     path[from..].clone()
 }
 
+priv fn host_of(r: store.Record) -> Option<str> {
+    let origin = engine.parse_origin(r.source_url) ?? return .None
+    .Some(origin.host)
+}
+
+/// Keeps what run `j` of entry `i` showed about its host. Under a speed limit it shows the limit instead.
+priv fn learn(q: Queue, mut s: store.Store, j: u64, i: u64) needs { Services } {
+    if q.runs[j].workers < q.runs[j].full || q.bucket.rate != 0 || q.entries[i].bucket.rate != 0 { return }
+    let .Some(host) = host_of(q.entries[i].record) else { return }
+    for d in q.runs[j].work.files {
+        // The next download only starts more slowly without it.
+        if d.policy().learned() is .Some(what) { let _ = (try s.learn(host, what, now_ms())).is_ok() }
+    }
+}
+
 /// Books the end of run `j` and frees its place.
 priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
     needs { Services } {
@@ -625,6 +640,7 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
                     q.entries[i].record.sha256 = system.sha256_from_repr_digest(value) ?? ""
                 }
             }
+            learn(q, mut s, j, i)
             begin_check(mut q, i)
             // Not every volume can keep the mark, and the file is fine without it.
             if q.mark { let _ = system.WebMark.mark(path, q.entries[i].record.source_url, q.entries[i].record.page_url) }
@@ -763,7 +779,10 @@ priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
     q.entries[i].record.error = ""
     persist(mut q, mut s, now_ns, i)
 
-    let options = engine.SchedulerOptions { concurrency: worker_options(q, i) }
+    // Without the database there is only nothing to start from.
+    let known_host: Option<engine.Learned> = .None
+    if host_of(q.entries[i].record) is .Some(host) { known_host = (try s.learned(host, now_ms())).ok() ?? .None }
+    let options = engine.SchedulerOptions { concurrency: worker_options(q, i).after(known_host) }
     let job = job_of(q, q.entries[i])
     let done = q.entries[i].done.clone()
     let total = done.total()

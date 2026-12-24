@@ -123,6 +123,9 @@ pub fn Scheduler.resume(options: SchedulerOptions, size: Option<u64>, move done:
 
 pub fn Scheduler.done(s: Scheduler) -> view SpanSet { s.done }
 
+/// What this download can tell the next one from the same host.
+pub fn Scheduler.learned(s: Scheduler) -> Option<Learned> { if s.solo { .None } else { s.concurrency.learned() } }
+
 pub fn Scheduler.size(s: Scheduler) -> Option<u64> { s.size }
 
 pub fn Scheduler.active_workers(s: Scheduler) -> u32 {
@@ -314,11 +317,26 @@ priv fn restart(mut s: Scheduler, now_ns: u64, cause: Failure, mut out: Vec<Comm
 
 /// A missing span that no worker is fetching, preferring the end of the file.
 priv fn unclaimed(s: Scheduler, size: u64) -> Option<Span> {
-    let claimed = s.done.clone()
-    for w in s.workers {
-        if w.role != .Idle { let _ = claimed.add(Span { start: w.pos, end: w.end }) }
+    let spans = s.done.spans()
+    let left = spans.len()
+    let end = size
+    while end > 0 {
+        while left > 0 && spans[left - 1].start >= end { left -= 1 }
+        // The end of the last taken byte before `end`, or where the taken span begins that reaches `end`.
+        let start: u64 = 0
+        let taken: Option<u64> = .None
+        if left > 0 {
+            start = spans[left - 1].end
+            if start >= end { taken = .Some(spans[left - 1].start) }
+        }
+        for w in s.workers {
+            if w.role == .Idle || w.pos >= std.num.min(w.end, end) { continue }
+            if w.end >= end { taken = .Some(std.num.min(taken ?? w.pos, w.pos)) } else { start = std.num.max(start, w.end) }
+        }
+        let .Some(before) = taken else { return .Some(Span { start, end }) }
+        end = before
     }
-    claimed.last_gap(size)
+    .None
 }
 
 priv fn is_hedged(s: Scheduler, i: u64) -> bool {
@@ -343,12 +361,13 @@ priv fn slowest(s: Scheduler, now_ns: u64) -> Option<u64> {
     found
 }
 
-/// Gives the idle worker `thief` something useful to do. Returns whether it started a request.
-priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Vec<Command>) -> bool {
+/// Gives the idle worker `thief` something useful to do: a part of the missing span `free`, or else help for the
+/// owner `behind`. Returns whether it started a request.
+priv fn assign(mut s: Scheduler, thief: u64, free: Option<Span>, behind: Option<u64>, size: u64, now_ns: u64, mut out: Vec<Command>) -> bool {
     let thief_bps = plan_bps(s, thief, now_ns)
     let delay = lead_ns(s, s.workers[thief].warm, thief_bps)
 
-    if unclaimed(s, size) is .Some(gap) {
+    if free is .Some(gap) {
         let len = lease_len(s, gap.len(), thief_bps)
         // A leftover smaller than half a lease would cost another request for little work.
         let cut = if s.solo || gap.len() <= len + len / 2 { gap.start } else { align_up(gap.end - len) }
@@ -357,7 +376,7 @@ priv fn assign(mut s: Scheduler, thief: u64, size: u64, now_ns: u64, mut out: Ve
     }
     if s.solo { return false }
 
-    let .Some(victim) = slowest(s, now_ns) else { return false }
+    let .Some(victim) = behind else { return false }
     let v_pos = s.workers[victim].pos
     let v_end = s.workers[victim].end
     let v_rest = v_end - v_pos
@@ -400,9 +419,9 @@ priv fn pick_idle(s: Scheduler, piece: u64, now_ns: u64) -> Option<u64> {
 }
 
 /// About how many bytes the next idle worker will get.
-priv fn next_piece(s: Scheduler, size: u64, now_ns: u64) -> u64 {
-    if unclaimed(s, size) is .Some(gap) { return std.num.min(gap.len(), s.options.max_lease) }
-    let .Some(victim) = slowest(s, now_ns) else { return s.options.min_split }
+priv fn next_piece(s: Scheduler, free: Option<Span>, behind: Option<u64>) -> u64 {
+    if free is .Some(gap) { return std.num.min(gap.len(), s.options.max_lease) }
+    let .Some(victim) = behind else { return s.options.min_split }
     remaining(s.workers[victim]) / 2
 }
 
@@ -412,9 +431,11 @@ priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     if now_ns < s.retry_at_ns || now_ns < s.concurrency.blocked_until_ns() { return }
     let target: u32 = if s.solo { 1 } else { s.concurrency.target() }
     while s.active_workers() < target {
-        let slot = pick_idle(s, next_piece(s, size, now_ns), now_ns) ?? s.workers.len()
+        let free = unclaimed(s, size)
+        let behind = if free.is_some() { Option<u64>.None } else { slowest(s, now_ns) }
+        let slot = pick_idle(s, next_piece(s, free, behind), now_ns) ?? s.workers.len()
         if slot == s.workers.len() { s.workers.push(Worker { meter: Meter.new(now_ns) }) }
-        if !assign(mut s, slot, size, now_ns, mut out) { return }
+        if !assign(mut s, slot, free, behind, size, now_ns, mut out) { return }
     }
 }
 

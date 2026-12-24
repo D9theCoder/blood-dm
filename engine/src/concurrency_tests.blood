@@ -230,6 +230,35 @@ test "concurrency: a lower maximum acts at once and a higher one starts a new cl
     assert wide.target() == 6
 }
 
+test "concurrency: a host that refused gets the proven count, another one at least the usual start" {
+    let usual = ConcurrencyOptions {}
+    assert usual.after(.None).start == 8 && !usual.after(.None).settled
+    assert usual.after(.Some(Learned { workers: 2, refused: false })).start == 8
+    assert usual.after(.Some(Learned { workers: 99, refused: false })).start == 32
+    let strict = usual.after(.Some(Learned { workers: 6, refused: true }))
+    assert strict.start == 6 && strict.settled
+    let small = ConcurrencyOptions { max: 4 }
+    assert small.after(.Some(Learned { workers: 6, refused: true })).start == 4
+
+    let c = Concurrency.new(strict)
+    let link = Link.new(1000)
+    // Half a window to settle and eight to hold.
+    run(mut link, mut c, 80)
+    assert c.target() == 6 && c.learned() == .Some(Learned { workers: 6, refused: true })
+    run(mut link, mut c, 20)
+    assert c.target() == 7 && c.learned() == .Some(Learned { workers: 6, refused: true })
+    c.on_busy(link.now, 7, .Some(1000))
+    assert c.target() == 6 && c.learned() == .Some(Learned { workers: 6, refused: true })
+}
+
+test "concurrency: only measured or refused counts are worth telling" {
+    let c = Concurrency.new(ConcurrencyOptions { start: 4 })
+    assert c.learned() is .None
+    let link = Link.new(9)
+    run(mut link, mut c, 19)
+    assert c.target() == 9 && c.learned() == .Some(Learned { workers: 9, refused: false })
+}
+
 test "concurrency: one burst of refusals backs off once" {
     let c = Concurrency.new(ConcurrencyOptions { start: 4 })
     c.on_busy(0, 4, .None)

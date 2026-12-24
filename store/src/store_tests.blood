@@ -248,7 +248,7 @@ test "reopening keeps everything, and a newer schema is refused" {
             assert s.list()? == [r.clone()]
             assert st_same(s.ranges(r.id)?, spans)
             assert s.get_setting("k")? == .Some("v")
-            let _ = s.db.exec("PRAGMA user_version = 3")?
+            let _ = s.db.exec("PRAGMA user_version = 4")?
         }
         assert st_open_error("/dm.db") == .Some(.Unsupported)
     }
@@ -262,6 +262,21 @@ priv fn st_survives(old: engine.SpanSet, want: engine.SpanSet) -> bool fails { b
         s.checkpoint(id, old)?
         s.checkpoint(id, want)?
         st_same(s.ranges(id)?, want)
+    }
+}
+
+test "what a host showed counts for a week" {
+    provide { std.sys.MemFs } {
+        let s = Store.open("/dm.db")?
+        defer Store.close(move s)
+        let six = engine.Learned { workers: 6, refused: true }
+        assert s.learned("a.example", 1000)? is .None
+        s.learn("a.example", engine.Learned { workers: 16, refused: false }, 1000)?
+        s.learn("a.example", six, 2000)?
+        assert s.learned("a.example", 1999 + ST_HOST_MS)? == .Some(six)
+        assert s.learned("a.example", 2000 + ST_HOST_MS)? is .None && s.learned("b.example", 2000)? is .None
+        s.learn("b.example", six, 2000 + ST_HOST_MS)?
+        assert st_int(s.db.query("SELECT count(*) FROM hosts")?, 0, 0)? == 1
     }
 }
 
@@ -324,7 +339,7 @@ test "a database of version 1 keeps its downloads" {
         {
             let db = bsqlite.Database.open_rw("/dm.db")?
             defer bsqlite.Database.close(move db)
-            let old = ST_SCHEMA.replace("user_version = 2", "user_version = 1")
+            let old = ST_SCHEMA.replace("user_version = 3", "user_version = 1").replace("CREATE TABLE hosts", "CREATE TABLE unused")
             for column in ["film", "sha256", "checked"] {
                 old = old.replace(",\n  $column TEXT NOT NULL DEFAULT ''", "")
                 assert !old.contains(column)

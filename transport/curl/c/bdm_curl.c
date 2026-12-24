@@ -17,6 +17,10 @@
 #define MAX_PEER 64
 #define MAX_WAITFDS 256
 #define SECOND_POOL_WAIT_MS 10
+#define H3_HOSTS 16
+#define MAX_HOST 256
+/* A QUIC transfer that is given up after this long without a byte counts as a failure of QUIC. */
+#define H3_SILENCE_MS 3000
 /* A round costs about the same for one packet as for many. When several transfers bring only a few
  * packets in a round, the sockets may fill for NAP_MS before the next one. A single transfer never
  * waits: on a fast line its socket buffer would be full long before. */
@@ -51,6 +55,11 @@ typedef struct transfer {
     long status;
     uint32_t http_version;
 
+    /* The host of an https URL on port 443, else empty. */
+    char host[MAX_HOST];
+    int asked_h3;
+    ULONGLONG heard_at;
+
     int finished;
     /* Its last event is out. Only announced body bytes keep it alive. */
     int reported;
@@ -69,6 +78,10 @@ struct context {
     /* NULL: no naps. */
     HANDLE timer;
     int trickle;
+    /* Hosts that offered HTTP/3. To try it anywhere else delays each new connection, because curl
+     * gives QUIC a head start over TCP. */
+    char h3_hosts[H3_HOSTS][MAX_HOST];
+    size_t h3_next;
     struct curl_waitfd fds[MAX_WAITFDS];
 };
 
@@ -125,10 +138,39 @@ static uint32_t error_kind(CURLcode code) {
     }
 }
 
+static char *find_h3(context *ctx, const char *host) {
+    for (size_t i = 0; *host && i < H3_HOSTS; i++) {
+        if (strcmp(ctx->h3_hosts[i], host) == 0) return ctx->h3_hosts[i];
+    }
+    return NULL;
+}
+
+/* Alt-Svc: h3=":443"; ma=86400. Another port or host would need an address of its own. */
+static void note_offer(transfer *t, const char *line, size_t len) {
+    static const char name[] = "alt-svc:";
+    static const char offer[] = "h3=\":443\"";
+    if (!*t->host || len < sizeof(name) - 1 || _strnicmp(line, name, sizeof(name) - 1) != 0) return;
+    for (size_t i = sizeof(name) - 1; i + sizeof(offer) - 1 <= len; i++) {
+        if (memcmp(line + i, offer, sizeof(offer) - 1) != 0) continue;
+        if (!find_h3(t->owner, t->host)) {
+            snprintf(t->owner->h3_hosts[t->owner->h3_next], MAX_HOST, "%s", t->host);
+            t->owner->h3_next = (t->owner->h3_next + 1) % H3_HOSTS;
+        }
+        return;
+    }
+}
+
+/* UDP may work badly on this network, so the next requests to the host use TCP. */
+static void forget_h3(transfer *t) {
+    char *known = t->asked_h3 ? find_h3(t->owner, t->host) : NULL;
+    if (known) *known = 0;
+}
+
 static size_t on_body(char *data, size_t size, size_t count, void *user) {
     transfer *t = user;
     size_t len = size * count;
     if (len > RING_BYTES) return CURL_WRITEFUNC_ERROR;
+    t->heard_at = GetTickCount64();
     size_t limit = t->held ? HELD_BYTES : RING_BYTES;
     if (t->ring_len + len > limit || t->owner->buffered + len > TOTAL_BYTES) {
         t->paused = 1;
@@ -184,6 +226,7 @@ static size_t on_header(char *data, size_t size, size_t count, void *user) {
         }
         return len;
     }
+    note_offer(t, data, len);
     /* The peer address and its LF share the text buffer with the head. */
     if (t->head_len + len + MAX_PEER > MAX_HEAD) {
         t->head_too_large = 1;
@@ -232,6 +275,7 @@ static void finish(transfer *t, CURLcode code) {
         t->error = BDM_CURL_PROTOCOL;
         snprintf(t->detail, sizeof(t->detail), "no response head");
     }
+    if (code != CURLE_OK) forget_h3(t);
     detach(t);
 }
 
@@ -277,6 +321,27 @@ static int set_address(transfer *t, const char *url, const char *ip) {
     curl_url_cleanup(parts);
     return ok;
 }
+/* HTTP/3 for a host that offered it. curl goes on over TCP when QUIC does not connect. */
+static int set_version(transfer *t, const char *url) {
+    CURLU *parts = curl_url();
+    char *scheme = NULL;
+    char *host = NULL;
+    char *port = NULL;
+    if (parts && curl_url_set(parts, CURLUPART_URL, url, 0) == CURLUE_OK &&
+        curl_url_get(parts, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && strcmp(scheme, "https") == 0 &&
+        curl_url_get(parts, CURLUPART_HOST, &host, 0) == CURLUE_OK && strlen(host) < MAX_HOST &&
+        curl_url_get(parts, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK && strcmp(port, "443") == 0) {
+        snprintf(t->host, sizeof(t->host), "%s", host);
+    }
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(port);
+    curl_url_cleanup(parts);
+    t->asked_h3 = t->pool == BDM_CURL_DEDICATED && find_h3(t->owner, t->host) != NULL;
+    long version = t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
+    return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, version) == CURLE_OK;
+}
+
 static int set_headers(transfer *t, char *lines, const char *if_range, int allow_compression) {
     char *line = lines;
     while (*line) {
@@ -307,7 +372,7 @@ static int set_options(transfer *t, const char *url, int allow_compression) {
            curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "http,https") == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
-           curl_easy_setopt(e, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS) == CURLE_OK &&
+           set_version(t, url) &&
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, 15000L) == CURLE_OK &&
@@ -378,6 +443,7 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
     t->id = id;
     t->pool = pool;
     t->easy = curl_easy_init();
+    t->heard_at = GetTickCount64();
 
     char *url_text = copy_text(url, url_len);
     char *header_text = copy_text(headers, headers_len);
@@ -434,6 +500,7 @@ void bdm_curl_cancel(uint64_t handle, uint64_t id) {
         transfer *t = *at;
         if (t->id == id) {
             *at = t->next;
+            if (!t->finished && !t->held && !t->paused && GetTickCount64() - t->heard_at > H3_SILENCE_MS) forget_h3(t);
             release(t);
             return;
         }

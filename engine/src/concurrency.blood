@@ -17,6 +17,27 @@ pub struct ConcurrencyOptions {
     pub max: u32 = 32
     pub window_ms: u64 = 1000
     pub gain: f64 = 0.05
+    /// The host refused more than `start` before, so the count does not double and stays for a while.
+    pub settled: bool = false
+}
+
+/// What a download can tell the next one from the same host.
+@derive(Copy, Eq, Show)
+pub struct Learned {
+    pub workers: u32
+    /// The host refused more.
+    pub refused: bool
+}
+
+/// Starts from what an earlier download learned, within the limits. A count that was only good, and not the
+/// most that the host takes, can raise the start but not lower it.
+pub fn ConcurrencyOptions.after(o: ConcurrencyOptions, known: Option<Learned>) -> ConcurrencyOptions {
+    let .Some(l) = known else { return o }
+    let next = o
+    let high = std.num.max(o.min, o.max)
+    next.start = std.num.clamp(if l.refused { l.workers } else { std.num.max(l.workers, o.start) }, o.min, high)
+    next.settled = l.refused
+    next
 }
 
 @derive(Copy)
@@ -43,6 +64,7 @@ pub struct Concurrency {
     priv next_up: bool
     /// No probe has failed and no server has refused yet.
     priv startup: bool
+    priv refused: bool
     priv baseline_bps: f64
     /// The first half window after a change is ramp-up and is not measured.
     priv settling: bool
@@ -64,12 +86,13 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
     let start = std.num.clamp(options.start, low, high)
     let window_ms = std.num.max(options.window_ms, 1)
     Concurrency {
-        options: ConcurrencyOptions { min: low, start, max: high, window_ms, gain: options.gain },
+        options: ConcurrencyOptions { min: low, start, max: high, window_ms, gain: options.gain, settled: options.settled },
         floor: low,
         target: start,
-        phase: .Hold { left: 1 },
+        phase: .Hold { left: if options.settled { HOLD_WINDOWS } else { 1 } },
         next_up: true,
-        startup: true,
+        startup: !options.settled,
+        refused: options.settled,
         baseline_bps: 0.0,
         settling: true,
         flat: 0,
@@ -85,6 +108,15 @@ pub fn Concurrency.new(options: ConcurrencyOptions) -> Concurrency {
 }
 
 pub fn Concurrency.target(c: Concurrency) -> u32 { c.target }
+
+/// The count that has proved itself, without a probe that still runs. `.None` before there is one.
+pub fn Concurrency.learned(c: Concurrency) -> Option<Learned> {
+    let workers = match c.phase {
+        .Hold { .. } => c.target
+        .Up { from, .. } | .Down { from } | .Startup { from } => from
+    }
+    if c.refused || c.baseline_bps > 0.0 { .Some(Learned { workers, refused: c.refused }) } else { .None }
+}
 
 /// Changes the highest count. More room starts a new climb from the present count.
 pub fn Concurrency.set_max(mut c: Concurrency, max: u32) {
@@ -147,6 +179,7 @@ pub fn Concurrency.on_busy(mut c: Concurrency, now_ns: u64, active: u32, retry_a
     let allowed = std.num.max(c.options.min, active.saturating_sub(1))
     let lowered = std.num.min(c.target, allowed)
     c.ceiling = lowered
+    c.refused = true
     c.ceiling_until_ns = now_ns.saturating_add(CEILING_NS)
     let asked = retry_after_ms ?? 0
     if asked > 0 {

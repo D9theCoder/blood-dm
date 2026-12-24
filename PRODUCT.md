@@ -68,6 +68,7 @@ Avoid wasting a round trip on a separate `HEAD` request before transferring, and
 - Run a closed-loop concurrency controller instead of fixed 8/16/32 connection limits.
 - Start conservatively (8 workers for large files) and periodically probe `+1` / `-1` worker counts over short measurement windows.
 - Scale up only when aggregate throughput improves beyond a minimum hysteresis threshold.
+- Remember per host name, for seven days, which worker count worked and whether the host refused more. The next download from it starts there. Keep only the name, never a path, a query, a cookie or a token.
 - Back off immediately on HTTP `429` / `503` (respecting `Retry-After`), `GOAWAY`, connection resets, or rising tail latency (leveraging `pkg/schedule` jittered backoff patterns).
 
 ### 3.4 Zero-Rebuild Windows NTFS Disk I/O & Write Coalescing (Eliminating IDM's Merge Stall)

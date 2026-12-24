@@ -1,6 +1,8 @@
 namespace store
 
-priv const ST_SCHEMA_VERSION: i64 = 2
+priv const ST_SCHEMA_VERSION: i64 = 3
+/// What a host showed may have changed after this long, and nobody needs an older list of hosts.
+priv const ST_HOST_MS: i64 = 7 * 24 * 3_600_000
 
 priv const ST_SCHEMA: str = """
 CREATE TABLE downloads(
@@ -31,15 +33,20 @@ CREATE TABLE ranges(
 CREATE INDEX ranges_download ON ranges(download_id);
 CREATE TABLE settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE session(id INTEGER PRIMARY KEY, running INTEGER NOT NULL);
+CREATE TABLE hosts(host TEXT PRIMARY KEY NOT NULL, workers INTEGER NOT NULL, refused INTEGER NOT NULL, seen_ms INTEGER NOT NULL);
 INSERT INTO session(id, running) VALUES(1, 0);
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 """
 
 priv const ST_FROM_1: str = """
 ALTER TABLE downloads ADD COLUMN film TEXT NOT NULL DEFAULT '';
 ALTER TABLE downloads ADD COLUMN sha256 TEXT NOT NULL DEFAULT '';
 ALTER TABLE downloads ADD COLUMN checked TEXT NOT NULL DEFAULT '';
-PRAGMA user_version = 2;
+"""
+
+priv const ST_FROM_2: str = """
+CREATE TABLE hosts(host TEXT PRIMARY KEY NOT NULL, workers INTEGER NOT NULL, refused INTEGER NOT NULL, seen_ms INTEGER NOT NULL);
+PRAGMA user_version = 3;
 """
 
 priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked FROM downloads"
@@ -62,7 +69,8 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
     let _ = db.exec("PRAGMA wal_autocheckpoint = 256")?
     if version < ST_SCHEMA_VERSION {
         db.transaction_immediate() { mut tx =>
-            let _ = tx.exec(if version == 0 { ST_SCHEMA } else { ST_FROM_1 })?
+            if version == 1 { let _ = tx.exec(ST_FROM_1)? }
+            let _ = tx.exec(if version == 0 { ST_SCHEMA } else { ST_FROM_2 })?
         }?
     }
     Store { db: move db }
@@ -169,6 +177,31 @@ pub fn Store.set_setting(mut s: Store, key: str, value: str) needs { std.sys.Fs 
         "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)],
     )?
+}
+
+/// What a download learned about `host`, unless that is too old.
+pub fn Store.learned(mut s: Store, host: str, now_ms: i64) -> Option<engine.Learned>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = s.db.query_params(
+        "SELECT workers, refused FROM hosts WHERE host = ? AND seen_ms > ?",
+        [bsqlite.OwnedVal.text(host), .Int(now_ms - ST_HOST_MS)],
+    )?
+    if rows.is_empty() { return .None }
+    let workers = st_int(rows, 0, 0)?
+    if workers < 1 || workers > 1000 { return .None }
+    .Some(engine.Learned { workers: workers.to_u32(), refused: st_int(rows, 0, 1)? != 0 })
+}
+
+/// Keeps what a download learned about `host`: only its name, never an address in it. Forgets what is too old.
+pub fn Store.learn(mut s: Store, host: str, what: engine.Learned, now_ms: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.db.transaction_immediate() { mut tx =>
+        let _ = tx.exec_params("DELETE FROM hosts WHERE seen_ms <= ?", [.Int(now_ms - ST_HOST_MS)])?
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO hosts(host, workers, refused, seen_ms) VALUES(?, ?, ?, ?)",
+            [bsqlite.OwnedVal.text(host), .Int(what.workers.to_i64()), .Int(if what.refused { 1 } else { 0 }), .Int(now_ms)],
+        )?
+    }?
 }
 
 /// Marks this session as running and returns whether the last one ended cleanly.

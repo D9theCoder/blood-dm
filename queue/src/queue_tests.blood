@@ -911,6 +911,33 @@ test "the settings for the programs reach the helper, also after a restart" {
     }
 }
 
+test "the next download from a strict host starts with the count that worked" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let first = test_page("a?key=private", 1, 24 * MIB)
+        first.uses = 5
+        transport.scripted.Script.page(first)
+        let busy = test_page("a?key=private", 1, 0)
+        busy.status = 429
+        busy.uses = 3
+        busy.headers.push(engine.Header { name: "Retry-After", value: "1" })
+        transport.scripted.Script.page(busy)
+        transport.scripted.Script.page(test_page("a?key=private", 1, 24 * MIB))
+        transport.scripted.Script.page(test_page("b", 1, 24 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = q.add(mut s, 0, test_add("a?key=private"))?
+        test_drain(mut q, mut s)?
+        assert s.learned("cdn.example", now_ms())? == .Some(engine.Learned { workers: 5, refused: true })
+        let before = transport.scripted.Script.seen().len()
+        let _ = q.add(mut s, q.now_ns, test_add("b"))?
+        test_run_ms(mut q, mut s, 200)?
+        assert transport.scripted.Script.seen().len() == before + 5
+    }
+}
+
 test "the end of the app stops a running check and an open question" {
     let hosts = test_no_hosts()
     let memory = film.Memory.new(true)
