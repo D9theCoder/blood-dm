@@ -8,7 +8,7 @@ priv fn detail(m: Model, p: Palette, item: queue.Item, inner: f32, h: f32, mut v
     v.col("detail", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, style }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, v.width(), 1.0), fill: p.line })
         v.row("title", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            line(mut v, "name", title_text(item), std.num.max(inner - 48.0, 80.0), font(STRONG, 16.0), p.text)
+            line(mut v, "name", title_text(item), std.num.max(inner - 48.0, 80.0), font(p, STRONG, 16.0), p.text)
             icon_button(p, mut v, "close", "Close details", "xmark", .ClosePanel)
         }
         let history = m.histories.find_index({ h => h.id == item.id })
@@ -26,8 +26,8 @@ priv fn detail(m: Model, p: Palette, item: queue.Item, inner: f32, h: f32, mut v
                 let right = inner - 32.0 - left
                 v.col("speed", ui.Box { w: .Fixed { pt: right }, gap: 4.0 }) { mut v =>
                     v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(WORDS, 13.0), p.quiet)
-                        number(mut v, "now", speed_text(item.bps), 90.0, 13.0, p.text)
+                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(p, WORDS, 13.0), p.quiet)
+                        number(p, mut v, "now", speed_text(item.bps), 90.0, 13.0, p.text)
                     }
                     speed_graph(p, mut v, m.histories[at].speeds, right, picture)
                 }
@@ -52,26 +52,26 @@ priv fn caption(p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
         _ => "Parts of the file that are here"
     }
     v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-        line(mut v, "text", text, w - 100.0, font(WORDS, 13.0), p.quiet)
-        number(mut v, "part", percent_text(item.done, item.size), 90.0, 13.0, p.text)
+        line(mut v, "text", text, w - 100.0, font(p, WORDS, 13.0), p.quiet)
+        number(p, mut v, "part", percent_text(item.done, item.size), 90.0, 13.0, p.text)
     }
 }
 
 priv fn fact(p: Palette, mut v: ui.View<Msg>, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        line(mut v, "label", label, LABEL_W, font(WORDS, 13.0), p.quiet)
+        line(mut v, "label", label, LABEL_W, font(p, WORDS, 13.0), p.quiet)
         body(mut v)
     }
 }
 
 priv fn plain_fact(p: Palette, mut v: ui.View<Msg>, key: str, label: str, text: str, w: f32) {
-    fact(p, mut v, key, label) { mut v => line(mut v, "text", text, w, font(WORDS, 13.0), p.text) }
+    fact(p, mut v, key, label) { mut v => line(mut v, "text", text, w, font(p, WORDS, 13.0), p.text) }
 }
 
 priv fn facts(p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let rest = std.num.max(w - LABEL_W - 16.0, 40.0)
     if !item.error.is_empty() {
-        fact(p, mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(WORDS, 13.0), p.text) }
+        fact(p, mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(p, WORDS, 13.0), p.text) }
     }
     plain_fact(p, mut v, "folder", "Folder", item.dir, rest)
     if item.checked == .Right { plain_fact(p, mut v, "sum", "Checksum", "The file is complete and correct", rest) }
@@ -93,7 +93,7 @@ priv fn tune(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>
         let spec = field_spec(p, mut v, .Fixed { pt: 96.0 }, m.limit_draft, parse_limit(m.limit_draft).is_none())
         v.field("kbps", "No limit", m.limit_draft, spec) { move text => .LimitText(text) }
         v.on_key(.Enter, ui.Mods {}, .ApplyLimit)
-        line(mut v, "unit", "KB/s", 32.0, font(WORDS, 13.0), p.quiet)
+        line(mut v, "unit", "KB/s", 32.0, font(p, WORDS, 13.0), p.quiet)
         if can_limit(m) { button(p, mut v, "set", "Save", .Plain, true, .ApplyLimit) }
     }
 }

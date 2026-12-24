@@ -49,13 +49,13 @@ priv fn tab_marker(m: Model, x: f32, w: f32, mut v: ui.View<Msg>) {
 const CHIP_H: f32 = 18.0
 
 /// Words in black on a stamp of red ink. The edge of a stamp is never straight, and its ink has holes.
-priv fn chip(m: Model, mut v: ui.View<Msg>, key: str, text: str, seed: u64, age: f32) {
+priv fn chip(m: Model, p: Palette, mut v: ui.View<Msg>, key: str, text: str, seed: u64, age: f32) {
     let (size, tilt) = if m.eclipse.still { (1.0f32, 0.0f32) } else { stamp_at(age) }
-    let w = std.f32.ceil(v.measure_text(text, font(STRONG, 12.0))) + 14.0
+    let w = std.f32.ceil(v.measure_text(text, font(p, STRONG, 12.0))) + 14.0
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CHIP_H } }) { mut v =>
         blot(w, CHIP_H, seed, size, tilt, mut v)
         v.row("mid", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
-            let style = v.style(ui.Style { font: ui.Font.aligned(12.0 * size, STRONG, .Center), color: .Some(dye(0x0A0A0A, 1.0)) })
+            let style = v.style(ui.Style { font: aligned(p, STRONG, 12.0 * size, .Center), color: .Some(dye(0x0A0A0A, 1.0)) })
             v.text_box("text", text, .Fixed { pt: w }, .Hug, style)
         }
     }
@@ -285,10 +285,10 @@ priv fn slab(m: Model, h: f32, mut v: ui.View<Msg>) {
             v.decorative()
         }
         // The stamp is half on the moon, as on a photo in a file.
-        v.row("seal", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: CHARM_Y + 40.0, right: 24.0 } }) { mut v => chip(m, mut v, "ban", "FORBIDDEN", 41, STAMP_S) }
+        v.row("seal", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: CHARM_Y + 40.0, right: 24.0 } }) { mut v => chip(m, p, mut v, "ban", "FORBIDDEN", 41, STAMP_S) }
         v.col("words", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: 24.0, right: 24.0, top: CHARM_Y + CHARM_R + 38.0, bottom: 24.0 } }) { mut v =>
-            line(mut v, "title", "Blood Moon", SLAB_IN, font(STRONG, 24.0), dye(0xF6E8EA, 1.0))
-            words(mut v, "tale", if awake { MOON_ON } else { MOON_OFF }, SLAB_IN, font(WORDS, 13.0), p.quiet)
+            line(mut v, "title", "Blood Moon", SLAB_IN, font(p, STRONG, 24.0), dye(0xF6E8EA, 1.0))
+            words(mut v, "tale", if awake { MOON_ON } else { MOON_OFF }, SLAB_IN, font(p, WORDS, 13.0), p.quiet)
             v.space()
             switch(p, mut v, "wake", "Awaken Blood Moon", if awake { "It is awake." } else { "It sleeps." }, awake, SLAB_IN, .FlipMoon)
             v.button_box("again", "Replay the ritual", .Fixed { pt: SLAB_IN }, .Fixed { pt: CONTROL_H }, v.style(face_of(p, .Danger)), .ReplayRitual)

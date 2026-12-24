@@ -57,7 +57,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
 }
 
 priv fn bar(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0) })
+    v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0), snap_children: true })
 }
 
 priv fn header(m: Model, mut v: ui.View<Msg>) {
@@ -65,7 +65,7 @@ priv fn header(m: Model, mut v: ui.View<Msg>) {
     let style = bar(mut v, p.panel)
     v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: 8.0, align: .Center, style }) { mut v =>
         logo(m, p, .Header, mut v)
-        line(mut v, "name", "blood-dm", 112.0, font(STRONG, 16.0), p.text)
+        line(mut v, "name", "blood-dm", 112.0, font(p, STRONG, 16.0), p.text)
         if m.page == .Downloads {
             search(m, p, mut v)
         }
@@ -119,7 +119,7 @@ priv fn tabs(m: Model, mut v: ui.View<Msg>) {
         if p.inked() {
             let x = PAD
             for filter in [Filter.All, .Active, .Completed] {
-                let w = tab_w(mut v, tab_text(m, p, filter))
+                let w = tab_w(p, mut v, tab_text(m, p, filter))
                 if filter == m.filter { tab_marker(m, x, w, mut v) }
                 x += w + 24.0
             }
@@ -131,8 +131,8 @@ priv fn tabs(m: Model, mut v: ui.View<Msg>) {
         let running = m.snapshot.items.any({ item => item.status == .Active })
         if running {
             v.row("total", ui.Box { w: .Hug, align: if p.inked() { .Center } else { .Baseline } }) { mut v =>
-                if p.inked() { chip(m, mut v, "stamp", "Total speed", 77, STAMP_S) } else { line(mut v, "label", "Total speed", 80.0, font(WORDS, 13.0), p.quiet) }
-                number(mut v, "rate", speed_text(m.snapshot.bps), 84.0, 14.0, p.text)
+                if p.inked() { chip(m, p, mut v, "stamp", "Total speed", 77, STAMP_S) } else { line(mut v, "label", "Total speed", 80.0, font(p, WORDS, 13.0), p.quiet) }
+                number(p, mut v, "rate", speed_text(m.snapshot.bps), 84.0, 14.0, p.text)
             }
         }
     }
@@ -154,9 +154,9 @@ priv fn tab(m: Model, p: Palette, key: str, filter: Filter, mut v: ui.View<Msg>)
     // The number of running downloads has its own color, so the words are beside the button and not in it.
     let split = p.inked() && filter == .Active && m.counts[filter.place()] > 0
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: TABS_H } }) { mut v =>
-        if on && !p.inked() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 2.0, tab_w(mut v, text), 2.0), fill: p.lit }) }
+        if on && !p.inked() { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, TABS_H - 2.0, tab_w(p, mut v, text), 2.0), fill: p.lit }) }
         let style = v.style(ui.Style {
-            font: font(if on { STRONG } else { WORDS }, 14.0)
+            font: font(p, if on { STRONG } else { WORDS }, 14.0)
             color: .Some(if split { ui.Color.clear() } else if on { p.text } else { p.quiet })
             hover_color: .Some(if split { ui.Color.clear() } else { p.text })
             pressed_color: .Some(if split { ui.Color.clear() } else { p.text })
@@ -167,7 +167,7 @@ priv fn tab(m: Model, p: Palette, key: str, filter: Filter, mut v: ui.View<Msg>)
             pad: ui.Insets.xy(2.0, 6.0)
             transition: QUICK
         })
-        let w = tab_w(mut v, text)
+        let w = tab_w(p, mut v, text)
         v.row("mid", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
             v.button_box("press", text, .Fixed { pt: w }, .Fixed { pt: CONTROL_H }, style, .Show(filter))
             if on { v.describe(ui.SELECTED, "") }
@@ -179,7 +179,7 @@ priv fn tab(m: Model, p: Palette, key: str, filter: Filter, mut v: ui.View<Msg>)
 
 /// The words of a tab with the number in red.
 priv fn split_words(p: Palette, on: bool, text: str, w: f32, mut v: ui.View<Msg>) {
-    let face = font(if on { STRONG } else { WORDS }, 14.0)
+    let face = font(p, if on { STRONG } else { WORDS }, 14.0)
     let cut = text.find("[") ?? text.len()
     let all = v.measure_text(text, face)
     v.row("over", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: (w - all) / 2.0 } }) { mut v =>
@@ -190,7 +190,7 @@ priv fn split_words(p: Palette, on: bool, text: str, w: f32, mut v: ui.View<Msg>
 }
 
 /// The bold width in both states, so that the neighbours stay where they are.
-priv fn tab_w(mut v: ui.View<Msg>, text: str) -> f32 { v.measure_text(text, font(STRONG, 14.0)) + 8.0 }
+priv fn tab_w(p: Palette, mut v: ui.View<Msg>, text: str) -> f32 { v.measure_text(text, font(p, STRONG, 14.0)) + 8.0 }
 
 priv fn notice_text(m: Model) -> str { if m.notice.is_empty() { short_trouble(m.trouble) } else { m.notice.clone() } }
 
@@ -204,7 +204,7 @@ priv fn notice(m: Model, mut v: ui.View<Msg>) {
     let w = std.num.max(v.width() - PAD * 2.0 - 92.0, 80.0)
     v.row("notice", ui.Box { h: .Fixed { pt: NOTICE_H }, gap: 10.0, align: .Center, style }) { mut v =>
         icon(mut v, "icon", "exclamationmark.triangle", 14.0, p.wait)
-        line(mut v, "text", text, w, font(WORDS, 14.0), p.text)
+        line(mut v, "text", text, w, font(p, WORDS, 14.0), p.text)
         if !m.notice.is_empty() {
             v.space()
             icon_button(p, mut v, "close", "Close this message", "xmark", .CloseNotice)
@@ -286,9 +286,9 @@ priv fn empty(m: Model, view_h: f32, mut v: ui.View<Msg>) {
         if welcome {
             logo(m, p, .Welcome, mut v)
             v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
-            let head = v.style(ui.Style { font: font(STRONG, 20.0), color: .Some(p.text) })
+            let head = v.style(ui.Style { font: font(p, STRONG, 20.0), color: .Some(p.text) })
             v.text("title", "Paste a link to start downloading", head)
-            let quiet = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(p.quiet) })
+            let quiet = v.style(ui.Style { font: font(p, WORDS, 14.0), color: .Some(p.quiet) })
             v.row("hint-row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 if p.inked() { cue(mut v, "cue", 8.0) }
                 v.text("hint", "or send downloads here from your browser with the blood-dm extension", quiet)
@@ -303,7 +303,7 @@ priv fn empty(m: Model, view_h: f32, mut v: ui.View<Msg>) {
             } else {
                 "Nothing is downloading or waiting."
             }
-            let quiet = v.style(ui.Style { font: ui.Font.aligned(14.0, WORDS, .Center), color: .Some(p.quiet) })
+            let quiet = v.style(ui.Style { font: aligned(p, WORDS, 14.0, .Center), color: .Some(p.quiet) })
             v.text_box("text", text, .Fixed { pt: std.num.min(v.width() - PAD * 2.0, 520.0) }, .Hug, quiet)
         }
     }
@@ -324,11 +324,13 @@ priv fn scrollbar(p: Palette, scroll: f32, count: u64, view_h: f32, mut v: ui.Vi
     }
 }
 
+priv fn deeds_w(p: Palette) -> f32 { if p.inked() { 268.0 } else { DEEDS_W } }
+
 priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, mut v: ui.View<Msg>) {
     let chosen = m.selected == .Some(item.id)
     let bg = if chosen { p.selected } else if m.hover == .Some(i) { p.row_hover } else { p.row }
     let style = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0), transition: QUICK })
-    let mid = std.num.max(v.width() - PAD * 2.0 - TILE - GAP - DEEDS_W - GAP, 120.0)
+    let mid = std.num.max(v.width() - PAD * 2.0 - TILE - GAP - deeds_w(p) - GAP, 120.0)
     v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP, align: .Center, style }) { mut v =>
         if chosen { v.describe(ui.SELECTED, "") }
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ROW_H - 1.0, v.width(), 1.0), fill: if p.inked() { p.line } else { p.raised } })
@@ -340,7 +342,7 @@ priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, mut v: ui.View<Msg>)
         }
         tile(p, item, mut v)
         v.col("mid", ui.Box { w: .Fixed { pt: mid }, gap: 3.0 }) { mut v =>
-            line(mut v, "name", title_text(item), mid, font(STRONG, 14.0), p.text)
+            line(mut v, "name", title_text(item), mid, font(p, STRONG, 14.0), p.text)
             facts_line(m, p, item, mid, mut v)
             progress(m, p, item, mid, mut v)
         }
@@ -358,7 +360,7 @@ priv fn tile(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
         } else if kind.is_empty() {
             icon(mut v, "icon", "doc", 18.0, p.quiet)
         } else {
-            let text = v.style(ui.Style { font: ui.Font.aligned(12.0, STRONG, .Center), color: .Some(p.text) })
+            let text = v.style(ui.Style { font: aligned(p, STRONG, 12.0, .Center), color: .Some(p.text) })
             v.text_box("kind", kind, .Fixed { pt: TILE }, .Hug, text)
             v.decorative()
         }
@@ -367,21 +369,21 @@ priv fn tile(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
 
 /// The second line. What changes has its own column.
 priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
-    let small = font(DIGITS, 13.0)
+    let small = font(p, DIGITS, 13.0)
     let quiet = p.quiet
     let rest = std.num.max(w - 160.0, 0.0)
     let fresh = item.status == .Complete && item.finished_ms > 0 && m.now.ms - item.finished_ms < FRESH_MS
     let stamped = p.inked() && sentence(item).is_empty() && (item.status == .Active || (fresh && item.phase != .Checking))
-    v.row("facts", ui.Box { h: .Fixed { pt: 18.0 }, align: if stamped { .Center } else { .Baseline } }) { mut v =>
+    v.row("facts", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
         let say = sentence(item)
         if !say.is_empty() {
-            line(mut v, "word", say, w, font(WORDS, 13.0), if item.status == .Failed { p.text } else { p.wait })
+            line(mut v, "word", say, w, font(p, WORDS, 13.0), if item.status == .Failed { p.text } else { p.wait })
             return
         }
         match item.status {
             .Active if item.phase == .Preparing => state(m, p, item, "Getting ready", rest, mut v)
             .Active if item.phase == .Finishing => state(m, p, item, "Putting the video together", rest, mut v)
-            .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(WORDS, 13.0), p.text)
+            .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(p, WORDS, 13.0), p.text)
             .Active => {
                 state(m, p, item, status_text(item.status), if stamped { 104.0 } else { 96.0 }, mut v)
                 line(mut v, "rate", speed_text(item.bps), 84.0, small, p.text)
@@ -396,22 +398,22 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
                     icon(mut v, "icon", "checkmark", 12.0, p.good)
                     v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
                 }
-                line(mut v, "when", if when.is_empty() { status_text(item.status) } else { when }, rest - (if stamped { 92.0 } else { 20.0 }), font(WORDS, 13.0), quiet)
+                line(mut v, "when", if when.is_empty() { status_text(item.status) } else { when }, rest - (if stamped { 92.0 } else { 20.0 }), font(p, WORDS, 13.0), quiet)
             }
-            .Paused => line(mut v, "word", status_text(item.status), rest, font(WORDS, 13.0), p.wait)
-            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(WORDS, 13.0), quiet)
+            .Paused => line(mut v, "word", status_text(item.status), rest, font(p, WORDS, 13.0), p.wait)
+            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(p, WORDS, 13.0), quiet)
         }
-        number(mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else { done_text(item.done, item.size) }, 160.0, 13.0, quiet)
+        number(p, mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else { done_text(item.done, item.size) }, 160.0, 13.0, quiet)
     }
 }
 
 /// What a download does now. Under the Blood Moon it is a stamp.
 priv fn state(m: Model, p: Palette, item: queue.Item, text: str, w: f32, mut v: ui.View<Msg>) {
     if !p.inked() {
-        line(mut v, "word", text, w, font(WORDS, 13.0), p.text)
+        line(mut v, "word", text, w, font(p, WORDS, 13.0), p.text)
         return
     }
-    v.row("word", ui.Box { w: .Fixed { pt: w } }) { mut v => chip(m, mut v, "stamp", text, item.id.to_u64(), m.eclipse.stamp_age(item.id)) }
+    v.row("word", ui.Box { w: .Fixed { pt: w } }) { mut v => chip(m, p, mut v, "stamp", text, item.id.to_u64(), m.eclipse.stamp_age(item.id)) }
 }
 
 /// The bar eases between two snapshots. When a download completes it fills, turns green and goes.
@@ -449,7 +451,7 @@ priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<
 priv fn deeds(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     let id = item.id
     let can = actions(item.status)
-    v.row("deeds", ui.Box { w: .Fixed { pt: DEEDS_W }, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+    v.row("deeds", ui.Box { w: .Fixed { pt: deeds_w(p) }, gap: 8.0, align: .Center, justify: .End, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         if can.pause { button(p, mut v, "pause", "Pause", .Plain, true, .Do { id, deed: .Pause }) }
         if can.resume { button(p, mut v, "resume", if item.status == .Failed { "Try again" } else { "Resume" }, .Plain, true, .Do { id, deed: .Resume }) }
         if can.refresh { button(p, mut v, "relink", "New link", .Plain, true, .Do { id, deed: .Relink }) }

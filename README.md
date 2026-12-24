@@ -92,7 +92,7 @@ extract/ & film/        # Optional yt-dlp fallback + stream download orchestrato
 sim/ loopback/ bench/   # Deterministic network simulator & real-socket loopback benchmark suite
 extension/              # Shared Manifest V3 extension (Chromium + Firefox) + Node test suite
 smoke/                  # Phase 0 C FFI and D3D12 UI smoke packages
-assets/                 # App icon (from tools/make-icons.py) and the Inter font
+assets/                 # App icon (from tools/make-icons.py) and bundled Inter + OpenMono fonts
 tools/                  # Toolchain setup, env, installer, release packager & guardrail scripts
 .github/workflows/      # Windows x64 CI & tagged release workflows
 AGENTS.md / PRODUCT.md  # Coding-agent rules & full product specification
@@ -108,4 +108,4 @@ To upgrade Blood on Windows and migrate the repo, invoke the `update-blood-lang`
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled [Inter](https://github.com/rsms/inter) font has its own licence, the SIL Open Font License 1.1 — see [Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt).
+MIT — see [LICENSE](LICENSE). The bundled [Inter](https://github.com/rsms/inter) and OpenMono fonts are licensed under the SIL Open Font License 1.1 — see [Inter-LICENSE.txt](assets/fonts/Inter-LICENSE.txt) and [OpenMono-LICENSE.txt](assets/fonts/OpenMono-LICENSE.txt).

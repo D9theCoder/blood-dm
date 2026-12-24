@@ -173,7 +173,16 @@ if (`$Uninstall) {
     }
     if ((Test-Path -LiteralPath `$shortcut) -and (Get-ShortcutTarget) -eq `$app) { Remove-Item -LiteralPath `$shortcut }
     Remove-Extension
-    foreach (`$file in `$app, `$cli, `$hostExe, `$curl, (Join-Path `$fonts "InterVariable.ttf"), (Join-Path `$fonts "Inter-LICENSE.txt"), `$chromiumManifest, `$firefoxManifest) {
+    `$fontFiles = @(
+        "InterVariable.ttf",
+        "Inter-LICENSE.txt",
+        "OpenMonoKinky-Regular.ttf",
+        "OpenMono-Medium.ttf",
+        "OpenMono-Bold.ttf",
+        "OpenMono-LICENSE.txt"
+    )
+    `$removeFiles = @(`$app, `$cli, `$hostExe, `$curl, `$chromiumManifest, `$firefoxManifest) + (`$fontFiles | ForEach-Object { Join-Path `$fonts `$_ })
+    foreach (`$file in `$removeFiles) {
         if (Test-Path -LiteralPath `$file) { Remove-Item -Force -LiteralPath `$file }
     }
     foreach (`$folder in `$fonts, `$Target) {
@@ -183,7 +192,18 @@ if (`$Uninstall) {
     return
 }
 
-`$required = @("blood-dm.exe", "blood-dm-cli.exe", "blood-dm-host.exe", "libcurl-x64.dll", "fonts\InterVariable.ttf", "fonts\Inter-LICENSE.txt")
+`$required = @(
+    "blood-dm.exe",
+    "blood-dm-cli.exe",
+    "blood-dm-host.exe",
+    "libcurl-x64.dll",
+    "fonts\InterVariable.ttf",
+    "fonts\Inter-LICENSE.txt",
+    "fonts\OpenMonoKinky-Regular.ttf",
+    "fonts\OpenMono-Medium.ttf",
+    "fonts\OpenMono-Bold.ttf",
+    "fonts\OpenMono-LICENSE.txt"
+)
 foreach (`$name in `$required) {
     `$src = Join-Path `$Source `$name
     if (-not (Test-Path -LiteralPath `$src -PathType Leaf)) {

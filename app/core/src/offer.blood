@@ -156,7 +156,7 @@ priv fn chips(p: Palette, mut v: ui.View<Msg>, key: str, labels: Vec<str>, chose
     let from: u64 = 0
     let used: f32 = 0.0
     for i in 0..labels.len() {
-        let need = v.measure_text(labels[i], font(WORDS, 14.0)) + 24.0 + 6.0
+        let need = v.measure_text(labels[i], font(p, WORDS, 14.0)) + 24.0 + 6.0
         if i > from && used + need > w {
             rows.push((from, i))
             from = i

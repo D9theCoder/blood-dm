@@ -8,7 +8,7 @@ All visual references live under [`docs/design/`](docs/design/) so every design 
 
 ## 1. Visual & Motion Audit of `https://blood-lang.org/`
 
-> **Typography Constraint:** Keep `blood-dm`'s existing font stack (`InterVariable.ttf` Medium/Semibold + tabular `Segoe UI` digits in `app/core/src/look.blood`). Do **not** import `blood-lang.org`'s display or monospace fonts.
+> **Typography:** Default Dark keeps `blood-dm`'s clean `InterVariable.ttf` (Medium/Semibold) + tabular `Segoe UI` digits. When **Blood Moon** is active (`p.inked()`), the UI switches exclusively to `blood-lang.org`'s SIL OFL 1.1 `OpenMono` faces (`OpenMonoKinky-Regular.ttf` for body, `OpenMono-Medium.ttf` for digits, `OpenMono-Bold.ttf` for headings/primary actions, scaled `0.92×` to balance monospace metrics) in `app/core/src/look.blood`.
 
 ### 1.1 Reference Captures
 
@@ -138,7 +138,7 @@ While Blood Moon mode is active (`t == 1.0`):
    - Dark slate sky with a fine grid of points, bands of mist, and a red glow around the moon in the upper-right.
    - Breathing Blood Moon corona (`~0.25 Hz` slow ominous pulse), drifting layered charcoal-crimson cloud wisps, subtle twinkling stars, and bats crossing the moon and sky.
    - Subtle ambient diagonal blood rain (about 42 streaks) with occasional delicate splash arcs on the header bottom border, plus **7 slow-growing threads of blood** hanging along the header/tabs seam.
-2. **`blood-lang.org`-Inspired UI Elements (Inter + Tabular Segoe UI kept!):**
+2. **`blood-lang.org`-Inspired UI Elements (`OpenMono` active only in Blood Moon):**
    - **Header & Wordmark:** Subtle glowing crimson rim on the Drop Arrow logo; a subtle crimson heartbeat kick (`scale 1.04`) when downloads are actively transferring. No extra words.
    - **Gliding Tab Indicator (`bs-mark`):** The `All` / `Active` / `Completed` active tab underline (`3 px` `#DC1F3A` with a `1 px` `#F46876` top edge, and a stippled trail while it moves) smoothly **glides in X and morphs width** via spring physics when switching tabs! Tab counts render in `blood-lang.org`'s crisp `[N]` bracket aesthetic (active count tinted `#FF4258`).
    - **Stamped Crimson Highlight Chips (`bs-stamp-ink`):**
@@ -229,5 +229,5 @@ blood build app --release
 Plus visually verify the live Windows D3D12 desktop app (`app.exe`) in:
 1. **Default Dark** (unchanged clean look, zero idle CPU regression, Settings card hidden before unlock),
 2. **Hold Ritual & Blood Rain Transformation** (5 s hold buildup → dramatic logo dispersion → torrential blood rain + splashes → rising Blood Moon + flapping bats → living Blood Moon UI),
-3. **Blood Moon Theme** (dark greyish-slate sky, Blood Moon + bats visible behind translucent chrome, hatched crimson progress bars, stamped badges, gliding tab bar, Inter font preserved),
+3. **Blood Moon Theme** (dark greyish-slate sky, Blood Moon + bats visible behind translucent chrome, hatched crimson progress bars, stamped badges, gliding tab bar, `blood-lang.org` `OpenMono` typography while Default Dark stays on `Inter`),
 4. **Menacing Settings Card** (dripping bloody card visible and inviting in BOTH Default Dark and Blood Moon themes after unlock, toggles cleanly and persists across restart).

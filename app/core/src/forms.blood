@@ -30,7 +30,7 @@ priv fn dialog(p: Palette, mut v: ui.View<Msg>, title: str, body: (mut ui.View<M
                     v.describe_dialog()
                     if p.inked() { corners(mut v) }
                     v.key(.Escape, ui.Mods {}, .CloseDialog)
-                    line(mut v, "title", title, DIALOG_IN, font(STRONG, 20.0), p.text)
+                    line(mut v, "title", title, DIALOG_IN, font(p, STRONG, 20.0), p.text)
                     body(mut v)
                 }
             }
@@ -49,14 +49,14 @@ priv fn corners(mut v: ui.View<Msg>) {
 
 /// The name over a field.
 priv fn label(p: Palette, mut v: ui.View<Msg>, key: str, text: str) {
-    let style = v.style(ui.Style { font: font(WORDS, 13.0), color: .Some(p.quiet), pad: ui.Insets { top: 8.0 } })
+    let style = v.style(ui.Style { font: font(p, WORDS, 13.0), color: .Some(p.quiet), pad: ui.Insets { top: 8.0 } })
     v.text(key, text, style)
 }
 
 /// A line under a field. It keeps its place, so nothing moves while the user types.
 priv fn remark(p: Palette, mut v: ui.View<Msg>, key: str, text: str, w: f32, ink: ui.Color) {
     v.row(key, ui.Box { h: .Fixed { pt: 17.0 } }) { mut v =>
-        if !text.is_empty() { line(mut v, "text", text, w, font(WORDS, 13.0), ink) }
+        if !text.is_empty() { line(mut v, "text", text, w, font(p, WORDS, 13.0), ink) }
     }
 }
 
@@ -99,7 +99,7 @@ priv fn folder_field(p: Palette, mut v: ui.View<Msg>, key: str, text: str, place
 
 priv fn more_options(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style {
-        font: font(WORDS, 14.0)
+        font: font(p, WORDS, 14.0)
         color: .Some(p.quiet)
         hover_color: .Some(p.text)
         pressed_color: .Some(p.text)
@@ -136,14 +136,14 @@ priv fn relink_dialog(m: Model, p: Palette, id: i64, mut v: ui.View<Msg>) {
 }
 
 priv fn relink_form(m: Model, p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
-    line(mut v, "name", title_text(item), DIALOG_IN, font(STRONG, 14.0), p.text)
+    line(mut v, "name", title_text(item), DIALOG_IN, font(p, STRONG, 14.0), p.text)
     let has_page = is_web_link(item.page_url)
     let how = if has_page {
         "Open the page of this download and start it there again. With the browser extension it goes on by itself, else copy its link and paste it here."
     } else {
         "Open the page of this download again, copy its link and paste it here. The download goes on from where it stopped."
     }
-    words(mut v, "how", how, DIALOG_IN, font(WORDS, 14.0), p.quiet)
+    words(mut v, "how", how, DIALOG_IN, font(p, WORDS, 14.0), p.quiet)
     if has_page {
         v.row("page", ui.Box { w: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
             button(p, mut v, "open", "Open the page", .Plain, true, .Do { id: item.id, deed: .OpenPage })
@@ -168,14 +168,14 @@ priv fn remove_dialog(m: Model, p: Palette, id: i64, mut v: ui.View<Msg>) {
 
 priv fn remove_form(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     let done = item.status == .Complete
-    line(mut v, "name", title_text(item), DIALOG_IN, font(STRONG, 14.0), p.text)
+    line(mut v, "name", title_text(item), DIALOG_IN, font(p, STRONG, 14.0), p.text)
     // Nothing can continue a partial file without its place in the list, so it goes too.
     let note = if done {
         "You can keep the file on your PC, or delete it as well."
     } else {
         "This download is not complete. The part that is already on your PC is deleted."
     }
-    words(mut v, "note", note, DIALOG_IN, font(WORDS, 14.0), p.quiet)
+    words(mut v, "note", note, DIALOG_IN, font(p, WORDS, 14.0), p.quiet)
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
         button(p, mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
         if done {
@@ -224,8 +224,8 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(m.eclipse.h * 0.45)
     v.key(.Escape, ui.Mods {}, .Open(.Downloads))
     v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
-        v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center }) { mut v =>
-            line(mut v, "text", "Settings", 200.0, font(STRONG, 28.0), p.text)
+        v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+            line(mut v, "text", "Settings", 200.0, font(p, STRONG, 28.0), p.text)
             v.space()
             button(p, mut v, "back", "Back to downloads", .Plain, true, .Open(.Downloads))
         }
@@ -247,7 +247,7 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
         for i in 6..8 { setting(m, p, i, w, mut v) }
         if !m.trouble.is_empty() {
             group(p, mut v, "trouble", "Problem", "", w)
-            words(mut v, "trouble-text", m.trouble, w, font(WORDS, 13.0), p.text)
+            words(mut v, "trouble-text", m.trouble, w, font(p, WORDS, 13.0), p.text)
         }
         if m.eclipse.unlocked && !slab_beside(m, v.width(), v.height()) {
             v.canvas("crack", ui.Size { w, h: 48.0 }) { mut c, _ => crack(mut c, 0.0, 28.0, w, 28.0, 0.6 + 0.4 * m.eclipse.pulse()) }
@@ -258,16 +258,17 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
 
 priv fn group(p: Palette, mut v: ui.View<Msg>, key: str, title: str, hint: str, w: f32) {
     v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 2.0, pad: ui.Insets { top: 20.0, bottom: 4.0 } }) { mut v =>
-        line(mut v, "title", title, w, font(STRONG, 16.0), p.text)
-        if !hint.is_empty() { words(mut v, "hint", hint, w, font(WORDS, 13.0), p.quiet) }
+        line(mut v, "title", title, w, font(p, STRONG, 16.0), p.text)
+        if !hint.is_empty() { words(mut v, "hint", hint, w, font(p, WORDS, 13.0), p.quiet) }
     }
 }
 
 priv fn setting(m: Model, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
     let (name, hint) = setting_words(i)
     let wrong = if m.drafts[i].trim() == m.saved[i] { "" } else { setting_problem(m, i) }
-    v.row_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
-        line(mut v, "label", name, SETTING_LABEL, font(WORDS, 14.0), p.quiet)
+    let lw = if p.inked() { 274.0 } else { SETTING_LABEL }
+    v.row_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
+        line(mut v, "label", name, lw, font(p, WORDS, 14.0), p.quiet)
         if i == 0 {
             v.col("value", ui.Box { w: .Fill }) { mut v => folder_field(p, mut v, "folder", m.drafts[0], .Settings, .ApplySetting(0)) }
         } else {
@@ -279,8 +280,8 @@ priv fn setting(m: Model, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
         if can_save(m, i) { button(p, mut v, "save", "Save", .Primary, true, .ApplySetting(i)) }
     }
     if !wrong.is_empty() {
-        v.row_at("wrong", i, ui.Box { pad: ui.Insets { left: SETTING_LABEL + 8.0 } }) { mut v =>
-            line(mut v, "text", wrong, w - SETTING_LABEL - 8.0, font(WORDS, 13.0), p.wait)
+        v.row_at("wrong", i, ui.Box { pad: ui.Insets { left: lw + 8.0 } }) { mut v =>
+            line(mut v, "text", wrong, w - lw - 8.0, font(p, WORDS, 13.0), p.wait)
         }
     }
 }

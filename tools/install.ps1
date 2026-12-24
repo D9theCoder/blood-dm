@@ -53,8 +53,14 @@ $app = Join-Path $Target "blood-dm.exe"
 $hostExe = Join-Path $Target "blood-dm-host.exe"
 $curl = Join-Path $Target "libcurl-x64.dll"
 $fonts = Join-Path $Target "fonts"
-$font = Join-Path $fonts "InterVariable.ttf"
-$fontLicense = Join-Path $fonts "Inter-LICENSE.txt"
+$fontNames = @(
+    "InterVariable.ttf",
+    "Inter-LICENSE.txt",
+    "OpenMonoKinky-Regular.ttf",
+    "OpenMono-Medium.ttf",
+    "OpenMono-Bold.ttf",
+    "OpenMono-LICENSE.txt"
+)
 $extension = Join-Path $Target "extension"
 $chromiumManifest = Join-Path $Target "$hostName.json"
 $firefoxManifest = Join-Path $Target "$hostName.firefox.json"
@@ -99,7 +105,8 @@ if ($Uninstall) {
     }
     if ((Test-Path -LiteralPath $shortcut) -and (Get-ShortcutTarget) -eq $app) { Remove-Item -LiteralPath $shortcut }
     Remove-Extension
-    foreach ($file in $app, $hostExe, $curl, $font, $fontLicense, $chromiumManifest, $firefoxManifest) {
+    $removeFiles = @($app, $hostExe, $curl, $chromiumManifest, $firefoxManifest) + ($fontNames | ForEach-Object { Join-Path $fonts $_ })
+    foreach ($file in $removeFiles) {
         if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
     }
     foreach ($folder in $fonts, $Target) {
@@ -143,8 +150,9 @@ $files = [ordered]@{
     (Join-Path $Source "app.exe")                                        = $app
     (Join-Path $Source "blood-dm-host.exe")                              = $hostExe
     (Join-Path $repoRoot "third_party\build\curl\dll\libcurl-x64.dll") = $curl
-    (Join-Path $repoRoot "assets\fonts\InterVariable.ttf")              = $font
-    (Join-Path $repoRoot "assets\fonts\Inter-LICENSE.txt")              = $fontLicense
+}
+foreach ($fontName in $fontNames) {
+    $files[(Join-Path $repoRoot "assets\fonts\$fontName")] = Join-Path $fonts $fontName
 }
 foreach ($file in $files.Keys) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {

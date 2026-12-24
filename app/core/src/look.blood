@@ -6,13 +6,20 @@ const WORDS: u8 = ui.FACE_USER
 const STRONG: u8 = ui.FACE_USER + 1
 /// Digits that change stay in Segoe UI, where they all have one width. In Inter the 1 is a third narrower.
 const DIGITS: u8 = ui.FACE_USER + 2
+/// blood-lang.org's OpenMono faces, used only while the Blood Moon theme is active.
+const MOON_WORDS: u8 = ui.FACE_USER + 3
+const MOON_STRONG: u8 = ui.FACE_USER + 4
+const MOON_DIGITS: u8 = ui.FACE_USER + 5
 
 /// A face slot, its file, the font family of Windows that stands in for the file, and the weight. Light text on
 /// a dark ground looks thinner than it is, so words are medium.
-priv const FACES: [(u8, str, str, u8); 3] = [
+priv const FACES: [(u8, str, str, u8); 6] = [
     (WORDS, "InterVariable.ttf", "Segoe UI Variable Text", ui.FACE_MEDIUM)
     (STRONG, "InterVariable.ttf", "Segoe UI Variable Text", ui.FACE_SEMIBOLD)
     (DIGITS, "", "Segoe UI", ui.FACE_MEDIUM)
+    (MOON_WORDS, "OpenMonoKinky-Regular.ttf", "Consolas", ui.FACE_REGULAR)
+    (MOON_STRONG, "OpenMono-Bold.ttf", "Consolas", ui.FACE_BOLD)
+    (MOON_DIGITS, "OpenMono-Medium.ttf", "Consolas", ui.FACE_MEDIUM)
 ]
 
 /// The folder with the files of `FACES`: beside the program, or in the source tree. Empty without them.
@@ -31,7 +38,19 @@ priv fn font_spec(folder: str, file: str, family: str) -> str {
 /// Hover follows the pointer in about 90 ms.
 const QUICK: ui.Transition = .Curve(ui.motion.Spring { duration: 0.09, bounce: 0.0 })
 
-priv fn font(face: u8, size: f32) -> ui.Font { ui.Font.sized(size, face) }
+priv fn face_for(p: Palette, face: u8) -> u8 {
+    if !p.inked() { return face }
+    if face == WORDS { return MOON_WORDS }
+    if face == STRONG { return MOON_STRONG }
+    if face == DIGITS { return MOON_DIGITS }
+    face
+}
+
+priv fn size_for(p: Palette, size: f32) -> f32 { if p.inked() && size > 0.0 { std.f32.round(size * 0.92) } else { size } }
+
+priv fn font(p: Palette, face: u8, size: f32) -> ui.Font { ui.Font.sized(size_for(p, size), face_for(p, face)) }
+
+priv fn aligned(p: Palette, face: u8, size: f32, align: ui.TextAlign) -> ui.Font { ui.Font.aligned(size_for(p, size), face_for(p, face), align) }
 
 /// Text in one line of `w` points, cut with an ellipsis when it is longer.
 priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color: ui.Color) {
@@ -41,8 +60,8 @@ priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color
 }
 
 /// A changing number, right-aligned.
-priv fn number(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, color: ui.Color) {
-    let style = v.style(ui.Style { font: ui.Font.aligned(size, DIGITS, .Right), color: .Some(color) })
+priv fn number(p: Palette, mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, color: ui.Color) {
+    let style = v.style(ui.Style { font: aligned(p, DIGITS, size, .Right), color: .Some(color) })
     v.text_box(key, text, .Fixed { pt: w }, .Hug, style)
 }
 
@@ -79,7 +98,7 @@ priv enum Tone { Plain, Primary, Danger }
 /// The faces of a control. `ui` rings the focused control in white, and the red border goes inside.
 priv fn face_of(p: Palette, tone: Tone) -> ui.Style {
     let base = ui.Style {
-        font: ui.Font.aligned(14.0, WORDS, .Center)
+        font: aligned(p, WORDS, 14.0, .Center)
         color: .Some(p.text)
         radius: p.round(6.0)
         border_w: 1.0
@@ -97,7 +116,7 @@ priv fn face_of(p: Palette, tone: Tone) -> ui.Style {
             ..base
         }
         .Primary => ui.Style {
-            font: ui.Font.aligned(14.0, STRONG, .Center)
+            font: aligned(p, STRONG, 14.0, .Center)
             bg: .Some(p.blood)
             hover_bg: .Some(p.fresh)
             pressed_bg: .Some(p.dark)
@@ -126,7 +145,7 @@ priv fn button(p: Palette, mut v: ui.View<Msg>, key: str, label: str, tone: Tone
     if !enabled {
         // `ui` paints no ground under a plain text.
         let box = v.style(ui.Style { pad: ui.Insets.unset(), ..face })
-        let ink = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(p.disabled) })
+        let ink = v.style(ui.Style { font: font(p, WORDS, 14.0), color: .Some(p.disabled) })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, style: box, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.text("text", label, ink)
         }
@@ -142,7 +161,7 @@ priv fn icon_button(p: Palette, mut v: ui.View<Msg>, key: str, label: str, symbo
     v.stack(key, ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H } }) { mut v =>
         let style = v.style(ui.Style {
             // The name is there for a screen reader, not for the eye.
-            font: font(WORDS, 0.0)
+            font: font(p, WORDS, 0.0)
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(p.hover)
             pressed_bg: .Some(p.line)
@@ -180,7 +199,7 @@ priv fn choices(p: Palette, mut v: ui.View<Msg>, key: str, labels: [str], chosen
 /// An empty field shows its label as a hint, so the hint is dimmed.
 priv fn field_spec(p: Palette, mut v: ui.View<Msg>, w: ui.Sizing, text: str, wrong: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        font: font(WORDS, 14.0)
+        font: font(p, WORDS, 14.0)
         bg: .Some(p.ground)
         color: .Some(if text.is_empty() { p.disabled } else { p.text })
         caret_ink: .Some(p.lit)
@@ -257,15 +276,15 @@ priv fn drop_point(i: u64, steps: u64, r: f32, low: f32) -> (f32, f32) {
 priv fn switch(p: Palette, mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w: f32, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 44.0 } }) { mut v =>
         let owner = v.scope_id().child("press")
-        let style = v.style(ui.Style { font: font(WORDS, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+        let style = v.style(ui.Style { font: font(p, WORDS, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
         v.button_box("press", "$name. $hint", .Fill, .Fill, style, move msg)
         v.describe_switch(on)
         takes_paste(mut v)
         v.row("over", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center }) { mut v =>
             v.decorative()
             v.col("words", ui.Box { w: .Fixed { pt: w - SWITCH_W - 16.0 }, gap: 2.0 }) { mut v =>
-                line(mut v, "name", name, w - SWITCH_W - 16.0, font(WORDS, 14.0), p.text)
-                line(mut v, "hint", hint, w - SWITCH_W - 16.0, font(WORDS, 13.0), p.quiet)
+                line(mut v, "name", name, w - SWITCH_W - 16.0, font(p, WORDS, 14.0), p.text)
+                line(mut v, "hint", hint, w - SWITCH_W - 16.0, font(p, WORDS, 13.0), p.quiet)
             }
             switch_track(p, owner, on, mut v)
         }
