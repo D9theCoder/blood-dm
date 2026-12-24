@@ -1,0 +1,125 @@
+namespace app.core
+
+const DIALOG_W: f32 = 480.0
+
+/// A panel over a scrim that covers the window, so `ui` keeps keys and clicks inside it.
+priv fn dialog(mut v: ui.View<Msg>, title: str, body: (mut ui.View<Msg>) -> ()) {
+    let quick = ui.Transition.Curve(ui.motion.LEAD.enter)
+    let scrim = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(0, 0, 0, 0.55))
+        fade_enter: true
+        transition: quick
+    })
+    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    bg: .Some(Ink.panel())
+                    border_w: 1.0
+                    border: .Some(Ink.line())
+                    radius: 8.0
+                    pad: ui.Insets.all(24.0)
+                })
+                v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, gap: 8.0, style: panel }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseDialog)
+                    let head = v.style(ui.Style {
+                        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+                        color: .Some(Ink.text())
+                    })
+                    v.text("title", title, head)
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn add_dialog(m: Model, mut v: ui.View<Msg>) {
+    dialog(mut v, "Add link") { mut v => add_form(m, mut v) }
+}
+
+priv fn add_form(m: Model, mut v: ui.View<Msg>) {
+    let quiet = ink(mut v, Ink.muted())
+    let url_spec = field_spec(mut v, .Fill, m.add_url)
+    let dir_spec = field_spec(mut v, .Fill, m.add_dir)
+    let name_spec = field_spec(mut v, .Fill, m.add_name)
+    v.text("url-label", "Link", quiet)
+    v.field("url", "https://", m.add_url, url_spec) { move text => .AddUrl(text) }
+    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    v.text("dir-label", "Folder", quiet)
+    v.field("dir", "Downloads folder", m.add_dir, dir_spec) { move text => .AddDir(text) }
+    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    v.text("name-label", "File name (optional)", quiet)
+    v.field("name", "File name from the link", m.add_name, name_spec) { move text => .AddName(text) }
+    v.on_key(.Enter, ui.Mods {}, .ConfirmAdd)
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+        button(mut v, "confirm", "Add link", .Primary, can_add(m), .ConfirmAdd)
+    }
+}
+
+priv fn remove_dialog(m: Model, id: i64, mut v: ui.View<Msg>) {
+    let .Some(at) = m.snapshot.items.find_index({ item => item.id == id }) else { return }
+    dialog(mut v, "Remove this download?") { mut v => remove_form(m.snapshot.items[at], mut v) }
+}
+
+priv fn remove_form(item: queue.Item, mut v: ui.View<Msg>) {
+    let done = item.status == .Complete
+    line(mut v, "name", title_text(item), DIALOG_W - 48.0, Ink.muted())
+    // Nothing can continue a partial file without its place in the list, so it goes too.
+    if !done { line(mut v, "note", "The unfinished file is deleted too.", DIALOG_W - 48.0, Ink.text()) }
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        button(mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+        button(mut v, "delete", if done { "Remove and delete file" } else { "Remove" }, .Danger, true, .Remove { delete_file: true })
+        if done { button(mut v, "forget", "Remove from list", .Primary, true, .Remove { delete_file: false }) }
+    }
+}
+
+priv fn setting_label(row: u64) -> str {
+    match row {
+        0 => "Default folder"
+        1 => "Minimum connections"
+        2 => "Connections at start"
+        3 => "Maximum connections"
+        4 => "Proxy"
+        5 => "Extra headers"
+        6 => "Path of ffmpeg"
+        7 => "Path of yt-dlp"
+        _ => "Total speed limit (KB/s)"
+    }
+}
+
+/// What an empty text means.
+priv fn setting_hint(row: u64) -> str {
+    match row {
+        0 => "Downloads folder"
+        1 => "Number"
+        2 => "Number"
+        3 => "Number"
+        4 => "No proxy"
+        5 => "Name: value"
+        6 => "Not set"
+        7 => "Not set"
+        _ => "No limit"
+    }
+}
+
+priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
+    let w = std.num.min(v.width() - PAD * 2.0, 760.0)
+    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
+        for i in 0..SETTINGS {
+            v.row_ix(i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
+                let label = setting_label(i)
+                line(mut v, "label", label, 176.0, Ink.muted())
+                let short = i == LIMIT_ROW || (i >= 1 && i <= 3)
+                let spec = field_spec(mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i])
+                v.field("value", setting_hint(i), m.drafts[i], spec) { move text => .SettingText { row: i, text } }
+                v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))
+                button(mut v, "apply", "Apply", .Plain, can_save(m, i), .ApplySetting(i))
+            }
+        }
+    }
+}

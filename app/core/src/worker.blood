@@ -1,0 +1,145 @@
+namespace app.core
+
+const PUBLISH_NS: u64 = 100_000_000
+const STEP_MS: u64 = 100
+
+/// The folders the worker uses.
+pub struct Places {
+    pub data: str
+    /// For downloads while the folder setting is empty.
+    pub downloads: str
+}
+
+/// The queue and what the loop remembers between two turns.
+priv struct Worker {
+    q: queue.Queue
+    places: Places
+    /// Where a download goes that names no folder.
+    folder: str
+    now: u64 = 0
+    published: Option<u64> = .None
+    /// The PC is kept awake.
+    awake: bool = false
+}
+
+/// Runs the queue until `stop`. The only code that touches the database and the files.
+pub fn work(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } {
+    let trouble = try {
+        work_on(mail, stop, places)?
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "Cannot use the data folder $path: ${kind.message()}"
+        e => "Cannot use the download list: $e"
+    }
+    mail.with({ mut m =>
+        if !trouble.is_empty() { m.set_store_trouble(trouble) }
+        let _ = m.close()
+        m.refuse_waiting()
+    })
+}
+
+priv fn work_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, places: Places)
+    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(places.data)?
+    let s = store.Store.open(std.path.join(places.data, "blood-dm.db"))?
+    defer store.Store.close(move s)
+    let w = worker_open(mail, mut s, places)?
+    while !stop.load(.Acquire) { worker_turn(mut w, mut s, mail) }
+    worker_end(mut w, mut s, mail)?
+}
+
+priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: Places) -> Worker
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let settings: Vec<str> = []
+    for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
+    let folder = folder_of(settings[0], places)
+    let q = queue.Queue.load(mut s)?
+    mail.with({ mut m => m.show_settings(settings.clone()) })
+    Worker { q: move q, places: places.clone(), folder }
+}
+
+priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
+    needs { transport.Transport, transport.Resolver, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } {
+    let work = mail.with({ mut m => m.take_work() })
+    let changed = !work.orders.is_empty() || !work.calls.is_empty()
+    let failure = carry_out(mut w, mut s, mail, work)
+    let stepped = try w.q.step(mut s, STEP_MS)
+    match stepped {
+        .Ok(at) => w.now = at
+        .Err(e) => failure = .Some("$e")
+    }
+    if w.q.busy() != w.awake {
+        w.awake = w.q.busy()
+        if w.awake { power.Power.hold() } else { power.Power.release() }
+    }
+    if power.Power.suspending() {
+        // Windows waits for the answer, so it comes even when the store refuses.
+        if (try w.q.checkpoint(mut s)) is .Err(e) { failure = .Some("$e") }
+        power.Power.suspend_done()
+    }
+    let trouble = if failure is .Some(text) { "The download list is not saved: $text" } else { "" }
+    mail.with({ mut m => m.set_store_trouble(trouble) })
+    if changed || w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS { publish(mut w, mail) }
+}
+
+/// What the user asked for just before the window closed still counts.
+priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>)
+    needs { transport.Transport, disk.Disk, power.Power, std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let last = mail.with({ mut m => m.close() })
+    let _ = carry_out(mut w, mut s, mail, last)
+    let ended = try w.q.shutdown(mut s)
+    if w.awake { power.Power.release() }
+    w.awake = false
+    publish(mut w, mail)
+    ended?
+}
+
+priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
+    w.published = .Some(w.now)
+    let snapshot = w.q.snapshot(w.now)
+    let refreshes = w.q.waiting_for_refresh()
+    mail.with({ mut m => m.publish(snapshot.clone(), refreshes.clone()) })
+}
+
+/// Returns the text of the last store error.
+priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, work: Work) -> Option<str>
+    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock } {
+    let failure: Option<str> = .None
+    for o in work.orders {
+        if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
+        let done = if o is .Add { url, dir, name } {
+            let placed = queue.Order.Add { url: url.clone(), dir: place(dir, w.folder), name: name.clone() }
+            try w.q.order(mut s, w.now, placed)
+        } else {
+            try w.q.order(mut s, w.now, o)
+        }
+        if done is .Err(e) { failure = .Some("$e") }
+    }
+    for c in work.calls {
+        let result = if c.refresh is .Some(id) {
+            let found = try w.q.refresh(mut s, w.now, id, c.what.url, c.what.headers)
+            found.map({ move yes => if yes { 1 } else { 0 } })
+        } else {
+            let what = c.what.clone()
+            what.dir = place(what.dir, w.folder)
+            let id = try w.q.add(mut s, w.now, what)
+            id.map({ move n => n.to_u64() })
+        }
+        if result is .Err(e) { failure = .Some("$e") }
+        let answer = result.ok() ?? 0
+        mail.with({ mut m => m.answer(c.no, answer) })
+    }
+    failure
+}
+
+priv fn folder_of(setting: str, places: Places) -> str {
+    if setting.trim().is_empty() { places.downloads.clone() } else { setting.trim() }
+}
+
+/// The store keeps the folder, so it must mean the same from any current folder.
+priv fn place(dir: str, folder: str) -> str needs { std.sys.Fs } {
+    let wanted = if dir.trim().is_empty() { folder.clone() } else { dir.trim() }
+    std.sys.Fs.resolve(wanted) ?? wanted
+}

@@ -1,0 +1,128 @@
+namespace app.core
+
+const PAD: f32 = 16.0
+const TEXT_PT: f32 = 13.0
+
+@derive(Copy)
+pub struct Ink {}
+
+pub fn Ink.bg() -> ui.Color { ui.Color.from_rgb(0x15171A, 1.0) }
+pub fn Ink.panel() -> ui.Color { ui.Color.from_rgb(0x1B1E22, 1.0) }
+pub fn Ink.raised() -> ui.Color { ui.Color.from_rgb(0x262A30, 1.0) }
+pub fn Ink.hover() -> ui.Color { ui.Color.from_rgb(0x30353C, 1.0) }
+pub fn Ink.line() -> ui.Color { ui.Color.from_rgb(0x30353C, 1.0) }
+pub fn Ink.text() -> ui.Color { ui.Color.from_rgb(0xE4E7EB, 1.0) }
+pub fn Ink.muted() -> ui.Color { ui.Color.from_rgb(0x9AA3AE, 1.0) }
+pub fn Ink.accent() -> ui.Color { ui.Color.from_rgb(0x4C9AFF, 1.0) }
+pub fn Ink.selected() -> ui.Color { ui.Color.from_rgb(0x22344D, 1.0) }
+pub fn Ink.danger() -> ui.Color { ui.Color.from_rgb(0xE8776F, 1.0) }
+
+pub fn Ink.cell(cell: Cell) -> ui.Color {
+    match cell {
+        .Empty => Ink.raised()
+        .Part => ui.Color.from_rgb(0x37659F, 1.0)
+        .Lane => ui.Color.from_rgb(0x2C4263, 1.0)
+        .Done => Ink.accent()
+    }
+}
+
+priv fn font(align: ui.TextAlign) -> ui.Font { ui.Font.aligned(TEXT_PT, ui.FACE_REGULAR, align) }
+
+priv fn ink(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: font(.Left), color: .Some(color) })
+}
+
+/// Text in one line of `w` points, cut with an ellipsis when it is longer.
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
+    let style = ink(mut v, color)
+    let shown = fit(mut v, text, w)
+    v.text_box(key, shown, .Fixed { pt: std.num.max(w, 0.0) }, .Hug, style)
+}
+
+/// Right-aligned. The digits of Segoe UI, the Windows face, all have the same width.
+priv fn number(mut v: ui.View<Msg>, key: str, text: str, w: f32, color: ui.Color) {
+    let style = v.style(ui.Style {
+        font: font(.Right)
+        color: .Some(color)
+    })
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, style)
+}
+
+/// `ui` wraps text that is too long and has no ellipsis, so the cut is measured here.
+priv fn fit(mut v: ui.View<Msg>, text: str, w: f32) -> str {
+    let f = font(.Left)
+    // No glyph run needs more than this many bytes to fill a line, so a huge text stays cheap.
+    let cap = text.floor_char_boundary(std.num.min(text.len(), (std.num.max(w, 0.0) * 4.0).to_u64()))
+    if cap == text.len() && v.measure_text(text, f) <= w { return text.clone() }
+    let lo: u64 = 0
+    let hi = cap
+    while lo < hi {
+        let mid = text.floor_char_boundary(lo + (hi - lo + 1) / 2)
+        if mid <= lo { break }
+        if v.measure_text("${text[0..mid]}…", f) <= w { lo = mid } else { hi = mid - 1 }
+    }
+    "${text[0..lo]}…"
+}
+
+@derive(Copy, Eq)
+priv enum Tone { Plain, Primary, Danger }
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
+    let shown = if enabled { tone } else { Tone.Plain }
+    let (bg, fg) = match shown {
+        .Plain => (Ink.raised(), Ink.text())
+        .Primary => (Ink.accent(), ui.Color.from_rgb(0x0B1726, 1.0))
+        .Danger => (Ink.raised(), Ink.danger())
+    }
+    let base = ui.Style {
+        font: font(.Center)
+        bg: .Some(bg)
+        color: .Some(fg)
+        radius: 4.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    }
+    if !enabled {
+        let style = v.style(ui.Style { opacity: 0.4, ..base })
+        v.text_box(key, label, .Hug, .Fixed { pt: 28.0 }, style)
+        v.describe(ui.DISABLED, "")
+        return
+    }
+    let hover = if tone == .Primary { bg.with_alpha(0.85) } else { Ink.hover() }
+    let style = v.style(ui.Style {
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(bg.with_alpha(0.7))
+        transition: .Curve(ui.motion.LEAD.enter)
+        ..base
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, style, move msg)
+}
+
+/// A tab or a filter: only the chosen one has a background.
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, chosen: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        font: font(.Center)
+        bg: .Some(if chosen { Ink.selected() } else { ui.Color.clear() })
+        hover_bg: .Some(if chosen { Ink.selected() } else { Ink.raised() })
+        color: .Some(if chosen { Ink.text() } else { Ink.muted() })
+        radius: 4.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        transition: .Curve(ui.motion.LEAD.enter)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, style, move msg)
+    if chosen { v.describe(ui.SELECTED, "") }
+}
+
+/// An empty field shows its label as a hint, so the hint is dimmed.
+priv fn field_spec(mut v: ui.View<Msg>, w: ui.Sizing, text: str) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
+        font: font(.Left)
+        bg: .Some(Ink.bg())
+        color: .Some(if text.is_empty() { Ink.muted() } else { Ink.text() })
+        caret_ink: .Some(Ink.accent())
+        border_w: 1.0
+        border: .Some(Ink.line())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    ui.FieldSpec { w, h: .Fixed { pt: 28.0 }, style }
+}

@@ -1,7 +1,7 @@
 namespace disk.win32
 
 /// Every call answers 0 or a Win32 error code.
-pub extern service Native {
+pub shareable extern service Native {
     fn open(path: [u8], mut file: u64) -> u32 = "bdm_disk_open";
     fn reserve(file: u64, size: u64, mut sparse: u32) -> u32 = "bdm_disk_reserve";
     fn write(file: u64, at: u64, data: [u8]) -> u32 = "bdm_disk_write";

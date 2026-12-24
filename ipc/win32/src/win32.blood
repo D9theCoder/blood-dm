@@ -1,7 +1,7 @@
 namespace ipc.win32
 
 /// Every call answers 0 or a Win32 error code.
-pub extern service Native {
+pub shareable extern service Native {
     /// `exposed` is 1, and nothing is read, when somebody else has access to the file.
     fn read(path: [u8], mut data: [u8], mut got: u64, mut exposed: u32) -> u32 = "bdm_vault_read";
     fn write(path: [u8], data: [u8]) -> u32 = "bdm_vault_write";

@@ -1,0 +1,19 @@
+/// The desktop app: gives `app.core` its Windows layers.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "app.core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "disk.win32", allow_ffi: true }
+        Dep { name: "ipc.win32", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "power", allow_ffi: true }
+        Dep { name: "system" }
+        Dep { name: "system.win32", allow_ffi: true }
+        Dep { name: "transport.curl", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    test_deps: [
+        Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "queue", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

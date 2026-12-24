@@ -4,7 +4,7 @@ namespace transport.curl
 const DNS_TEXT_BYTES: u64 = 1088
 
 /// The C side. Public only because a program has to provide it; nothing else should call it.
-pub extern service NativeDns {
+pub shareable extern service NativeDns {
     fn open() -> u64 = "bdm_dns_open";
     fn close(ctx: u64) -> () = "bdm_dns_close";
     fn lookup(ctx: u64, host: [u8]) -> () = "bdm_dns_lookup";

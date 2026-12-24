@@ -22,7 +22,8 @@ pub struct CurlEvent {
 }
 
 /// The C side. Public only because a program has to provide it; nothing else should call it.
-pub extern service Native {
+/// One thread at a time may use a context, and `Client` guarantees that with its lock.
+pub shareable extern service Native {
     fn open() -> u64 = "bdm_curl_open";
     fn close(ctx: u64) -> () = "bdm_curl_close";
     fn set_workers(ctx: u64, workers: u32) -> () = "bdm_curl_set_workers";

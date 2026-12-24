@@ -105,6 +105,15 @@ Lock {
       path: "pkg/ui/handoff"
     }
     LockedDep {
+      name: "ui.inbox"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:0094376209d3c9199b394c6b2ccc4b109ec7de21218655ed3ed6796742e6cf54"
+      path: "pkg/ui/inbox"
+    }
+    LockedDep {
       name: "ui.render_plan"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

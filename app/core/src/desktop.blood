@@ -1,0 +1,88 @@
+namespace app.core
+
+const TITLE: str = "blood-dm"
+const TICK_MS: i64 = 250
+
+/// The window's state.
+priv struct Desktop {
+    model: Model = Model {}
+    orders: Vec<queue.Order> = []
+    ticks: u64 = 0
+    /// Whether other program starts hand over to this one.
+    guarded: bool = false
+    /// Quit after this many ticks. 0 keeps the window open.
+    auto_close: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Flags {
+    /// The data folder. Empty means the user's own.
+    pub data: str = ""
+    /// The first web link among the arguments.
+    pub link: str = ""
+    pub auto_close: u64 = 0
+}
+
+pub fn parse_flags(args: Vec<str>) -> Flags {
+    let f = Flags {}
+    for i in 0..args.len() {
+        if f.link.is_empty() && is_web_link(args[i]) { f.link = args[i].clone() }
+        if args[i] == "--data" && i + 1 < args.len() { f.data = args[i + 1].clone() }
+        if args[i] == "--auto-close" && i + 1 < args.len() { f.auto_close = std.num.parse_u64(args[i + 1]) ?? 0 }
+    }
+    f
+}
+
+priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { system.Instance } {
+    let was = d.model.dialog
+    let first = msg == .Tick && d.ticks == 0
+    if msg == .Tick { tick(mut d, mail, mut cmds) } else { on(mut d.model, move msg, mut d.orders) }
+    // The first tick also gives the window its first focus.
+    if d.model.dialog != was || first {
+        cmds.focus(if d.model.dialog == .Add { add_url_id() } else { list_id() })
+    }
+    for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
+    d.orders.clear()
+}
+
+priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, mut cmds: ui.Cmds<Msg>) needs { system.Instance } {
+    d.ticks += 1
+    if d.guarded {
+        for link in system.Instance.received() {
+            let _ = system.Instance.show_window(TITLE)
+            // Another program of this user can write to the pipe too.
+            if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
+        }
+    }
+    let News { snapshot, settings, trouble } = mail.with({ mut m => m.take_news() })
+    if settings is .Some(values) { on(mut d.model, .Stored(values.clone()), mut d.orders) }
+    if trouble != d.model.trouble { on(mut d.model, .Trouble(trouble), mut d.orders) }
+    if move snapshot is .Some(s) { on(mut d.model, .Arrived(s), mut d.orders) }
+    if d.auto_close > 0 && d.ticks >= d.auto_close { cmds.quit() }
+}
+
+/// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
+/// close, `2` when no window opened.
+pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8 needs { ui.WindowHost, system.Instance } {
+    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
+    if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    while r.next(mut desktop, { _, mut sh =>
+        sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
+        })
+        sh.every("tick", std.time.millis(TICK_MS), .Tick)
+    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
+        if r.is_open(ui.app.MAIN) { opened = true }
+    }
+    if !opened || r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+/// A folder that Windows does not know stays empty, and its use then fails with a text in the window.
+pub fn places_of(data: str) -> Places needs { system.Folders } {
+    let own = if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }
+    Places { data: if data.is_empty() { own } else { data.clone() }, downloads: system.Folders.downloads() ?? "" }
+}

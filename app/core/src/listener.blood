@@ -1,0 +1,70 @@
+namespace app.core
+
+/// How long the browser waits for the worker.
+const ANSWER_MS: u64 = 2000
+const ASK_AGAIN_MS: u64 = 10
+
+/// Hands what the browser sends to the worker.
+priv layer Desk(mail: view std.sync.Mutex<Mailbox>): ipc.Inbox needs { std.sys.Clock } {
+    fn add(h: ipc.Handoff) -> u64 { ask(mail, .None, h) }
+    fn refreshes() -> Vec<ipc.Refresh> {
+        let list = mail.with({ mut m => m.waiting_for_refresh() })
+        let out: Vec<ipc.Refresh> = []
+        for (id, page_url) in list { out.push(ipc.Refresh { id: id.to_u64(), page_url: page_url.clone() }) }
+        out
+    }
+    fn refreshed(id: u64, h: ipc.Handoff) -> bool {
+        // The id comes from outside, and the store counts in `i64`.
+        if id > std.i64.MAX.to_u64() { return false }
+        ask(mail, .Some(id.to_i64()), h) != 0
+    }
+}
+
+/// Waits for the worker's answer. 0: refused, or no answer in time.
+priv fn ask(mail: std.sync.Mutex<Mailbox>, refresh: Option<i64>, h: ipc.Handoff) -> u64 needs { std.sys.Clock } {
+    let what = queue.Addition {
+        url: h.url.clone()
+        dir: ""
+        name: h.file_name.clone()
+        headers: h.headers.clone()
+        page_url: h.page_url.clone()
+    }
+    let called = mail.with({ mut m => m.call(refresh, what.clone()) })
+    let .Some(no) = called else { return 0 }
+    for _ in 0..ANSWER_MS / ASK_AGAIN_MS {
+        if mail.with({ mut m => m.collect(no) }) is .Some(id) { return id }
+        std.sys.Clock.sleep(std.time.millis(ASK_AGAIN_MS.to_i64()))
+    }
+    mail.with({ mut m =>
+        let late = m.collect(no) ?? 0
+        m.abandon(no)
+        late
+    })
+}
+
+/// Takes downloads from the browser until `stop`. The app works without it.
+pub fn listen(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
+    needs { ipc.Vault, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let trouble = try {
+        listen_on(mail, stop, data, extension_ids)?
+        ""
+    } catch {
+        std.sys.IoError { path, kind } => "The browser cannot send downloads: $path ${kind.message()}"
+        ipc.VaultError.Io { detail } => "The browser cannot send downloads: $detail"
+        ipc.VaultError.Missing => "The browser cannot send downloads: a file is missing"
+        ipc.VaultError.Exposed => "The browser cannot send downloads: other users can read its files"
+    }
+    if !trouble.is_empty() { mail.with({ mut m => m.set_listener_trouble(trouble) }) }
+}
+
+priv fn listen_on(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>, data: str, extension_ids: Vec<str>)
+    needs { ipc.Vault, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { ipc.VaultError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data)?
+    let token = ipc.load_token(data)?
+    let (socket, port) = ipc.listen()?
+    defer std.sys.Net.close_quiet(move socket)
+    ipc.save_port(data, port)?
+    let options = ipc.Options { token, extension_ids: extension_ids.clone() }
+    provide { Desk(mail) } { ipc.serve(socket, port, options, stop)? }
+}

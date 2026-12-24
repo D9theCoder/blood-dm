@@ -1,0 +1,57 @@
+namespace app.core
+
+const MB: u64 = 1048576
+
+/// Pretend downloads in every state, for the tests of the window.
+priv fn samples() -> queue.Snapshot {
+    let iso = sample(1, "ubuntu-26.04-desktop-amd64.iso", .Active, 5900, 0)
+    split(mut iso, 8)
+    let video = sample(2, "conference-keynote-2160p-with-a-very-long-file-name-that-does-not-fit.mp4", .Active, 840, 0)
+    split(mut video, 4)
+    let stream = sample(3, "nightly-export.csv", .Active, 1, 0)
+    stream.size = .None
+    stream.lanes = [queue.Lane { start: 0, end: 1 << 40, bps: 4.0e6 }]
+    let stale = sample(6, "signed-archive.zip", .NeedsRefresh, 1200, 410)
+    stale.error = "The server says that the link has expired (403)."
+    let failed = sample(7, "driver-package.exe", .Failed, 96, 12)
+    failed.error = "The disk is full. Free some space, then resume."
+    let items: Vec<queue.Item> = [
+        iso
+        video
+        stream
+        sample(4, "dataset-part-02.tar.gz", .Queued, 2300, 0)
+        sample(5, "photos-2026.zip", .Paused, 640, 230)
+        stale
+        failed
+        sample(8, "readme.pdf", .Complete, 3, 3)
+    ]
+    queue.Snapshot { items, bps: 5.4e7 }
+}
+
+priv fn sample(id: i64, name: str, status: store.Status, size_mb: u64, done_mb: u64) -> queue.Item {
+    let done = done_mb * MB
+    queue.Item {
+        id
+        name: name.clone()
+        url: "https://downloads.example.com/files/$name"
+        dir: "D:\\Downloads"
+        status
+        size: .Some(size_mb * MB)
+        done
+        spans: if done > 0 { [engine.Span { start: 0, end: done }] } else { [] }
+    }
+}
+
+/// Splits the file between `count` workers, each with its first quarter done.
+priv fn split(mut item: queue.Item, count: u64) {
+    let size = item.size ?? 0
+    for i in 0..count {
+        let start = size / count * i
+        let end = if i + 1 == count { size } else { size / count * (i + 1) }
+        let at = start + (end - start) / 4
+        item.spans.push(engine.Span { start, end: at })
+        item.lanes.push(queue.Lane { start: at, end, bps: 5.0e6 })
+        item.done += at - start
+    }
+    item.bps = 5.0e6 * count.to_f64()
+}

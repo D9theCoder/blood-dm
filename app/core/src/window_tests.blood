@@ -1,0 +1,180 @@
+namespace app.core
+
+/// The app without a window: real layout, picking and key routing over outline text.
+priv struct Bench {
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell = ui.FakeShell {}
+    rig: Rig = Rig {}
+}
+
+priv struct Rig {
+    model: Model = Model {}
+    orders: Vec<queue.Order> = []
+}
+
+priv fn paint(r: Rig, mut v: ui.View<Msg>) { draw(r.model, mut v) }
+
+priv fn redraw(mut b: Bench) {
+    b.scene.invalidate()
+    let _ = b.scene.step_with(b.rig, mut b.shell, ui.OutlineText {}, paint)
+}
+
+priv fn open_bench(w: f32, h: f32, move snapshot: queue.Snapshot) -> Bench {
+    let b = Bench { scene: ui.Scene.open<Msg>(1024, w, h) }
+    on(mut b.rig.model, .Arrived(move snapshot), mut b.rig.orders)
+    redraw(mut b)
+    b
+}
+
+priv fn input(mut b: Bench, ev: ui.Input) {
+    b.scene.input_with(mut b.rig, ev, paint, { mut r, move msg, move cmds =>
+        on(mut r.model, move msg, mut r.orders)
+        cmds
+    })
+    redraw(mut b)
+}
+
+priv fn press(mut b: Bench, x: f32, y: f32) {
+    input(mut b, .Move { x, y })
+    input(mut b, .Down { x, y })
+    input(mut b, .Up { x, y })
+}
+
+priv fn rect(b: Bench, id: ui.Id) -> ui.Rect {
+    let r = b.scene.rect_of(id)
+    assert r.is_some()
+    r ?? ui.Rect.zero()
+}
+
+priv fn click(mut b: Bench, id: ui.Id) {
+    let r = rect(b, id)
+    press(mut b, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Lets the dialog's fade end: a control that is still transparent takes no click.
+priv fn settle(mut b: Bench) {
+    for i in 1..=20 { input(mut b, .Tick { now_ns: i * 50_000_000 }) }
+}
+
+priv fn main_id() -> ui.Id { ui.key("root").child("main") }
+
+priv fn tool(name: str) -> ui.Id { main_id().child("toolbar").child(name) }
+
+priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel") }
+
+priv fn click_row(mut b: Bench, row: u64) {
+    let r = rect(b, list_id())
+    press(mut b, r.x + 40.0, r.y + (row.to_f64().to_f32() + 0.5) * ROW_H)
+}
+
+test "a click selects a row and the toolbar sends its order" {
+    let b = open_bench(1100.0, 680.0, samples())
+    click(mut b, tool("pause"))
+    assert b.rig.orders.is_empty()
+    click_row(mut b, 1)
+    assert b.rig.model.selected == .Some(2)
+    click(mut b, tool("resume"))
+    assert b.rig.orders.is_empty()
+    click(mut b, tool("pause"))
+    assert b.rig.orders == [.Pause { id: 2 }]
+}
+
+test "keys work in the list" {
+    let b = open_bench(1100.0, 680.0, samples())
+    click_row(mut b, 0)
+    input(mut b, .Key { key: .Down })
+    assert b.rig.model.selected == .Some(2)
+    input(mut b, .Key { key: .Up })
+    assert b.rig.model.selected == .Some(1)
+    input(mut b, .Key { key: .Space })
+    assert b.rig.orders == [.Pause { id: 1 }]
+    input(mut b, .Key { key: .Delete })
+    assert b.rig.model.dialog == .Remove { id: 1 }
+    settle(mut b)
+    click(mut b, panel_id().child("buttons").child("delete"))
+    assert b.rig.orders == [.Pause { id: 1 }, .Remove { id: 1, delete_file: true }]
+}
+
+test "only a finished download can leave the list and keep its file" {
+    let buttons = panel_id().child("buttons")
+    for row in 0..8 {
+        let b = open_bench(1100.0, 680.0, samples())
+        click_row(mut b, row)
+        click(mut b, tool("remove"))
+        settle(mut b)
+        let done = b.rig.model.snapshot.items[row].status == .Complete
+        assert b.scene.rect_of(buttons.child("forget")).is_some() == done
+        assert b.scene.rect_of(panel_id().child("note")).is_some() != done
+        click(mut b, buttons.child(if done { "forget" } else { "delete" }))
+        assert b.rig.orders == [.Remove { id: row.to_i64() + 1, delete_file: !done }]
+    }
+}
+
+test "typing in the search box does not reach the list" {
+    let b = open_bench(1100.0, 680.0, samples())
+    click_row(mut b, 0)
+    click(mut b, tool("search"))
+    input(mut b, .Key { key: .Space })
+    input(mut b, .Key { key: .Delete })
+    assert b.rig.orders.is_empty() && b.rig.model.dialog == .None
+    input(mut b, .Commit { text: "csv" })
+    assert b.rig.model.search.trim() == "csv" && b.rig.model.shown == [2]
+}
+
+test "the add dialog takes a link, blocks the page behind it and closes on escape" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    click(mut b, tool("add"))
+    assert b.rig.model.dialog == .Add
+    settle(mut b)
+    let confirm = panel_id().child("buttons").child("confirm")
+    click(mut b, confirm)
+    assert b.rig.orders.is_empty() && b.rig.model.dialog == .Add
+    click(mut b, add_url_id())
+    input(mut b, .Commit { text: "https://h.example/f" })
+    click(mut b, main_id().child("nav").child("settings"))
+    assert b.rig.model.page == .Downloads
+    click(mut b, confirm)
+    assert b.rig.orders == [.Add { url: "https://h.example/f", dir: "", name: .None }]
+    click(mut b, tool("add"))
+    input(mut b, .Key { key: .Escape })
+    assert b.rig.model.dialog == .None
+}
+
+test "every page and every status draws at the smallest and a 4K size" {
+    for (w, h) in [(820.0f32, 480.0f32), (3840.0, 2160.0)] {
+        for row in 0..8 {
+            let b = open_bench(w, h, samples())
+            on(mut b.rig.model, .Select { row, view_h: 200.0 }, mut b.rig.orders)
+            redraw(mut b)
+            assert b.scene.rect_of(main_id().child("detail")).is_some()
+        }
+        let b = open_bench(w, h, samples())
+        for page in [Page.Speed, .Settings] {
+            on(mut b.rig.model, .Open(page), mut b.rig.orders)
+            redraw(mut b)
+            assert b.scene.rect_of(main_id().child(if page == .Speed { "speed" } else { "settings" })).is_some()
+        }
+    }
+}
+
+priv fn thousand() -> queue.Snapshot {
+    let items: Vec<queue.Item> = []
+    for i in 0..1000 {
+        let base = samples().items[i % 8].clone()
+        base.id = i.to_i64() + 1
+        items.push(base)
+    }
+    queue.Snapshot { items, bps: 1.0e7 }
+}
+
+test "only visible rows are built, wherever a list of 1000 is scrolled" {
+    let few = open_bench(1100.0, 680.0, samples())
+    let b = open_bench(1100.0, 680.0, thousand())
+    let top = b.scene.node_count()
+    assert top < few.scene.node_count() * 5
+    let r = rect(b, list_id())
+    input(mut b, .Wheel { x: 200.0, y: r.y + 100.0, dy: 14000.0 })
+    assert b.rig.model.scroll == 14000.0
+    click_row(mut b, 0)
+    assert b.rig.model.selected == .Some(501)
+}

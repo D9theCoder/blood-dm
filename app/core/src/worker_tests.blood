@@ -1,0 +1,161 @@
+namespace app.core
+
+const MIB: u64 = 1048576
+
+/// How often the worker asked for each thing, and whether Windows announces a suspend.
+priv service PowerLog {
+    fn announce() -> ();
+    fn held() -> u64;
+    fn answered() -> u64;
+}
+
+@derive(Copy)
+priv struct PowerState {
+    held: u64 = 0
+    suspending: bool = false
+    answered: u64 = 0
+}
+
+priv layer FakePower: power.Power, PowerLog {
+    let state: std.sync.Mutex<PowerState> = std.sync.Mutex.new(PowerState {})
+
+    fn hold() -> () { state.with({ mut s => s.held += 1 }) }
+    fn release() -> () { state.with({ mut s => s.held -= 1 }) }
+    fn suspending() -> bool { state.with({ mut s => s.suspending }) }
+    fn suspend_done() -> () {
+        state.with({ mut s =>
+            s.suspending = false
+            s.answered += 1
+        })
+    }
+    fn announce() -> () { state.with({ mut s => s.suspending = true }) }
+    fn held() -> u64 { state.with({ mut s => s.held }) }
+    fn answered() -> u64 { state.with({ mut s => s.answered }) }
+}
+
+priv fn test_places() -> Places { Places { data: "/data", downloads: "/dl" } }
+
+priv fn page(name: str, seed: u64, size: u64) -> transport.scripted.Page {
+    transport.scripted.Page { url: "https://cdn.example/$name", size, seed, bps: MIB, first_byte_ms: 20 }
+}
+
+priv fn holds(path: str, seed: u64, size: u64) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    if bytes.len() != size { return false }
+    for i in 0..size {
+        if bytes[i] != transport.scripted.body_byte(seed, i) { return false }
+    }
+    true
+}
+
+priv fn put(mail: std.sync.Mutex<Mailbox>, o: queue.Order) { mail.with({ mut m => m.order(o.clone()) }) }
+
+priv fn news(mail: std.sync.Mutex<Mailbox>) -> News { mail.with({ mut m => m.take_news() }) }
+
+test "an order downloads into the default folder, and a call gets the new id" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, 3 * MIB))
+        transport.scripted.Script.page(page("b.bin", 2, 2 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert news(mail).settings == .Some(["", "", "", "", "", "", "", ""])
+        put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None })
+        let no = mail.with({ mut m => m.call(.None, wish("https://cdn.example/b.bin")) }) ?? 0
+        let nobody = mail.with({ mut m => m.call(.Some(99), wish("https://cdn.example/b.bin")) }) ?? 0
+        worker_turn(mut w, mut s, mail)
+        assert mail.with({ mut m => m.collect(no) }) == .Some(2)
+        assert mail.with({ mut m => m.collect(nobody) }) == .Some(0)
+        let snapshot = news(mail).snapshot ?? queue.Snapshot {}
+        assert snapshot.items.len() == 2 && snapshot.items[0].dir == "/dl" && snapshot.items[1].dir == "/dl"
+        worker_turn(mut w, mut s, mail)
+        assert w.q.busy() && PowerLog.held() == 1
+        for _ in 0..2000 {
+            if !w.q.busy() { break }
+            worker_turn(mut w, mut s, mail)
+        }
+        assert !w.q.busy() && PowerLog.held() == 0
+        assert holds("/dl/a.bin", 1, 3 * MIB) && holds("/dl/b.bin", 2, 2 * MIB)
+        worker_end(mut w, mut s, mail)?
+    }
+}
+
+test "a coming suspend saves the bytes before Windows gets its answer" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None })
+        for _ in 0..12 { worker_turn(mut w, mut s, mail) }
+        let before = s.ranges(1)?.total()
+        PowerLog.announce()
+        worker_turn(mut w, mut s, mail)
+        assert PowerLog.answered() == 1 && w.q.busy()
+        assert s.ranges(1)?.total() > before
+        worker_end(mut w, mut s, mail)?
+        assert PowerLog.held() == 0
+    }
+}
+
+test "the last orders and calls before the end still count, and the next start goes on" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower } {
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(page("a.bin", 1, 8 * MIB))
+        transport.scripted.Script.page(page("b.bin", 2, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Setting { key: "dir", value: "/other" })
+        put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None })
+        for _ in 0..12 { worker_turn(mut w, mut s, mail) }
+        let no = mail.with({ mut m => m.call(.None, wish("https://cdn.example/b.bin")) }) ?? 0
+        put(mail, .Prioritize { id: 1, priority: 3 })
+        worker_end(mut w, mut s, mail)?
+        assert mail.with({ mut m => m.collect(no) }) == .Some(2)
+        assert mail.with({ mut m => m.call(.None, wish("https://cdn.example/b.bin")) }).is_none()
+        assert s.ranges(1)?.total() > 0
+
+        let next = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move next)
+        let again = worker_open(next, mut s, test_places())?
+        let stored = news(next).settings ?? []
+        assert stored[0] == "/other"
+        for _ in 0..2000 {
+            worker_turn(mut again, mut s, next)
+            if !again.q.busy() { break }
+        }
+        assert holds("/other/a.bin", 1, 8 * MIB) && holds("/other/b.bin", 2, MIB)
+        worker_end(mut again, mut s, next)?
+        for r in s.list()? { assert r.status == .Complete && (r.id != 1 || r.priority == 3) }
+    }
+}
+
+test "a data folder that cannot be made shows its text and refuses calls" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower } {
+        std.sys.write_text("/file", "x")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let stop = std.sync.Atomic.new<bool>(false)
+        work(mail, stop, Places { data: "/file/data", downloads: "/dl" })
+        assert news(mail).trouble.starts_with("Cannot use the data folder")
+        assert mail.with({ mut m => m.call(.None, wish("https://h/a")) }).is_none()
+    }
+}
+
+priv fn close_mail(move mail: std.sync.Mutex<Mailbox>) { let _ = std.sync.Mutex.into_inner(move mail) }

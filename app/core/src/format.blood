@@ -1,0 +1,119 @@
+namespace app.core
+
+const UNKNOWN: str = "–"
+const KIB: u64 = 1024
+
+pub fn size_text(n: u64) -> str {
+    if n < KIB { return "$n B" }
+    let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let unit: u64 = KIB
+    let at: u64 = 0
+    while at + 1 < units.len() && n / unit >= KIB {
+        unit *= KIB
+        at += 1
+    }
+    // The remainder is below 1 EB, so this cannot overflow the way `n * 10` can.
+    let tenth = n % unit * 10 / unit
+    "${n / unit}.$tenth ${units[at]}"
+}
+
+pub fn option_size_text(size: Option<u64>) -> str {
+    if size is .Some(n) { size_text(n) } else { UNKNOWN.clone() }
+}
+
+/// Speeds are measured, so a broken sample must not reach a float conversion that traps.
+pub fn whole_bps(bps: f64) -> u64 {
+    if bps >= 1.0 && bps < 1.0e18 { bps.to_u64() } else { 0 }
+}
+
+pub fn speed_text(bps: f64) -> str { "${size_text(whole_bps(bps))}/s" }
+
+pub fn percent(done: u64, size: Option<u64>) -> Option<u64> {
+    let .Some(total) = size else { return .None }
+    if done >= total { return .Some(100) }
+    .Some(std.num.min((done.to_f64() * 100.0 / total.to_f64()).to_u64(), 99))
+}
+
+pub fn percent_text(done: u64, size: Option<u64>) -> str {
+    if percent(done, size) is .Some(p) { "$p%" } else { UNKNOWN.clone() }
+}
+
+pub fn seconds_left(done: u64, size: Option<u64>, bps: f64) -> Option<u64> {
+    let .Some(total) = size else { return .None }
+    if done >= total { return .Some(0) }
+    let speed = whole_bps(bps)
+    if speed == 0 { return .None }
+    let left = total - done
+    .Some(left / speed + if left % speed > 0 { 1 } else { 0 })
+}
+
+pub fn time_text(seconds: Option<u64>) -> str {
+    let .Some(s) = seconds else { return UNKNOWN.clone() }
+    if s < 60 { return "$s s" }
+    if s < 3600 { return "${s / 60} min ${two_digits(s % 60)} s" }
+    if s < 86400 { return "${s / 3600} h ${two_digits(s / 60 % 60)} min" }
+    let days = s / 86400
+    if days > 99 { return "> 99 days" }
+    "$days d ${s / 3600 % 24} h"
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The server gives the name with its first answer. Until then the link says which download it is.
+pub fn title_text(item: queue.Item) -> str { if item.name.is_empty() { item.url.clone() } else { item.name.clone() } }
+
+pub fn status_text(status: store.Status) -> str {
+    match status {
+        .Queued => "Waiting in queue"
+        .Active => "Downloading"
+        .Paused => "Paused"
+        .NeedsRefresh => "Waiting for a fresh link"
+        .Failed => "Failed"
+        .Complete => "Finished"
+    }
+}
+
+/// Reads a limit typed in KB/s. An empty text means no limit.
+pub fn parse_limit(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() { return .Some(0) }
+    if t.len() > 12 { return .None }
+    let kb = std.num.parse_u64(t) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(kb * KIB)
+}
+
+pub fn limit_text(bps: u64) -> str { if bps == 0 { "" } else { "${std.num.max(bps / KIB, 1)}" } }
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `text` has `part` in it. ASCII letters match in both cases, and nothing is allocated.
+pub fn contains_folded(text: str, part: str) -> bool {
+    if part.len() > text.len() { return false }
+    for at in 0..=text.len() - part.len() {
+        let same = for i in 0..part.len() {
+            if lower(text.byte(at + i)) != lower(part.byte(i)) { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+pub fn is_web_link(text: str) -> bool {
+    let t = text.trim()
+    for scheme in ["http://", "https://"] {
+        if t.len() > scheme.len() && starts_folded(t, scheme) { return true }
+    }
+    false
+}
+
+priv fn starts_folded(text: str, start: str) -> bool {
+    for i in 0..start.len() {
+        if lower(text.byte(i)) != start.byte(i) { return false }
+    }
+    true
+}

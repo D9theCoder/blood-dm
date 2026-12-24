@@ -1,0 +1,207 @@
+namespace app.core
+
+const NAV_H: f32 = 40.0
+const TOOLBAR_H: f32 = 44.0
+const HEADER_H: f32 = 24.0
+
+pub fn list_id() -> ui.Id { ui.key("root").child("main").child("list") }
+
+pub fn add_url_id() -> ui.Id { ui.key("root").child("dialog").child("center").child("middle").child("panel").child("url") }
+
+/// Draws the whole window. Only the rows inside the list's viewport are built.
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(Ink.bg()) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            nav(m, mut v)
+            match m.page {
+                .Downloads => downloads(m, mut v)
+                .Speed => speed_page(m, mut v)
+                .Settings => settings_page(m, mut v)
+            }
+        }
+        match m.dialog {
+            .None => {}
+            .Add => add_dialog(m, mut v)
+            .Remove { id } => remove_dialog(m, id, mut v)
+        }
+    }
+}
+
+priv fn bar(mut v: ui.View<Msg>, bg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0) })
+}
+
+priv fn nav(m: Model, mut v: ui.View<Msg>) {
+    let style = bar(mut v, Ink.panel())
+    v.row("nav", ui.Box { h: .Fixed { pt: NAV_H }, gap: 4.0, align: .Center, style }) { mut v =>
+        choice(mut v, "downloads", "Downloads", m.page == .Downloads, .Open(.Downloads))
+        choice(mut v, "speed", "Speed", m.page == .Speed, .Open(.Speed))
+        choice(mut v, "settings", "Settings", m.page == .Settings, .Open(.Settings))
+        v.space()
+        if m.trouble != "" { line(mut v, "trouble", m.trouble, std.num.max(v.width() - 440.0, 120.0), Ink.muted()) }
+        number(mut v, "total", speed_text(m.snapshot.bps), 120.0, Ink.text())
+    }
+}
+
+priv fn downloads(m: Model, mut v: ui.View<Msg>) {
+    toolbar(m, mut v)
+    let inner = std.num.max(v.width() - PAD * 2.0, 0.0)
+    let cols = columns(inner)
+    header(cols, mut v)
+    let at = m.selected_at()
+    let detail_h = std.num.clamp(v.height() * 0.42, 208.0, 400.0)
+    let open_h = std.num.max(v.height() - NAV_H - TOOLBAR_H - HEADER_H, ROW_H)
+    let short_h = std.num.max(open_h - detail_h, ROW_H)
+    rows(m, cols, if at.is_some() { short_h } else { open_h }, short_h, mut v)
+    if at is .Some(i) { detail(m, m.snapshot.items[i], inner, detail_h, mut v) }
+}
+
+priv fn toolbar(m: Model, mut v: ui.View<Msg>) {
+    let can = m.actions()
+    let style = bar(mut v, Ink.bg())
+    v.row("toolbar", ui.Box { h: .Fixed { pt: TOOLBAR_H }, gap: 8.0, align: .Center, style }) { mut v =>
+        button(mut v, "add", "Add link", .Primary, true, .AskAdd)
+        button(mut v, "pause", "Pause", .Plain, can.pause, .Pause)
+        button(mut v, "resume", "Resume", .Plain, can.resume, .Resume)
+        button(mut v, "remove", "Remove", .Plain, can.remove, .AskRemove)
+        let spec = field_spec(mut v, .Fill, m.search)
+        v.field("search", "Search", m.search, spec) { move text => .Search(text) }
+        choice(mut v, "all", "All", m.filter == .All, .Show(.All))
+        choice(mut v, "active", "Active", m.filter == .Active, .Show(.Active))
+        choice(mut v, "waiting", "Waiting", m.filter == .Waiting, .Show(.Waiting))
+        choice(mut v, "finished", "Finished", m.filter == .Finished, .Show(.Finished))
+        choice(mut v, "failed", "Failed", m.filter == .Failed, .Show(.Failed))
+    }
+}
+
+@derive(Copy)
+priv struct Columns { name: f32, map: f32, percent: f32, size: f32, speed: f32, time: f32, status: f32 }
+
+const GAP: f32 = 12.0
+
+priv fn columns(inner: f32) -> Columns {
+    let map = std.num.clamp(inner * 0.17, 120.0, 512.0)
+    let fixed: f32 = 36.0 + 68.0 + 80.0 + 80.0 + 140.0
+    Columns {
+        name: std.num.max(inner - map - fixed - GAP * 6.0, 80.0)
+        map
+        percent: 36.0
+        size: 68.0
+        speed: 80.0
+        time: 80.0
+        status: 140.0
+    }
+}
+
+priv fn header(cols: Columns, mut v: ui.View<Msg>) {
+    let style = bar(mut v, Ink.bg())
+    let c = Ink.muted()
+    let right = v.style(ui.Style { font: font(.Right), color: .Some(c) })
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: GAP, align: .Center, style }) { mut v =>
+        line(mut v, "name", "Name", cols.name, c)
+        line(mut v, "map", "Progress", cols.map, c)
+        v.text_box("percent", "%", .Fixed { pt: cols.percent }, .Hug, right)
+        v.text_box("size", "Size", .Fixed { pt: cols.size }, .Hug, right)
+        v.text_box("rate", "Speed", .Fixed { pt: cols.speed }, .Hug, right)
+        v.text_box("time", "Time left", .Fixed { pt: cols.time }, .Hug, right)
+        line(mut v, "status", "Status", cols.status, c)
+    }
+}
+
+/// `short_h` is the height that the list has while a download is selected.
+priv fn rows(m: Model, cols: Columns, view_h: f32, short_h: f32, mut v: ui.View<Msg>) {
+    let count = m.shown.len()
+    let scroll = clamp_scroll(m.scroll, count, view_h)
+    let first = (scroll / ROW_H).to_u64()
+    let end = std.num.min(first + (view_h / ROW_H).to_u64() + 2, count)
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(Ink.bg()) })
+    let at = ui.ListAt {
+        first
+        end
+        anchor: first
+        top: first.to_f64().to_f32() * ROW_H - scroll
+        sticky: .None
+        count
+    }
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed { pt: view_h }, style: clip }) { mut v =>
+        if count == 0 {
+            let style = ink(mut v, Ink.muted())
+            let empty = if m.snapshot.items.is_empty() { "No downloads yet. Add a link to start." } else { "No download matches." }
+            let pad = ui.Insets.xy(PAD, 16.0)
+            v.row("empty", ui.Box { pad }) { mut v => v.text("text", empty, style) }
+        } else {
+            v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+                for i in first..end { row(m, m.snapshot.items[m.shown[i]], i, cols, mut v) }
+            }
+            scrollbar(scroll, count, view_h, mut v)
+        }
+    }
+    // One handler for the whole list keeps keyboard focus here while rows come and go.
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button, .. } => {
+                let i = (std.num.max(e.y + scroll, 0.0) / ROW_H).to_u64()
+                if button == .Left && i < count { .Send(.Select { row: i, view_h: short_h }) } else { .Take }
+            }
+            .Wheel { dy, .. } => .Send(.Scroll { dy, view_h })
+            .Key { key, .. } => match key {
+                .Up => .Send(.Move { down: false, view_h: short_h })
+                .Down => .Send(.Move { down: true, view_h: short_h })
+                .Delete => .Send(.AskRemove)
+                .Space => .Send(.Toggle)
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn scrollbar(scroll: f32, count: u64, view_h: f32, mut v: ui.View<Msg>) {
+    let total = count.to_f64().to_f32() * ROW_H
+    if total <= view_h { return }
+    let h = std.num.max(view_h * view_h / total, 24.0)
+    let y = (view_h - h) * scroll / (total - view_h)
+    v.stack("bar", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-4.0, y, 6.0, h)
+            fill: Ink.hover()
+            radius: 3.0
+            pin_x: .End
+        })
+    }
+}
+
+priv fn row(m: Model, item: queue.Item, i: u64, cols: Columns, mut v: ui.View<Msg>) {
+    let chosen = m.selected == .Some(item.id)
+    let style = bar(mut v, if chosen { Ink.selected() } else { ui.Color.clear() })
+    let active = item.status == .Active
+    let quiet = Ink.muted()
+    v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP, align: .Center, style }) { mut v =>
+        if chosen { v.describe(ui.SELECTED, "") }
+        line(mut v, "name", title_text(item), cols.name, Ink.text())
+        chunk_map(mut v, "map", item, cols.map, 12.0)
+        number(mut v, "percent", percent_text(item.done, item.size), cols.percent, Ink.text())
+        number(mut v, "size", option_size_text(item.size), cols.size, quiet)
+        number(mut v, "rate", if active { speed_text(item.bps) } else { "" }, cols.speed, Ink.text())
+        number(mut v, "time", if active { time_text(seconds_left(item.done, item.size, item.bps)) } else { "" }, cols.time, quiet)
+        line(mut v, "status", status_text(item.status), cols.status, if item.status == .Failed { Ink.danger() } else { quiet })
+    }
+}
+
+priv fn chunk_map(mut v: ui.View<Msg>, key: str, item: queue.Item, w: f32, h: f32) {
+    let track = v.style(ui.Style { bg: .Some(Ink.cell(.Empty)), clip_children: true })
+    let count = cell_count(item.size, w)
+    let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), count)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: track }) { mut v =>
+        if count > 0 {
+            let step = w / count.to_f64().to_f32()
+            for r in runs(cells.view_of()) {
+                let x = r.from.to_f64().to_f32() * step
+                let end = r.to.to_f64().to_f32() * step
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, end - x, h), fill: Ink.cell(r.cell) })
+            }
+        }
+        v.decorative()
+    }
+}

@@ -1,0 +1,146 @@
+namespace app.core
+
+/// A request from the browser: a new download, or a fresh link for download `refresh`.
+pub struct Call {
+    pub no: u64 = 0
+    pub refresh: Option<i64> = .None
+    pub what: queue.Addition
+}
+
+/// What the worker has to do next.
+pub struct Work {
+    pub orders: Vec<queue.Order>
+    pub calls: Vec<Call>
+}
+
+/// What the window takes on a tick.
+pub struct News {
+    pub snapshot: Option<queue.Snapshot> = .None
+    pub settings: Option<Vec<str>> = .None
+    pub trouble: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct Reply {
+    no: u64
+    /// 0 for a refusal.
+    id: u64
+}
+
+/// Everything the window, the worker and the listener tell each other. It stands behind one
+/// `Mutex`, and nobody does slow work while holding that.
+pub struct Mailbox {
+    priv orders: Vec<queue.Order> = []
+    priv calls: Vec<Call> = []
+    priv next_call: u64 = 1
+    /// Calls whose sender still waits.
+    priv waiting: Vec<u64> = []
+    priv replies: Vec<Reply> = []
+    priv newest: Option<queue.Snapshot> = .None
+    priv refreshes: Vec<(i64, str)> = []
+    priv settings: Option<Vec<str>> = .None
+    priv store_trouble: str = ""
+    priv listener_trouble: str = ""
+    /// The window holds one ticket. The worker finishes it when a snapshot is ready.
+    priv tickets: ui.inbox.TicketTable
+    priv window: Option<ui.inbox.Endpoint>
+    priv ticket: Option<ui.inbox.Ticket> = .None
+    /// The worker has taken its last work.
+    priv closed: bool = false
+}
+
+pub fn Mailbox.new() -> Mailbox {
+    let tickets = ui.inbox.TicketTable.new(1, 1)
+    let window = tickets.open_endpoint()
+    let m = Mailbox { tickets: move tickets, window }
+    reserve(mut m)
+    m
+}
+
+priv fn reserve(mut m: Mailbox) {
+    if m.window is .Some(window) { m.ticket = m.tickets.reserve(window).ok() }
+}
+
+/// From the window.
+pub fn Mailbox.order(mut m: Mailbox, move o: queue.Order) {
+    if !m.closed { m.orders.push(move o) }
+}
+
+/// From the listener. `.None` when no worker will answer any more.
+pub fn Mailbox.call(mut m: Mailbox, refresh: Option<i64>, move what: queue.Addition) -> Option<u64> {
+    if m.closed { return .None }
+    let no = m.next_call
+    m.next_call += 1
+    m.calls.push(Call { no, refresh, what: move what })
+    m.waiting.push(no)
+    .Some(no)
+}
+
+/// The answer to call `no`, once.
+pub fn Mailbox.collect(mut m: Mailbox, no: u64) -> Option<u64> {
+    let at = m.replies.find_index({ r => r.no == no }) ?? return .None
+    let id = m.replies[at].id
+    let _ = m.replies.swap_remove(at) ?? return .None
+    .Some(id)
+}
+
+/// The sender waits no longer. A call that the worker has not taken yet does not happen.
+pub fn Mailbox.abandon(mut m: Mailbox, no: u64) {
+    m.calls.retain({ c => c.no != no })
+    m.waiting.retain({ n => n != no })
+    m.replies.retain({ r => r.no != no })
+}
+
+pub fn Mailbox.take_work(mut m: Mailbox) -> Work {
+    Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []) }
+}
+
+pub fn Mailbox.answer(mut m: Mailbox, no: u64, id: u64) {
+    if !m.waiting.contains(no) { return }
+    m.waiting.retain({ n => n != no })
+    m.replies.push(Reply { no, id })
+}
+
+/// Replaces a snapshot that the window has not taken.
+pub fn Mailbox.publish(mut m: Mailbox, move snapshot: queue.Snapshot, move refreshes: Vec<(i64, str)>) {
+    m.newest = .Some(move snapshot)
+    m.refreshes = move refreshes
+    if m.ticket is .Some(t) {
+        let _ = m.tickets.finish(t, .Ready { tag: 0, payload_id: 0 })
+        m.ticket = .None
+    }
+}
+
+/// The window's turn: takes what is new and reserves the ticket for the next snapshot.
+pub fn Mailbox.take_news(mut m: Mailbox) -> News {
+    let news = News {
+        settings: std.mem.replace(mut m.settings, .None)
+        trouble: if m.store_trouble.is_empty() { m.listener_trouble.clone() } else { m.store_trouble.clone() }
+    }
+    let finished: Vec<ui.inbox.Completed> = []
+    if m.tickets.drain(mut finished, 1) > 0 {
+        news.snapshot = std.mem.replace(mut m.newest, .None)
+        reserve(mut m)
+    }
+    news
+}
+
+pub fn Mailbox.waiting_for_refresh(m: Mailbox) -> Vec<(i64, str)> { m.refreshes.clone() }
+
+pub fn Mailbox.show_settings(mut m: Mailbox, move values: Vec<str>) { m.settings = .Some(move values) }
+
+/// An empty text takes the line away.
+pub fn Mailbox.set_store_trouble(mut m: Mailbox, text: str) { m.store_trouble = text.clone() }
+
+pub fn Mailbox.set_listener_trouble(mut m: Mailbox, text: str) { m.listener_trouble = text.clone() }
+
+/// The worker ends: hands out the last work and refuses everything after it.
+pub fn Mailbox.close(mut m: Mailbox) -> Work {
+    m.closed = true
+    m.take_work()
+}
+
+/// Refuses the calls that still wait after the last work.
+pub fn Mailbox.refuse_waiting(mut m: Mailbox) {
+    for no in std.mem.replace(mut m.waiting, []) { m.replies.push(Reply { no, id: 0 }) }
+}

@@ -1,0 +1,47 @@
+namespace app
+
+/// The browser extension's id, when there is one. Until then every request is refused.
+const EXTENSION_IDS: [str; 0] = []
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let flags = app.core.parse_flags(std.os.args())
+    let ids: Vec<str> = []
+    for id in EXTENSION_IDS { ids.push(id.clone()) }
+    let stop = std.sync.Atomic.new<bool>(false)
+    let mail = std.sync.Mutex.new(app.core.Mailbox.new())
+    let status: u8 = 0
+    // Blood takes foreign layers only here, so the worker and the listener borrow theirs.
+    provide {
+        std.tasks.PoolTasks
+        system.win32.Native
+        system.win32.Instance
+        system.win32.Folders
+        disk.win32.Native
+        disk.win32.Live
+        transport.curl.Native
+        transport.curl.Client
+        transport.curl.NativeDns
+        transport.curl.Dns
+        power.Native
+        power.Win32
+        ipc.win32.Native
+        ipc.win32.Win32
+    } {
+        if !flags.data.is_empty() || system.Instance.claim() {
+            let places = app.core.places_of(flags.data)
+            scope {
+                let worker = fork { app.core.work(mail, stop, places) }
+                let listener = fork { app.core.listen(mail, stop, places.data, ids) }
+                provide { ui.WindowHost } { status = app.core.show(mail, flags) }
+                stop.store(true, .Release)
+                std.tasks.Task.join_ok(move worker)
+                std.tasks.Task.join_ok(move listener)
+            }
+        } else {
+            let _ = system.Instance.forward(flags.link)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move mail)
+    status
+}
