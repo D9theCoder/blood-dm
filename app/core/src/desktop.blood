@@ -39,8 +39,10 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
 priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { system.Shell } {
     let was = d.model.dialog
+    // A click on the logo takes the focus, and nothing there needs it.
+    let clicked = msg is .LetGo
     on(mut d.model, move msg, mut d.orders)
-    if d.model.dialog != was || d.refocus {
+    if d.model.dialog != was || d.refocus || clicked {
         d.refocus = false
         cmds.focus(focus_id(d.model))
     }
@@ -138,13 +140,14 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     for (slot, file, family, weight) in FACES { r.font(slot, font_spec(fonts, file, family), weight) }
     let opened = false
     let due: u64 = 0
+    let turned: u64 = 0
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
             motion: if d.model.still { .Instant } else { .Full }
         })
-        sh.on_change({ info => .Sized(info.w * info.scale) })
+        sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale } })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
         if !d.model.away && d.model.glides.wait_ms() is .Some(ms) { sh.every("beat", std.time.millis(ms), .Beat) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
@@ -170,6 +173,8 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             r.invalidate(ui.app.MAIN)
         }
         let now = std.sys.Clock.now()
+        let moving = moon_frame(mut desktop, now)
+        if moving { r.invalidate(ui.app.MAIN) }
         if now >= due {
             due = now + TICK_MS.to_u64() * 1_000_000
             let was_away = desktop.model.away
@@ -182,10 +187,27 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
         send_orders(mut desktop, mail, bells)
-        r.set_idle_wait_ms((due - now) / 1_000_000 + 1)
+        r.set_idle_wait_ms(if moving { frame_wait_ms(now - turned) } else { (due - now) / 1_000_000 + 1 })
+        turned = now
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
 }
+
+/// The next frame of the Blood Moon, when it has one. `ui` ends each frame at the next refresh of the screen, so a
+/// loop that never waits is exactly as fast as the screen at 60, 144 or 240 Hz. A timer would beat against it.
+priv fn moon_frame(mut d: Desktop, now: u64) -> bool {
+    if !d.model.moon_beats() {
+        d.model.eclipse.unwind()
+        return false
+    }
+    d.model.eclipse.wind(now)
+    on(mut d.model, .EclipseBeat, mut d.orders)
+    true
+}
+
+/// How long the loop waits by itself between two frames. No screen has 1000 Hz, so a frame that was shorter had no
+/// screen to wait for, and the loop must not run hot.
+priv fn frame_wait_ms(last_ns: u64) -> u64 { if last_ns < 1_000_000 { 8 } else { 0 } }
 
 /// Windows moves a minimized window to -32000 in both directions. Here that is divided by the scale, 5 at most.
 priv fn is_minimized(corner: Option<(f32, f32)>) -> bool { corner is .Some((x, y)) && x <= -6400.0 && y <= -6400.0 }

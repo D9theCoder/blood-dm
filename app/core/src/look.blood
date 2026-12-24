@@ -28,28 +28,6 @@ priv fn font_spec(folder: str, file: str, family: str) -> str {
     if folder.is_empty() || file.is_empty() { family.clone() } else { std.path.join(folder, file) }
 }
 
-@derive(Copy)
-pub struct Ink {}
-
-pub fn Ink.ground() -> ui.Color { ui.Color.from_rgb(0x0E0B0C, 1.0) }
-pub fn Ink.panel() -> ui.Color { ui.Color.from_rgb(0x171314, 1.0) }
-pub fn Ink.raised() -> ui.Color { ui.Color.from_rgb(0x221C1E, 1.0) }
-pub fn Ink.hover() -> ui.Color { ui.Color.from_rgb(0x2C2427, 1.0) }
-pub fn Ink.line() -> ui.Color { ui.Color.from_rgb(0x3A2E32, 1.0) }
-pub fn Ink.selected() -> ui.Color { ui.Color.from_rgb(0x2B161B, 1.0) }
-pub fn Ink.text() -> ui.Color { ui.Color.from_rgb(0xF6F0F0, 1.0) }
-pub fn Ink.quiet() -> ui.Color { ui.Color.from_rgb(0xB3A6A9, 1.0) }
-pub fn Ink.disabled() -> ui.Color { ui.Color.from_rgb(0x85777B, 1.0) }
-/// The primary fill, always under white text.
-pub fn Ink.blood() -> ui.Color { ui.Color.from_rgb(0xC81E3A, 1.0) }
-pub fn Ink.fresh() -> ui.Color { ui.Color.from_rgb(0xD8324C, 1.0) }
-pub fn Ink.dark() -> ui.Color { ui.Color.from_rgb(0xA5162F, 1.0) }
-pub fn Ink.track() -> ui.Color { ui.Color.from_rgb(0x3A151C, 1.0) }
-/// Red for text, lines and the focus on a dark ground.
-pub fn Ink.lit() -> ui.Color { ui.Color.from_rgb(0xFF6176, 1.0) }
-pub fn Ink.good() -> ui.Color { ui.Color.from_rgb(0x4DBD83, 1.0) }
-pub fn Ink.wait() -> ui.Color { ui.Color.from_rgb(0xE8A93E, 1.0) }
-
 /// Hover follows the pointer in about 90 ms.
 const QUICK: ui.Transition = .Curve(ui.motion.Spring { duration: 0.09, bounce: 0.0 })
 
@@ -99,40 +77,40 @@ priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Co
 priv enum Tone { Plain, Primary, Danger }
 
 /// The faces of a control. `ui` rings the focused control in white, and the red border goes inside.
-priv fn face_of(tone: Tone) -> ui.Style {
+priv fn face_of(p: Palette, tone: Tone) -> ui.Style {
     let base = ui.Style {
         font: ui.Font.aligned(14.0, WORDS, .Center)
-        color: .Some(Ink.text())
-        radius: 6.0
+        color: .Some(p.text)
+        radius: p.round(6.0)
         border_w: 1.0
         pad: ui.Insets.xy(12.0, 6.0)
         transition: QUICK
     }
     match tone {
         .Plain => ui.Style {
-            bg: .Some(Ink.raised())
-            hover_bg: .Some(Ink.hover())
-            pressed_bg: .Some(Ink.line())
-            border: .Some(Ink.line())
-            hover_border: .Some(Ink.line())
-            pressed_border: .Some(Ink.lit())
+            bg: .Some(p.raised)
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.line)
+            border: .Some(p.line)
+            hover_border: .Some(p.line)
+            pressed_border: .Some(p.lit)
             ..base
         }
         .Primary => ui.Style {
             font: ui.Font.aligned(14.0, STRONG, .Center)
-            bg: .Some(Ink.blood())
-            hover_bg: .Some(Ink.fresh())
-            pressed_bg: .Some(Ink.dark())
+            bg: .Some(p.blood)
+            hover_bg: .Some(p.fresh)
+            pressed_bg: .Some(p.dark)
             color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0))
             border_w: 0.0
             ..base
         }
         .Danger => ui.Style {
             bg: .Some(ui.Color.clear())
-            hover_bg: .Some(Ink.track())
-            pressed_bg: .Some(Ink.selected())
-            color: .Some(Ink.lit())
-            border: .Some(Ink.lit())
+            hover_bg: .Some(p.track)
+            pressed_bg: .Some(p.selected)
+            color: .Some(p.lit)
+            border: .Some(p.lit)
             ..base
         }
     }
@@ -143,12 +121,12 @@ const KEY_V: u32 = 'v'
 
 priv fn takes_paste(mut v: ui.View<Msg>) { v.on_key(.Char { ch: KEY_V }, ui.Mods { cmd: true }, .Paste) }
 
-priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
-    let face = face_of(if enabled { tone } else { .Plain })
+priv fn button(p: Palette, mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: bool, move msg: Msg) {
+    let face = face_of(p, if enabled { tone } else { .Plain })
     if !enabled {
         // `ui` paints no ground under a plain text.
         let box = v.style(ui.Style { pad: ui.Insets.unset(), ..face })
-        let ink = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(Ink.disabled()) })
+        let ink = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(p.disabled) })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CONTROL_H }, align: .Center, style: box, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             v.text("text", label, ink)
         }
@@ -160,36 +138,36 @@ priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, enabled: b
 }
 
 /// A square button with a picture. `label` is its name for a screen reader.
-priv fn icon_button(mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
+priv fn icon_button(p: Palette, mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed { pt: CONTROL_H }, h: .Fixed { pt: CONTROL_H } }) { mut v =>
         let style = v.style(ui.Style {
             // The name is there for a screen reader, not for the eye.
             font: font(WORDS, 0.0)
             bg: .Some(ui.Color.clear())
-            hover_bg: .Some(Ink.hover())
-            pressed_bg: .Some(Ink.line())
-            radius: 6.0
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.line)
+            radius: p.round(6.0)
             transition: QUICK
         })
         v.button_box("press", label, .Fill, .Fill, style, move msg)
         takes_paste(mut v)
         v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            icon(mut v, "icon", symbol, 16.0, Ink.quiet())
+            icon(mut v, "icon", symbol, 16.0, p.quiet)
         }
     }
 }
 
 /// One of a few choices side by side. `send` gets the place of the clicked one.
-priv fn choices(mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64>, send: u64 -> Msg) {
+priv fn choices(p: Palette, mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64>, send: u64 -> Msg) {
     v.row(key, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
         for i in 0..labels.len() {
             let on = chosen == .Some(i)
-            let base = face_of(.Plain)
+            let base = face_of(p, .Plain)
             let style = v.style(ui.Style {
-                bg: .Some(if on { Ink.selected() } else { Ink.raised() })
-                border: .Some(if on { Ink.lit() } else { Ink.line() })
-                hover_border: .Some(if on { Ink.lit() } else { Ink.line() })
-                color: .Some(if on { Ink.text() } else { Ink.quiet() })
+                bg: .Some(if on { p.selected } else { p.raised })
+                border: .Some(if on { p.lit } else { p.line })
+                hover_border: .Some(if on { p.lit } else { p.line })
+                color: .Some(if on { p.text } else { p.quiet })
                 ..base
             })
             v.button_box(labels[i], labels[i], .Hug, .Fixed { pt: CONTROL_H }, style, send(i))
@@ -200,50 +178,54 @@ priv fn choices(mut v: ui.View<Msg>, key: str, labels: [str], chosen: Option<u64
 }
 
 /// An empty field shows its label as a hint, so the hint is dimmed.
-priv fn field_spec(mut v: ui.View<Msg>, w: ui.Sizing, text: str, wrong: bool) -> ui.FieldSpec {
+priv fn field_spec(p: Palette, mut v: ui.View<Msg>, w: ui.Sizing, text: str, wrong: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
         font: font(WORDS, 14.0)
-        bg: .Some(Ink.ground())
-        color: .Some(if text.is_empty() { Ink.disabled() } else { Ink.text() })
-        caret_ink: .Some(Ink.lit())
+        bg: .Some(p.ground)
+        color: .Some(if text.is_empty() { p.disabled } else { p.text })
+        caret_ink: .Some(p.lit)
         border_w: 1.0
-        border: .Some(if wrong { Ink.wait() } else { Ink.line() })
-        hover_border: .Some(if wrong { Ink.wait() } else { Ink.disabled() })
-        pressed_border: .Some(Ink.lit())
-        radius: 6.0
+        border: .Some(if wrong { p.wait } else { p.line })
+        hover_border: .Some(if wrong { p.wait } else { p.disabled })
+        pressed_border: .Some(p.lit)
+        radius: p.round(6.0)
         pad: ui.Insets.xy(10.0, 6.0)
     })
     ui.FieldSpec { w, h: .Fixed { pt: CONTROL_H }, style }
 }
 
+/// How high the logo is in the header, and in an empty list.
+const HEADER_LOGO: f32 = 22.0
+const WELCOME_LOGO: f32 = 44.0
+
 /// The app's mark: a drop with a download arrow, over a tray. `tools/make-icons.py` draws the same as an icon.
-priv fn drop(mut v: ui.View<Msg>, key: str, h: f32) {
+priv fn drop(p: Palette, mut v: ui.View<Msg>, key: str, h: f32) {
     // Whole points keep the straight edges sharp.
-    let tray = std.num.max(std.f32.round(h * 0.06), 2.0)
-    let low = h - tray - std.num.max(std.f32.round(h * 0.06), 1.0)
-    let r = std.f32.round(low * 0.37)
-    let w = r * 2.0
+    let tray = drop_tray(h)
+    let low = drop_low(h)
+    let r = drop_r(h)
+    let w = drop_w(h)
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - tray, w, tray), fill: Ink.text(), radius: 1.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - tray, w, tray), fill: p.text, radius: 1.0 })
         let steps: u64 = 40
         let mid = low - r
         let last = drop_point(0, steps, r, low)
         for i in 1..=steps {
             let next = drop_point(i, steps, r, low)
-            v.tri(ui.engine.tri_inst(last.0, last.1, next.0, next.1, r, mid, drop_ink(last.1 / low), drop_ink(next.1 / low), drop_ink(mid / low),
+            v.tri(ui.engine.tri_inst(last.0, last.1, next.0, next.1, r, mid, drop_ink(p, last.1 / low), drop_ink(p, next.1 / low), drop_ink(p, mid / low),
                 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
             last = next
         }
         v.canvas_static("arrow", ui.Size { w, h: low }) { mut c =>
             if h > 30.0 {
                 // The light on the upper edges is too fine for the small mark.
-                let light = ui.canvas.StrokeStyle.plain(Ink.lit())
+                let light = ui.canvas.StrokeStyle.plain(p.lit)
                 for i in [1u64, steps - 1] {
                     let side = drop_point(i, steps, r - 0.5, low)
                     c.line(ui.canvas.Pt.new(r, 1.0), ui.canvas.Pt.new(side.0 + 0.5, side.1), light)
                 }
             }
-            let pen = ui.canvas.StrokeStyle { width: 2.0, ..ui.canvas.StrokeStyle.plain(Ink.text()) }
+            let pen = ui.canvas.StrokeStyle { width: 2.0, ..ui.canvas.StrokeStyle.plain(p.text) }
             let tip = ui.canvas.Pt.new(r, std.f32.round(low * 0.84))
             let arm = std.f32.round(low * 0.19)
             c.line(ui.canvas.Pt.new(r, std.f32.round(low * 0.4)), tip, pen)
@@ -254,7 +236,13 @@ priv fn drop(mut v: ui.View<Msg>, key: str, h: f32) {
     }
 }
 
-priv fn drop_ink(part: f32) -> ui.Color { ui.Color.mix_srgb(Ink.fresh(), Ink.dark(), part) }
+/// The parts of a logo that is `h` points high: its tray, the drop over it, and the round end of the drop.
+priv fn drop_tray(h: f32) -> f32 { std.num.max(std.f32.round(h * 0.06), 2.0) }
+priv fn drop_low(h: f32) -> f32 { h - drop_tray(h) - std.num.max(std.f32.round(h * 0.06), 1.0) }
+priv fn drop_r(h: f32) -> f32 { std.f32.round(drop_low(h) * 0.37) }
+priv fn drop_w(h: f32) -> f32 { drop_r(h) * 2.0 }
+
+priv fn drop_ink(p: Palette, part: f32) -> ui.Color { ui.Color.mix_srgb(p.fresh, p.dark, part) }
 
 /// The outline of a drop from its tip: a circle that touches the lower edge, and two lines from the tip that touch
 /// the circle.
@@ -267,7 +255,7 @@ priv fn drop_point(i: u64, steps: u64, r: f32, low: f32) -> (f32, f32) {
 
 /// A switch with its words. The whole row takes the click, and the switch is drawn in the style of
 /// the browser extension.
-priv fn switch(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w: f32, move msg: Msg) {
+priv fn switch(p: Palette, mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w: f32, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 44.0 } }) { mut v =>
         let owner = v.scope_id().child("press")
         let style = v.style(ui.Style { font: font(WORDS, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
@@ -277,26 +265,26 @@ priv fn switch(mut v: ui.View<Msg>, key: str, name: str, hint: str, on: bool, w:
         v.row("over", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center }) { mut v =>
             v.decorative()
             v.col("words", ui.Box { w: .Fixed { pt: w - 52.0 }, gap: 2.0 }) { mut v =>
-                line(mut v, "name", name, w - 52.0, font(WORDS, 14.0), Ink.text())
-                line(mut v, "hint", hint, w - 52.0, font(WORDS, 13.0), Ink.quiet())
+                line(mut v, "name", name, w - 52.0, font(WORDS, 14.0), p.text)
+                line(mut v, "hint", hint, w - 52.0, font(WORDS, 13.0), p.quiet)
             }
-            switch_track(owner, on, mut v)
+            switch_track(p, owner, on, mut v)
         }
     }
 }
 
-priv fn switch_track(owner: ui.Id, on: bool, mut v: ui.View<Msg>) {
+priv fn switch_track(p: Palette, owner: ui.Id, on: bool, mut v: ui.View<Msg>) {
     let lit = v.spring("lit", if on { 1.0 } else { 0.0 }, ui.motion.SNAP)
     let track = v.style(ui.Style {
         corners: .Capsule
-        bg: .Some(ui.Color.mix_srgb(Ink.raised(), Ink.blood(), lit))
+        bg: .Some(ui.Color.mix_srgb(p.raised, p.blood, lit))
         border_w: 1.0
-        border: .Some(ui.Color.mix_srgb(Ink.quiet(), Ink.blood(), lit))
+        border: .Some(ui.Color.mix_srgb(p.quiet, p.blood, lit))
         focus_for: owner
     })
     v.stack("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, style: track }) { mut v =>
         v.row("rail", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 4.0 + 16.0 * lit } }) { mut v =>
-            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.mix_srgb(Ink.quiet(), Ink.text(), lit)) })
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.mix_srgb(p.quiet, p.text, lit)) })
             v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob })
         }
     }

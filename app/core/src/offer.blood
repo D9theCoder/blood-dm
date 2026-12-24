@@ -151,7 +151,7 @@ priv fn without_retry(text: str) -> str {
 }
 
 /// Buttons side by side that go on in the next row. More than three rows scroll.
-priv fn chips(mut v: ui.View<Msg>, key: str, labels: Vec<str>, chosen: Option<u64>, w: f32, send: u64 -> Msg) {
+priv fn chips(p: Palette, mut v: ui.View<Msg>, key: str, labels: Vec<str>, chosen: Option<u64>, w: f32, send: u64 -> Msg) {
     let rows: Vec<(u64, u64)> = []
     let from: u64 = 0
     let used: f32 = 0.0
@@ -169,7 +169,7 @@ priv fn chips(mut v: ui.View<Msg>, key: str, labels: Vec<str>, chosen: Option<u6
         for r in 0..rows.len() {
             let (start, end) = rows[r]
             let here: Option<u64> = if chosen is .Some(c) && c >= start { .Some(c - start) } else { .None }
-            v.row_ix(r, ui.Box { w: .Hug }) { mut v => choices(mut v, "row", labels.view_of()[start..end], here) { i => send(start + i) } }
+            v.row_ix(r, ui.Box { w: .Hug }) { mut v => choices(p, mut v, "row", labels.view_of()[start..end], here) { i => send(start + i) } }
         }
     }
 }
@@ -180,27 +180,27 @@ priv fn labels_of(options: Vec<Entry>) -> Vec<str> {
     out
 }
 
-priv fn quality_choice(m: Model, mut v: ui.View<Msg>) {
+priv fn quality_choice(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let .Some(.Film { videos, .. }) = m.look.offer else { return }
     let options = qualities(videos)
     if options.len() < 2 { return }
-    label(mut v, "quality-label", "Quality")
-    chips(mut v, "quality", labels_of(options), option_at(options, videos, m.look.quality), DIALOG_IN) { i => .Quality(options[i].at) }
+    label(p, mut v, "quality-label", "Quality")
+    chips(p, mut v, "quality", labels_of(options), option_at(options, videos, m.look.quality), DIALOG_IN) { i => .Quality(options[i].at) }
 }
 
 /// Sound and subtitles, for a video that has a choice.
-priv fn track_choices(m: Model, mut v: ui.View<Msg>) {
+priv fn track_choices(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let .Some(.Film { sounds, subtitles, .. }) = m.look.offer else { return }
     let voices = languages(sounds)
     if voices.len() > 1 {
-        label(mut v, "sound-label", "Sound")
-        chips(mut v, "sound", labels_of(voices), option_at(voices, sounds, m.look.sound), DIALOG_IN) { i => .Sound(voices[i].at) }
+        label(p, mut v, "sound-label", "Sound")
+        chips(p, mut v, "sound", labels_of(voices), option_at(voices, sounds, m.look.sound), DIALOG_IN) { i => .Sound(voices[i].at) }
     }
     let texts = languages(subtitles)
     if texts.is_empty() { return }
     let labels: Vec<str> = ["None"]
     for text in texts { labels.push(text.label.clone()) }
     let chosen: u64 = if m.look.subtitle is .Some(at) { (texts.find_index({ o => o.at == at }) ?? 0) + 1 } else { 0 }
-    label(mut v, "subtitle-label", "Subtitles")
-    chips(mut v, "subtitle", labels, .Some(chosen), DIALOG_IN) { i => .Subtitle(if i == 0 { .None } else { .Some(texts[i - 1].at) }) }
+    label(p, mut v, "subtitle-label", "Subtitles")
+    chips(p, mut v, "subtitle", labels, .Some(chosen), DIALOG_IN) { i => .Subtitle(if i == 0 { .None } else { .Some(texts[i - 1].at) }) }
 }

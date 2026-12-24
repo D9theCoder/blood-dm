@@ -45,21 +45,21 @@ pub fn strands(lanes: [queue.Lane], size: Option<u64>, w: f32) -> Vec<Strand> {
 }
 
 /// The file as one bar, and over it a strand for each connection.
-priv fn strand_map(m: Model, item: queue.Item, w: f32, h: f32, mut v: ui.View<Msg>) {
+priv fn strand_map(m: Model, p: Palette, item: queue.Item, w: f32, h: f32, mut v: ui.View<Msg>) {
     let room = std.num.max(h - MAP_H, 0.0)
     let found = if item.status == .Active { strands(item.lanes.view_of(), item.size, w) } else { [] }
     v.stack("strands", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-        file_map(item, w, room, mut v)
+        file_map(p, item, w, room, mut v)
         if !found.is_empty() {
             for i in 0..found.len() { found[i].x = m.glides.at(item.id, .Some(i), found[i].x / w) * w }
-            v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(s, room + 1.0, mut c) } }
+            v.canvas_static("lines", ui.Size { w, h: room + 1.0 }) { mut c => for s in found { strand(p, s, room + 1.0, mut c) } }
         }
         v.decorative()
     }
 }
 
-priv fn strand(s: Strand, floor: f32, mut c: ui.canvas.Ctx) {
-    let ink = ui.Color.mix_srgb(Ink.dark(), Ink.lit(), s.pace)
+priv fn strand(p: Palette, s: Strand, floor: f32, mut c: ui.canvas.Ctx) {
+    let ink = ui.Color.mix_srgb(p.dark, p.lit, s.pace)
     let pen = ui.canvas.StrokeStyle { width: s.thick, ..ui.canvas.StrokeStyle.plain(ink) }
     let drop = floor - s.y
     let bend = std.num.min(s.x, drop * 1.1)
@@ -77,30 +77,30 @@ priv fn strand(s: Strand, floor: f32, mut c: ui.canvas.Ctx) {
     )
 }
 
-priv fn file_map(item: queue.Item, w: f32, y: f32, mut v: ui.View<Msg>) {
+priv fn file_map(p: Palette, item: queue.Item, w: f32, y: f32, mut v: ui.View<Msg>) {
     let count = cell_count(item.size, w)
     let cells = chunk_cells(item.size, item.spans.view_of(), item.lanes.view_of(), count)
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, MAP_H), fill: Ink.hover() })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, MAP_H), fill: p.hover })
     if count == 0 { return }
     let step = w / count.to_f64().to_f32()
     for r in runs(cells.view_of()) {
         let x = r.from.to_f64().to_f32() * step
         let end = r.to.to_f64().to_f32() * step
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, end - x, MAP_H), fill: cell_ink(item.status, r.cell) })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, end - x, MAP_H), fill: cell_ink(p, item.status, r.cell) })
     }
 }
 
-priv fn cell_ink(status: store.Status, cell: Cell) -> ui.Color {
+priv fn cell_ink(p: Palette, status: store.Status, cell: Cell) -> ui.Color {
     let full = match status {
-        .Active => Ink.fresh()
-        .Complete => Ink.good()
-        .Queued | .Failed => Ink.disabled()
-        _ => Ink.wait()
+        .Active => p.fresh
+        .Complete => p.good
+        .Queued | .Failed => p.disabled
+        _ => p.wait
     }
     match cell {
-        .Empty => Ink.hover()
-        .Lane => if status == .Active { Ink.track() } else { Ink.hover() }
-        .Part => ui.Color.mix_srgb(Ink.hover(), full, 0.5)
+        .Empty => p.hover
+        .Lane => if status == .Active { p.track } else { p.hover }
+        .Part => ui.Color.mix_srgb(p.hover, full, 0.5)
         .Done => full
     }
 }

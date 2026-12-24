@@ -77,7 +77,7 @@ test "an order downloads into the default folder, and a call gets the new id" {
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
-        assert news(mail).settings == .Some(["", "", "", "", "", "", "", "", "", ""])
+        assert news(mail).settings == .Some(["", "", "", "", "", "", "", "", "", "", "", ""])
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
         let nobody = mail.with({ mut m => m.call(.Refresh { id: 99, what: wish("https://cdn.example/b.bin") }) }) ?? 0
@@ -138,6 +138,8 @@ test "the last orders and calls before the end still count, and the next start g
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         put(mail, .Setting { key: "dir", value: "/other" })
+        put(mail, .Setting { key: MOON_UNLOCKED, value: "on" })
+        put(mail, .Setting { key: MOON_ACTIVE, value: "on" })
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
         for _ in 0..12 { worker_turn(mut w, mut s, mail, bells) }
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
@@ -152,6 +154,7 @@ test "the last orders and calls before the end still count, and the next start g
         let again = worker_open(next, mut s, test_places())?
         let stored = news(next).settings ?? []
         assert stored[0] == "/other"
+        assert stored[LIMIT_ROW] == "on" && stored[LIMIT_ROW + 1] == "on"
         for _ in 0..2000 {
             worker_turn(mut again, mut s, next, bells)
             if !again.q.busy() { break }

@@ -1,0 +1,253 @@
+namespace app.core
+
+/// Shows `seconds` of frames on a screen with `hz`.
+priv fn play(mut m: Model, mut orders: Vec<queue.Order>, hz: u64, seconds: f32) {
+    let frames = (seconds.to_f64() * hz.to_f64() + 0.5).to_u64()
+    for i in 0..=frames {
+        m.eclipse.wind(1_000_000_000 + i * 1_000_000_000 / hz)
+        if i > 0 && m.moon_beats() { on(mut m, .EclipseBeat, mut orders) }
+    }
+    m.eclipse.unwind()
+}
+
+priv fn kept(on: bool) -> Vec<queue.Order> {
+    [.Setting { key: MOON_UNLOCKED, value: "on" }, .Setting { key: MOON_ACTIVE, value: if on { "on" } else { "off" } }]
+}
+
+/// The window after the whole ritual and the storm.
+priv fn moonlit() -> Model {
+    let m = Model {}
+    on(mut m, .Stored(stored("on", "on")), mut [])
+    m
+}
+
+priv fn stored(unlocked: str, active: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for _ in 0..LIMIT_ROW { values.push("") }
+    values.push(unlocked.clone())
+    values.push(active.clone())
+    values
+}
+
+test "five seconds on the logo call the Blood Moon, on every screen" {
+    for hz in [30u64, 60, 144, 240] {
+        let m = Model {}
+        let orders: Vec<queue.Order> = []
+        on(mut m, .Hold(.Header), mut orders)
+        assert m.eclipse.phase == .Holding && m.moon_beats()
+        play(mut m, mut orders, hz, 4.9)
+        assert m.eclipse.phase == .Holding && orders.is_empty() && !m.eclipse.unlocked
+        assert m.eclipse.hold > 0.97 && m.eclipse.hold < 0.985
+        play(mut m, mut orders, hz, 0.15)
+        assert m.eclipse.phase == .Transforming && m.eclipse.rite == .Grand && m.eclipse.awake
+        assert orders == kept(true)
+        // The button is still down, and that starts nothing new.
+        play(mut m, mut orders, hz, 5.2)
+        assert m.eclipse.phase == .Active && m.eclipse.tint(0.0) == 1.0 && m.eclipse.tint(680.0) == 1.0 && m.eclipse.moon == 1.0
+        assert orders.len() == 2
+    }
+}
+
+test "a hold that ends too early fades away and leaves nothing" {
+    for held in [0.05f32, 1.5, 3.0, 4.8] {
+        let m = Model {}
+        let orders: Vec<queue.Order> = []
+        on(mut m, .Hold(.Welcome), mut orders)
+        play(mut m, mut orders, 60, held)
+        on(mut m, .LetGo, mut orders)
+        assert m.eclipse.phase == .Idle
+        if held > 1.0 { assert m.moon_beats() && m.eclipse.hold > 0.2 }
+        play(mut m, mut orders, 60, 0.45)
+        assert m.eclipse.hold == 0.0 && !m.moon_beats() && !m.eclipse.unlocked && orders.is_empty()
+        assert m.eclipse.pose(.Welcome, true) == Pose {}
+    }
+}
+
+test "a dialog takes the logo out of the hand" {
+    let m = Model {}
+    let orders: Vec<queue.Order> = []
+    on(mut m, .Hold(.Header), mut orders)
+    play(mut m, mut orders, 60, 2.0)
+    on(mut m, .Offer("https://example.com/a.bin"), mut orders)
+    assert m.dialog == .Add && m.eclipse.phase == .Idle && !m.eclipse.pressed
+}
+
+test "the ritual under the Blood Moon brings the usual dark back" {
+    let m = moonlit()
+    let orders: Vec<queue.Order> = []
+    assert m.eclipse.phase == .Active && m.eclipse.awake
+    on(mut m, .Hold(.Header), mut orders)
+    play(mut m, mut orders, 60, 5.05)
+    assert m.eclipse.phase == .Banishing && !m.eclipse.awake && orders == kept(false)
+    play(mut m, mut orders, 60, 2.4)
+    assert m.eclipse.phase == .Idle && m.eclipse.tint(300.0) == 0.0 && !m.moon_beats()
+    assert m.eclipse.unlocked && m.eclipse.bats.all({ b => !b.flies }) && m.eclipse.drops.all({ d => !d.falls })
+}
+
+test "the switch and the replay work only for those who found the ritual" {
+    let m = Model {}
+    let orders: Vec<queue.Order> = []
+    on(mut m, .FlipMoon, mut orders)
+    on(mut m, .ReplayRitual, mut orders)
+    assert m.eclipse.phase == .Idle && orders.is_empty()
+
+    on(mut m, .Stored(stored("on", "off")), mut orders)
+    on(mut m, .Open(.Settings), mut orders)
+    assert m.eclipse.unlocked && !m.eclipse.awake && m.eclipse.card
+    on(mut m, .FlipMoon, mut orders)
+    assert m.eclipse.phase == .Transforming && m.eclipse.rite == .Swift && orders == kept(true)
+    play(mut m, mut orders, 60, 2.5)
+    assert m.eclipse.phase == .Active && m.page == .Settings
+    orders.clear()
+    on(mut m, .FlipMoon, mut orders)
+    assert m.eclipse.phase == .Banishing && orders == kept(false)
+    play(mut m, mut orders, 60, 1.5)
+    assert m.eclipse.phase == .Idle
+
+    orders.clear()
+    on(mut m, .ReplayRitual, mut orders)
+    assert m.page == .Downloads && m.eclipse.phase == .Transforming && m.eclipse.rite == .Grand && orders == kept(true)
+    // The storm starts in the usual dark, also when the theme is on.
+    assert m.eclipse.tint(0.0) == 0.0 && m.eclipse.pose(.Header, false).gone
+}
+
+test "a new start of the program shows the stored theme without a storm" {
+    for (unlocked, active, moon) in [("", "", false), ("on", "", false), ("on", "off", false), ("on", "on", true)] {
+        let m = Model {}
+        on(mut m, .Stored(stored(unlocked, active)), mut [])
+        assert m.eclipse.unlocked == (unlocked == "on") && m.eclipse.awake == moon
+        assert m.eclipse.phase == (if moon { .Active } else { .Idle })
+        assert m.eclipse.tint(400.0) == (if moon { 1.0 } else { 0.0 }) && m.moon_beats() == moon
+    }
+}
+
+test "the clock runs only while something moves that the user can see" {
+    let m = Model {}
+    assert !m.moon_beats()
+    on(mut m, .Open(.Settings), mut [])
+    assert !m.moon_beats()
+    // The card of the ritual moves in both themes, but only while the settings show it.
+    on(mut m, .Stored(stored("on", "off")), mut [])
+    assert m.moon_beats()
+    on(mut m, .Open(.Downloads), mut [])
+    assert !m.moon_beats()
+    let dark = moonlit()
+    assert dark.moon_beats()
+    dark.away = true
+    assert !dark.moon_beats()
+    dark.away = false
+    dark.still = true
+    on(mut dark, .Tick, mut [])
+    assert !dark.moon_beats()
+    on(mut dark, .Open(.Settings), mut [])
+    assert !dark.moon_beats()
+}
+
+test "without animations the ritual works too, and one theme fades into the other" {
+    let m = Model { still: true }
+    let orders: Vec<queue.Order> = []
+    on(mut m, .Tick, mut orders)
+    on(mut m, .Hold(.Header), mut orders)
+    play(mut m, mut orders, 60, 3.0)
+    let held = m.eclipse.pose(.Header, false)
+    assert held.dx == 0.0 && held.dy == 0.0 && held.scale == 1.0 && held.tilt == 0.0
+    play(mut m, mut orders, 60, 2.05)
+    assert m.eclipse.rite == .Calm && orders == kept(true)
+    play(mut m, mut orders, 60, 0.3)
+    assert m.eclipse.tint(0.0) == m.eclipse.tint(600.0) && m.eclipse.tint(0.0) > 0.1 && m.eclipse.tint(0.0) < 0.9
+    assert m.eclipse.shake() == (0.0, 0.0) && m.eclipse.lightning() == 0.0 && !m.eclipse.pose(.Header, false).gone
+    play(mut m, mut orders, 60, 0.4)
+    assert m.eclipse.phase == .Active && !m.moon_beats()
+    assert m.eclipse.drops.all({ d => !d.falls }) && m.eclipse.bats.any({ b => b.flies })
+}
+
+priv fn solid(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+test "the usual theme has exactly its old colors, and the Blood Moon those of the design" {
+    let dark = Palette.at(0.0)
+    let moon = Palette.at(1.0)
+    assert dark.ground == solid(0x0E0B0C) && dark.panel == solid(0x171314) && dark.raised == solid(0x221C1E)
+    assert dark.line == solid(0x3A2E32) && dark.text == solid(0xF6F0F0) && dark.quiet == solid(0xB3A6A9)
+    assert dark.blood == solid(0xC81E3A) && dark.fresh == solid(0xD8324C) && dark.lit == solid(0xFF6176) && dark.row.a == 0.0
+    assert moon.ground == solid(0x15161B) && moon.blood == solid(0xDC1F3A) && moon.wet == solid(0xF46876)
+    assert moon.lit == solid(0xFF4258) && moon.stamp_ink == solid(0x0A0A0A) && moon.panel == ui.Color.from_rgb(0x1B1C22, 0.84)
+    assert dark.round(6.0) == 6.0 && moon.round(6.0) == 4.0
+    let last = dark
+    for i in 1..=20 {
+        let next = Palette.at(i.to_f64().to_f32() / 20.0)
+        assert next.ground.b >= last.ground.b && next.t > last.t
+        last = next
+    }
+}
+
+test "the crimson wave changes the window from the top to its end" {
+    let m = moonlit()
+    on(mut m, .ReplayRitual, mut [])
+    play(mut m, mut [], 60, 1.5)
+    assert m.eclipse.tint(10.0) == 1.0 && m.eclipse.tint(670.0) == 0.0
+    let last: f32 = 1.0
+    for y in 0..68 {
+        let t = m.eclipse.tint(y.to_f64().to_f32() * 10.0)
+        assert t <= last
+        last = t
+    }
+}
+
+test "a frame stands for the time since the last one, and a pause is cut" {
+    let e = Eclipse {}
+    e.change(true, .Swift)
+    e.wind(5_000_000_000)
+    let _ = e.beat()
+    let from = e.since
+    e.wind(5_004_166_667)
+    let _ = e.beat()
+    assert std.f32.abs(e.since - from - 0.0041667) < 0.00001
+    from = e.since
+    e.wind(65_000_000_000)
+    let _ = e.beat()
+    assert e.since - from < 0.11
+}
+
+test "the loop waits only when no screen paces it" {
+    let d = Desktop {}
+    assert !moon_frame(mut d, 1_000)
+    on(mut d.model, .Hold(.Header), mut d.orders)
+    assert moon_frame(mut d, 2_000_000)
+    d.model.away = true
+    assert !moon_frame(mut d, 3_000_000)
+    assert frame_wait_ms(4_166_667) == 0 && frame_wait_ms(20_000) == 8
+}
+
+test "a click on the logo does nothing, a hold starts the ritual, and a hand that slips away ends it" {
+    let b = open_bench(1100.0, 680.0, samples())
+    click(mut b, head("logo"))
+    assert b.rig.model.eclipse.phase == .Idle && b.rig.orders.is_empty() && b.rig.model.selected.is_none()
+    let r = rect(b, head("logo"))
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    input(mut b, .Down { x, y })
+    assert b.rig.model.eclipse.phase == .Holding
+    input(mut b, .Move { x: x + 12.0, y: y + 9.0 })
+    assert b.rig.model.eclipse.phase == .Holding
+    input(mut b, .Move { x: x + 90.0, y })
+    assert b.rig.model.eclipse.phase == .Idle
+    input(mut b, .Up { x: x + 90.0, y })
+    // The one in the middle of an empty list works too.
+    let empty = open_bench(1100.0, 680.0, queue.Snapshot {})
+    let mark = rect(empty, list_id().child("empty").child("logo"))
+    input(mut empty, .Down { x: mark.x + mark.w / 2.0, y: mark.y + mark.h / 2.0 })
+    assert empty.rig.model.eclipse.phase == .Holding && empty.rig.model.eclipse.seat == .Welcome
+    input(mut empty, .Up { x: mark.x + mark.w / 2.0, y: mark.y + mark.h / 2.0 })
+    assert empty.rig.model.eclipse.phase == .Idle
+}
+
+test "the state knows where each logo is" {
+    for (w, h) in [(820.0f32, 480.0f32), (1100.0, 680.0), (3840.0, 2160.0)] {
+        let b = open_bench(w, h, queue.Snapshot {})
+        on(mut b.rig.model, .Sized { w, h, scale: 1.0 }, mut b.rig.orders)
+        for (seat, id) in [(Seat.Header, head("logo")), (.Welcome, list_id().child("empty").child("logo"))] {
+            let r = rect(b, id)
+            let (x, y, _) = b.rig.model.eclipse.logo_at(seat)
+            assert std.f32.abs(r.x + r.w / 2.0 - x) < 0.6 && std.f32.abs(r.y + r.h / 2.0 - y) < 0.6
+        }
+    }
+}

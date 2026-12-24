@@ -1,0 +1,102 @@
+namespace app.core
+
+/// What glows hottest in the ritual.
+const WHITE_HOT: u32 = 0xFFE0E4
+/// A hand that holds the button does not stay still, but far from the logo it lets go.
+const GRIP: f32 = 34.0
+
+/// Where a pose puts the points around the middle of a logo.
+@derive(Copy)
+priv struct Spot {
+    x: f32
+    y: f32
+    sin: f32
+    cos: f32
+    scale: f32
+}
+
+priv fn Spot.of(x: f32, y: f32, tilt: f32, scale: f32) -> Spot {
+    let (sin, cos) = std.f32.sin_cos(tilt)
+    Spot { x, y, sin, cos, scale }
+}
+
+priv fn Spot.put(s: Spot, x: f32, y: f32) -> (f32, f32) {
+    (s.x + (x * s.cos - y * s.sin) * s.scale, s.y + (x * s.sin + y * s.cos) * s.scale)
+}
+
+/// A straight band from `a` to `b` with its own width and color at both ends.
+priv fn limb(mut v: ui.View<Msg>, a: (f32, f32), b: (f32, f32), wide_a: f32, wide_b: f32, ink_a: ui.Color, ink_b: ui.Color) {
+    let long = std.f32.hypot(b.0 - a.0, b.1 - a.1)
+    if long < 0.01 { return }
+    let nx = (a.1 - b.1) / long * 0.5
+    let ny = (b.0 - a.0) / long * 0.5
+    let (ax, ay, cx, cy) = (a.0 + nx * wide_a, a.1 + ny * wide_a, a.0 - nx * wide_a, a.1 - ny * wide_a)
+    let (bx, by, dx, dy) = (b.0 + nx * wide_b, b.1 + ny * wide_b, b.0 - nx * wide_b, b.1 - ny * wide_b)
+    v.tri(ui.engine.tri_inst(ax, ay, bx, by, cx, cy, ink_a, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC))
+    if wide_b > 0.0 {
+        v.tri(ui.engine.tri_inst(bx, by, dx, dy, cx, cy, ink_b, ink_b, ink_a, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA))
+    }
+}
+
+/// The logo at its place. The user can hold it, and nothing tells so.
+priv fn logo(m: Model, p: Palette, seat: Seat, mut v: ui.View<Msg>) {
+    let h = if seat == .Header { HEADER_LOGO } else { WELCOME_LOGO }
+    let tall = if seat == .Header { h + 18.0 } else { h }
+    let busy = m.snapshot.items.any({ item => item.status == .Active })
+    let pose = m.eclipse.pose(seat, busy)
+    let pressed = m.eclipse.pressed
+    let calm = pose == (Pose {})
+    v.stack("logo", ui.Box { w: .Fixed { pt: drop_w(h) }, h: .Fixed { pt: tall } }) { mut v =>
+        if calm {
+            v.row("rest", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => drop(p, mut v, "mark", h) }
+        } else if !pose.gone {
+            posed_drop(p, pose, h, drop_w(h) / 2.0, tall / 2.0, mut v)
+        }
+        v.decorative()
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Send(.Hold(seat)) } else { .Take }
+            .Move if pressed => {
+                let far = std.num.max(std.num.max(-e.x, e.x - e.rect.w), std.num.max(-e.y, e.y - e.rect.h))
+                if far > GRIP { .Send(.LetGo) } else { .Take }
+            }
+            .Up { .. } | .Cancel | .Leave | .Blur if pressed => .Send(.LetGo)
+            _ => .Pass
+        }
+    }
+}
+
+/// The logo with its middle at `x` and `y`, while it moves. All of it is triangles, so that it can turn.
+priv fn posed_drop(p: Palette, q: Pose, h: f32, x: f32, y: f32, mut v: ui.View<Msg>) {
+    let tray = drop_tray(h)
+    let low = drop_low(h)
+    let r = drop_r(h)
+    let s = Spot.of(x + q.dx, y + q.dy, q.tilt, q.scale)
+    let hot = ui.Color.from_rgb(WHITE_HOT, 1.0)
+    let steps: u64 = 40
+    let half = h / 2.0
+    let mid = s.put(0.0, low - r - half)
+    let core = ui.Color.mix_srgb(drop_ink(p, (low - r) / low), hot, q.heat)
+    let (px, py) = drop_point(0, steps, r, low)
+    let last = s.put(px - r, py - half)
+    let last_ink = ui.Color.mix_srgb(drop_ink(p, py / low), p.wet, q.heat)
+    for i in 1..=steps {
+        let (nx, ny) = drop_point(i, steps, r, low)
+        let next = s.put(nx - r, ny - half)
+        let ink = ui.Color.mix_srgb(drop_ink(p, ny / low), p.wet, q.heat)
+        v.tri(ui.engine.tri_inst(last.0, last.1, next.0, next.1, mid.0, mid.1, last_ink, ink, core, 1.0, ui.engine.NO_CLIP,
+            ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        last = next
+        last_ink = ink
+    }
+    let pen = 2.0 * q.scale
+    let tray_y = h - tray / 2.0 - half
+    limb(mut v, s.put(-r, tray_y), s.put(r, tray_y), tray * q.scale, tray * q.scale, p.text, p.text)
+    let tip_y = std.f32.round(low * 0.84) - half
+    let arm = std.f32.round(low * 0.19)
+    let tip = s.put(0.0, tip_y)
+    for (ax, ay) in [(0.0f32, std.f32.round(low * 0.4) - half), (-arm, tip_y - arm), (arm, tip_y - arm)] {
+        limb(mut v, s.put(ax, ay), tip, pen, pen, p.text, p.text)
+    }
+}

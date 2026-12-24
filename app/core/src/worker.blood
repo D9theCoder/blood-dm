@@ -99,6 +99,7 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let settings: Vec<str> = []
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
+    for key in [MOON_UNLOCKED, MOON_ACTIVE] { settings.push(s.get_setting(key)? ?? "") }
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
     let battery = power.Power.on_battery()

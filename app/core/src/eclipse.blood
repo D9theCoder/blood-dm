@@ -1,0 +1,999 @@
+namespace app.core
+
+/// How long the user has to hold the logo.
+pub const RITUAL_S: f32 = 5.0
+/// What a frame stands for when there is none before it to measure from. All others take the time that really went by.
+pub const BEAT_S: f32 = 0.016
+/// The longest time that one frame may stand for. After a longer pause the picture goes on from where it stopped.
+const LONGEST_BEAT_S: f32 = 0.1
+/// A hold that ends too early fades away in this time.
+const RELAX_S: f32 = 0.4
+
+pub const MAX_DROPS: u64 = 120
+/// In the calm after the storm only this many of them still fall.
+pub const DRIZZLE: u64 = 34
+pub const MAX_SPRAY: u64 = 160
+pub const MAX_RIPPLES: u64 = 40
+pub const SHARDS: u64 = 56
+/// The first bats are small and pass the moon, the last ones fly over the window.
+pub const FAR_BATS: u64 = 4
+pub const MID_BATS: u64 = 5
+pub const NEAR_BATS: u64 = 3
+pub const SEAM_DRIPS: u64 = 6
+pub const CARD_DRIPS: u64 = 10
+
+/// The rain falls to the left: this many points for each point down, about 17 degrees.
+pub const SLANT: f32 = 0.306
+const GRAVITY: f32 = 720.0
+/// How far the crimson wave needs to change a surface from one theme to the other.
+const BLEED: f32 = 90.0
+/// The wave starts and ends this far outside of the window, with all of its drips.
+const EDGE_ROOM: f32 = 70.0
+
+/// The place of the moon in the window, and its radius as a part of the shorter side.
+const MOON_X: f32 = 0.80
+const MOON_Y: f32 = 0.30
+const MOON_R: f32 = 0.24
+
+const RIPPLE_S: f32 = 0.45
+const STAMP_S: f32 = 0.22
+/// When the logo lands again after a grand storm.
+pub const LANDING_S: f32 = 4.1
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Holding, Transforming, Active, Banishing }
+
+/// The logo that the user holds.
+@derive(Copy, Eq, Show)
+pub enum Seat { Header, Welcome }
+
+/// How the theme changes.
+@derive(Copy, Eq, Show)
+pub enum Rite {
+    /// After the ritual: the logo bursts and the storm takes its time.
+    Grand
+    /// After a click on the switch.
+    Swift
+    /// Without animations one theme fades into the other.
+    Calm
+}
+
+/// When the parts of a change begin and how long they take, in seconds.
+@derive(Copy)
+priv struct Script {
+    all: f32
+    wave_at: f32
+    wave: f32
+    moon_at: f32
+    moon: f32
+}
+
+priv fn script(rite: Rite, awake: bool) -> Script {
+    match rite {
+        .Grand if awake => Script { all: 4.5, wave_at: 0.4, wave: 2.2, moon_at: 1.0, moon: 3.0 }
+        .Grand => Script { all: 2.2, wave_at: 0.35, wave: 1.75, moon_at: 0.0, moon: 1.6 }
+        .Swift if awake => Script { all: 2.4, wave_at: 0.1, wave: 1.6, moon_at: 0.3, moon: 2.0 }
+        .Swift => Script { all: 1.4, wave_at: 0.05, wave: 1.25, moon_at: 0.0, moon: 1.1 }
+        .Calm => Script { all: 0.6, wave_at: 0.0, wave: 0.6, moon_at: 0.0, moon: 0.6 }
+    }
+}
+
+/// One streak of rain. `y` is its lower end.
+@derive(Copy, Eq, Show)
+pub struct Drop {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub long: f32 = 0.0
+    pub wide: f32 = 0.0
+    pub speed: f32 = 0.0
+    /// 0 is far away, 1 is close to the user.
+    pub depth: f32 = 0.0
+    /// The place in `Eclipse.ledges` where it ends.
+    pub ledge: u64 = 0
+    pub falls: bool = false
+}
+
+/// A small drop or a spark.
+@derive(Copy, Eq, Show)
+pub struct Spray {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub size: f32 = 0.0
+    pub age: f32 = 0.0
+    /// 0 when it is gone.
+    pub life: f32 = 0.0
+    /// Points per second and second, less than 0 for a spark that rises.
+    pub pull: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ripple {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub age: f32 = 1.0
+    pub reach: f32 = 0.0
+}
+
+/// A piece of the logo, seen from the middle of the logo.
+@derive(Copy, Eq, Show)
+pub struct Shard {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub turn: f32 = 0.0
+    pub spin: f32 = 0.0
+    pub size: f32 = 0.0
+    /// 0 is dark blood, 1 glows.
+    pub heat: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layer { Far, Mid, Near }
+
+@derive(Copy, Eq, Show)
+pub struct Bat {
+    pub layer: Layer = .Far
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// Where it wants to go.
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    /// What is left of the burst that threw it.
+    pub kick_x: f32 = 0.0
+    pub kick_y: f32 = 0.0
+    /// Half of its width with open wings.
+    pub span: f32 = 0.0
+    /// 0 to 1 is one beat of the wings.
+    pub flap: f32 = 0.0
+    pub rate: f32 = 0.0
+    pub bob: f32 = 0.0
+    pub flies: bool = false
+}
+
+/// Blood that oozes from an edge, and the bead that falls from its end.
+@derive(Copy, Eq, Show)
+pub struct Drip {
+    /// 0 to 1 along the edge.
+    pub at: f32 = 0.0
+    pub wide: f32 = 0.0
+    pub reach: f32 = 0.0
+    pub long: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub rest: f32 = 0.0
+    /// How far the bead has fallen, less than 0 when there is none.
+    pub bead: f32 = -1.0
+    pub bead_v: f32 = 0.0
+}
+
+/// A label that has just been stamped on a download.
+@derive(Copy, Eq, Show)
+pub struct Stamping {
+    pub id: i64
+    pub age: f32 = 0.0
+}
+
+/// Where a logo is, beside its place, and how it looks.
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub scale: f32 = 1.0
+    /// In radians.
+    pub tilt: f32 = 0.0
+    /// 0 is the usual logo, 1 glows almost white.
+    pub heat: f32 = 0.0
+    /// How much of the cracks shows.
+    pub cracks: f32 = 0.0
+    /// It burst and is not there.
+    pub gone: bool = false
+}
+
+/// The hidden Blood Moon theme: everything that moves in it, without any drawing.
+///
+/// Each number follows from the frames that came in and from a fixed seed, so a test sees the same storm as the user.
+pub struct Eclipse {
+    pub phase: Phase = .Idle
+    pub rite: Rite = .Grand
+    pub seat: Seat = .Header
+    /// The user has found the ritual, so the settings show it from now on.
+    pub unlocked: bool = false
+    /// The theme that the user has, also while it still changes.
+    pub awake: bool = false
+    /// Seconds in this phase.
+    pub since: f32 = 0.0
+    /// How far the ritual is, from 0 to 1.
+    pub hold: f32 = 0.0
+    /// The left button went down on a logo and is not up yet.
+    pub pressed: bool = false
+    /// Windows runs without animations.
+    pub still: bool = false
+    /// The settings show the card of the ritual.
+    pub card: bool = false
+    /// Seconds of all frames. An `f32` has too few digits for days.
+    pub clock: f64 = 0.0
+    /// 0 to 1 is one heartbeat.
+    pub heart: f32 = 0.0
+    /// The window in points.
+    pub w: f32 = 1100.0
+    pub h: f32 = 680.0
+    /// Edges where rain ends: under the header, under the tabs, over the detail panel, and the end of the window. A
+    /// panel that is closed has 0.
+    pub ledges: [f32; 4] = [56.0, 100.0, 0.0, 674.0]
+    /// Where the list begins.
+    pub top: f32 = 100.0
+    /// How far the crimson wave is, from 0 to 1.
+    pub wave: f32 = 0.0
+    /// How high the moon is, from 0 to 1.
+    pub moon: f32 = 0.0
+    /// How much of the rain falls, from 0 to 1.
+    pub rain: f32 = 0.0
+    /// Seconds since the last lightning, and how strong it was.
+    pub bolt_age: f32 = 9.0
+    pub bolt: f32 = 0.0
+    pub drops: Vec<Drop> = []
+    pub spray: Vec<Spray> = []
+    pub ripples: Vec<Ripple> = []
+    pub shards: Vec<Shard> = []
+    pub bats: Vec<Bat> = []
+    pub seam: Vec<Drip> = []
+    pub curtain: Vec<Drip> = []
+    pub stamps: Vec<Stamping> = []
+    priv next_spray: u64 = 0
+    priv next_ripple: u64 = 0
+    priv next_bolt: f32 = 20.0
+    priv next_swoop: f32 = 25.0
+    priv beads: f32 = 0.0
+    priv seed: u64 = 7
+    /// What the next frame stands for.
+    priv lapse: f32 = BEAT_S
+    priv last_ns: Option<u64> = .None
+}
+
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let a = x + 0x9E37_79B9_7F4A_7C15
+    let b = (a ^ (a >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let c = (b ^ (b >> 27)) * 0x94D0_49BB_1331_11EB
+    c ^ (c >> 31)
+}
+
+/// A number from 0 to 1 that looks random and is always the same for the same `x`.
+pub fn grain(x: u64) -> f32 { ((scramble(x) >> 40).to_f64() / 16_777_216.0).to_f32() }
+
+priv fn Eclipse.roll(mut e: Eclipse) -> f32 {
+    e.seed += 1
+    grain(e.seed)
+}
+
+priv fn Eclipse.between(mut e: Eclipse, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * e.roll() }
+
+pub fn ease(t: f32) -> f32 {
+    let u = ui.clamp01(t)
+    u * u * (3.0 - 2.0 * u)
+}
+
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// How far `x` is between `lo` and `hi`, from 0 to 1.
+pub fn part(x: f32, lo: f32, hi: f32) -> f32 { ui.clamp01((x - lo) / (hi - lo)) }
+
+/// A turn of `seconds`, from 0 to 1.
+pub fn Eclipse.turn_of(e: Eclipse, seconds: f64) -> f32 {
+    let turns = e.clock / seconds
+    (turns - std.f64.floor(turns)).to_f32()
+}
+
+/// A wave between -1 and 1 that needs `seconds`. `shift` is a part of a turn.
+pub fn Eclipse.sway(e: Eclipse, seconds: f64, shift: f32) -> f32 { std.f32.sin((e.turn_of(seconds) + shift) * ui.motion.TAU) }
+
+/// Whether the picture changes by itself. Without that nothing draws, so the usual theme costs what it always did.
+pub fn Eclipse.needs_beat(e: Eclipse) -> bool {
+    if e.hold > 0.0 || e.phase == .Holding || e.phase == .Transforming || e.phase == .Banishing { return true }
+    !e.still && (e.phase == .Active || (e.card && e.unlocked))
+}
+
+/// Tells how much time the next frame stands for.
+pub fn Eclipse.wind(mut e: Eclipse, now_ns: u64) {
+    let last = e.last_ns
+    e.last_ns = .Some(now_ns)
+    e.lapse = if last is .Some(at) && now_ns > at {
+        std.num.min(((now_ns - at).to_f64() / 1.0e9).to_f32(), LONGEST_BEAT_S)
+    } else {
+        BEAT_S
+    }
+}
+
+/// Forgets the last frame, so that a pause does not count.
+pub fn Eclipse.unwind(mut e: Eclipse) { e.last_ns = .None }
+
+pub fn Eclipse.press(mut e: Eclipse, seat: Seat) {
+    e.pressed = true
+    if e.phase != .Idle && e.phase != .Active { return }
+    e.phase = .Holding
+    e.seat = seat
+    e.since = 0.0
+}
+
+pub fn Eclipse.let_go(mut e: Eclipse) {
+    e.pressed = false
+    if e.phase == .Holding { e.rest() }
+}
+
+priv fn Eclipse.rest(mut e: Eclipse) {
+    e.phase = if e.awake { .Active } else { .Idle }
+    e.since = 0.0
+}
+
+/// What the store has, at the start of the program. No storm: the theme is simply there.
+pub fn Eclipse.restore(mut e: Eclipse, unlocked: bool, awake: bool) {
+    e.unlocked = unlocked || awake
+    if !awake || e.awake { return }
+    e.fill()
+    e.awake = true
+    e.wave = 1.0
+    e.moon = 1.0
+    e.rest()
+    e.perch()
+    if !e.still {
+        e.rain = e.rain_goal()
+        for i in 0..DRIZZLE {
+            e.fall(i)
+            e.drops[i].y = e.roll() * e.h
+        }
+    }
+}
+
+/// Starts the change to the other theme, also in the middle of another change.
+pub fn Eclipse.change(mut e: Eclipse, awake: bool, rite: Rite) {
+    e.fill()
+    e.rite = if e.still { .Calm } else { rite }
+    e.phase = if awake { .Transforming } else { .Banishing }
+    e.awake = awake
+    e.since = 0.0
+    if awake { e.unlocked = true }
+    if e.rite == .Calm {
+        if awake { e.perch() }
+    } else if !awake {
+        e.scatter()
+    } else if e.rite == .Grand {
+        e.hold = 0.0
+        e.burst()
+    }
+}
+
+/// The whole storm once more, from the usual dark.
+pub fn Eclipse.replay(mut e: Eclipse) {
+    e.wave = 0.0
+    e.moon = 0.0
+    e.rain = 0.0
+    e.hold = 0.0
+    for d in mut e.drops { d.falls = false }
+    for b in mut e.bats { b.flies = false }
+    e.seat = .Header
+    e.change(true, .Grand)
+}
+
+/// Makes room for all that moves. Later frames use the same room again.
+priv fn Eclipse.fill(mut e: Eclipse) {
+    if !e.drops.is_empty() { return }
+    e.drops = Vec.with_capacity(MAX_DROPS)
+    for _ in 0..MAX_DROPS { e.drops.push(Drop {}) }
+    e.spray = Vec.with_capacity(MAX_SPRAY)
+    for _ in 0..MAX_SPRAY { e.spray.push(Spray {}) }
+    e.ripples = Vec.with_capacity(MAX_RIPPLES)
+    for _ in 0..MAX_RIPPLES { e.ripples.push(Ripple {}) }
+    e.shards = Vec.with_capacity(SHARDS)
+    for _ in 0..FAR_BATS { e.bats.push(Bat { layer: .Far }) }
+    for _ in 0..MID_BATS { e.bats.push(Bat { layer: .Mid }) }
+    for _ in 0..NEAR_BATS { e.bats.push(Bat { layer: .Near }) }
+    e.hang()
+}
+
+/// The drips under the header and on the card.
+priv fn Eclipse.hang(mut e: Eclipse) {
+    for i in 0..SEAM_DRIPS {
+        let reach = e.between(12.0, 34.0)
+        // The tabs are on the left, and blood over their words is hard to read.
+        let at = 0.36 + 0.46 * (i.to_f64().to_f32() + e.roll() * 0.8) / SEAM_DRIPS.to_f64().to_f32()
+        e.seam.push(Drip { at, wide: e.between(1.6, 3.0), reach, long: reach * e.roll(), speed: e.between(3.0, 8.0) })
+    }
+    for i in 0..CARD_DRIPS {
+        let reach = e.between(14.0, 46.0)
+        let at = 0.03 + 0.94 * (i.to_f64().to_f32() + e.roll() * 0.8) / CARD_DRIPS.to_f64().to_f32()
+        e.curtain.push(Drip { at, wide: e.between(2.6, 5.4), reach, long: reach * (0.35 + 0.65 * e.roll()), speed: e.between(4.0, 11.0) })
+    }
+}
+
+/// What the window looks like now. `top` is where the list begins, and `ledge` is the edge of the detail panel, or 0.
+pub fn Eclipse.watch(mut e: Eclipse, still: bool, card: bool, top: f32, ledge: f32) {
+    e.still = still
+    e.card = card && e.unlocked
+    e.top = top
+    e.ledges = [HEADER_H, HEADER_H + TABS_H, ledge, std.num.max(e.h - 6.0, 0.0)]
+    if e.card { e.fill() }
+    if still {
+        e.rain = 0.0
+        for d in mut e.drops { d.falls = false }
+    }
+}
+
+/// The logo flies apart.
+priv fn Eclipse.burst(mut e: Eclipse) {
+    e.shards.clear()
+    for i in 0..SHARDS {
+        let around = (i.to_f64().to_f32() + e.roll()) / SHARDS.to_f64().to_f32() * ui.motion.TAU
+        let speed = e.between(150.0, 640.0)
+        let (up, along) = std.f32.sin_cos(around)
+        e.shards.push(Shard {
+            x: along * e.between(0.0, 7.0)
+            y: up * e.between(0.0, 9.0)
+            vx: along * speed
+            vy: up * speed - 90.0
+            turn: e.roll() * ui.motion.TAU
+            spin: e.between(-16.0, 16.0)
+            size: e.between(2.4, 8.5)
+            heat: e.roll()
+        })
+    }
+}
+
+/// The rain goes up as sparks, and the bats flee.
+priv fn Eclipse.scatter(mut e: Eclipse) {
+    for i in 0..e.drops.len() {
+        let d = e.drops[i]
+        if !d.falls { continue }
+        e.drops[i].falls = false
+        if d.y < 0.0 || d.y > e.h { continue }
+        e.throw(Spray {
+            x: d.x
+            y: d.y
+            vx: e.between(-30.0, 30.0)
+            vy: e.between(-160.0, -60.0)
+            size: 1.0 + d.depth * 1.6
+            life: e.between(0.7, 1.5)
+            pull: -190.0
+        })
+    }
+    let (mx, my, _) = e.moon_at()
+    for i in 0..e.bats.len() {
+        let b = e.bats[i]
+        let far = std.num.max(std.f32.hypot(b.x - mx, b.y - my), 1.0)
+        let away = e.between(420.0, 760.0)
+        e.bats[i].kick_x = (b.x - mx) / far * away
+        e.bats[i].kick_y = (b.y - my) / far * away - 120.0
+        e.bats[i].rate = b.rate * 1.8
+    }
+}
+
+/// The middle of the moon and its radius, when it is as high as it gets now.
+pub fn Eclipse.moon_at(e: Eclipse) -> (f32, f32, f32) {
+    let r = std.num.max(std.num.min(e.w, e.h), 1.0) * MOON_R
+    (e.w * MOON_X, e.h * MOON_Y + (1.0 - ease_out(e.moon)) * (e.h * 0.55 + r), r)
+}
+
+priv fn ease_out(t: f32) -> f32 {
+    let left = 1.0 - ui.clamp01(t)
+    1.0 - left * left * left
+}
+
+/// Where the crimson wave is now, in points from the top.
+pub fn Eclipse.edge(e: Eclipse) -> f32 { ease(e.wave) * (e.h + EDGE_ROOM + BLEED) - EDGE_ROOM }
+
+/// How much a surface at `y` has of the Blood Moon theme, from 0 to 1.
+pub fn Eclipse.tint(e: Eclipse, y: f32) -> f32 {
+    if e.wave <= 0.0 { return 0.0 }
+    if e.wave >= 1.0 { return 1.0 }
+    if e.rite == .Calm { return ease(e.wave) }
+    part(e.edge() - y, 0.0, BLEED)
+}
+
+/// The colors at `y`.
+pub fn Eclipse.inks(e: Eclipse, y: f32) -> Palette { Palette.at(e.tint(y)) }
+
+priv fn Eclipse.rain_goal(e: Eclipse) -> f32 {
+    let calm = DRIZZLE.to_f64().to_f32() / MAX_DROPS.to_f64().to_f32()
+    if e.still { return 0.0 }
+    match e.phase {
+        .Transforming if e.rite == .Grand => if e.since < 0.15 { 0.0 } else if e.since < 3.2 { 1.0 } else { calm }
+        .Transforming => if e.since < 1.5 { 0.8 } else { calm }
+        .Active => calm
+        .Holding if e.awake => calm
+        _ => 0.0
+    }
+}
+
+/// 1 in the storm, 0 in the calm after it.
+pub fn Eclipse.fury(e: Eclipse) -> f32 { part(e.rain, 0.3, 0.7) }
+
+/// How bright the sky is from lightning, from 0 to 1.
+pub fn Eclipse.lightning(e: Eclipse) -> f32 {
+    if e.still || e.bolt_age > 0.8 { return 0.0 }
+    let flicker = if e.bolt_age < 0.06 || (e.bolt_age > 0.13 && e.bolt_age < 0.3) { 1.0 } else { 0.45 }
+    e.bolt * flicker * std.f32.exp(e.bolt_age * -5.0)
+}
+
+/// How hard the heart beats now, from 0 to 1: a strong beat and a weaker one after it.
+pub fn Eclipse.pulse(e: Eclipse) -> f32 {
+    if e.still { return 0.0 }
+    let second = if e.heart > 0.24 { std.f32.exp((e.heart - 0.24) * -11.0) * 0.6 } else { 0.0 }
+    std.f32.exp(e.heart * -11.0) + second
+}
+
+/// The window jumps when the logo bursts. Points to the right and down, never less than 0.
+pub fn Eclipse.shake(e: Eclipse) -> (f32, f32) {
+    if e.phase != .Transforming || e.rite != .Grand || e.since > 0.4 { return (0.0, 0.0) }
+    let much = 4.0 * std.f32.exp(e.since * -9.0)
+    let step = (e.since * 60.0).to_u64()
+    (grain(step * 2 + 1) * much, grain(step * 2 + 2) * much)
+}
+
+/// How a label looks `age` seconds after its stamp came down: its size and its tilt.
+pub fn stamp_at(age: f32) -> (f32, f32) {
+    if age >= STAMP_S { return (1.0, 0.0) }
+    let u = ui.clamp01(age / STAMP_S)
+    if u < 0.5 { return (mix(1.24, 0.95, ease(u * 2.0)), mix(0.028, 0.0, u * 2.0)) }
+    (mix(0.95, 1.0, ease(u * 2.0 - 1.0)), 0.0)
+}
+
+/// How long the label of a download is on it, in seconds. A label that was always there is old.
+pub fn Eclipse.stamp_age(e: Eclipse, id: i64) -> f32 {
+    let i = e.stamps.find_index({ s => s.id == id }) ?? return STAMP_S
+    e.stamps[i].age
+}
+
+/// The label of a download changes, so it gets a new stamp.
+pub fn Eclipse.stamp(mut e: Eclipse, id: i64) {
+    if e.still || !e.awake { return }
+    if e.stamps.find_index({ s => s.id == id }) is .Some(i) { e.stamps[i].age = 0.0 } else { e.stamps.push(Stamping { id }) }
+}
+
+/// How the logo at `seat` looks now. `busy` while something downloads.
+pub fn Eclipse.pose(e: Eclipse, seat: Seat, busy: bool) -> Pose {
+    if e.phase == .Transforming && e.rite == .Grand && seat == e.seat {
+        if e.since < LANDING_S { return Pose { gone: true } }
+        let (scale, tilt) = stamp_at(e.since - LANDING_S)
+        return Pose { scale, tilt, heat: 1.0 - part(e.since, LANDING_S, LANDING_S + 0.35) }
+    }
+    if e.hold > 0.0 && seat == e.seat {
+        if e.still { return Pose { heat: e.hold * 0.5, cracks: part(e.hold, 0.5, 0.8) } }
+        let much = tremor(e.hold)
+        let step = (e.clock * 50.0).to_u64()
+        return Pose {
+            dx: (grain(step * 2) - 0.5) * 2.0 * much
+            dy: (grain(step * 2 + 1) - 0.5) * 2.0 * much
+            scale: 1.0 + 0.06 * part(e.hold, 0.0, 0.2) + 0.14 * e.hold * e.pulse()
+            tilt: (grain(step + 77) - 0.5) * 0.05 * much
+            heat: part(e.hold, 0.45, 1.0)
+            cracks: part(e.hold, 0.48, 0.8)
+        }
+    }
+    if e.phase == .Active && busy { return Pose { scale: 1.0 + 0.05 * e.pulse(), heat: 0.18 * e.pulse() } }
+    Pose {}
+}
+
+/// How far the logo jumps in the ritual, in points.
+priv fn tremor(hold: f32) -> f32 {
+    if hold < 0.2 { return 0.0 }
+    if hold < 0.5 { return mix(0.4, 1.4, part(hold, 0.2, 0.5)) }
+    mix(1.4, 3.0, part(hold, 0.5, 1.0))
+}
+
+priv fn Eclipse.bpm(e: Eclipse) -> f32 {
+    if e.phase != .Holding { return 62.0 }
+    if e.hold < 0.2 { 70.0 } else if e.hold < 0.5 { mix(70.0, 100.0, part(e.hold, 0.2, 0.5)) } else { mix(100.0, 178.0, part(e.hold, 0.5, 1.0)) }
+}
+
+/// One frame. Returns whether the ritual is complete with it.
+pub fn Eclipse.beat(mut e: Eclipse) -> bool {
+    let left = e.lapse
+    e.lapse = BEAT_S
+    let done = false
+    // Drops that fall for a long frame in one step would miss their edge.
+    while left > 0.0001 {
+        let dt = std.num.min(left, 1.0 / 58.0)
+        done = e.step(dt) || done
+        left -= dt
+    }
+    done
+}
+
+priv fn Eclipse.step(mut e: Eclipse, dt: f32) -> bool {
+    let before = e.since
+    e.clock += dt.to_f64()
+    e.since += dt
+    e.heart += dt * e.bpm() / 60.0
+    if e.heart >= 1.0 { e.heart -= std.f32.floor(e.heart) }
+    if e.phase == .Holding {
+        // A new hold goes on from the glow that is left of the last one.
+        e.hold = std.num.max(std.num.min(e.since / RITUAL_S, 1.0), e.hold - dt / RELAX_S)
+    } else {
+        e.hold = std.num.max(e.hold - dt / RELAX_S, 0.0)
+    }
+    let s = script(e.rite, e.awake)
+    if e.phase == .Transforming || e.phase == .Banishing {
+        if e.since >= s.wave_at { e.wave = glide(e.wave, if e.awake { 1.0 } else { 0.0 }, dt / s.wave) }
+        if e.since >= s.moon_at { e.moon = glide(e.moon, if e.awake { 1.0 } else { 0.0 }, dt / s.moon) }
+    }
+    if !e.still { e.weather(before, dt) }
+    e.ooze(dt)
+    if (e.phase == .Transforming || e.phase == .Banishing) && e.since >= s.all && e.wave == (if e.awake { 1.0 } else { 0.0 }) {
+        e.moon = e.wave
+        e.rest()
+        if !e.awake { e.clear() }
+    }
+    e.phase == .Holding && e.since >= RITUAL_S
+}
+
+priv fn glide(from: f32, to: f32, step: f32) -> f32 { if from < to { std.num.min(from + step, to) } else { std.num.max(from - step, to) } }
+
+/// The usual theme has nothing in the air.
+priv fn Eclipse.clear(mut e: Eclipse) {
+    e.rain = 0.0
+    e.stamps.clear()
+    e.shards.clear()
+    for d in mut e.drops { d.falls = false }
+    for b in mut e.bats { b.flies = false }
+    for s in mut e.spray { s.life = 0.0 }
+    for r in mut e.ripples { r.age = RIPPLE_S }
+}
+
+priv fn Eclipse.weather(mut e: Eclipse, before: f32, dt: f32) {
+    let goal = e.rain_goal()
+    e.rain = glide(e.rain, goal, dt * (if goal > e.rain { 3.0 } else { 0.7 }))
+    e.bolt_age += dt
+    let grand = e.phase == .Transforming && e.rite == .Grand
+    if grand {
+        for at in [1.5f32, 2.7] {
+            if before < at && e.since >= at { e.strike(1.0) }
+        }
+    } else if e.phase == .Active {
+        e.next_bolt -= dt
+        if e.next_bolt <= 0.0 { e.strike(0.5) }
+    }
+    if e.phase == .Holding && e.hold > 0.5 { e.weep(dt) }
+    for s in mut e.stamps { s.age += dt }
+    e.stamps.retain({ s => s.age < STAMP_S })
+    e.pour(dt)
+    e.fly_spray(dt)
+    for r in mut e.ripples { r.age += dt }
+    let drag = std.f32.exp(dt * -1.5)
+    for s in mut e.shards {
+        s.x += s.vx * dt
+        s.y += s.vy * dt
+        s.vx *= drag
+        s.vy = s.vy * drag + GRAVITY * dt
+        s.turn += s.spin * dt
+    }
+    e.swarm(before, dt)
+}
+
+priv fn Eclipse.strike(mut e: Eclipse, bolt: f32) {
+    e.bolt = bolt
+    e.bolt_age = 0.0
+    e.next_bolt = e.between(18.0, 44.0)
+}
+
+priv fn Eclipse.throw(mut e: Eclipse, s: Spray) {
+    if e.spray.is_empty() { return }
+    e.spray[e.next_spray] = s
+    e.next_spray = (e.next_spray + 1) % e.spray.len()
+}
+
+/// Drops fall from the logo while it cracks.
+priv fn Eclipse.weep(mut e: Eclipse, dt: f32) {
+    e.fill()
+    e.beads += dt * mix(5.0, 22.0, part(e.hold, 0.5, 1.0))
+    while e.beads >= 1.0 {
+        e.beads -= 1.0
+        let (x, y, h) = e.logo_at(e.seat)
+        let side = e.between(-0.3, 0.3) * h
+        let vx = e.between(-14.0, 14.0)
+        let vy = e.between(0.0, 40.0)
+        let size = e.between(1.4, 2.9)
+        e.throw(Spray { x: x + side, y: y + h * 0.5, vx, vy, size, life: 1.1, pull: GRAVITY * 0.6 })
+    }
+}
+
+/// The middle of a logo in the window, and its height.
+pub fn Eclipse.logo_at(e: Eclipse, seat: Seat) -> (f32, f32, f32) {
+    match seat {
+        .Header => (PAD + drop_w(HEADER_LOGO) / 2.0, HEADER_H / 2.0, HEADER_LOGO)
+        .Welcome => (e.w / 2.0, e.top + welcome_top(e.h - e.top) + WELCOME_LOGO / 2.0, WELCOME_LOGO)
+    }
+}
+
+/// Starts drop `i` over the window.
+priv fn Eclipse.fall(mut e: Eclipse, i: u64) {
+    let depth = e.roll()
+    let fury = e.fury()
+    let which = e.roll()
+    let ledge: u64 = if which < 0.16 { 0 } else if which < 0.30 { 1 } else if which < 0.52 && e.ledges[2] > 0.0 { 2 } else { 3 }
+    let long = mix(28.0, 95.0, depth)
+    e.drops[i] = Drop {
+        x: e.roll() * (e.w + e.h * SLANT)
+        y: 0.0 - e.roll() * e.h * mix(0.9, 0.35, fury)
+        long
+        wide: mix(1.2, 2.6, depth)
+        speed: (900.0 + 700.0 * depth) * mix(0.55, 1.0, fury)
+        depth
+        ledge
+        falls: true
+    }
+}
+
+priv fn Eclipse.pour(mut e: Eclipse, dt: f32) {
+    let wanted = (e.rain * MAX_DROPS.to_f64().to_f32() + 0.5).to_u64()
+    for i in 0..e.drops.len() {
+        if !e.drops[i].falls {
+            if i >= wanted { continue }
+            e.fall(i)
+        }
+        let d = e.drops[i]
+        let y = d.y + d.speed * dt
+        let x = d.x - d.speed * SLANT * dt
+        e.drops[i].y = y
+        e.drops[i].x = x
+        // A panel that closed has no edge any more.
+        let floor = if e.ledges[d.ledge] > 0.0 { e.ledges[d.ledge] } else { e.ledges[3] }
+        if y >= floor && d.y < floor {
+            e.drops[i].falls = false
+            e.splash(x + (y - floor) * SLANT, floor, d.depth)
+        } else if y - d.long > e.h || x < -40.0 {
+            e.drops[i].falls = false
+        }
+    }
+}
+
+/// A crown of small drops and a ring where a drop hits an edge.
+priv fn Eclipse.splash(mut e: Eclipse, x: f32, y: f32, depth: f32) {
+    let fury = e.fury()
+    // In the calm only the close drops can be seen to end.
+    if x < 0.0 || x > e.w || (fury < 0.5 && depth < 0.6) { return }
+    let count = 2 + (e.roll() * 2.99).to_u64()
+    for k in 0..count {
+        let side: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+        let vx = side * e.between(18.0, 110.0) - 20.0
+        let vy = 0.0 - e.between(60.0, 190.0) * mix(0.7, 1.0, fury)
+        let size = e.between(1.0, 2.3)
+        let life = e.between(0.24, 0.5)
+        e.throw(Spray { x, y: y - 1.0, vx, vy, size, life, pull: GRAVITY })
+    }
+    if e.ripples.is_empty() { return }
+    let reach = e.between(7.0, 17.0)
+    e.ripples[e.next_ripple] = Ripple { x, y, age: 0.0, reach }
+    e.next_ripple = (e.next_ripple + 1) % e.ripples.len()
+}
+
+priv fn Eclipse.fly_spray(mut e: Eclipse, dt: f32) {
+    for i in 0..e.spray.len() {
+        let s = e.spray[i]
+        if s.life <= 0.0 { continue }
+        if s.age + dt >= s.life {
+            e.spray[i].life = 0.0
+            continue
+        }
+        e.spray[i].age = s.age + dt
+        e.spray[i].vy = s.vy + s.pull * dt
+        e.spray[i].x = s.x + s.vx * dt
+        e.spray[i].y = s.y + s.vy * dt
+    }
+}
+
+/// Whether bat `i` belongs to the calm sky. The storm brings all of them, and the close ones only visit.
+priv fn is_native(i: u64) -> bool { i < 2 || (i >= FAR_BATS && i < FAR_BATS + 3) }
+
+/// Sends a bat in from one side.
+priv fn Eclipse.enter(mut e: Eclipse, i: u64) {
+    let layer = e.bats[i].layer
+    let r = std.num.min(e.w, e.h) * MOON_R
+    let wide = std.num.max(e.w, 600.0)
+    let from_left = e.roll() < 0.5
+    let to: f32 = if from_left { 1.0 } else { -1.0 }
+    let flap = e.roll()
+    let b = match layer {
+        .Far => Bat {
+            layer, flap, flies: true
+            span: e.between(8.0, 13.0)
+            y: e.h * MOON_Y + e.between(-0.7, 0.6) * r
+            vx: to * e.between(24.0, 42.0)
+            vy: e.between(-2.0, 2.0)
+            rate: e.between(2.6, 3.6)
+            bob: e.between(3.0, 7.0)
+        }
+        .Mid => Bat {
+            layer, flap, flies: true
+            span: e.between(19.0, 34.0)
+            y: e.between(0.14, 0.72) * e.h
+            vx: to * e.between(58.0, 112.0)
+            vy: e.between(-9.0, 7.0)
+            rate: e.between(1.9, 2.7)
+            bob: e.between(8.0, 20.0)
+        }
+        .Near => Bat {
+            layer, flap, flies: true
+            span: e.between(0.10, 0.15) * wide
+            y: e.between(0.05, 0.3) * e.h
+            vx: to * e.between(0.75, 0.95) * wide
+            vy: e.between(60.0, 190.0)
+            rate: e.between(2.2, 2.9)
+            bob: 10.0
+        }
+    }
+    b.x = if from_left { b.span * -1.2 } else { e.w + b.span * 1.2 }
+    e.bats[i] = b
+}
+
+/// The bats of the calm sky are there at once.
+priv fn Eclipse.perch(mut e: Eclipse) {
+    for i in 0..FAR_BATS + MID_BATS {
+        if !is_native(i) { continue }
+        e.enter(i)
+        e.bats[i].x = if i < FAR_BATS { (MOON_X + e.between(-0.08, 0.06)) * e.w } else { e.between(0.2, 0.92) * e.w }
+    }
+}
+
+/// Calls one of the close bats, when one is free.
+priv fn Eclipse.swoop(mut e: Eclipse) {
+    e.next_swoop = e.between(22.0, 50.0)
+    for i in FAR_BATS + MID_BATS..e.bats.len() {
+        if !e.bats[i].flies {
+            e.enter(i)
+            return
+        }
+    }
+}
+
+/// The bats burst out of the moon.
+priv fn Eclipse.hatch(mut e: Eclipse, all: bool) {
+    let (mx, my, r) = e.moon_at()
+    for i in 0..FAR_BATS + MID_BATS {
+        if !all && !is_native(i) { continue }
+        e.enter(i)
+        let around = (i.to_f64().to_f32() + e.roll()) / (FAR_BATS + MID_BATS).to_f64().to_f32() * ui.motion.TAU
+        let (up, along) = std.f32.sin_cos(around)
+        let push = if i < FAR_BATS { e.between(60.0, 130.0) } else { e.between(260.0, 520.0) }
+        e.bats[i].x = mx + along * r * 0.3
+        e.bats[i].y = std.num.min(my, e.h * 0.62) + up * r * 0.3
+        e.bats[i].kick_x = along * push
+        e.bats[i].kick_y = up * push
+        e.bats[i].vx = std.f32.copysign(e.bats[i].vx, along)
+    }
+}
+
+priv fn Eclipse.swarm(mut e: Eclipse, before: f32, dt: f32) {
+    if e.phase == .Transforming {
+        let grand = e.rite == .Grand
+        let first: f32 = if grand { 1.0 } else { 0.3 }
+        if before < first && e.since >= first { e.hatch(grand) }
+        for at in [1.3f32, 2.35] {
+            if grand && before < at && e.since >= at { e.swoop() }
+        }
+    } else if e.phase == .Active {
+        e.next_swoop -= dt
+        if e.next_swoop <= 0.0 { e.swoop() }
+    }
+    let calm = std.f32.exp(dt * -1.6)
+    for i in 0..e.bats.len() {
+        let b = e.bats[i]
+        if !b.flies {
+            if is_native(i) && e.phase == .Active { e.enter(i) }
+            continue
+        }
+        let flee = e.phase == .Banishing
+        let flap = b.flap + b.rate * dt
+        e.bats[i].flap = flap - std.f32.floor(flap)
+        if !flee {
+            e.bats[i].kick_x = b.kick_x * calm
+            e.bats[i].kick_y = b.kick_y * calm
+        }
+        e.bats[i].x = b.x + (b.vx + b.kick_x) * dt
+        e.bats[i].y = b.y + (b.vy + b.kick_y) * dt
+        let room = b.span * 1.4
+        if e.bats[i].x < -room || e.bats[i].x > e.w + room || e.bats[i].y < -room - 40.0 || e.bats[i].y > e.h + room { e.bats[i].flies = false }
+    }
+}
+
+priv fn Eclipse.ooze(mut e: Eclipse, dt: f32) {
+    if e.still { return }
+    if e.awake {
+        for i in 0..e.seam.len() { ooze_one(mut e.seam[i], dt, grain((e.clock * 7.0).to_u64() * 31 + i)) }
+    }
+    if e.card {
+        for i in 0..e.curtain.len() { ooze_one(mut e.curtain[i], dt, grain((e.clock * 7.0).to_u64() * 37 + i)) }
+    }
+}
+
+/// `luck` is new for each frame.
+priv fn ooze_one(mut d: Drip, dt: f32, luck: f32) {
+    if d.bead >= 0.0 {
+        d.bead_v += GRAVITY * 0.55 * dt
+        d.bead += d.bead_v * dt
+        if d.bead > 420.0 { d.bead = -1.0 }
+    }
+    if d.rest > 0.0 {
+        d.rest -= dt
+        // What stays behind pulls back up.
+        d.long = std.num.max(d.long - dt * d.reach * 0.9, d.reach * 0.42)
+        return
+    }
+    // The heavier the drip, the faster it runs.
+    d.long += d.speed * (0.4 + 0.9 * d.long / d.reach) * dt
+    if d.long >= d.reach {
+        d.bead = 0.0
+        d.bead_v = 12.0
+        d.rest = 0.8 + 3.4 * luck
+    }
+}
+
+/// The colors of the window, from the usual dark (`t` is 0) to the Blood Moon (`t` is 1).
+@derive(Copy)
+pub struct Palette {
+    pub t: f32
+    pub ground: ui.Color
+    pub panel: ui.Color
+    /// The ground of a row, and of a row under the pointer.
+    pub row: ui.Color
+    pub row_hover: ui.Color
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub line: ui.Color
+    pub selected: ui.Color
+    pub text: ui.Color
+    pub quiet: ui.Color
+    pub disabled: ui.Color
+    /// The primary fill, always under white text.
+    pub blood: ui.Color
+    pub fresh: ui.Color
+    pub dark: ui.Color
+    pub track: ui.Color
+    /// Stripes over a track.
+    pub hatch: ui.Color
+    /// Red for text, lines and the focus on a dark ground.
+    pub lit: ui.Color
+    /// The wet end of something red that moves.
+    pub wet: ui.Color
+    pub good: ui.Color
+    pub wait: ui.Color
+    /// Text on a stamped label.
+    pub stamp_ink: ui.Color
+}
+
+pub fn Palette.at(t: f32) -> Palette {
+    let u = ui.clamp01(t)
+    Palette {
+        t: u
+        ground: blend(0x0E0B0C, 1.0, 0x15161B, 1.0, u)
+        panel: blend(0x171314, 1.0, 0x1B1C22, 0.84, u)
+        row: blend(0x0E0B0C, 0.0, 0x1D1F26, 0.68, u)
+        row_hover: blend(0x171314, 1.0, 0x252730, 0.84, u)
+        raised: blend(0x221C1E, 1.0, 0x23252E, 0.90, u)
+        hover: blend(0x2C2427, 1.0, 0x2E303B, 0.94, u)
+        line: blend(0x3A2E32, 1.0, 0x383A45, 0.90, u)
+        selected: blend(0x2B161B, 1.0, 0x2E161E, 0.88, u)
+        text: blend(0xF6F0F0, 1.0, 0xF2F0EC, 1.0, u)
+        quiet: blend(0xB3A6A9, 1.0, 0x9C9A96, 1.0, u)
+        disabled: blend(0x85777B, 1.0, 0x6D6B68, 1.0, u)
+        blood: blend(0xC81E3A, 1.0, 0xDC1F3A, 1.0, u)
+        fresh: blend(0xD8324C, 1.0, 0xDC1F3A, 1.0, u)
+        dark: blend(0xA5162F, 1.0, 0x8E1126, 1.0, u)
+        track: blend(0x3A151C, 1.0, 0x242429, 0.92, u)
+        hatch: blend(0x3A151C, 0.0, 0x3A2830, 1.0, u)
+        lit: blend(0xFF6176, 1.0, 0xFF4258, 1.0, u)
+        wet: blend(0xD8324C, 1.0, 0xF46876, 1.0, u)
+        good: blend(0x4DBD83, 1.0, 0x56C78A, 1.0, u)
+        wait: blend(0xE8A93E, 1.0, 0xE6A844, 1.0, u)
+        stamp_ink: blend(0xFFFFFF, 1.0, 0x0A0A0A, 1.0, u)
+    }
+}
+
+priv fn blend(from: u32, from_a: f32, to: u32, to_a: f32, t: f32) -> ui.Color {
+    if t <= 0.0 { return ui.Color.from_rgb(from, from_a) }
+    if t >= 1.0 { return ui.Color.from_rgb(to, to_a) }
+    ui.Color.mix_srgb(ui.Color.from_rgb(from, from_a), ui.Color.from_rgb(to, to_a), t)
+}
+
+/// The radius of a corner that has `usual` points in the usual theme. The Blood Moon is sharper.
+pub fn Palette.round(p: Palette, usual: f32) -> f32 { mix(usual, std.num.max(usual - 2.0, usual * 0.5), p.t) }

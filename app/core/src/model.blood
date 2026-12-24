@@ -110,6 +110,10 @@ pub fn setting_key(row: u64) -> str {
     }
 }
 
+/// The hidden theme has no row on the settings page, so its two texts come after those of the rows.
+pub const MOON_UNLOCKED: str = "bloodmoon.unlocked"
+pub const MOON_ACTIVE: str = "bloodmoon.active"
+
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
     ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", ""]
@@ -160,6 +164,7 @@ pub struct Model {
     pub away: bool = false
     /// Windows runs without animations.
     pub still: bool = false
+    pub eclipse: Eclipse = Eclipse {}
 }
 
 @derive(Eq, Show)
@@ -170,8 +175,16 @@ pub enum Msg {
     Settle
     /// The next frame of what moves with the downloads.
     Beat
-    /// The width of the window in pixels of the screen.
-    Sized(f32)
+    /// The window in points, and how many pixels of the screen a point has.
+    Sized { w: f32, h: f32, scale: f32 }
+    /// The left button went down on a logo, and up again.
+    Hold(Seat)
+    LetGo
+    /// The next frame of what the Blood Moon moves.
+    EclipseBeat
+    /// The switch of the hidden theme, and its storm once more.
+    FlipMoon
+    ReplayRitual
     Arrived(queue.Snapshot)
     /// The downloads that run, from `Queue.running`.
     Moved(queue.Snapshot)
@@ -301,8 +314,10 @@ pub fn can_limit(m: Model) -> bool {
 }
 
 /// Shows the stored settings. `values` has the order of `setting_key`, and an empty text keeps
-/// the default. The total speed limit comes with each snapshot, so it is not part of `values`.
+/// the default. The total speed limit comes with each snapshot, so it is not part of `values`. After the rows come
+/// the texts of `MOON_UNLOCKED` and `MOON_ACTIVE`.
 pub fn Model.use_settings(mut m: Model, values: Vec<str>) {
+    if values.len() >= LIMIT_ROW + 2 { m.eclipse.restore(values[LIMIT_ROW] == "on", values[LIMIT_ROW + 1] == "on") }
     for row in 0..std.num.min(values.len(), LIMIT_ROW) {
         if values[row].is_empty() { continue }
         m.saved[row] = values[row].clone()
@@ -399,6 +414,12 @@ priv fn select(mut m: Model, id: i64) {
 }
 
 priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
+    if m.eclipse.awake {
+        for new in snapshot.items {
+            if new.status != .Active && new.status != .Complete { continue }
+            if find(m, new.id) is .Some(i) && m.snapshot.items[i].status != new.status { m.eclipse.stamp(new.id) }
+        }
+    }
     m.snapshot = snapshot
     refilter(mut m)
     use_news(mut m)
@@ -538,6 +559,32 @@ pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         let url = m.offered.remove(0) ?? ""
         ask_add(mut m, url)
     }
+    // The logo is behind the dialog now.
+    if m.dialog != .None && m.eclipse.pressed { m.eclipse.let_go() }
+    show_moon(mut m)
+}
+
+/// Tells the theme what the window shows.
+priv fn show_moon(mut m: Model) {
+    let at = m.selected_at()
+    let open = m.page == .Downloads && m.panel && at.is_some()
+    let ledge = if open { m.eclipse.h - panel_height(m, m.eclipse.h) } else { 0.0 }
+    m.eclipse.watch(m.still, m.page == .Settings, HEADER_H + TABS_H + notice_height(m), ledge)
+}
+
+/// Whether the hidden theme needs its clock. Nobody sees a minimized window.
+pub fn Model.moon_beats(m: Model) -> bool { !m.away && m.eclipse.needs_beat() }
+
+priv fn turn_moon(mut m: Model, awake: bool, rite: Rite, mut orders: Vec<queue.Order>) {
+    m.eclipse.change(awake, rite)
+    keep_moon(m, mut orders)
+}
+
+/// The next start of the program shows the same theme.
+priv fn keep_moon(m: Model, mut orders: Vec<queue.Order>) {
+    for (key, on) in [(MOON_UNLOCKED, m.eclipse.unlocked), (MOON_ACTIVE, m.eclipse.awake)] {
+        orders.push(.Setting { key: key.clone(), value: if on { "on" } else { "off" } })
+    }
 }
 
 priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
@@ -549,7 +596,20 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .Settle => {}
         .Beat => m.glides.step()
-        .Sized(pixels) => m.pixels = pixels
+        .Sized { w, h, scale } => {
+            m.pixels = w * scale
+            m.eclipse.w = w
+            m.eclipse.h = h
+        }
+        .Hold(seat) => m.eclipse.press(seat)
+        .LetGo => m.eclipse.let_go()
+        .EclipseBeat => if m.eclipse.beat() { turn_moon(mut m, !m.eclipse.awake, .Grand, mut orders) }
+        .FlipMoon => if m.eclipse.unlocked { turn_moon(mut m, !m.eclipse.awake, .Swift, mut orders) }
+        .ReplayRitual => if m.eclipse.unlocked {
+            m.page = .Downloads
+            m.eclipse.replay()
+            keep_moon(m, mut orders)
+        }
         .Arrived(snapshot) => arrive(mut m, move snapshot)
         .Moved(part) => move_on(mut m, move part)
         .Stored(values) => {

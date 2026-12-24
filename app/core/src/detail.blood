@@ -3,13 +3,13 @@ namespace app.core
 const LABEL_W: f32 = 88.0
 
 /// Everything about one download, for those who want to know.
-priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Msg>) {
-    let style = v.style(ui.Style { bg: .Some(Ink.panel()), pad: ui.Insets { left: PAD, top: 12.0, right: PAD, bottom: 12.0 }, clip_children: true })
+priv fn detail(m: Model, p: Palette, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets { left: PAD, top: 12.0, right: PAD, bottom: 12.0 }, clip_children: true })
     v.col("detail", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, style }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, v.width(), 1.0), fill: Ink.line() })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, v.width(), 1.0), fill: p.line })
         v.row("title", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            line(mut v, "name", title_text(item), std.num.max(inner - 48.0, 80.0), font(STRONG, 16.0), Ink.text())
-            icon_button(mut v, "close", "Close details", "xmark", .ClosePanel)
+            line(mut v, "name", title_text(item), std.num.max(inner - 48.0, 80.0), font(STRONG, 16.0), p.text)
+            icon_button(p, mut v, "close", "Close details", "xmark", .ClosePanel)
         }
         let history = m.histories.find_index({ h => h.id == item.id })
         let running = item.status == .Active
@@ -19,17 +19,17 @@ priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Ms
         let picture = if running { std.num.clamp(h - 184.0, 64.0, 140.0) } else { MAP_H }
         v.row("pictures", ui.Box { gap: 32.0 }) { mut v =>
             v.col("map", ui.Box { w: .Fixed { pt: left }, gap: 4.0 }) { mut v =>
-                caption(item, left, mut v)
-                strand_map(m, item, left, picture, mut v)
+                caption(p, item, left, mut v)
+                strand_map(m, p, item, left, picture, mut v)
             }
             if history is .Some(at) && !wide {
                 let right = inner - 32.0 - left
                 v.col("speed", ui.Box { w: .Fixed { pt: right }, gap: 4.0 }) { mut v =>
                     v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(WORDS, 13.0), Ink.quiet())
-                        number(mut v, "now", speed_text(item.bps), 90.0, 13.0, Ink.text())
+                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(WORDS, 13.0), p.quiet)
+                        number(mut v, "now", speed_text(item.bps), 90.0, 13.0, p.text)
                     }
-                    speed_graph(mut v, m.histories[at].speeds, right, picture)
+                    speed_graph(p, mut v, m.histories[at].speeds, right, picture)
                 }
             }
         }
@@ -37,13 +37,13 @@ priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Ms
         let near = (inner - 32.0) * 0.6
         let far = inner - 32.0 - near
         v.row("halves", ui.Box { h: .Fill, gap: 32.0 }) { mut v =>
-            v.scroll("facts", ui.Box { w: .Fixed { pt: near }, h: .Fill, gap: 6.0 }) { mut v => facts(item, near, mut v) }
-            v.scroll("tune", ui.Box { w: .Fixed { pt: far }, h: .Fill, gap: 6.0 }) { mut v => tune(m, item, far, mut v) }
+            v.scroll("facts", ui.Box { w: .Fixed { pt: near }, h: .Fill, gap: 6.0 }) { mut v => facts(p, item, near, mut v) }
+            v.scroll("tune", ui.Box { w: .Fixed { pt: far }, h: .Fill, gap: 6.0 }) { mut v => tune(m, p, item, far, mut v) }
         }
     }
 }
 
-priv fn caption(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
+priv fn caption(p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let n = item.lanes.len()
     let text = match item.status {
         .Active if item.film => if item.connections == 1 { "1 connection loads the video" } else { "${item.connections} connections load the video" }
@@ -52,49 +52,49 @@ priv fn caption(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
         _ => "Parts of the file that are here"
     }
     v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
-        line(mut v, "text", text, w - 100.0, font(WORDS, 13.0), Ink.quiet())
-        number(mut v, "part", percent_text(item.done, item.size), 90.0, 13.0, Ink.text())
+        line(mut v, "text", text, w - 100.0, font(WORDS, 13.0), p.quiet)
+        number(mut v, "part", percent_text(item.done, item.size), 90.0, 13.0, p.text)
     }
 }
 
-priv fn fact(mut v: ui.View<Msg>, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
+priv fn fact(p: Palette, mut v: ui.View<Msg>, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        line(mut v, "label", label, LABEL_W, font(WORDS, 13.0), Ink.quiet())
+        line(mut v, "label", label, LABEL_W, font(WORDS, 13.0), p.quiet)
         body(mut v)
     }
 }
 
-priv fn plain_fact(mut v: ui.View<Msg>, key: str, label: str, text: str, w: f32) {
-    fact(mut v, key, label) { mut v => line(mut v, "text", text, w, font(WORDS, 13.0), Ink.text()) }
+priv fn plain_fact(p: Palette, mut v: ui.View<Msg>, key: str, label: str, text: str, w: f32) {
+    fact(p, mut v, key, label) { mut v => line(mut v, "text", text, w, font(WORDS, 13.0), p.text) }
 }
 
-priv fn facts(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
+priv fn facts(p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let rest = std.num.max(w - LABEL_W - 16.0, 40.0)
     if !item.error.is_empty() {
-        fact(mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(WORDS, 13.0), Ink.text()) }
+        fact(p, mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(WORDS, 13.0), p.text) }
     }
-    plain_fact(mut v, "folder", "Folder", item.dir, rest)
-    if item.checked == .Right { plain_fact(mut v, "sum", "Checksum", "The file is complete and correct", rest) }
-    plain_fact(mut v, "link", "Link", item.url, rest)
+    plain_fact(p, mut v, "folder", "Folder", item.dir, rest)
+    if item.checked == .Right { plain_fact(p, mut v, "sum", "Checksum", "The file is complete and correct", rest) }
+    plain_fact(p, mut v, "link", "Link", item.url, rest)
 }
 
-priv fn tune(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
+priv fn tune(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let rest = std.num.max(w - LABEL_W - 16.0, 40.0)
     if !actions(item.status).tune {
-        plain_fact(mut v, "size", "Size", size_text(item.size ?? item.done), rest)
-        plain_fact(mut v, "added", "Added", when_text(item.created_ms, m.now), rest)
-        plain_fact(mut v, "finished", "Completed", when_text(item.finished_ms, m.now), rest)
+        plain_fact(p, mut v, "size", "Size", size_text(item.size ?? item.done), rest)
+        plain_fact(p, mut v, "added", "Added", when_text(item.created_ms, m.now), rest)
+        plain_fact(p, mut v, "finished", "Completed", when_text(item.finished_ms, m.now), rest)
         return
     }
-    fact(mut v, "priority", "Priority") { mut v =>
-        choices(mut v, "steps", ["Low", "Normal", "High"], .Some(priority_step(item.priority))) { i => .Prioritize(i) }
+    fact(p, mut v, "priority", "Priority") { mut v =>
+        choices(p, mut v, "steps", ["Low", "Normal", "High"], .Some(priority_step(item.priority))) { i => .Prioritize(i) }
     }
-    fact(mut v, "limit", "Speed limit") { mut v =>
-        let spec = field_spec(mut v, .Fixed { pt: 96.0 }, m.limit_draft, parse_limit(m.limit_draft).is_none())
+    fact(p, mut v, "limit", "Speed limit") { mut v =>
+        let spec = field_spec(p, mut v, .Fixed { pt: 96.0 }, m.limit_draft, parse_limit(m.limit_draft).is_none())
         v.field("kbps", "No limit", m.limit_draft, spec) { move text => .LimitText(text) }
         v.on_key(.Enter, ui.Mods {}, .ApplyLimit)
-        line(mut v, "unit", "KB/s", 32.0, font(WORDS, 13.0), Ink.quiet())
-        if can_limit(m) { button(mut v, "set", "Save", .Plain, true, .ApplyLimit) }
+        line(mut v, "unit", "KB/s", 32.0, font(WORDS, 13.0), p.quiet)
+        if can_limit(m) { button(p, mut v, "set", "Save", .Plain, true, .ApplyLimit) }
     }
 }
 
@@ -114,26 +114,26 @@ pub fn graph_top(peak: f32) -> f32 {
 const LEFT_SHARED: u32 = ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
 const RIGHT_SHARED: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
 
-priv fn speed_graph(mut v: ui.View<Msg>, s: Speeds, w: f32, h: f32) {
+priv fn speed_graph(p: Palette, mut v: ui.View<Msg>, s: Speeds, w: f32, h: f32) {
     // The top eases, so the whole line does not jump when a new peak comes.
     let top = v.spring("top", graph_top(s.peak()), ui.motion.SETTLE)
-    let ground = v.style(ui.Style { bg: .Some(Ink.ground()), radius: 4.0, clip_children: true })
+    let ground = v.style(ui.Style { bg: .Some(p.ground), radius: p.round(4.0), clip_children: true })
     v.stack("graph", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h / 2.0, w, 1.0), fill: Ink.raised() })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h / 2.0, w, 1.0), fill: p.raised })
         // The bars move many times between two speeds, and the graph is most of what the window draws.
-        if v.begin_memo("curve", ui.Stamp.stamp((ui.Stamp.stamp(s), top, w, h))) is .Some(group) {
-            speed_curve(mut v, s, top, w, h)
+        if v.begin_memo("curve", ui.Stamp.stamp((ui.Stamp.stamp(s), top, ui.Stamp.stamp((w, h)), p.t))) is .Some(group) {
+            speed_curve(p, mut v, s, top, w, h)
             v.end_memo(move group)
         }
         v.decorative()
     }
 }
 
-priv fn speed_curve(mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32, h: f32) {
+priv fn speed_curve(p: Palette, mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32, h: f32) {
     let size = ui.Size { w, h }
     let n = s.len()
     let step = w / (HISTORY - 1).to_f64().to_f32()
-    let fill = Ink.lit().with_alpha(0.16)
+    let fill = p.lit.with_alpha(0.16)
     v.stack("curve", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         for i in 1..std.num.max(n, 1) {
             if s.at(i - 1) == 0.0 && s.at(i) == 0.0 { continue }
@@ -145,7 +145,7 @@ priv fn speed_curve(mut v: ui.View<Msg>, s: Speeds, top: f32, w: f32, h: f32) {
             v.tri(ui.engine.tri_solid(x1, y1, x1, h, x0, h, fill, 1.0, ui.engine.NO_CLIP, RIGHT_SHARED))
         }
         v.canvas_static("line", size) { mut c =>
-            let pen = ui.canvas.StrokeStyle { width: 1.5, ..ui.canvas.StrokeStyle.plain(Ink.lit()) }
+            let pen = ui.canvas.StrokeStyle { width: 1.5, ..ui.canvas.StrokeStyle.plain(p.lit) }
             for i in 1..std.num.max(n, 1) {
                 let x0 = w - (n - i).to_f64().to_f32() * step
                 let a = ui.canvas.Pt.new(x0, h - s.at(i - 1) / top * h)
