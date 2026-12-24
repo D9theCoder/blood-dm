@@ -1,0 +1,13 @@
+/// Compares the scheduler with simpler ones over real sockets and files on this PC.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [
+        Dep { name: "disk" }
+        Dep { name: "download" }
+        Dep { name: "engine" }
+        Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sim" }
+        Dep { name: "transport" }
+    ]
+}

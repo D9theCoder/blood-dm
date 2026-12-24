@@ -1,0 +1,104 @@
+namespace bench
+
+priv const MIB: u64 = 1_048_576
+priv const MB: u64 = 1_000_000
+/// Inside the build folder, which Git ignores.
+priv const DIR: str = "target/bench"
+
+priv struct Case {
+    name: str
+    server: loopback.ServerOptions
+}
+
+priv fn cases() -> Vec<Case> {
+    let mixed: Vec<loopback.Pace> = []
+    for tenths in [120u64, 120, 30, 80, 15, 100, 50, 20] { mixed.push(loopback.Pace { bps: tenths * MB / 10 }) }
+    let straggler: Vec<loopback.Pace> = []
+    for i in 0u64..16 {
+        straggler.push(if i == 3 {
+            loopback.Pace { bps: 5 * MB, change_at_ms: 1000, change_bps: 4 * MB / 10 }
+        } else {
+            loopback.Pace { bps: 5 * MB }
+        })
+    }
+    let steady = 5 * MB
+    [
+        Case { name: "uniform fast", server: loopback.ServerOptions { size: 256 * MIB, paces: [loopback.Pace { bps: 25 * MB }], link_bps: 100 * MB, first_byte_ms: 20, accept_ms: 40 } },
+        Case { name: "throttled 2 MB/s", server: loopback.ServerOptions { size: 64 * MIB, paces: [loopback.Pace { bps: 2 * MB }], link_bps: 100 * MB, first_byte_ms: 20, accept_ms: 40 } },
+        Case { name: "mixed edges", server: loopback.ServerOptions { size: 64 * MIB, paces: mixed, link_bps: 100 * MB, first_byte_ms: 20, accept_ms: 40 } },
+        Case { name: "straggler 8% at 1 s", server: loopback.ServerOptions { size: 64 * MIB, paces: straggler, link_bps: 100 * MB, first_byte_ms: 20, accept_ms: 40 } },
+        Case { name: "cap 6 with 429", server: loopback.ServerOptions { size: 64 * MIB, paces: [loopback.Pace { bps: steady }], link_bps: 100 * MB, first_byte_ms: 20, accept_ms: 40, max_active: 6, retry_after_s: .Some(1) } },
+        Case { name: "round trip 100 ms", server: loopback.ServerOptions { size: 64 * MIB, paces: [loopback.Pace { bps: steady }], link_bps: 100 * MB, first_byte_ms: 100, accept_ms: 200 } },
+    ]
+}
+
+priv fn cell(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn row(cells: Vec<str>) -> str {
+    "${cell(cells[0], 21)}${cell(cells[1], 21)}${cell(cells[2], 10)}${cell(cells[3], 8)}${cell(cells[4], 10)}${cell(cells[5], 13)}${cells[6]}\n"
+}
+
+priv fn exact(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { return false }
+    if bytes.len() != size { return false }
+    for i in 0..size {
+        if bytes[i] != loopback.body_byte(i) { return false }
+    }
+    true
+}
+
+priv fn measure<P: engine.Policy>(c: Case, label: str, move policy: P) -> str
+    needs { transport.Transport, disk.Disk, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    let (listener, port) = loopback.listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let server = fork { loopback.serve(listener, c.server, stop)? }
+        let begun = std.sys.Clock.now()
+        let end = download.run(download.Job { url: "http://127.0.0.1:$port/file", dir: DIR }, move policy)
+        let seconds = (std.sys.Clock.now() - begun).to_f64() / 1.0e9
+        stop.store(true, .Release)
+        let stats = server.join()?
+        let outcome = "$end"
+        if end is .Complete { path } {
+            outcome = if exact(path, c.server.size) { "exact" } else { "WRONG BYTES" }
+            std.sys.Fs.remove(path)?
+        }
+        row([
+            c.name.clone(),
+            label.clone(),
+            std.text.fmt_f64_fixed(seconds, 2),
+            std.text.fmt_f64_fixed(c.server.size.to_f64() / 1.0e6 / seconds, 1),
+            "${stats.requests}",
+            "${stats.connections}",
+            "${stats.busy}  $outcome",
+        ])
+    }
+}
+
+/// Arguments are the numbers of the scenarios to run, from 1. Without any, all run.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let wanted = std.os.args()
+    std.sys.Fs.make_dir_all(DIR)?
+    provide { std.tasks.PoolTasks, disk.Disk.Portable, loopback.Client } {
+        std.sys.Stdio.write_out(row(["scenario", "policy", "seconds", "MB/s", "requests", "connections", "429s, file"]))?
+        let number: u64 = 0
+        for c in cases() {
+            number += 1
+            if !wanted.is_empty() && !wanted.contains("$number") { continue }
+            std.sys.Stdio.write_out(measure(c, "StaticChunks(8)", sim.StaticChunks.new(8))?)?
+            std.sys.Stdio.write_out(measure(c, "HalfSplit(8, 1 MiB)", sim.HalfSplit.new(8, MIB))?)?
+            std.sys.Stdio.write_out(measure(c, "HalfSplit(16, 1 MiB)", sim.HalfSplit.new(16, MIB))?)?
+            std.sys.Stdio.write_out(measure(c, "blood-dm", engine.Scheduler.new(engine.SchedulerOptions {}))?)?
+        }
+    }
+    0
+}
