@@ -1,0 +1,183 @@
+namespace film
+
+/// A track as the user chose it. A manifest that is loaded again can number its tracks in another way,
+/// so this also says what the track was.
+@derive(Eq, Show, std.Json)
+pub struct Pick {
+    pub id: str = ""
+    pub name: str = ""
+    pub language: str = ""
+    pub height: u32 = 0
+    pub bandwidth: u64 = 0
+}
+
+/// The tracks of one film. A video whose sound is inside needs no `audio`.
+@derive(Eq, Show, std.Json)
+pub struct Choice {
+    pub video: Option<Pick> = .None
+    pub audio: Vec<Pick> = []
+    pub subtitles: Vec<Pick> = []
+}
+
+/// A track that the user can choose.
+@derive(Eq, Show)
+pub struct Version {
+    pub pick: Pick
+    pub width: u32 = 0
+    pub frame_rate: f64 = 0.0
+    pub codecs: str = ""
+    /// The film has this one unless the user chooses.
+    pub is_default: bool = false
+    /// An estimate from the bandwidth and the length.
+    pub size: Option<u64> = .None
+}
+
+priv fn pick_of(t: media.Track) -> Pick {
+    Pick { id: t.id.clone(), name: t.name.clone(), language: t.language.clone(), height: t.height, bandwidth: t.bandwidth }
+}
+
+/// The largest picture, then the most bits, with the sound that the manifest prefers and no subtitles.
+pub fn best_choice(m: media.Manifest) -> Choice {
+    let c = Choice {}
+    let best = best_video(m)
+    if best is .Some(v) {
+        c.video = .Some(pick_of(m.tracks[v]))
+        if m.tracks[v].audio_group.is_empty() { return c }
+    }
+    let group: Option<str> = if best is .Some(v) { .Some(m.tracks[v].audio_group.clone()) } else { .None }
+    if best_sound(m, group) is .Some(a) { c.audio.push(pick_of(m.tracks[a])) }
+    c
+}
+
+/// The sound that the manifest prefers. `group` is the one that belongs to the video.
+priv fn best_sound(m: media.Manifest, group: Option<str>) -> Option<u64> {
+    let sound: Option<u64> = .None
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.kind != .Audio { continue }
+        if group is .Some(g) && t.audio_group != g { continue }
+        let .Some(old) = sound else {
+            sound = .Some(i)
+            continue
+        }
+        let before = m.tracks[old]
+        let same = t.is_default == before.is_default
+        if (t.is_default && !before.is_default) || (same && t.language == before.language && t.bandwidth > before.bandwidth) {
+            sound = .Some(i)
+        }
+    }
+    sound
+}
+
+priv fn best_video(m: media.Manifest) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.kind != .Video { continue }
+        let better = if best is .Some(b) {
+            t.height > m.tracks[b].height || (t.height == m.tracks[b].height && t.bandwidth > m.tracks[b].bandwidth)
+        } else {
+            true
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+/// The places of the chosen tracks in `m`: the video, its sound, the subtitles. A choice that `m` no longer
+/// has becomes the nearest one.
+priv fn find_tracks(m: media.Manifest, c: Choice) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let video: Option<u64> = if c.video is .Some(p) { nearest_video(m, p) } else { .None }
+    if video is .Some(v) { out.push(v) }
+    let sound_group: Option<str> = if video is .Some(v) { .Some(m.tracks[v].audio_group.clone()) } else { .None }
+    for p in c.audio { add_track(mut out, nearest_named(m, .Audio, p, sound_group)) }
+    // Without this a changed manifest could give a film without sound.
+    let silent = !out.any({ i => m.tracks[i].kind == .Audio })
+    if silent && (sound_group ?? "").len() > 0 {
+        add_track(mut out, best_sound(m, sound_group))
+    }
+    let text_group: Option<str> = if video is .Some(v) { .Some(m.tracks[v].subtitle_group.clone()) } else { .None }
+    for p in c.subtitles { add_track(mut out, nearest_named(m, .Subtitle, p, text_group)) }
+    out
+}
+
+priv fn add_track(mut out: Vec<u64>, found: Option<u64>) {
+    if found is .Some(i) && !out.contains(i) { out.push(i) }
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn nearest_video(m: media.Manifest, p: Pick) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.kind != .Video { continue }
+        if t.id == p.id && t.height == p.height && t.bandwidth == p.bandwidth { return .Some(i) }
+        let (rows, bits) = (distance(t.height.to_u64(), p.height.to_u64()), distance(t.bandwidth, p.bandwidth))
+        let (least_rows, least_bits) = least
+        if best.is_none() || rows < least_rows || (rows == least_rows && bits < least_bits) {
+            best = .Some(i)
+            least = (rows, bits)
+        }
+    }
+    best
+}
+
+/// A sound or subtitle track. `group` is the one that belongs to the video.
+priv fn nearest_named(m: media.Manifest, kind: media.Kind, p: Pick, group: Option<str>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.kind != kind || t.language != p.language { continue }
+        let own: str = if kind == .Audio { t.audio_group.clone() } else { t.subtitle_group.clone() }
+        if group is .Some(g) && own != g { continue }
+        if t.id == p.id && t.name == p.name { return .Some(i) }
+        let names: u64 = if t.name == p.name { 0 } else { 1 }
+        let bits = distance(t.bandwidth, p.bandwidth)
+        let (least_names, least_bits) = least
+        if best.is_none() || names < least_names || (names == least_names && bits < least_bits) {
+            best = .Some(i)
+            least = (names, bits)
+        }
+    }
+    best
+}
+
+/// What the user can choose of one kind. Sound that several groups repeat in other qualities appears once.
+priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Version> {
+    let out: Vec<Version> = []
+    for t in m.tracks {
+        if t.kind != kind { continue }
+        // A variant with sound only is no sound track for a video.
+        if kind == .Audio && best.video.is_some() && t.audio_group.is_empty() { continue }
+        let pick = pick_of(t)
+        let again = if kind == .Video {
+            out.any({ v => v.pick.height == t.height && v.pick.bandwidth == t.bandwidth && v.codecs == t.codecs })
+        } else {
+            out.any({ v => v.pick.language == t.language && v.pick.name == t.name })
+        }
+        if again { continue }
+        let is_default = match kind {
+            .Video => if best.video is .Some(b) { b == pick } else { false }
+            .Audio => best.audio.any({ a => a.language == pick.language && a.name == pick.name })
+            .Subtitle => false
+        }
+        let size: Option<u64> = if t.bandwidth > 0 && m.duration_ms > 0 {
+            .Some((t.bandwidth.to_f64() * m.duration_ms.to_f64() / 8000.0).to_u64())
+        } else {
+            .None
+        }
+        out.push(Version { pick, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size })
+    }
+    if kind == .Video {
+        out.sort_by { a, b =>
+            let up = a.pick.height > b.pick.height || (a.pick.height == b.pick.height && a.pick.bandwidth > b.pick.bandwidth)
+            let same = a.pick.height == b.pick.height && a.pick.bandwidth == b.pick.bandwidth
+            if same { .Equal } else if up { .Less } else { .Greater }
+        }
+    }
+    out
+}

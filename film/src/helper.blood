@@ -1,0 +1,38 @@
+namespace film
+
+/// What the helper has finished.
+pub enum Answer {
+    Joined { done: remux.Done }
+    NotJoined { error: remux.Error }
+    Found { found: extract.Found }
+    NotFound { error: extract.Error }
+    Hashed { sha256: str }
+    NotHashed { detail: str }
+}
+
+/// The settings of the user. An empty path: beside the app or in the PATH. An empty `proxy`: directly.
+@derive(Eq, Show)
+pub struct Tools {
+    pub ffmpeg: str = ""
+    pub yt_dlp: str = ""
+    pub proxy: str = ""
+}
+
+/// Work that takes too long for the loop of the queue: `ffmpeg.exe`, `yt-dlp.exe` and the hashes of finished files.
+/// `job` is a number that the caller chooses. Each job ends with one `answer` or with `stop`.
+pub service Helper {
+    /// For the jobs that start after this.
+    fn use_tools(tools: Tools) -> ();
+    fn has_ffmpeg() -> bool;
+    fn has_yt_dlp() -> bool;
+    /// `order.ffmpeg` may be empty.
+    fn join(job: u64, order: remux.Order) -> ();
+    fn look_up(job: u64, url: str) -> ();
+    /// The SHA-256 of a file.
+    fn hash(job: u64, path: str) -> ();
+    /// In thousandths.
+    fn progress(job: u64) -> u64;
+    fn answer(job: u64) -> Option<Answer>;
+    /// Returns when the program has let go of its files.
+    fn stop(job: u64) -> ();
+}

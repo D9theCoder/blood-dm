@@ -1,0 +1,108 @@
+namespace film
+
+@derive(Copy, Eq)
+priv enum Kind { Join, Page, Hash }
+
+/// What `Helper.Memory` was asked for and what it answers.
+pub struct Memory {
+    pub ffmpeg: bool = true
+    pub tools: Tools = Tools {}
+    /// The answer for every page. `.None`: yt-dlp is missing.
+    pub page: Option<Answer> = .None
+    /// The answer for every join, instead of a file with all parts one after the other.
+    pub refuse: Option<remux.Error> = .None
+    /// The answer for every hash.
+    pub sha256: str = ""
+    /// Questions before the answer comes.
+    pub delay: u64 = 2
+    pub joins: Vec<remux.Order> = []
+    pub pages: Vec<str> = []
+    pub hashes: Vec<str> = []
+    pub stopped: Vec<u64> = []
+    /// Job and questions that are left.
+    priv open: Vec<(u64, u64, Kind)> = []
+}
+
+pub fn Memory.new(ffmpeg: bool) -> Memory { Memory { ffmpeg } }
+
+/// `Helper` for tests, without programs.
+pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.Fs } {
+    fn use_tools(tools: Tools) -> () { m.with({ mut s => s.tools = tools.clone() }) }
+    fn has_ffmpeg() -> bool { m.with({ mut s => s.ffmpeg }) }
+    fn has_yt_dlp() -> bool { m.with({ mut s => s.page.is_some() }) }
+    fn join(job: u64, order: remux.Order) -> () {
+        m.with({ mut s =>
+            s.joins.push(order.clone())
+            s.open.push((job, s.delay, .Join))
+        })
+    }
+    fn look_up(job: u64, url: str) -> () {
+        m.with({ mut s =>
+            s.pages.push(url.clone())
+            s.open.push((job, s.delay, .Page))
+        })
+    }
+    fn hash(job: u64, path: str) -> () {
+        m.with({ mut s =>
+            s.hashes.push(path.clone())
+            s.open.push((job, s.delay, .Hash))
+        })
+    }
+    fn progress(_job: u64) -> u64 { 500 }
+    fn answer(job: u64) -> Option<Answer> {
+        match m.with({ mut s => memory_ready(mut s, job) })? {
+            .Page => return m.with({ mut s => s.page.clone() })
+            .Hash => return .Some(.Hashed { sha256: m.with({ mut s => s.sha256.clone() }) })
+            .Join => ()
+        }
+        let refused = m.with({ mut s => s.refuse.clone() })
+        if refused is .Some(error) { return .Some(.NotJoined { error }) }
+        let order = m.with({ mut s => s.joins[s.joins.len() - 1].clone() })
+        .Some(memory_join(order))
+    }
+    fn stop(job: u64) -> () {
+        m.with({ mut s =>
+            s.stopped.push(job)
+            s.open.retain({ o => o.0 != job })
+        })
+    }
+}
+
+/// `Helper` for tests that need no program: nothing is there and nothing answers.
+pub layer Helper.Without: Helper {
+    fn use_tools(_tools: Tools) -> () { }
+    fn has_ffmpeg() -> bool { false }
+    fn has_yt_dlp() -> bool { false }
+    fn join(_job: u64, _order: remux.Order) -> () { }
+    fn look_up(_job: u64, _url: str) -> () { }
+    fn hash(_job: u64, _path: str) -> () { }
+    fn progress(_job: u64) -> u64 { 0 }
+    fn answer(_job: u64) -> Option<Answer> { .None }
+    fn stop(_job: u64) -> () { }
+}
+
+/// Counts a question. Says what the job was when the answer is there.
+priv fn memory_ready(mut s: Memory, job: u64) -> Option<Kind> {
+    let at = s.open.find_index({ o => o.0 == job })?
+    let (_, left, kind) = s.open[at]
+    if left > 0 {
+        s.open[at] = (job, left - 1, kind)
+        return .None
+    }
+    let _ = (try s.open.swap_remove(at)).ok()
+    .Some(kind)
+}
+
+priv fn memory_join(order: remux.Order) -> Answer needs { std.sys.Fs } {
+    let all: Vec<u8> = []
+    for input in order.inputs {
+        for path in input.parts {
+            let bytes = std.sys.Fs.read(path) ?? return .NotJoined { error: .Failed { detail: "no part $path" } }
+            for b in bytes { all.push(b) }
+        }
+    }
+    let written = try std.sys.Fs.write(order.out, all)
+    if written.is_err() { return .NotJoined { error: .Failed { detail: "cannot write" } } }
+    let text = order.inputs.any({ i => i.kind == .Subtitle })
+    .Joined { done: remux.Done { container: if text { .Mkv } else { .Mp4 }, left_out: [] } }
+}

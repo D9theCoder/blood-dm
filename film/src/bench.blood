@@ -1,0 +1,213 @@
+namespace film
+
+/// How often an idle bench looks for work, and how often `stop` looks whether a program is gone.
+priv const LOOK_AGAIN_MS: i64 = 30
+priv const GONE_AGAIN_MS: i64 = 5
+/// `stop` waits this long at most.
+priv const GONE_MS: i64 = 3000
+
+priv enum Request {
+    Join { order: remux.Order }
+    LookUp { url: str }
+    Hash { path: str }
+}
+
+priv struct Waiting {
+    job: u64
+    request: Request
+}
+
+priv struct Finished {
+    job: u64
+    answer: Answer
+}
+
+/// One kind of work, done one after the other.
+priv struct Line {
+    waiting: Vec<Waiting> = []
+    running: Option<u64> = .None
+    /// `stop` was asked for the running one, so nobody wants its answer.
+    unwanted: bool = false
+}
+
+/// Where the queue leaves slow work, behind one `Mutex`. `join_parts`, `read_pages` and `hash_files` do it, each on a
+/// task of its own, so that a page does not wait for a long film.
+pub struct Bench {
+    priv joins: Line = Line {}
+    priv pages: Line = Line {}
+    priv hashes: Line = Line {}
+    priv finished: Vec<Finished> = []
+    priv tools: Tools = Tools {}
+}
+
+pub fn Bench.new() -> Bench { Bench {} }
+
+/// What the running work looks at while nobody holds the `Mutex`.
+pub struct Signals {
+    priv stop_join: std.sync.Atomic<bool>
+    priv stop_page: std.sync.Atomic<bool>
+    priv stop_hash: std.sync.Atomic<bool>
+    priv progress: std.sync.Atomic<u64>
+}
+
+pub fn Signals.new() -> Signals {
+    Signals {
+        stop_join: std.sync.Atomic.new(false)
+        stop_page: std.sync.Atomic.new(false)
+        stop_hash: std.sync.Atomic.new(false)
+        progress: std.sync.Atomic.new(0u64)
+    }
+}
+
+priv fn ffmpeg_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program } {
+    let own = bench.with({ mut j => j.tools.ffmpeg.clone() })
+    if own.is_empty() { system.Program.find("ffmpeg") } else { .Some(own) }
+}
+
+priv fn yt_dlp_path(bench: std.sync.Mutex<Bench>) -> Option<str> needs { system.Program } {
+    let own = bench.with({ mut j => j.tools.yt_dlp.clone() })
+    if own.is_empty() { system.Program.find("yt-dlp") } else { .Some(own) }
+}
+
+/// `Helper` over this PC.
+pub layer Helper.Programs(bench: view std.sync.Mutex<Bench>, signals: view Signals): Helper needs { system.Program, std.sys.Clock } {
+    fn use_tools(tools: Tools) -> () { bench.with({ mut j => j.tools = tools.clone() }) }
+    fn has_ffmpeg() -> bool { ffmpeg_path(bench).is_some() }
+    fn has_yt_dlp() -> bool { yt_dlp_path(bench).is_some() }
+    fn join(job: u64, order: remux.Order) -> () {
+        bench.with({ mut j => j.joins.waiting.push(Waiting { job, request: .Join { order: order.clone() } }) })
+    }
+    fn look_up(job: u64, url: str) -> () {
+        bench.with({ mut j => j.pages.waiting.push(Waiting { job, request: .LookUp { url: url.clone() } }) })
+    }
+    fn hash(job: u64, path: str) -> () {
+        bench.with({ mut j => j.hashes.waiting.push(Waiting { job, request: .Hash { path: path.clone() } }) })
+    }
+    fn progress(job: u64) -> u64 {
+        if bench.with({ mut j => j.joins.running == .Some(job) }) { signals.progress.load(.Acquire) } else { 0 }
+    }
+    fn answer(job: u64) -> Option<Answer> { bench.with({ mut j => take_answer(mut j, job) }) }
+    fn stop(job: u64) -> () { bench_stop(bench, signals, job) }
+}
+
+priv fn take_answer(mut j: Bench, job: u64) -> Option<Answer> {
+    let at = j.finished.find_index({ f => f.job == job })?
+    let done = (try j.finished.swap_remove(at)).ok()?
+    .Some(done.answer)
+}
+
+/// Takes `job` out of the line. `true` when it runs, and must stop.
+priv fn line_stop(mut line: Line, job: u64) -> bool {
+    line.waiting.retain({ w => w.job != job })
+    let runs = line.running == .Some(job)
+    if runs { line.unwanted = true }
+    runs
+}
+
+priv fn bench_stop(bench: std.sync.Mutex<Bench>, signals: Signals, job: u64) needs { std.sys.Clock } {
+    bench.with({ mut j =>
+        j.finished.retain({ f => f.job != job })
+        if line_stop(mut j.joins, job) { signals.stop_join.store(true, .Release) }
+        if line_stop(mut j.pages, job) { signals.stop_page.store(true, .Release) }
+        if line_stop(mut j.hashes, job) { signals.stop_hash.store(true, .Release) }
+    })
+    for _ in 0..GONE_MS / GONE_AGAIN_MS {
+        let runs = bench.with({ mut j =>
+            j.joins.running == .Some(job) || j.pages.running == .Some(job) || j.hashes.running == .Some(job)
+        })
+        if !runs { return }
+        std.sys.Clock.sleep(std.time.millis(GONE_AGAIN_MS))
+    }
+}
+
+/// The next work of a line. `stop` is cleared under the lock, so a later `stop` counts for this work.
+priv fn line_next(mut line: Line, stop: std.sync.Atomic<bool>) -> Option<Waiting> {
+    if line.waiting.is_empty() { return .None }
+    let next = (try line.waiting.remove(0)).ok()
+    if next is .Some(w) {
+        line.running = .Some(w.job)
+        line.unwanted = false
+        stop.store(false, .Release)
+    }
+    next
+}
+
+priv fn line_done(mut line: Line, mut finished: Vec<Finished>, job: u64, move answer: Answer) {
+    line.running = .None
+    if !line.unwanted { finished.push(Finished { job, answer }) }
+}
+
+/// Joins films until `end`.
+pub fn join_parts(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Program, std.sys.Fs, std.sys.Clock } {
+    while !end.load(.Acquire) {
+        let next = bench.with({ mut j => line_next(mut j.joins, signals.stop_join) })
+        if next is .Some(w) && w.request is .Join { order } {
+            signals.progress.store(0, .Release)
+            let answer = join_order(bench, signals, order)
+            bench.with({ mut j => line_done(mut j.joins, mut j.finished, w.job, answer.clone()) })
+        } else {
+            std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+        }
+    }
+}
+
+/// Reads web pages until `end`.
+pub fn read_pages(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Program, std.sys.Clock } {
+    while !end.load(.Acquire) {
+        let next = bench.with({ mut j => line_next(mut j.pages, signals.stop_page) })
+        if next is .Some(w) && w.request is .LookUp { url } {
+            let answer = read_page(bench, signals, url)
+            bench.with({ mut j => line_done(mut j.pages, mut j.finished, w.job, answer.clone()) })
+        } else {
+            std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+        }
+    }
+}
+
+/// Hashes files until `end`.
+pub fn hash_files(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.Atomic<bool>) needs { system.Digest, std.sys.Clock } {
+    while !end.load(.Acquire) {
+        let next = bench.with({ mut j => line_next(mut j.hashes, signals.stop_hash) })
+        if next is .Some(w) && w.request is .Hash { path } {
+            let answer = hash_file(signals, path)
+            bench.with({ mut j => line_done(mut j.hashes, mut j.finished, w.job, answer.clone()) })
+        } else {
+            std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+        }
+    }
+}
+
+priv fn join_order(bench: std.sync.Mutex<Bench>, signals: Signals, order: remux.Order) -> Answer needs { system.Program, std.sys.Fs } {
+    let .Some(ffmpeg) = ffmpeg_path(bench) else {
+        return .NotJoined { error: .Failed { detail: "ffmpeg.exe was not found" } }
+    }
+    let named = order.clone()
+    named.ffmpeg = ffmpeg
+    try {
+        .Joined { done: remux.remux(named, signals.stop_join, signals.progress)? }
+    } catch {
+        e => .NotJoined { error: e }
+    }
+}
+
+priv fn read_page(bench: std.sync.Mutex<Bench>, signals: Signals, url: str) -> Answer needs { system.Program } {
+    let .Some(program) = yt_dlp_path(bench) else {
+        return .NotFound { error: .Failed { detail: "yt-dlp.exe was not found" } }
+    }
+    try {
+        .Found { found: extract.look_up(program, url, bench.with({ mut j => j.tools.proxy.clone() }), signals.stop_page)? }
+    } catch {
+        e => .NotFound { error: e }
+    }
+}
+
+priv fn hash_file(signals: Signals, path: str) -> Answer needs { system.Digest } {
+    try {
+        .Hashed { sha256: system.Digest.sha256(path, signals.stop_hash)? }
+    } catch {
+        system.DigestError.Stopped => .NotHashed { detail: "stopped" }
+        system.DigestError.NotFound { .. } => .NotHashed { detail: "not found: $path" }
+        system.DigestError.Denied { .. } => .NotHashed { detail: "access denied: $path" }
+        system.DigestError.Io { detail } => .NotHashed { detail }
+    }
+}

@@ -1,0 +1,201 @@
+namespace film
+
+priv const MAX_HOPS: u32 = 10
+priv const MAX_TRIES: u32 = 4
+/// A connection without new bytes for this long is given up.
+priv const STALL_NS: u64 = 15_000_000_000
+/// The largest manifest or playlist that is read.
+priv const MAX_TEXT: u64 = 33_554_432
+priv const HLS_START: str = "#EXTM3U"
+
+/// What a `Fetch` found.
+priv enum Fetched {
+    /// `url` is the address after all redirects.
+    Text { url: str, text: str }
+    /// Something else than a manifest. Its bytes were not loaded.
+    Other { url: str, head: transport.Head }
+    /// The server wants another login or a fresh address.
+    Refused
+    Failed { reason: str }
+}
+
+/// Loads one manifest or playlist into memory.
+priv struct Fetch {
+    /// Where the next request goes, with the headers that this server may see.
+    url: str
+    headers: Vec<engine.Header>
+    /// The address can also be a web page or an ordinary file.
+    peek: bool = false
+    /// 0 while it waits for the next try.
+    request: u64 = 0
+    hops: u32 = 0
+    tries: u32 = 0
+    /// The time of the next try, or of the last sign of life.
+    time_ns: u64 = 0
+    head: Option<transport.Head> = .None
+    /// The server or the first bytes said that this is a manifest.
+    sure: bool = false
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    end: Option<Fetched> = .None
+}
+
+priv fn fetch_deadline_ns(f: Fetch) -> Option<u64> {
+    if f.end.is_some() { return .None }
+    .Some(if f.request == 0 { f.time_ns } else { f.time_ns.saturating_add(STALL_NS) })
+}
+
+/// Sends the first request or the next try when it is time, with the number `id`. Returns whether it used it.
+priv fn fetch_on_time(mut f: Fetch, now_ns: u64, id: u64) -> bool needs { transport.Transport } {
+    if f.end.is_some() { return false }
+    if f.request != 0 {
+        if now_ns.saturating_sub(f.time_ns) < STALL_NS { return false }
+        fetch_again(mut f, now_ns, "the server sent nothing for ${STALL_NS / 1_000_000_000} s")
+        return false
+    }
+    if now_ns < f.time_ns { return false }
+    fetch_send(mut f, now_ns, id)
+    true
+}
+
+priv fn fetch_stop(mut f: Fetch) needs { transport.Transport } {
+    if f.request != 0 { transport.Transport.cancel(f.request) }
+    f.request = 0
+}
+
+/// `next` is a free request number for a redirect. Returns whether it used it.
+priv fn fetch_on_event(mut f: Fetch, now_ns: u64, ev: transport.Event, data: [u8], next: u64) -> bool
+    needs { transport.Transport } {
+    f.time_ns = now_ns
+    match ev {
+        .Head { head, .. } => return fetch_head(mut f, now_ns, head, next)
+        .Body { from, len, .. } => fetch_body(mut f, data[from..from + len])
+        .Done { .. } => {
+            f.request = 0
+            fetch_done(mut f)
+        }
+        .Failed { error, .. } => {
+            f.request = 0
+            let reason = if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() }
+            match error.kind {
+                .BadUrl | .Tls => f.end = .Some(.Failed { reason })
+                _ => fetch_again(mut f, now_ns, reason)
+            }
+        }
+    }
+    false
+}
+
+priv fn fetch_send(mut f: Fetch, now_ns: u64, id: u64) needs { transport.Transport } {
+    f.request = id
+    f.time_ns = now_ns
+    f.head = .None
+    f.sure = !f.peek
+    f.body.clear()
+    transport.Transport.start(id, transport.Request { url: f.url.clone(), headers: f.headers.clone(), allow_compression: true })
+}
+
+/// Gives this try up and plans the next one, if there is one.
+priv fn fetch_again(mut f: Fetch, now_ns: u64, reason: str) needs { transport.Transport } {
+    fetch_stop(mut f)
+    f.tries += 1
+    if f.tries >= MAX_TRIES {
+        f.end = .Some(.Failed { reason: reason.clone() })
+        return
+    }
+    f.time_ns = now_ns + (250_000_000u64 << f.tries.to_u64())
+}
+
+priv fn header(head: transport.Head, name: str) -> Option<str> {
+    for h in head.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -> bool needs { transport.Transport } {
+    if head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308 {
+        fetch_stop(mut f)
+        let target = engine.resolve_redirect(f.url, header(head, "location") ?? "\n") ?? {
+            f.end = .Some(.Failed { reason: "the server redirected to an address that is not allowed" })
+            return false
+        }
+        f.hops += 1
+        if f.hops > MAX_HOPS {
+            f.end = .Some(.Failed { reason: "the server redirected more than $MAX_HOPS times" })
+            return false
+        }
+        f.headers = engine.redirect_headers(f.headers, f.url, target)
+        f.url = target
+        fetch_send(mut f, now_ns, next)
+        return true
+    }
+    if engine.failure_for_status(head.status, .None) is .Some(cause) {
+        let reason = "the server answered HTTP ${head.status}"
+        match cause {
+            .Expired => {
+                fetch_stop(mut f)
+                f.end = .Some(.Refused)
+            }
+            .Rejected { status } if status < 500 => {
+                fetch_stop(mut f)
+                f.end = .Some(.Failed { reason })
+            }
+            _ => fetch_again(mut f, now_ns, reason)
+        }
+        return false
+    }
+    f.head = .Some(head.clone())
+    if f.peek && fetch_is_manifest(f.url, head) { f.sure = true }
+    // The first bytes of an ordinary file can be far away.
+    if !f.sure && !fetch_can_be_manifest(head) { fetch_other(mut f) }
+    false
+}
+
+/// The server or the address says that this is a manifest.
+priv fn fetch_is_manifest(url: str, head: transport.Head) -> bool {
+    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
+    if kind.contains("mpegurl") || kind.contains("dash+xml") { return true }
+    if kind.starts_with("text/html") { return false }
+    let path = std.text.ascii_lower_str(engine.filename_from_url(url) ?? "")
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+/// Some servers call every playlist plain text or unknown bytes.
+priv fn fetch_can_be_manifest(head: transport.Head) -> bool {
+    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
+    if (header(head, "content-disposition") ?? "").trim().starts_with("attachment") { return false }
+    let size = (try std.num.parse_u64((header(head, "content-length") ?? "0").trim())).ok() ?? 0
+    size <= MAX_TEXT && (kind.is_empty() || kind.starts_with("text/plain") || kind.contains("octet-stream"))
+}
+
+priv fn fetch_other(mut f: Fetch) needs { transport.Transport } {
+    fetch_stop(mut f)
+    let head = std.mem.replace(mut f.head, .None) ?? transport.Head { status: 200 }
+    f.end = .Some(.Other { url: f.url.clone(), head: move head })
+}
+
+priv fn fetch_body(mut f: Fetch, data: [u8]) needs { transport.Transport } {
+    if f.head.is_none() || f.end.is_some() { return }
+    f.body.push_bytes(data)
+    if !f.sure && f.body.len() >= HLS_START.len() {
+        if std.text.from_utf8_lossy(f.body.view_of()[0..HLS_START.len()]) != HLS_START {
+            fetch_other(mut f)
+            return
+        }
+        f.sure = true
+    }
+    if f.body.len() > MAX_TEXT {
+        fetch_stop(mut f)
+        f.end = .Some(.Failed { reason: "the list of the video parts is larger than ${MAX_TEXT / 1_048_576} MiB" })
+    }
+}
+
+priv fn fetch_done(mut f: Fetch) needs { transport.Transport } {
+    if f.end.is_some() { return }
+    if !f.sure {
+        fetch_other(mut f)
+        return
+    }
+    f.end = .Some(.Text { url: f.url.clone(), text: std.text.from_utf8_lossy(f.body.view_of()) })
+    f.body.clear()
+}

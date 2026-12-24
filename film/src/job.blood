@@ -1,0 +1,53 @@
+namespace film
+
+/// Where the list of the tracks comes from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Source {
+    /// The address is an HLS playlist or a DASH manifest.
+    Manifest
+    /// The address is a web page that yt-dlp reads.
+    Page
+}
+
+pub struct Job {
+    /// Keeps the part files of films with equal names apart.
+    pub id: u64
+    pub url: str
+    /// Sent to the origin of `url` only, except for headers that carry no credentials.
+    pub headers: Vec<engine.Header> = []
+    pub dir: str
+    /// Without an extension. Empty takes the name of the page or of the manifest.
+    pub name: str = ""
+    pub plan: Plan
+}
+
+/// What a film is besides its address, and how far it is. The store keeps this as text.
+@derive(Eq, Show, std.Json)
+pub struct Plan {
+    pub source: Source = .Manifest
+    /// `.None`: the best tracks.
+    pub choice: Option<Choice> = .None
+    /// How many segments each chosen track had when `parts` were saved.
+    pub segments: Vec<u64> = []
+    pub parts: Vec<stream.SavedPart> = []
+    /// How many part files each chosen track has, complete or not.
+    pub part_counts: Vec<u64> = []
+}
+
+pub fn Plan.encode(p: Plan) -> str { std.json.encode(p) }
+
+/// `.None` for text that is no plan, such as one of a newer version.
+pub fn Plan.decode(text: str) -> Option<Plan> { (try std.json.decode<Plan>(text)).ok() }
+
+/// What is behind an address that the user pasted.
+@derive(Eq, Show)
+pub enum Offer {
+    /// An ordinary file. `name` is what the server or the address calls it.
+    File { name: str, size: Option<u64> }
+    Film { name: str, source: Source, videos: Vec<Version>, sounds: Vec<Version>, subtitles: Vec<Version> }
+    /// A web page without a video that can be found from outside of the browser.
+    Page
+    /// The server refuses the address.
+    Refused
+    Failed { reason: str }
+}

@@ -1,0 +1,292 @@
+namespace film
+
+priv const DIR: str = "/dl"
+priv const SITE: str = "https://site.example/v/"
+
+priv fn test_drop(move m: std.sync.Mutex<Memory>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+priv fn serve(name: str, kind: str, text: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: "$SITE$name"
+        body: bytes_of(text)
+        headers: [engine.Header { name: "Content-Type", value: kind.clone() }]
+        ranges: false
+    })
+}
+
+/// Segments whose text says where they belong.
+priv fn serve_segments(name: str, count: u64) -> str needs { transport.scripted.Script } {
+    let list = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n"
+    for i in 0..count {
+        serve("$name-$i.ts", "video/mp2t", "<$name $i>")
+        list.push("#EXTINF:4,\n$name-$i.ts\n")
+    }
+    "$list#EXT-X-ENDLIST\n"
+}
+
+priv const MASTER: str = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"en.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Deutsch\",LANGUAGE=\"de\",URI=\"de.m3u8\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",LANGUAGE=\"en\",URI=\"sub.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"a\",SUBTITLES=\"s\"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"a\",SUBTITLES=\"s\"\nhigh.m3u8\n"
+
+priv fn serve_show() needs { transport.scripted.Script } {
+    serve("show.m3u8", "application/vnd.apple.mpegurl", MASTER)
+    let lists: [(str, u64); 5] = [("low", 3), ("high", 3), ("en", 2), ("de", 2), ("sub", 1)]
+    for (name, count) in lists {
+        serve("$name.m3u8", "application/vnd.apple.mpegurl", serve_segments(name, count))
+    }
+}
+
+priv fn drive(mut f: Film, ms: u64) needs { transport.Transport, disk.Disk, system.Cipher, Helper } {
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    let stop_ns = batch.now_ns.saturating_add(ms.saturating_mul(1_000_000))
+    f.begin(batch.now_ns)
+    while f.ended().is_none() && f.offer().is_none() && batch.now_ns < stop_ns {
+        let wait_ns = (f.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns)
+        transport.Transport.poll(std.num.min(wait_ns / 1_000_000 + 1, 100), mut batch)
+        for ev in batch.events { f.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        f.on_time(batch.now_ns)
+    }
+}
+
+priv fn job(name: str, move plan: Plan) -> Job {
+    Job { id: 7, url: "$SITE$name", dir: DIR, plan }
+}
+
+priv fn film(move j: Job) -> Film { Film.new(move j, engine.ConcurrencyOptions {}, 3) }
+
+priv fn files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(DIR)? { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+test "the best picture and its sound become one file" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_show()
+        let f = film(job("show.m3u8", Plan {}))
+        drive(mut f, std.u64.MAX)
+        assert f.ended() == .Some(.Complete { path: "/dl/show.mp4" })
+        assert text_at("/dl/show.mp4") == "<high 0><high 1><high 2><en 0><en 1>"
+        assert files()? == ["show.mp4"]
+        assert m.with({ mut s => s.joins.len() }) == 1
+        assert m.with({ mut s => s.joins[0].inputs[1].language.clone() }) == "en"
+    }
+}
+
+test "the chosen tracks are taken, with subtitles in an MKV file" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_show()
+        let choice = Choice {
+            video: .Some(Pick { id: "v0", height: 360, bandwidth: 800_000 })
+            audio: [Pick { id: "a1", name: "Deutsch", language: "de" }]
+            subtitles: [Pick { id: "s2", name: "English", language: "en" }]
+        }
+        let f = film(job("show.m3u8", Plan { choice: .Some(choice) }))
+        drive(mut f, std.u64.MAX)
+        assert f.ended() == .Some(.Complete { path: "/dl/show.mkv" })
+        assert text_at("/dl/show.mkv") == "<low 0><low 1><low 2><de 0><de 1><sub 0>"
+    }
+}
+
+test "a pause keeps the parts, and a stored plan goes on with them" {
+    let m = std.sync.Mutex.new(Memory { delay: 1000 })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_show()
+        let f = film(job("show.m3u8", Plan {}))
+        // The segments are there at once, so this stops during the join.
+        drive(mut f, 5000)
+        assert f.stage() == .Joining
+        assert f.joined() == 500
+        f.pause()
+        assert f.ended() == .Some(.Paused)
+        assert m.with({ mut s => s.stopped.clone() }) == [7]
+        let text = f.checkpoint().encode()
+        let plan = Plan.decode(text) ?? Plan {}
+        assert plan == f.checkpoint()
+        assert plan.segments == [3, 2]
+        assert plan.parts.len() == 2
+        assert leftovers(7, DIR, "show", plan).len() == 3
+
+        m.with({ mut s => s.delay = 0 })
+        let before = transport.scripted.Script.seen().len()
+        let again = film(job("show.m3u8", plan))
+        drive(mut again, std.u64.MAX)
+        assert again.ended() == .Some(.Complete { path: "/dl/show.mp4" })
+        // Only the three lists were loaded again.
+        assert transport.scripted.Script.seen().len() - before == 3
+        assert text_at("/dl/show.mp4") == "<high 0><high 1><high 2><en 0><en 1>"
+        assert files()? == ["show.mp4"]
+    }
+}
+
+test "a film whose number of segments changed starts again" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("one.m3u8", "text/plain", serve_segments("x", 3))
+        std.sys.Fs.write("/dl/one (7).0.0.bloodpart", bytes_of("old bytes"))?
+        std.sys.Fs.write("/dl/one (7).0.1.bloodpart", bytes_of("more old bytes"))?
+        let saved = stream.SavedPart { path: "/dl/one (7).0.0.bloodpart", pieces: 2, len: 9 }
+        let plan = Plan { segments: [9], parts: [saved], part_counts: [2] }
+        let f = film(job("one.m3u8", plan))
+        drive(mut f, std.u64.MAX)
+        assert f.ended() == .Some(.Complete { path: "/dl/one.mp4" })
+        assert text_at("/dl/one.mp4") == "<x 0><x 1><x 2>"
+        assert files()? == ["one.mp4"]
+    }
+}
+
+test "without ffmpeg one track stays as it is and two tracks are refused at the start" {
+    let m = std.sync.Mutex.new(Memory { ffmpeg: false })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("one.m3u8", "text/plain", serve_segments("x", 2))
+        let f = film(job("one.m3u8", Plan {}))
+        drive(mut f, std.u64.MAX)
+        assert f.ended() == .Some(.Complete { path: "/dl/one.ts" })
+        assert text_at("/dl/one.ts") == "<x 0><x 1>"
+        serve_show()
+        let two = film(job("show.m3u8", Plan {}))
+        drive(mut two, std.u64.MAX)
+        assert two.ended() == .Some(.Failed { reason: "ffmpeg.exe is needed to join picture and sound and was not found" })
+        assert files()? == ["one.ts"]
+    }
+}
+
+test "a look says what a manifest, a file and a page offer, and writes nothing" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_show()
+        let f = Film.look(9, "${SITE}show.m3u8", [], 4)
+        drive(mut f, std.u64.MAX)
+        let .Some(.Film { name, source, videos, sounds, subtitles }) = f.offer() else {
+            assert false
+            return
+        }
+        assert name == "show" && source == .Manifest
+        assert videos.len() == 2 && sounds.len() == 2 && subtitles.len() == 1
+        assert videos[0].pick.height == 1080 && videos[0].is_default && !videos[1].is_default
+        assert sounds[0].is_default && sounds[0].pick.language == "en" && !sounds[1].is_default
+        // 12 s at 5 Mbit/s
+        assert videos[0].size == .Some(7_500_000)
+
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}setup.exe", size: 50_000_000, bps: 100_000 })
+        let file = Film.look(10, "${SITE}setup.exe", [], 5)
+        drive(mut file, std.u64.MAX)
+        assert file.offer() == .Some(.File { name: "setup.exe", size: .Some(50_000_000) })
+
+        serve("watch", "text/html; charset=utf-8", "<html>")
+        let page = Film.look(11, "${SITE}watch", [], 6)
+        drive(mut page, std.u64.MAX)
+        assert page.offer() == .Some(.Page)
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}gone.m3u8", status: 403 })
+        let gone = Film.look(12, "${SITE}gone.m3u8", [], 7)
+        drive(mut gone, std.u64.MAX)
+        assert gone.offer() == .Some(.Refused)
+        assert files()?.is_empty()
+    }
+}
+
+test "yt-dlp is asked for a page only, and its tracks are downloaded" {
+    let part = media.Track {
+        kind: .Video
+        id: "v0"
+        height: 720
+        bandwidth: 1000
+        segments: [media.Segment { data: media.Resource { url: "${SITE}clip.mp4" }, duration_ms: 1000 }]
+    }
+    let found = extract.Found { title: "A clip: part 1/2?", headers: [engine.Header { name: "Referer", value: "x" }], manifest: media.Manifest { tracks: [part], duration_ms: 1000 } }
+    let m = std.sync.Mutex.new(Memory { page: .Some(.Found { found }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("watch", "text/html", "<html>")
+        serve("clip.mp4", "video/mp4", "<clip>")
+        let look = Film.look(9, "${SITE}watch", [], 4)
+        drive(mut look, std.u64.MAX)
+        let .Some(.Film { source, name, .. }) = look.offer() else {
+            assert false
+            return
+        }
+        assert source == .Page
+        let f = film(Job { id: 7, url: "${SITE}watch", dir: DIR, name, plan: Plan { source } })
+        drive(mut f, std.u64.MAX)
+        let .Some(.Complete { path }) = f.ended() else {
+            assert false
+            return
+        }
+        assert text_at(path) == "<clip>"
+        assert path.starts_with("/dl/A clip") && path.ends_with(".mp4")
+        let last = transport.scripted.Script.seen()
+        assert last[last.len() - 1].request.headers[0].name == "Referer"
+    }
+}
+
+test "what cannot be downloaded says why" {
+    let m = std.sync.Mutex.new(Memory { refuse: .Some(.Failed { detail: "bad data" }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("live.m3u8", "text/plain", "#EXTM3U\n#EXTINF:4,\na.ts\n")
+        serve("drm.m3u8", "text/plain", "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n")
+        serve("bad.m3u8", "text/plain", serve_segments("x", 1))
+        serve("page.m3u8", "text/html", "<html>")
+        for (name, reason) in [
+            ("live.m3u8", "this is a live stream, which cannot be downloaded before it ends"),
+            ("drm.m3u8", "this video is copy-protected (FairPlay) and cannot be downloaded"),
+            ("bad.m3u8", "ffmpeg could not join the parts: bad data"),
+            ("page.m3u8", "the server sent no list of video parts"),
+        ] {
+            let f = film(job(name, Plan {}))
+            drive(mut f, std.u64.MAX)
+            assert f.ended() == .Some(.Failed { reason: reason.clone() })
+        }
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}gone.m3u8", status: 410 })
+        let gone = film(job("gone.m3u8", Plan {}))
+        drive(mut gone, std.u64.MAX)
+        assert gone.ended() == .Some(.NeedsRefresh)
+    }
+}
+
+test "names come from the address unless it says nothing" {
+    assert name_from("https://a.example/x/My%20Show.m3u8?token=1") == "My Show"
+    assert name_from("https://a.example/x/master.m3u8") == "video from a.example"
+    assert clean_name("é".repeat(200)).len() <= MAX_NAME
+}
+
+test "a choice that is gone becomes the nearest one of the right group" {
+    let m = media.Manifest { tracks: [
+        media.Track { kind: .Video, id: "v0", height: 720, bandwidth: 3, audio_group: "hi" },
+        media.Track { kind: .Video, id: "v1", height: 480, bandwidth: 2, audio_group: "lo" },
+        media.Track { kind: .Audio, id: "a0", language: "en", audio_group: "hi" },
+        media.Track { kind: .Audio, id: "a1", language: "en", audio_group: "lo" },
+        media.Track { kind: .Audio, id: "a2", language: "fr", audio_group: "lo", is_default: true },
+    ] }
+    let c = Choice { video: .Some(Pick { id: "v9", height: 500, bandwidth: 9 }), audio: [Pick { id: "a0", language: "en" }] }
+    assert find_tracks(m, c) == [1, 3]
+    c.audio[0].language = "es"
+    // The default sound of the group replaces a language that is gone.
+    assert find_tracks(m, c) == [1, 4]
+    assert find_tracks(m, best_choice(m)) == [0, 2]
+    assert versions(m, .Audio, best_choice(m)).len() == 2
+}
