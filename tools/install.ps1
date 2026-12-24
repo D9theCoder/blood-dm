@@ -173,8 +173,7 @@ foreach ($file in $files.Keys) { Copy-Item -Force -LiteralPath $file -Destinatio
 Set-WindowsProgram $app
 
 Remove-Extension
-$newExtension = Join-Path $repoRoot "extension"
-if (Test-Path -LiteralPath $newExtension) { Copy-Item -Recurse -LiteralPath $newExtension -Destination $extension }
+& (Join-Path $PSScriptRoot "extension.ps1") -Out $extension | Out-Null
 
 Write-Manifest $chromiumManifest "allowed_origins" "chrome-extension://$chromiumId/"
 Write-Manifest $firefoxManifest "allowed_extensions" $firefoxId
@@ -186,4 +185,6 @@ $link.WorkingDirectory = $Target
 $link.Save()
 
 Write-Host "Installed blood-dm in '$Target'."
-if (Test-Path -LiteralPath $extension) { Write-Host "The browser extension is in '$extension'." }
+Write-Host "Load the extension in each browser that you use:"
+Write-Host "  Chrome, Edge, Brave: on the extensions page, turn on developer mode, choose 'Load unpacked' and '$extension\chromium'."
+Write-Host "  Firefox: on about:debugging, choose 'This Firefox', 'Load Temporary Add-on' and '$extension\firefox\manifest.json'."

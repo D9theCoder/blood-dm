@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { showEntries } from "../src/popup-view.js";
+import { kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "../src/words.js";
+import { connected, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
+
+class Element {
+  constructor(name) {
+    this.name = name;
+    this.children = [];
+    this.attributes = {};
+    this.hidden = false;
+  }
+  set innerHTML(_) {
+    throw new Error("innerHTML is forbidden");
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = value;
+  }
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+  append(...children) {
+    this.children.push(...children);
+  }
+  replaceChildren(...children) {
+    this.children = children;
+  }
+  addEventListener(_, listener) {
+    this.click = listener;
+  }
+  querySelector(name) {
+    return this.all().find((element) => element.name === name);
+  }
+  focus() {
+    this.focused = true;
+  }
+  all() {
+    return this.children.flatMap((child) => [child, ...child.all()]);
+  }
+}
+
+const page = { createElement: (name) => new Element(name) };
+const parts = () => ({ list: new Element("ul"), more: new Element("button"), empty: new Element("p") });
+const NASTY = "<img src=x onerror=alert(1)>";
+
+test("strange names stay text", () => {
+  const shown = parts();
+  showEntries(page, shown, [{ url: "https://a.test/a", kind: "video", size: 9e6, name: NASTY }], async () => ({}));
+  const all = shown.list.all();
+  const name = all.find((element) => element.className === "name");
+  assert.equal(name.textContent, NASTY);
+  assert.equal(name.title, NASTY);
+  assert.ok(!all.some((element) => element.name === "img"));
+});
+
+test("the parts wait behind one button, which gives the focus on", () => {
+  const shown = parts();
+  const entry = (name, extra) => ({ url: name, kind: "playlist", size: null, extra, name });
+  showEntries(page, shown, [entry("a", true), entry("b", true), entry("c", false)], async () => ({}));
+  assert.equal(shown.list.children.length, 1);
+  assert.equal(shown.more.textContent, "Show 2 more");
+  shown.more.onclick();
+  assert.equal(shown.list.children.length, 3);
+  assert.ok(shown.more.hidden && shown.list.children[1].querySelector("button").focused);
+});
+
+test("nothing found", () => {
+  const shown = parts();
+  showEntries(page, shown, [], async () => ({}));
+  assert.ok(shown.list.hidden && shown.more.hidden && !shown.empty.hidden);
+});
+
+test("the button says what happened and sends once", async () => {
+  const answers = [{ error: "busy" }, {}];
+  let asked = 0;
+  const shown = parts();
+  showEntries(page, shown, [{ url: "a", kind: "audio", size: 9e6, name: "a" }], async () => (asked++, answers.shift()));
+  const button = shown.list.querySelector("button");
+  const reason = shown.list.all().find((element) => element.className === "reason");
+  await button.click();
+  assert.equal(button.textContent, "Download");
+  assert.equal(reason.textContent, reasonWords("busy"));
+  await button.click();
+  await button.click();
+  assert.equal(button.textContent, "Sent");
+  assert.equal(reason.textContent, "");
+  assert.equal(asked, 2);
+});
+
+test("words", () => {
+  assert.equal(sizeWords(24 * 1024 * 1024 + 9), "24 MB");
+  assert.equal(sizeWords(1.96 * 1024 ** 3), "1.9 GB");
+  assert.equal(kindWords({ kind: "video", size: 24 * 1024 * 1024 }), "Video, 24 MB");
+  assert.equal(kindWords({ kind: "playlist", size: null }), "Video");
+  assert.equal(kindWords({ kind: "audio", size: null }), "Sound");
+  const file = { kind: "video", type: "video/mp4", url: "https://a.test/my%20film.mp4?x=1" };
+  assert.equal(nameWords(file, "Page"), "my film.mp4");
+  assert.equal(nameForApp(file, "Page"), "my film.mp4");
+  const list = { kind: "playlist", url: "https://a.test/master.m3u8" };
+  assert.equal(nameWords(list, "Page"), "Page");
+  assert.equal(nameForApp(list, "Page"), "Page");
+  assert.equal(nameWords(list, ""), "a.test");
+  assert.equal(nameForApp(list, ""), null);
+  const playback = { kind: "audio", type: "audio/mp4", url: "https://r.googlevideo.com/videoplayback?a=1" };
+  assert.equal(nameWords(playback, "Song"), "Song");
+  assert.equal(nameForApp(playback, "Song"), "Song.m4a");
+});
+
+test("the popup sends a playlist with its live headers and shows no headers itself", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  browser.openTabs.set(1, { url: "https://a.test/page", title: NASTY });
+  await browser.storage.local.set({ takeOver: false, smallerThan: 100, notFrom: "a.test" });
+  const { sniffer, requests } = wake(browser);
+  const url = "https://a.test/master.m3u8";
+  await load(sniffer, url, { headers: { "Content-Type": "application/x-mpegurl" }, sent: { Cookie: "a=1" } });
+  assert.deepEqual(await requests.answer({ type: "list", tabId: 1 }), [{ url, kind: "playlist", size: null, extra: false, name: NASTY }]);
+  assert.equal(await requests.answer({ type: "state" }), "ready");
+  assert.deepEqual(await requests.answer({ type: "download", tabId: 1, url }), {});
+  assert.deepEqual(app.added.get(1), {
+    url,
+    page_url: "https://a.test/page",
+    file_name: NASTY,
+    headers: [{ name: "Cookie", value: "a=1" }],
+    stream: true,
+  });
+  assert.equal(browser.alarmsSet.size, 1);
+  app.status = 503;
+  assert.deepEqual(await requests.answer({ type: "download", tabId: 1, url }), { error: "busy" });
+  assert.deepEqual(await requests.answer({ type: "download", tabId: 1, url: "https://a.test/no" }), { error: "gone" });
+  await settle();
+});
+
+test("the state of the app", async () => {
+  const browser = fakeBrowser();
+  const { requests } = wake(browser);
+  assert.equal(await requests.answer({ type: "state" }), "not_installed");
+  browser.native = () => ({ error: "not_running" });
+  assert.equal(await requests.answer({ type: "state" }), "closed");
+  assert.deepEqual(browser.nativeCalls.map(({ start }) => start), [false, false]);
+});

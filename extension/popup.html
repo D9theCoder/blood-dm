@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>blood-dm</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icons/48.png" alt="" width="24" height="24">
+      <div>
+        <h1>blood-dm</h1>
+        <p id="state" role="status"></p>
+      </div>
+    </header>
+    <main>
+      <div id="permission" hidden>
+        <p>Allow blood-dm to see the pages you visit</p>
+        <button id="allow" type="button">Allow</button>
+      </div>
+      <div id="pages">
+        <h2 id="found">Found on this page</h2>
+        <ul id="list" aria-labelledby="found" hidden></ul>
+        <button id="more" type="button" hidden></button>
+        <p id="empty" hidden>No videos found yet. Play the video, then open this window again.</p>
+      </div>
+    </main>
+    <footer>
+      <label for="take-over">Let blood-dm take over downloads</label>
+      <input id="take-over" type="checkbox" role="switch" aria-describedby="take-over-help">
+      <p id="take-over-help">blood-dm gets the files that you download here.</p>
+      <details>
+        <summary>More options</summary>
+        <div class="option">
+          <label for="smaller-than">Leave files smaller than</label>
+          <input id="smaller-than" type="number" min="0" step="any" placeholder="0" aria-describedby="smaller-than-unit">
+          <span id="smaller-than-unit">MB to the browser</span>
+        </div>
+        <label for="not-from">Never take downloads from these sites</label>
+        <textarea id="not-from" rows="3" spellcheck="false" placeholder="example.com" aria-describedby="not-from-help"></textarea>
+        <p id="not-from-help">Write one site on each line.</p>
+      </details>
+    </footer>
+  </body>
+</html>

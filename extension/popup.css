@@ -1,0 +1,154 @@
+:root {
+  color-scheme: dark;
+  --ground: #0E0B0C;
+  --panel: #171314;
+  --raised: #221C1E;
+  --line: #3A2E32;
+  --text: #F6F0F0;
+  --quiet: #B3A6A9;
+  --red: #C81E3A;
+  --red-hover: #D8324C;
+  --red-pressed: #A5162F;
+  --bright: #FF6176;
+  --green: #4DBD83;
+  --amber: #E8A93E;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  width: 360px;
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 14px/20px "Segoe UI Variable", "Segoe UI", sans-serif;
+}
+
+h1, h2, p, ul { margin: 0; padding: 0; }
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+h1 { font-size: 15px; font-weight: 600; }
+
+#state { min-height: 16px; color: var(--quiet); font-size: 12px; line-height: 16px; }
+#state[data-state="ready"] { color: var(--green); }
+#state[data-state="not_installed"] { color: var(--amber); }
+
+main { min-height: 96px; padding: 12px 0; }
+h2 { padding: 0 16px 4px; font-size: 13px; font-weight: 600; }
+#empty { padding: 4px 16px; color: var(--quiet); }
+
+ul { max-height: 320px; overflow-y: auto; list-style: none; }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+}
+.row + .row { border-top: 1px solid var(--raised); }
+.texts { flex: 1; min-width: 0; }
+.name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.kind { color: var(--quiet); font-size: 12px; line-height: 16px; }
+.reason { color: var(--amber); font-size: 12px; line-height: 16px; }
+
+button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+button:hover { background: var(--line); }
+
+.download, #allow {
+  flex: none;
+  min-width: 92px;
+  padding: 5px 12px;
+  border-color: var(--red);
+  background: var(--red);
+  font-weight: 600;
+}
+.download:hover, #allow:hover { background: var(--red-hover); }
+.download:active, #allow:active { background: var(--red-pressed); }
+.download[aria-disabled="true"] {
+  border-color: var(--line);
+  background: var(--raised);
+  color: var(--quiet);
+  cursor: default;
+}
+
+#permission { padding: 4px 16px; }
+#allow { margin-top: 10px; }
+#more { margin: 8px 16px 0; padding: 4px 12px; }
+
+:focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
+.row :focus-visible { outline-offset: 1px; }
+
+footer {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+footer > p { grid-column: 1; }
+footer p { color: var(--quiet); font-size: 12px; line-height: 16px; }
+
+details { grid-column: 1 / -1; margin-top: 8px; }
+summary { width: fit-content; border-radius: 4px; color: var(--quiet); font-size: 12px; cursor: pointer; }
+summary:hover { color: var(--text); }
+details label, details span { font-size: 13px; }
+.option { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+
+input[type="number"], textarea {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ground);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+input[type="number"] { width: 60px; padding: 3px 6px; }
+textarea { display: block; width: 100%; margin: 4px 0; padding: 5px 8px; resize: vertical; }
+::placeholder { color: var(--quiet); opacity: 1; }
+
+input[role="switch"] {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  appearance: none;
+  border: 1px solid var(--quiet);
+  border-radius: 10px;
+  background: var(--raised);
+  cursor: pointer;
+}
+input[role="switch"]::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--quiet);
+}
+input[role="switch"]:checked { border-color: var(--red); background: var(--red); }
+input[role="switch"]:checked::before { background: var(--text); transform: translateX(16px); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
