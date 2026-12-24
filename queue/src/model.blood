@@ -56,7 +56,9 @@ pub struct Item {
 pub struct Snapshot {
     pub items: Vec<Item> = []
     pub bps: f64 = 0.0
+    /// The speed limit for all downloads together that the user has set. It counts only while `limiter` is on.
     pub limit_bps: u64 = 0
+    pub limiter: bool = false
     /// The PC runs on battery and the user wants no downloads then, so they all wait.
     pub on_battery: bool = false
     /// For the newest question only.
@@ -78,9 +80,10 @@ pub struct Tools {
 
 /// Takes over what `Queue.running` shows. Returns whether a download got another name.
 pub fn Snapshot.update(mut s: Snapshot, move part: Snapshot) -> bool {
-    let Snapshot { items, bps, limit_bps, on_battery, answer, tools } = move part
+    let Snapshot { items, bps, limit_bps, limiter, on_battery, answer, tools } = move part
     s.bps = bps
     s.limit_bps = limit_bps
+    s.limiter = limiter
     s.on_battery = on_battery
     s.answer = move answer
     s.tools = move tools
@@ -116,11 +119,17 @@ pub enum Order {
     InstallTools
     Pause { id: i64 }
     Resume { id: i64 }
+    /// Pauses everything that runs or waits.
+    PauseAll
+    /// Goes on with everything that is paused. Failed and expired downloads need the user.
+    ResumeAll
+    /// Takes the completed downloads out of the list. Their files stay.
+    ClearCompleted
     /// Forgets the download. `delete_file` also deletes what is on disk.
     Remove { id: i64, delete_file: bool }
     /// Higher numbers start first.
     Prioritize { id: i64, priority: i64 }
-    /// `.None` limits all downloads together. 0 bytes per second removes the limit.
+    /// `.None` limits all downloads together, and turns the limiter on. 0 bytes per second removes the limit.
     Limit { id: Option<i64>, bps: u64 }
     /// A fresh link for a download that waits for one.
     Refresh { id: i64, url: str }
