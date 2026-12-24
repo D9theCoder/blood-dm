@@ -1,0 +1,279 @@
+namespace extract
+
+priv const EXT_MAX_URL: u64 = 16_384
+priv const EXT_MAX_FORMATS: u64 = 2_000
+/// Like `media`: far more than a day of 1 s segments.
+priv const EXT_MAX_SEGMENTS: u64 = 200_000
+priv const EXT_MAX_SECONDS: f64 = 1.0e6
+priv const EXT_MAX_TEXT: u64 = 1_000
+priv const EXT_MAX_HEADERS: u64 = 50
+/// A video without its own sound and the sound tracks name this group. Every video can have the subtitles.
+priv const EXT_SOUND: str = "sound"
+priv const EXT_TEXT: str = "text"
+
+/// Reads what `yt-dlp -J` writes for one film. The tracks keep the order of yt-dlp, as `media` keeps the order of a
+/// manifest: the best format of each kind is the last one.
+pub fn parse_info(json: str) -> Found fails { Error } {
+    if json.len() > EXT_MAX_JSON { fail ext_failed("the answer of yt-dlp is too long") }
+    let root = std.json.Value.parse(json) catch { _ => fail ext_failed("the answer of yt-dlp is not JSON") }
+    if root.is_null() { fail .NotFound }
+    if root.get_view("entries") is .Some(entries) {
+        let films: Vec<u64> = []
+        for i in 0..entries.len() {
+            if entries.at_view(i) is .Some(e) && e.is_object() { films.push(i) }
+        }
+        if films.is_empty() { fail .NotFound }
+        if films.len() > 1 { fail ext_failed("the page has more than one film") }
+        let .Some(one) = entries.at_view(films[0]) else { fail .NotFound }
+        return ext_film(one)?
+    }
+    ext_film(root)?
+}
+
+/// Why formats were left out.
+@derive(Copy)
+priv struct ExtLeft {
+    drm: bool = false
+    other: bool = false
+}
+
+priv fn ext_film(info: std.json.Value) -> Found fails { Error } {
+    if !info.is_object() { fail ext_failed("the answer of yt-dlp has another form than expected") }
+    if info.get_view("entries").is_some() { fail ext_failed("the page has more than one film") }
+    let live = ext_text(info, "live_status")
+    if live == "is_live" || ext_true(info, "is_live") { fail ext_failed("this is a live stream that still runs") }
+    if live == "is_upcoming" { fail ext_failed("this live stream has not started yet") }
+
+    let found = Found { title: ext_cut(ext_text(info, "title"), EXT_MAX_TEXT), headers: [], manifest: media.Manifest {} }
+    found.manifest.duration_ms = ext_ms(info, "duration")
+    let left = ExtLeft { drm: ext_true(info, "_has_drm") }
+    let segments: u64 = 0
+    // The best sound for each language that the page is about.
+    let wanted: Vec<f64> = []
+    if info.get_view("formats") is .Some(formats) && formats.is_array() {
+        if formats.len() > EXT_MAX_FORMATS { fail ext_failed("the page has too many formats") }
+        for i in 0..formats.len() {
+            let .Some(format) = formats.at_view(i) else { continue }
+            ext_format(format, mut found, mut wanted, mut left, mut segments)?
+        }
+    } else {
+        ext_format(info, mut found, mut wanted, mut left, mut segments)?
+    }
+    if found.manifest.tracks.is_empty() {
+        if left.drm { fail .Drm }
+        if left.other { fail ext_failed("the page has only formats that cannot be loaded") }
+        fail .NotFound
+    }
+    ext_groups(mut found.manifest, wanted)
+    ext_subtitles(info, mut found.manifest)
+    found
+}
+
+/// Adds the track of one format. `wanted` gets one number for each track.
+priv fn ext_format(f: std.json.Value, mut found: Found, mut wanted: Vec<f64>, mut left: ExtLeft, mut segments: u64) fails { Error } {
+    let protocol = ext_text(f, "protocol")
+    let is_playlist = protocol == "m3u8_native" || protocol == "m3u8"
+    // The playlist itself says whether there is DRM. A single file does not.
+    if ext_true(f, "has_drm") || (ext_text(f, "has_drm") == "maybe" && !is_playlist) {
+        left.drm = true
+        return
+    }
+    let picture = ext_text(f, "vcodec")
+    let sound = ext_text(f, "acodec")
+    // Preview images have neither.
+    if protocol == "mhtml" || (picture == "none" && sound == "none") { return }
+
+    // Without `vcodec`, yt-dlp does not know what is inside: mostly picture and sound.
+    let is_audio = picture == "none" || ext_text(f, "resolution") == "audio only"
+    let kind: media.Kind = if is_audio { .Audio } else { .Video }
+    let t = media.Track { kind, id: "" }
+    if !ext_source(f, protocol, mut t, found.manifest.duration_ms, mut segments)? {
+        left.other = true
+        return
+    }
+    let place = found.manifest.tracks.count({ o => o.kind == kind })
+    t.id = "${if is_audio { "a" } else { "v" }}$place"
+    t.language = ext_language(ext_text(f, "language"))
+    t.bandwidth = ext_bits(f)
+    if !is_audio {
+        t.width = ext_size(f, "width")
+        t.height = ext_size(f, "height")
+        let rate = ext_number(f, "fps")
+        if rate <= 1000.0 { t.frame_rate = rate }
+        if sound == "none" { t.audio_group = EXT_SOUND }
+    }
+    let codecs: Vec<str> = []
+    for c in [picture, sound] {
+        if !c.is_empty() && c != "none" && c != "unknown" { codecs.push(ext_cut(c, EXT_MAX_TEXT)) }
+    }
+    t.codecs = std.text.join(codecs, ",")
+    wanted.push(ext_number(f, "language_preference"))
+    found.manifest.tracks.push(move t)
+    // The last one stays: that is the best format.
+    if f.get_view("http_headers") is .Some(headers) { found.headers = ext_headers(headers) }
+}
+
+/// Fills in where the data is. `false` when blood-dm cannot load it.
+priv fn ext_source(f: std.json.Value, protocol: str, mut t: media.Track, duration_ms: u64, mut segments: u64) -> bool fails { Error } {
+    if protocol == "http_dash_segments" { return ext_fragments(f, mut t, mut segments)? }
+    let address = ext_text(f, "url")
+    let url = ext_url(address, address) ?? return false
+    match protocol {
+        "m3u8_native" | "m3u8" => t.playlist = .Some(url)
+        "https" | "http" => t.segments.push(media.Segment { data: media.Resource { url }, duration_ms })
+        _ => return false
+    }
+    true
+}
+
+priv fn ext_fragments(f: std.json.Value, mut t: media.Track, mut segments: u64) -> bool fails { Error } {
+    let .Some(list) = f.get_view("fragments") else { return false }
+    if !list.is_array() || list.len() == 0 { return false }
+    segments += list.len()
+    if segments > EXT_MAX_SEGMENTS { fail ext_failed("the page has too many segments") }
+    let base = ext_text(f, "fragment_base_url")
+    let has_periods = ext_true(f, "is_dash_periods")
+    for i in 0..list.len() {
+        let .Some(part) = list.at_view(i) else { return false }
+        let address = ext_text(part, "url")
+        // One missing segment would leave a hole in the film, so then the whole track is left out.
+        let url = if address.is_empty() { ext_url(base, ext_text(part, "path")) } else { ext_url(address, address) }
+        let known = url ?? return false
+        let duration_ms = ext_ms(part, "duration")
+        // yt-dlp puts periods one after the other. Each starts with its header, which has no duration.
+        let discontinuity = has_periods && i > 0 && duration_ms == 0 && t.segments[i - 1].duration_ms > 0
+        t.segments.push(media.Segment { data: media.Resource { url: known }, duration_ms, discontinuity })
+    }
+    true
+}
+
+/// Marks the original sound among translations, and takes groups away that have no sound track.
+priv fn ext_groups(mut m: media.Manifest, wanted: Vec<f64>) {
+    let most = 0.0
+    let has_sound = false
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].kind != .Audio { continue }
+        has_sound = true
+        most = std.f64.max(most, wanted[i])
+    }
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].kind == .Audio {
+            m.tracks[i].audio_group = EXT_SOUND
+            m.tracks[i].is_default = most > 0.0 && wanted[i] == most
+        } else if !has_sound {
+            m.tracks[i].audio_group = ""
+        }
+    }
+}
+
+priv fn ext_subtitles(info: std.json.Value, mut m: media.Manifest) {
+    let .Some(all) = info.get_view("subtitles") else { return }
+    let .Object { keys, values } = all else { return }
+    let count: u64 = 0
+    for k in 0..keys.len() {
+        let list = values[k]
+        if !list.is_array() || count >= EXT_MAX_FORMATS { continue }
+        // They go from the worst to the best.
+        for back in 0..list.len() {
+            let .Some(s) = list.at_view(list.len() - 1 - back) else { continue }
+            if ext_text(s, "ext") != "vtt" { continue }
+            let address = ext_text(s, "url")
+            let url = ext_url(address, address) ?? continue
+            let t = media.Track {
+                kind: .Subtitle
+                id: "s$count"
+                name: ext_cut(ext_text(s, "name"), EXT_MAX_TEXT)
+                language: ext_language(keys[k])
+                subtitle_group: EXT_TEXT
+            }
+            match ext_text(s, "protocol") {
+                "m3u8_native" | "m3u8" => t.playlist = .Some(url)
+                "" | "https" | "http" => t.segments.push(media.Segment { data: media.Resource { url }, duration_ms: m.duration_ms })
+                _ => continue
+            }
+            m.tracks.push(move t)
+            count += 1
+            break
+        }
+    }
+    if count == 0 { return }
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].kind == .Video { m.tracks[i].subtitle_group = EXT_TEXT }
+    }
+}
+
+priv fn ext_headers(all: std.json.Value) -> Vec<engine.Header> {
+    let out: Vec<engine.Header> = []
+    let .Object { keys, values } = all else { return out }
+    for k in 0..keys.len() {
+        let value = values[k].as_str() ?? continue
+        if out.len() < EXT_MAX_HEADERS && ext_may_send(keys[k], value) { out.push(engine.Header { name: keys[k].clone(), value: value.trim() }) }
+    }
+    out
+}
+
+/// Whether the page may set this header. The others belong to our own transfer, or would break the request.
+priv fn ext_may_send(name: str, value: str) -> bool {
+    if name.is_empty() || name.len() > EXT_MAX_TEXT || value.len() > EXT_MAX_URL { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !good { return false }
+    }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    for own in ["accept-encoding", "connection", "content-length", "host", "if-range", "range", "te", "transfer-encoding", "upgrade"] {
+        if lower == own { return false }
+    }
+    true
+}
+
+/// An absolute HTTP or HTTPS address. `.None` for anything else.
+priv fn ext_url(base: str, address: str) -> Option<str> {
+    if address.is_empty() || base.len() > EXT_MAX_URL || address.len() > EXT_MAX_URL { return .None }
+    let url = engine.resolve_redirect(base, address)?
+    if url.len() > EXT_MAX_URL { return .None }
+    .Some(url)
+}
+
+priv fn ext_language(tag: str) -> str {
+    if tag.len() > 40 || tag == "und" || tag == "none" { "" } else { tag.clone() }
+}
+
+// --- Fields: everything can be missing, `null` or of another type ---
+
+priv fn ext_text(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn ext_true(v: std.json.Value, key: str) -> bool {
+    let .Some(field) = v.get_view(key) else { return false }
+    field.as_bool() ?? false
+}
+
+/// 0 when there is no such number, or a negative one.
+priv fn ext_number(v: std.json.Value, key: str) -> f64 {
+    let .Some(field) = v.get_view(key) else { return 0.0 }
+    let n = field.as_f64() ?? 0.0
+    if n > 0.0 && n < 1.0e15 { n } else { 0.0 }
+}
+
+priv fn ext_ms(v: std.json.Value, key: str) -> u64 {
+    let seconds = ext_number(v, key)
+    if seconds > EXT_MAX_SECONDS { 0 } else { (seconds * 1000.0).to_u64() }
+}
+
+priv fn ext_size(v: std.json.Value, key: str) -> u32 {
+    let n = ext_number(v, key)
+    if n > 100_000.0 { 0 } else { n.to_u32() }
+}
+
+/// Bits per second. yt-dlp counts in kbit/s.
+priv fn ext_bits(f: std.json.Value) -> u64 {
+    let total = ext_number(f, "tbr")
+    let known = if total > 0.0 { total } else { ext_number(f, "vbr") + ext_number(f, "abr") }
+    if known > 1.0e9 { 0 } else { (known * 1000.0).to_u64() }
+}

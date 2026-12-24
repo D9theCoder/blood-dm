@@ -1,0 +1,6 @@
+/// Asks yt-dlp.exe which tracks a video page has. Pure text in, except for one call of the program.
+Package {
+    name: "extract"
+    caps: []
+    deps: [Dep { name: "engine" }, Dep { name: "media" }, Dep { name: "system" }]
+}

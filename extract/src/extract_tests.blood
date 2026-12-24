@@ -1,0 +1,170 @@
+namespace extract
+
+// yt-dlp is not needed here: the JSON follows the fields that yt-dlp documents for its formats.
+
+priv const TEST_FILM: str = r#"{
+ "id": "abc", "title": "A \u00fc clip \ud83c\udfac", "duration": 12.5, "_type": "video", "is_live": false, "live_status": "not_live",
+ "formats": [
+  {"format_id": "sb0", "protocol": "mhtml", "vcodec": "none", "acodec": "none", "url": "https://i.example/sb.jpg", "fragments": [{"url": "https://i.example/1.jpg"}]},
+  {"format_id": "139", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.5", "url": "https://v.example/139?a=1&b=2", "tbr": 48.8, "language": "en", "language_preference": 10, "http_headers": {"User-Agent": "low"}},
+  {"format_id": "140-de", "protocol": "https", "vcodec": "none", "acodec": "opus", "url": "https://v.example/de", "abr": 130, "tbr": null, "language": "de", "language_preference": -1},
+  {"format_id": "18", "protocol": "https", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "url": "https://v.example/18", "tbr": 500, "width": 640, "height": 360, "fps": 25},
+  {"format_id": "hls", "protocol": "m3u8_native", "vcodec": "avc1.4d401f", "acodec": "none", "url": "https://v.example/720.m3u8", "tbr": 1500.5, "width": 1280, "height": 720, "fps": 29.97, "has_drm": "maybe"},
+  {"format_id": "wv", "protocol": "https", "vcodec": "avc1", "acodec": "none", "url": "https://v.example/drm", "has_drm": true},
+  {"format_id": "wv2", "protocol": "https", "vcodec": "avc1", "acodec": "none", "url": "https://v.example/drm", "has_drm": "maybe"},
+  {"format_id": "rtmp", "protocol": "rtmp", "vcodec": "h264", "url": "rtmp://v.example/live"},
+  {"format_id": "file", "protocol": "https", "vcodec": "h264", "url": "file:///C:/Windows/win.ini"},
+  {"format_id": "dash", "protocol": "http_dash_segments", "vcodec": "vp9", "acodec": "none", "url": "https://v.example/x.mpd", "fragment_base_url": "https://v.example/d/", "tbr": 3000, "width": 1920, "height": 1080, "fps": 50,
+   "fragments": [{"path": "init.mp4"}, {"path": "1.m4s", "duration": 6.25}, {"url": "https://cdn.example/2.m4s", "duration": 6.25}],
+   "http_headers": {"User-Agent": "Mozilla", "Referer": "https://page.example/", "Accept-Encoding": "gzip", "Range": "bytes=0-", "Bad Name": "x", "X-Split": "a\r\nb: c", "X-Number": 5}}
+ ],
+ "subtitles": {
+  "en": [{"ext": "vtt", "url": "https://t.example/old.vtt"}, {"ext": "vtt", "url": "https://t.example/en.vtt", "name": "English"}, {"ext": "srv1", "url": "https://t.example/en.xml"}],
+  "fr": [{"ext": "vtt", "url": "https://t.example/fr.m3u8", "protocol": "m3u8_native"}],
+  "live_chat": [{"ext": "json", "url": "https://t.example/chat", "protocol": "youtube_live_chat_replay"}],
+  "it": [{"ext": "vtt", "data": "WEBVTT"}], "es": null, "nl": [{"ext": "vtt", "url": "ftp://t.example/nl.vtt"}]
+ },
+ "automatic_captions": {"ja": [{"ext": "vtt", "url": "https://t.example/ja.vtt"}]}
+}"#
+
+priv fn test_file(url: str) -> media.Segment { media.Segment { data: media.Resource { url: url.clone() }, duration_ms: 12_500 } }
+
+test "all kinds of formats become tracks" {
+    let found = parse_info(TEST_FILM)?
+    assert found.title == "A ü clip 🎬" && found.manifest.duration_ms == 12_500
+    assert found.headers == [engine.Header { name: "User-Agent", value: "Mozilla" }, engine.Header { name: "Referer", value: "https://page.example/" }]
+    let want: Vec<media.Track> = [
+        media.Track { kind: .Audio, id: "a0", language: "en", bandwidth: 48_800, codecs: "mp4a.40.5", is_default: true, audio_group: "sound", segments: [test_file("https://v.example/139?a=1&b=2")] }
+        media.Track { kind: .Audio, id: "a1", language: "de", bandwidth: 130_000, codecs: "opus", audio_group: "sound", segments: [test_file("https://v.example/de")] }
+        media.Track { kind: .Video, id: "v0", bandwidth: 500_000, width: 640, height: 360, frame_rate: 25.0, codecs: "avc1.42001E,mp4a.40.2", subtitle_group: "text", segments: [test_file("https://v.example/18")] }
+        media.Track { kind: .Video, id: "v1", bandwidth: 1_500_500, width: 1280, height: 720, frame_rate: 29.97, codecs: "avc1.4d401f", audio_group: "sound", subtitle_group: "text", playlist: .Some("https://v.example/720.m3u8") }
+        media.Track {
+            kind: .Video, id: "v2", bandwidth: 3_000_000, width: 1920, height: 1080, frame_rate: 50.0, codecs: "vp9", audio_group: "sound", subtitle_group: "text"
+            segments: [
+                media.Segment { data: media.Resource { url: "https://v.example/d/init.mp4" } }
+                media.Segment { data: media.Resource { url: "https://v.example/d/1.m4s" }, duration_ms: 6250 }
+                media.Segment { data: media.Resource { url: "https://cdn.example/2.m4s" }, duration_ms: 6250 }
+            ]
+        }
+        media.Track { kind: .Subtitle, id: "s0", name: "English", language: "en", subtitle_group: "text", segments: [test_file("https://t.example/en.vtt")] }
+        media.Track { kind: .Subtitle, id: "s1", language: "fr", subtitle_group: "text", playlist: .Some("https://t.example/fr.m3u8") }
+    ]
+    assert found.manifest.tracks.len() == want.len()
+    for i in 0..want.len() { assert found.manifest.tracks[i] == want[i] }
+}
+
+priv fn test_formats(formats: str) -> Result<Found, Error> { try parse_info("{\"title\": \"t\", \"formats\": [$formats]}") }
+
+test "periods of DASH start a new part, and a hole leaves the track out" {
+    let parts = r#"[{"path": "i1"}, {"path": "1", "duration": 2}, {"path": "i2"}, {"path": "2", "duration": 2}]"#
+    for (mark, breaks) in [("true", [false, false, true, false]), ("false", [false, false, false, false])] {
+        let found = test_formats("{\"protocol\": \"http_dash_segments\", \"fragment_base_url\": \"https://a.b/c\", \"is_dash_periods\": $mark, \"fragments\": $parts}")?
+        let t = found.manifest.tracks[0]
+        assert t.kind == .Video && t.audio_group.is_empty() && t.segments.len() == 4
+        for i in 0u64..4 { assert t.segments[i].discontinuity == breaks[i] }
+        assert t.segments[3].data.url == "https://a.b/2"
+    }
+    let bad = [
+        r#"[]"#, r#""<generator object>""#, r#"null"#, r#"[{"path": "1"}, null]"#, r#"[{"path": "1"}, {}]"#,
+        r#"[{"url": "file:///C:/x"}]"#, r#"[{"path": "ftp://x/y"}]"#, r#"[{"path": 5}]"#,
+    ]
+    for fragments in bad {
+        assert test_formats("{\"protocol\": \"http_dash_segments\", \"fragment_base_url\": \"https://a.b/c\", \"fragments\": $fragments}") is .Err(.Failed { .. })
+    }
+}
+
+test "pages without a film that can be loaded" {
+    let good = r#"{"protocol": "https", "url": "https://a.b/c"}"#
+    assert test_formats(good).is_ok()
+    for text in ["null", "{}", r#"{"formats": []}"#, r#"{"entries": []}"#, r#"{"entries": [null]}"#, r#"{"formats": [{"protocol": "mhtml", "url": "https://a.b/c"}]}"#] {
+        let r = try parse_info(text)
+        assert r == .Err(Error.NotFound) || (text == "{}" && r is .Err(.Failed { .. }))
+    }
+    assert test_formats(r#"{"protocol": "https", "url": "https://a.b/c", "has_drm": true}"#) == .Err(Error.Drm)
+    assert (try parse_info(r#"{"_has_drm": true, "formats": [{"protocol": "mhtml"}]}"#)) == .Err(Error.Drm)
+    for field in ["\"is_live\": true", "\"live_status\": \"is_live\"", "\"live_status\": \"is_upcoming\""] {
+        assert (try parse_info("{$field, \"formats\": [$good]}")) is .Err(.Failed { .. })
+    }
+    // A page with one film inside a list is fine, a list of films is not.
+    let one = "{\"title\": \"x\", \"formats\": [$good]}"
+    assert parse_info("{\"_type\": \"playlist\", \"entries\": [null, $one]}")?.title == "x"
+    assert (try parse_info("{\"_type\": \"multi_video\", \"entries\": [$one, $one]}")) is .Err(.Failed { .. })
+    assert (try parse_info("{\"entries\": [{\"entries\": [$one]}]}")) is .Err(.Failed { .. })
+    // Without a list of formats the film itself is the format.
+    assert parse_info(r#"{"protocol": "https", "url": "http://a.b/c", "ext": "mp4"}"#)?.manifest.tracks.len() == 1
+}
+
+test "only HTTP addresses are taken" {
+    for url in ["file:///C:/x", "ftp://a/b", "\\\\\\\\server\\\\x", "C:/x", "/x", "", "//a.b/c", "data:video/mp4;base64,AA", "https://", "javascript:1", "https://a.b/c\\r\\nX: y"] {
+        for protocol in ["https", "m3u8_native"] {
+            assert test_formats("{\"protocol\": \"$protocol\", \"url\": \"$url\"}") is .Err(.Failed { .. })
+        }
+    }
+}
+
+test "hostile JSON gives an error or harmless values" {
+    for text in ["", "{", "[]", "5", "\"x\"", "[[[[", "\0", "{\"formats\": 5}", "{\"formats\": {}}", "WARNING: x\n{}", "[".repeat(100_000), "{\"a\":".repeat(100_000)] {
+        assert (try parse_info(text)) is .Err(.Failed { .. })
+    }
+    let odd = r#"{"protocol": "https", "url": "https://a.b/c", "width": 1e300, "height": -5, "fps": "x", "tbr": 1e14, "language": 7, "vcodec": [], "acodec": {}, "http_headers": [1], "has_drm": 0, "language_preference": "a"}"#
+    let found = parse_info("{\"title\": 5, \"duration\": 1e99, \"subtitles\": [], \"formats\": [null, 5, [], $odd]}")?
+    assert found.title == "" && found.headers.is_empty() && found.manifest.duration_ms == 0
+    assert found.manifest.tracks == [media.Track { kind: .Video, id: "v0", segments: [media.Segment { data: media.Resource { url: "https://a.b/c" } }] }]
+
+    let many = "${"{},".repeat(EXT_MAX_FORMATS)}{}"
+    assert test_formats(many) is .Err(.Failed { .. })
+    let long = "${"{\"path\":\"1\"},".repeat(EXT_MAX_SEGMENTS)}{\"path\":\"1\"}"
+    assert test_formats("{\"protocol\": \"http_dash_segments\", \"fragment_base_url\": \"https://a.b/c\", \"fragments\": [$long]}") is .Err(.Failed { .. })
+    assert (try parse_info(" ".repeat(EXT_MAX_JSON + 1))) == .Err(ext_failed("the answer of yt-dlp is too long"))
+}
+
+test "every cut of a real answer is handled" {
+    for i in 0..TEST_FILM.len() / 7 {
+        assert (try parse_info(TEST_FILM[..TEST_FILM.floor_char_boundary(i * 7)])) is .Err(.Failed { .. })
+    }
+    assert (try parse_info(TEST_FILM)).is_ok()
+}
+
+priv fn test_look(url: str, proxy: str, move answers: Vec<system.Output>) -> (Result<Found, Error>, Vec<system.ProgramCall>) {
+    let calls = std.sync.Shared.new_mutex<Vec<system.ProgramCall>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    let stop = std.sync.Atomic.new(false)
+    let r = provide { system.Program.Memory(calls.share(), move answers) } { try look_up("C:\\tools\\yt-dlp.exe", url, proxy, stop) }
+    let made: Vec<system.ProgramCall> = calls.with_mutex() { mut c => c.clone() }
+    (r, made)
+}
+
+test "the call of yt-dlp" {
+    let (r, calls) = test_look("https://page.example/watch?v=1&x=%20", "", [system.Output { ran: system.Ran {}, text: TEST_FILM }])
+    assert r == .Ok(parse_info(TEST_FILM)?)
+    assert calls == [system.ProgramCall {
+        path: "C:\\tools\\yt-dlp.exe"
+        args: ["-J", "--no-playlist", "--ignore-config", "--no-warnings", "--playlist-items", "1:2", "--", "https://page.example/watch?v=1&x=%20"]
+    }]
+    let (_, through) = test_look("https://a.b/c", "socks5h://127.0.0.1:9050", [])
+    assert through[0].args.slice(4, 10) == ["--playlist-items", "1:2", "--proxy", "socks5h://127.0.0.1:9050", "--", "https://a.b/c"]
+    for url in ["", "--exec=calc", "ytsearch:cats", "file:///C:/x", "ftp://a/b", "C:\\x.json", "page.example/x"] {
+        let (bad, none) = test_look(url, "", [])
+        assert bad is .Err(.Failed { .. }) && none.is_empty()
+    }
+}
+
+test "the errors of yt-dlp" {
+    let cases: Vec<(str, Error)> = [
+        ("ERROR: [generic] Unsupported URL: https://a.b/c", .NotFound)
+        ("ERROR: [Site] x-1: No video formats found!; please report this issue on  https://github.com/x , filling out", .NotFound)
+        ("ERROR: [Site] x-1: Requested format is not available. Use --list-formats for a list of available formats", .NotFound)
+        ("ERROR: [Site:show] x-1: This video is DRM protected", .Drm)
+        ("ERROR: [youtube] abc: Video unavailable. It is private\n\n", ext_failed("Video unavailable. It is private"))
+        ("ERROR: [generic] Unable to download webpage: HTTP Error 404 (caused by <HTTPError 404>)", ext_failed("Unable to download webpage: HTTP Error 404 (caused by <HTTPError 404>)"))
+        ("ERROR: first\nERROR: [a] b: KeyError('x'); please report this issue on https://x\n  File \"x.py\"", ext_failed("KeyError('x')"))
+        ("Usage: yt-dlp\r\nyt-dlp.exe: error: no such option: --x\r\n", ext_failed("yt-dlp.exe: error: no such option: --x"))
+        ("", ext_failed("yt-dlp ended with code 1"))
+    ]
+    for (errors, want) in cases {
+        let (r, _) = test_look("https://a.b/c", "", [system.Output { ran: system.Ran { code: 1, errors: errors.clone() }, text: "null" }])
+        assert r == .Err(want.clone())
+    }
+    let long = system.Ran { code: 1, errors: "ERROR: ${"ü".repeat(1000)}" }
+    assert ext_ended(long) == ext_failed("ü".repeat(250))
+}

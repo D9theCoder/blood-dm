@@ -1,0 +1,88 @@
+namespace extract
+
+priv const EXT_MAX_JSON: u64 = 33_554_432
+priv const EXT_MAX_DETAIL: u64 = 500
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The page has no video that yt-dlp knows.
+    NotFound
+    Drm
+    Stopped
+    Failed { detail: str }
+}
+
+/// The film on a page.
+@derive(Eq, Show)
+pub struct Found {
+    pub title: str
+    /// What the servers want to see with every request.
+    pub headers: Vec<engine.Header>
+    pub manifest: media.Manifest
+}
+
+/// Asks the yt-dlp at the full path `program` what is on the page `url`. It downloads nothing and reads no cookies
+/// of a browser. `proxy` is a checked address such as `socks5h://host:port`; when it is empty, yt-dlp decides itself.
+pub fn look_up(program: str, url: str, proxy: str, stop: std.sync.Atomic<bool>) -> Found needs { system.Program } fails { Error } {
+    let page = ext_url(url, url) ?? fail ext_failed("the address is not HTTP or HTTPS")
+    let args: Vec<str> = [
+        "-J", "--no-playlist", "--ignore-config", "--no-warnings",
+        // A channel can have thousands of films. Two are enough to see that it is not one film.
+        "--playlist-items", "1:2",
+    ]
+    if !proxy.is_empty() {
+        args.push("--proxy")
+        args.push(proxy.clone())
+    }
+    args.push("--")
+    args.push(page)
+    let out = system.run_text(program, args, stop, EXT_MAX_JSON) catch {
+        system.ProgramError.Stopped => fail .Stopped,
+        system.ProgramError.NotStarted { detail } => fail ext_failed("yt-dlp did not start: $detail"),
+        system.ProgramError.TooMuchOutput => fail ext_failed("yt-dlp wrote too much"),
+    }
+    if out.ran.code != 0 { fail ext_ended(out.ran) }
+    parse_info(out.text)?
+}
+
+priv fn ext_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
+
+/// Reads the errors of yt-dlp: `ERROR: [site] id: what happened`.
+priv fn ext_ended(ran: system.Ran) -> Error {
+    let last = ""
+    let error = ""
+    for raw in ran.errors.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        last = line.clone()
+        if line.starts_with("ERROR: ") { error = line["ERROR: ".len()..].trim() }
+    }
+    if error.is_empty() { error = last }
+    if error.is_empty() { return ext_failed("yt-dlp ended with code ${ran.code}") }
+    let text = ext_plain(error)
+    // Without a format for picture or sound, the default choice of yt-dlp does not exist: the page has images only.
+    for none in ["Unsupported URL", "No video formats found", "Requested format is not available"] {
+        if text.starts_with(none) { return .NotFound }
+    }
+    if text.contains("DRM protected") { return .Drm }
+    ext_failed(ext_cut(text, EXT_MAX_DETAIL))
+}
+
+/// Without `[site] id:` at the start and the request for a bug report at the end.
+priv fn ext_plain(error: str) -> str {
+    let text = error.clone()
+    if text.starts_with("[") {
+        let close = text.find("] ") ?? return text
+        text = text[close + 2..].trim()
+        let colon = text.find(": ") ?? text.len()
+        // An id has no spaces, but a message has.
+        if colon < text.len() && !text[..colon].contains(" ") { text = text[colon + 2..].trim() }
+    }
+    let end = text.find("; please report this issue on") ?? return text
+    text[..end].clone()
+}
+
+priv fn ext_cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[..text.floor_char_boundary(max)].clone()
+}

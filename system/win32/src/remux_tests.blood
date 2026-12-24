@@ -1,0 +1,130 @@
+namespace system.win32
+
+// `remux` with the real ffmpeg through the real `Program`. These tests fail when this PC has no ffmpeg.
+
+priv const TEST_OUT: str = "film.remux.bloodpart"
+
+/// Runs ffmpeg with `args`, where `@` at the start stands for the folder of the test. Gives its stdout.
+priv fn test_ffmpeg(dir: str, args: str) -> system.Output needs { system.Program } fails { system.ProgramError } {
+    let list: Vec<str> = ["-nostdin", "-hide_banner", "-y"]
+    for a in args.split(" ") { list.push(if a.starts_with("@") { "$dir/${a[1..]}" } else { a.clone() }) }
+    let stop = std.sync.Atomic.new(false)
+    let tool = system.Program.find("ffmpeg") ?? fail .NotStarted { detail: "these tests need ffmpeg.exe in the PATH" }
+    system.run_text(tool, list, stop, 10_000_000)?
+}
+
+/// The number of packets of the first picture or sound stream, and when the last one starts in milliseconds.
+priv fn test_packets(dir: str, name: str, stream: str) -> (u64, f64) needs { system.Program } fails { system.ProgramError } {
+    let out = test_ffmpeg(dir, "-i @$name -map 0:$stream:0 -c copy -f framecrc -")?
+    let scale = 0.0
+    let count: u64 = 0
+    let last = 0.0
+    for line in out.text.lines() {
+        if line.starts_with("#tb 0: 1/") { scale = 1000.0 / (std.num.parse_f64(line["#tb 0: 1/".len()..].trim()) ?? 1.0) }
+        let fields = line.split(",")
+        if line.starts_with("#") || fields.len() < 5 { continue }
+        count += 1
+        last = std.f64.max(last, (std.num.parse_f64(fields[2].trim()) ?? 0.0) * scale)
+    }
+    (count, last)
+}
+
+priv fn test_input(dir: str, kind: media.Kind, name: str, count: u64) -> remux.Input {
+    remux.Input { kind, parts: ["$dir\\${name.replace("%", "$i")}" for i in 0..count] }
+}
+
+priv fn test_order(dir: str, inputs: Vec<remux.Input>) -> remux.Order needs { system.Program } {
+    remux.Order { ffmpeg: system.Program.find("ffmpeg") ?? "", inputs: inputs.clone(), out: "$dir\\$TEST_OUT", work: dir.clone() }
+}
+
+test "a film of a minute in three parts goes through the real program" {
+    provide { std.sys.Host, Native, Program } {
+        let temp = std.r#test.TempDir.with_prefix("blood dm-film ü")?
+        defer temp.close_quiet()
+        let dir = temp.path().replace("/", "\\")
+        let made = test_ffmpeg(dir, "-f lavfi -i testsrc=d=60:s=160x90:r=25 -f lavfi -i sine=d=60:r=48000 -map 0 -c:v libx264 -pix_fmt yuv420p -bf 0 -g 25 -f segment -segment_time 20 @v%d.ts -map 1 -c:a aac -f segment -segment_time 20 @a%d.ts")?
+        assert made.ran.code == 0
+        let files = std.sys.Fs.list(dir)?.len()
+        let stop = std.sync.Atomic.new(false)
+        let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let order = test_order(dir, [test_input(dir, .Video, "v%.ts", 3), test_input(dir, .Audio, "a%.ts", 3)])
+        assert (try remux.remux(order, stop, progress)) == .Ok(remux.Done { container: .Mp4 })
+        assert progress.load(.Acquire) == 1000
+        let (frames, last_frame) = test_packets(dir, TEST_OUT, "v")?
+        assert frames == 1500 && std.f64.abs(last_frame - 59_960.0) < 40.0
+        let sounds: u64 = 0
+        for i in 0u64..3 { sounds += test_packets(dir, "a$i.ts", "a")?.0 }
+        let (packets, last_sound) = test_packets(dir, TEST_OUT, "a")?
+        assert packets == sounds && std.f64.abs(last_sound - 59_970.0) < 60.0
+        assert std.sys.Fs.list(dir)?.len() == files + 1
+    }
+}
+
+test "HEVC and AV1 parts are joined" {
+    provide { std.sys.Host, Native, Program } {
+        let temp = std.r#test.TempDir.with_prefix("blood-dm-film")?
+        defer temp.close_quiet()
+        let dir = temp.path().replace("/", "\\")
+        let source = "-f lavfi -i testsrc=d=4:s=160x90:r=25 -f lavfi -i sine=d=4:r=48000 -map 0 -map 1 -g 25"
+        let cases = [
+            ("libx265 -x265-params log-level=error:keyint=25:open-gop=0 -c:a aac", "h%.ts", "mpegts", "Video: hevc", "Audio: aac"),
+            ("libx265 -x265-params log-level=error:keyint=25:open-gop=0 -c:a aac", "h%.mp4", "mp4", "Video: hevc", "Audio: aac"),
+            ("libsvtav1 -preset 12 -pix_fmt yuv420p -c:a libopus", "a%.mp4", "mp4", "Video: av1", "Audio: opus"),
+            ("libsvtav1 -preset 12 -pix_fmt yuv420p -c:a libopus", "a%.webm", "webm", "Video: av1", "Audio: opus"),
+        ]
+        for (codec, name, format, picture, sound) in cases {
+            let made = test_ffmpeg(dir, "$source -c:v $codec -f segment -segment_time 2 -segment_format $format -reset_timestamps 1 @${name.replace("%", "%d")}")?
+            assert made.ran.code == 0
+            let stop = std.sync.Atomic.new(false)
+            let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+            assert remux.remux(test_order(dir, [test_input(dir, .Video, name, 2)]), stop, progress)? == remux.Done { container: .Mp4 }
+            assert std.sys.Fs.exists("$dir\\$TEST_OUT")?
+        let (frames, last) = test_packets(dir, TEST_OUT, "v")?
+            assert frames == 100 && last > 3_900.0 && last < 4_100.0
+            let said = test_ffmpeg(dir, "-v error -xerror -i @$TEST_OUT -f null -")?
+            assert said.ran == system.Ran {}
+            let shown = test_ffmpeg(dir, "-i @$TEST_OUT")?.ran.errors
+            assert shown.contains(picture) && shown.contains(sound)
+        }
+    }
+}
+
+/// Waits until ffmpeg reports its first progress, at most 20 s.
+priv fn test_begun(progress: std.sync.Atomic<u64>) -> u64 needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    while progress.load(.Acquire) == 0 && std.sys.Clock.now() - from < 20_000 * TEST_MS { std.sys.Clock.sleep(std.time.millis(5)) }
+    progress.load(.Acquire)
+}
+
+test "a stop while ffmpeg writes leaves no process and no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Program } {
+        let temp = std.r#test.TempDir.with_prefix("blood-dm-stop")?
+        defer temp.close_quiet()
+        let dir = temp.path().replace("/", "\\")
+        // Millions of tiny packets keep ffmpeg busy for seconds with a file of 100 MB.
+        let made = test_ffmpeg(dir, "-f lavfi -i sine=d=600:r=8000 -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0 @one.mp3")?
+        assert made.ran.code == 0
+        let one = std.sys.Fs.read("$dir\\one.mp3")?
+        let many = std.bytes.Bytes.new()
+        for _ in 0u64..170 { many.push_bytes(one) }
+        std.sys.Fs.write("$dir\\p0.mp3", std.bytes.Bytes.into_vec(move many))?
+        let order = test_order(dir, [test_input(dir, .Audio, "p%.mp3", 1)])
+        let stop = std.sync.Atomic.new(false)
+        let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let work = fork { (try remux.remux(order, stop, progress)) == .Err(remux.Error.Stopped) }
+            let at = test_begun(progress)
+            let written = if (try std.sys.Fs.stat(order.out)).ok() is .Some(s) { s.len } else { 0 }
+            let from = std.sys.Clock.now()
+            stop.store(true, .Release)
+            let stopped = work.join()?
+            let spent = std.sys.Clock.now() - from
+            std.sys.Stdio.eprintln("stopped at $at of 1000 with $written bytes, after ${spent / TEST_MS} ms")
+            assert at > 0 && at < 1000 && written > 0
+            assert stopped && spent < 1000 * TEST_MS
+        }
+        assert !std.sys.Fs.exists(order.out)? && std.sys.Fs.list(dir)?.len() == 2
+        let name = std.path.file_name(temp.path()) ?? "none"
+        assert test_script("x", "@(Get-CimInstance Win32_Process -Filter \"Name = 'ffmpeg.exe'\" | ? CommandLine -like '*$name*').Count")? == "0"
+    }
+}
