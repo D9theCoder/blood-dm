@@ -600,6 +600,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             m.pixels = w * scale
             m.eclipse.w = w
             m.eclipse.h = h
+            m.eclipse.scale = scale
         }
         .Hold(seat) => m.eclipse.press(seat)
         .LetGo => m.eclipse.let_go()

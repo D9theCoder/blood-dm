@@ -1,0 +1,431 @@
+namespace app.core
+
+/// The ground of the moon as a map: its columns go around the globe and its rows from pole to pole.
+const LAND_W: u64 = 512
+const LAND_H: u64 = 256
+const CRATERS: u64 = 190
+/// The large craters have fixed places, so that one of them is always in sight.
+pub const MAJORS: u64 = 6
+
+/// The parts of the work on the map. Each one is short enough for a frame.
+const HILL_STEPS: u64 = 64
+const DIG_STEPS: u64 = 62
+const SLOPE_STEPS: u64 = 16
+
+/// How dark or light a dot can be, from nothing to the brightest wall of a crater.
+pub const SHADES: u64 = 7
+const SHADE_OF: [f32; 7] = [0.0, 0.10, 0.20, 0.36, 0.55, 0.76, 1.02]
+/// What a run costs. Rows of dots are strokes, and `ui` has few of them. Full rows are boxes.
+const SHADE_COST: [f32; 7] = [0.0, 1.0, 1.0, 2.0, 1.4, 0.4, 0.4]
+pub const SHADE_STROKES: [u64; 7] = [0, 1, 1, 2, 1, 0, 0]
+
+/// A globe has at most this many rows of dots, and at most this many runs in them.
+const MOST_ROWS: u64 = 256
+const MOST_RUNS: u64 = 4400
+/// The strokes that a picture of the moon should have. `ui` draws 4096 in one frame, with the rain and the text.
+const GOAL_STROKES: u64 = 2400
+/// What a dot pays when it does not look like the one above it.
+const TIE: f32 = 0.004
+
+/// The axis leans to the right and to the user. `POLE`, `FRONT` and `SIDE` are the three directions of the globe.
+const POLE: (f32, f32, f32) = (0.32922, -0.93071, 0.15932)
+const FRONT: (f32, f32, f32) = (-0.05313, 0.15020, 0.98723)
+const SIDE: (f32, f32, f32) = (-0.94275, -0.33349, 0.0)
+/// The sun is far to the left, so that the light only grazes the ground.
+const SUN: (f32, f32, f32) = (-0.85553, -0.40638, 0.32082)
+
+/// Hills, seas and craters of the moon. All of it comes from numbers, there is no picture.
+pub struct Relief {
+    priv land: Vec<f32> = []
+    priv tone: Vec<f32> = []
+    /// How steep the ground is to the east and to the north.
+    priv east: Vec<f32> = []
+    priv north: Vec<f32> = []
+    priv step: u64 = 0
+}
+
+pub fn Relief.ready(r: Relief) -> bool { r.step >= HILL_STEPS + DIG_STEPS + SLOPE_STEPS }
+
+/// Nobody has called the Blood Moon yet, so it takes no memory.
+pub fn Relief.is_blank(r: Relief) -> bool { r.land.is_empty() }
+
+pub fn Relief.fill(mut r: Relief) {
+    if !r.land.is_empty() { return }
+    r.land = blank(LAND_W * LAND_H)
+    r.tone = blank(LAND_W * LAND_H)
+    r.east = blank(LAND_W * LAND_H)
+    r.north = blank(LAND_W * LAND_H)
+}
+
+priv fn blank(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+/// Does the next part of the map.
+@budget(max_heap_allocs: 0)
+pub fn Relief.work(mut r: Relief) {
+    if r.land.is_empty() || r.ready() { return }
+    if r.step < HILL_STEPS {
+        let rows = LAND_H / HILL_STEPS
+        for row in r.step * rows..(r.step + 1) * rows { r.raise(row) }
+    } else if r.step < HILL_STEPS + DIG_STEPS {
+        // A large crater is as much work as many small ones.
+        let k = r.step - HILL_STEPS
+        if k < MAJORS { r.dig(k) } else { for i in 0..4 { if MAJORS + (k - MAJORS) * 4 + i < CRATERS { r.dig(MAJORS + (k - MAJORS) * 4 + i) } } }
+    } else {
+        let rows = LAND_H / SLOPE_STEPS
+        let first = (r.step - HILL_STEPS - DIG_STEPS) * rows
+        for row in first..first + rows { r.lean(row) }
+    }
+    r.step += 1
+}
+
+priv fn row_angle(row: u64) -> f32 { (num(row) + 0.5) / num(LAND_H) * ui.motion.TAU * 0.5 - ui.motion.TAU * 0.25 }
+
+/// The numbers around a point, smooth between whole ones, from 0 to 1.
+priv fn haze(x: f32, y: f32, z: f32) -> f32 {
+    let (fx, fy, fz) = (std.f32.floor(x), std.f32.floor(y), std.f32.floor(z))
+    let (ux, uy, uz) = (ease(x - fx), ease(y - fy), ease(z - fz))
+    // Far enough from 0 that no part is negative.
+    let (ix, iy, iz) = ((fx + 64.0).to_u64(), (fy + 64.0).to_u64(), (fz + 64.0).to_u64())
+    let at = ix * 73_856 + iy * 19_349 + iz * 83_492
+    let low = mix(mix(grain(at), grain(at + 73_856), ux), mix(grain(at + 19_349), grain(at + 73_856 + 19_349), ux), uy)
+    let far = at + 83_492
+    let high = mix(mix(grain(far), grain(far + 73_856), ux), mix(grain(far + 19_349), grain(far + 73_856 + 19_349), ux), uy)
+    mix(low, high, uz)
+}
+
+/// Hills and flat dark seas.
+priv fn Relief.raise(mut r: Relief, row: u64) {
+    let (y, flat) = std.f32.sin_cos(row_angle(row))
+    for col in 0..LAND_W {
+        let (s, c) = std.f32.sin_cos(num(col) / num(LAND_W) * ui.motion.TAU)
+        let (x, z) = (flat * s, flat * c)
+        let land: f32 = 0.0
+        for (often, high) in [(3.0f32, 0.022f32), (6.3, 0.014), (13.0, 0.0095), (27.0, 0.0055)] {
+            land += high * (haze(x * often + 9.0, y * often + 5.0, z * often + 7.0) - 0.5) * 2.0
+        }
+        let deep = haze(x * 1.7 + 3.0, y * 1.7 + 11.0, z * 1.7 + 2.0) * 0.75 + haze(x * 5.0 + 1.0, y * 5.0 + 4.0, z * 5.0 + 8.0) * 0.25
+        let sea = ease((deep - 0.50) / 0.12)
+        r.tone[row * LAND_W + col] = 1.0 - 0.40 * sea
+        r.land[row * LAND_W + col] = land * (1.0 - 0.5 * sea)
+    }
+}
+
+/// The place of a crater on the map in radians, and its radius.
+priv fn crater_at(i: u64) -> (f32, f32, f32) {
+    match i {
+        0 => (0.10, 0.55, 0.30)
+        1 => (-0.42, 2.6, 0.24)
+        2 => (0.16, 4.5, 0.27)
+        3 => (-0.5, 5.6, 0.17)
+        4 => (0.55, 1.55, 0.16)
+        5 => (0.62, 3.4, 0.18)
+        _ => {
+            let size = grain(i * 7 + 303)
+            (std.f32.asin((grain(i * 7 + 301) - 0.5) * 1.94), grain(i * 7 + 302) * ui.motion.TAU, 0.024 + 0.105 * size * size * std.f32.sqrt(size))
+        }
+    }
+}
+
+/// A bowl with a sharp rim, a hill in its middle, and the light dust that it threw out.
+priv fn Relief.dig(mut r: Relief, i: u64) {
+    let (lat, lon, size) = crater_at(i)
+    let (cy, flat) = std.f32.sin_cos(lat)
+    let (s, c) = std.f32.sin_cos(lon)
+    let (cx, cz) = (flat * s, flat * c)
+    let major = i < MAJORS
+    let deep = size * (if size < 0.12 { 0.34 } else { 0.24 })
+    let dusty = major || grain(i * 7 + 306) > 0.9
+    let reach = size * 3.0
+    let first = row_of(lat - reach)
+    let last = row_of(lat + reach)
+    for row in first..last + 1 {
+        let (y, wide) = std.f32.sin_cos(row_angle(row))
+        // Near the poles a circle covers many more columns.
+        let half = if wide > 0.02 { std.num.min((reach / wide * 1.25 / ui.motion.TAU * num(LAND_W)).to_u64() + 2, LAND_W / 2) } else { LAND_W / 2 }
+        let mid = (lon / ui.motion.TAU * num(LAND_W)).to_u64()
+        for k in 0..half * 2 {
+            let col = (mid + LAND_W + k - half) % LAND_W
+            let (ls, lc) = std.f32.sin_cos(num(col) / num(LAND_W) * ui.motion.TAU)
+            let (x, z) = (wide * ls, wide * lc)
+            let far = std.f32.acos(std.num.clamp(x * cx + y * cy + z * cz, -1.0, 1.0)) / size
+            // The rim of a large crater is not a perfect circle.
+            let d = if size > 0.1 { far * (1.0 + 0.20 * (haze(x * 9.0 + num(i), y * 9.0, z * 9.0) - 0.5)) } else { far }
+            if d > 3.0 { continue }
+            let at = row * LAND_W + col
+            let rim = (d - 1.0) / 0.15
+            let up = 0.36 * std.f32.exp(-rim * rim)
+            if d < 1.0 {
+                let d2 = d * d
+                let top = d / 0.16
+                let hill: f32 = if size > 0.12 { 0.40 * std.f32.exp(-top * top) } else { 0.0 }
+                r.land[at] = r.land[at] * (0.35 + 0.65 * d2 * d2 * d2) + deep * (std.num.max(d2 * 1.12 - 1.0, -0.70) + up + hill)
+                if d < 0.93 { r.tone[at] *= 0.80 }
+            } else {
+                r.land[at] += deep * (up + 0.13 * std.f32.exp((d - 1.0) * -2.6))
+                if dusty { r.tone[at] += 0.22 * std.f32.exp((d - 1.0) * -1.7) * (0.4 + 1.2 * haze(x * 17.0 + 2.0, y * 17.0 + 6.0, z * 17.0 + 1.0)) }
+            }
+        }
+    }
+}
+
+priv fn row_of(lat: f32) -> u64 {
+    std.num.min((std.num.max((lat / ui.motion.TAU + 0.25) * 2.0 * num(LAND_H), 0.0)).to_u64(), LAND_H - 1)
+}
+
+/// The light needs only how steep the ground is.
+priv fn Relief.lean(mut r: Relief, row: u64) {
+    let (up, down) = (row.saturating_sub(1), std.num.min(row + 1, LAND_H - 1))
+    let step = ui.motion.TAU / num(LAND_W)
+    for col in 0..LAND_W {
+        let at = row * LAND_W
+        r.east[at + col] = (r.land[at + (col + 1) % LAND_W] - r.land[at + (col + LAND_W - 1) % LAND_W]) / (2.0 * step)
+        r.north[at + col] = (r.land[down * LAND_W + col] - r.land[up * LAND_W + col]) / (2.0 * step)
+    }
+}
+
+/// One dot of the globe as the user sees it: which ground is there, and what the sun does to it. It stays the same while
+/// the globe turns, only the column moves.
+@derive(Copy)
+priv struct Facet {
+    row: u32 = 0
+    turn: f32 = 0.0
+    flat: f32 = 0.0
+    east: f32 = 0.0
+    north: f32 = 0.0
+    rim: f32 = 0.0
+}
+
+/// Dots of the same shade beside each other, counted in cells from the upper left corner of the globe.
+@derive(Copy, Eq, Show)
+pub struct Dots {
+    pub row: u16 = 0
+    pub from: u16 = 0
+    pub to: u16 = 0
+    pub shade: u16 = 0
+}
+
+/// A globe of ordered dots, as in an old print. A new picture is made row by row over many frames while the last one
+/// stays on the screen.
+pub struct Halftone {
+    /// Pixels of a cell, and cells from the middle to the edge, in the picture that the user sees.
+    pub cell: u64 = 0
+    pub half: u64 = 0
+    pub count: u64 = 0
+    /// Counts the pictures.
+    pub no: u64 = 0
+    /// How far the globe has turned in the picture that the user sees.
+    pub spin: f32 = 0.0
+    /// Two pictures behind each other. `side` tells which one the user sees.
+    priv runs: Vec<Dots> = []
+    priv side: u64 = 0
+    priv facets: Vec<Facet> = []
+    priv lit_rows: u64 = 0
+    pub r: f32 = 0.0
+    /// The radius of the picture that the user sees.
+    priv of: f32 = 0.0
+    priv next_cell: u64 = 0
+    priv next_half: u64 = 0
+    priv next_spin: f32 = 0.0
+    priv next_count: u64 = 0
+    priv strokes: u64 = 0
+    priv row: u64 = 0
+    priv due: f32 = 0.0
+    /// What a new run has to be worth. More of it makes fewer strokes.
+    priv thrift: f32 = 0.016
+    priv from: Vec<u8> = []
+    priv cuts: Vec<u8> = []
+    /// The shades of the row before. Without them each row decides alone, and the globe gets stripes.
+    priv above: Vec<u8> = []
+}
+
+pub fn Halftone.fill(mut h: Halftone) {
+    if !h.runs.is_empty() { return }
+    h.runs = Vec.with_capacity(MOST_RUNS * 2)
+    for _ in 0..MOST_RUNS * 2 { h.runs.push(Dots {}) }
+    h.facets = Vec.with_capacity((MOST_ROWS + 2) * (MOST_ROWS + 2))
+    for _ in 0..(MOST_ROWS + 2) * (MOST_ROWS + 2) { h.facets.push(Facet {}) }
+    h.from = Vec.with_capacity(MOST_ROWS + 2)
+    h.cuts = Vec.with_capacity(MOST_ROWS + 2)
+    h.above = Vec.with_capacity(MOST_ROWS + 2)
+    for _ in 0..MOST_ROWS + 2 {
+        h.from.push(0)
+        h.cuts.push(0)
+        h.above.push(0)
+    }
+}
+
+/// Whether the user sees a picture of the size that the window has now.
+pub fn Halftone.is_done(h: Halftone) -> bool { h.no > 0 && h.of == h.r }
+
+/// Dots `i` of the picture that the user sees.
+pub fn Halftone.run(h: Halftone, i: u64) -> Dots { h.runs[h.side * MOST_RUNS + i] }
+
+/// Sets the radius in pixels. Dots are whole pixels, so a larger globe has larger dots.
+pub fn Halftone.fit(mut h: Halftone, wanted: f32) {
+    let r = std.num.max(std.f32.round(wanted), 4.0)
+    if r == h.r { return }
+    h.r = r
+    h.next_cell = 2 * std.num.max(std.f32.ceil(r / num(MOST_ROWS)).to_u64(), 1)
+    h.next_half = std.f32.ceil(r / num(h.next_cell)).to_u64()
+    h.lit_rows = 0
+    h.row = 0
+}
+
+/// Goes on with the next picture, so that a whole one takes `every` seconds.
+@budget(max_heap_allocs: 0)
+pub fn Halftone.work(mut h: Halftone, map: Relief, spin: f32, dt: f32, every: f32) {
+    if h.runs.is_empty() || h.r <= 0.0 { return }
+    let rows = h.next_half * 2
+    if h.lit_rows < rows {
+        for _ in 0..8 { if h.lit_rows < rows { h.light() } }
+        return
+    }
+    if !map.ready() { return }
+    h.due = std.num.min(h.due + num(rows) * dt / every, num(rows))
+    while h.due >= 1.0 {
+        h.due -= 1.0
+        if h.row == 0 {
+            h.next_spin = spin
+            h.next_count = 0
+            h.strokes = 0
+        }
+        h.scan(map, h.row)
+        h.row += 1
+        if h.row < rows { continue }
+        h.show()
+        return
+    }
+}
+
+/// Makes a whole picture now, for a window without animations.
+pub fn Halftone.finish(mut h: Halftone, map: Relief, spin: f32) {
+    if h.runs.is_empty() || h.r <= 0.0 { return }
+    let rows = h.next_half * 2
+    while h.lit_rows < rows { h.light() }
+    h.next_spin = spin
+    h.next_count = 0
+    h.strokes = 0
+    for row in 0..rows { h.scan(map, row) }
+    h.show()
+}
+
+priv fn Halftone.show(mut h: Halftone) {
+    h.side = 1 - h.side
+    h.count = h.next_count
+    h.cell = h.next_cell
+    h.half = h.next_half
+    h.spin = h.next_spin
+    h.of = h.r
+    h.no += 1
+    h.row = 0
+    let goal = std.num.min(GOAL_STROKES, h.half * h.half)
+    if h.strokes > goal { h.thrift = std.num.min(h.thrift * 1.12, 0.09) } else if h.strokes * 10 < goal * 9 { h.thrift = std.num.max(h.thrift * 0.94, 0.007) }
+}
+
+/// The light on the next row of dots. It does not depend on the ground, so it is done once for each size.
+priv fn Halftone.light(mut h: Halftone) {
+    let row = h.lit_rows
+    h.lit_rows += 1
+    let wide = h.next_half * 2
+    let k = num(h.next_cell) / h.r
+    let y = (num(row) + 0.5 - num(h.next_half)) * k
+    for col in 0..wide {
+        let x = (num(col) + 0.5 - num(h.next_half)) * k
+        let q = 1.0 - x * x - y * y
+        if q <= 0.0 { continue }
+        let z = std.f32.sqrt(q)
+        let s = std.num.clamp(x * POLE.0 + y * POLE.1 + z * POLE.2, -1.0, 1.0)
+        let lat = std.f32.asin(s)
+        let lon = std.f32.atan2(x * SIDE.0 + y * SIDE.1 + z * SIDE.2, x * FRONT.0 + y * FRONT.1 + z * FRONT.2)
+        let flat = std.num.max(std.f32.sqrt(std.num.max(1.0 - s * s, 0.0)), 0.06)
+        let up = dot(POLE, SUN)
+        let day = x * SUN.0 + y * SUN.1 + z * SUN.2
+        let north = (up - s * day) / flat
+        // The east is where the globe turns to: the axis times the point.
+        let east = ((POLE.1 * z - POLE.2 * y) * SUN.0 + (POLE.2 * x - POLE.0 * z) * SUN.1 + (POLE.0 * y - POLE.1 * x) * SUN.2) / (flat * flat)
+        let lit = ui.clamp01(day * 5.0 + 0.4)
+        let sun = ui.clamp01(day)
+        let steep = 1.15 * (0.35 + 0.65 * ui.clamp01(day * 1.5)) * lit
+        let edge = 1.0 - z
+        h.facets[row * wide + col] = Facet {
+            row: (std.num.clamp(((lat / ui.motion.TAU + 0.25) * 2.0 * num(LAND_H)).to_u64(), 1, LAND_H - 2) * LAND_W).to_u32()
+            turn: (lon / ui.motion.TAU + 1.0) * num(LAND_W)
+            flat: 0.66 * sun * (1.15 - 0.15 * sun) * lit
+            east: -east * steep
+            north: -north * steep
+            rim: 0.42 * edge * edge * edge * edge * edge * ui.clamp01(day * 1.6) * lit
+        }
+    }
+}
+
+priv fn dot(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 { a.0 * b.0 + a.1 * b.1 + a.2 * b.2 }
+
+/// Finds the shades of one row. A dither that takes the closest shade for each dot has thousands of short runs. This
+/// weighs each change of the shade against what it is worth, and gets the best row for a given number of strokes.
+priv fn Halftone.scan(mut h: Halftone, map: Relief, row: u64) {
+    let wide = h.next_half * 2
+    let k = num(h.next_cell) / h.r
+    let y = (num(row) + 0.5 - num(h.next_half)) * k
+    let reach = std.f32.sqrt(std.num.max(1.0 - y * y, 0.0)) / k
+    let first = std.f32.ceil(std.num.max(num(h.next_half) - reach - 0.5, 0.0)).to_u64()
+    let last = std.num.min(wide - first, wide)
+    if last <= first { return }
+    let turn = h.next_spin / ui.motion.TAU
+    let shift = (turn - std.f32.floor(turn)) * num(LAND_W)
+    let price: [f32; 7] = [0.0; 7]
+    for i in 1..SHADES { price[i] = SHADE_COST[i] * h.thrift }
+    let cost: [f32; 7] = [0.0; 7]
+    for x in first..last {
+        let f = h.facets[row * wide + x]
+        let at = f.row.to_u64() + (f.turn + shift).to_u64() % LAND_W
+        let tone = f.flat * map.tone[at] + f.east * map.east[at] + f.north * map.north[at] + f.rim
+        let best: u64 = 0
+        for i in 1..SHADES { if cost[i] < cost[best] { best = i } }
+        let floor = cost[best]
+        let same = h.above[x].to_u64()
+        let cut: u8 = 0
+        for i in 0..SHADES {
+            if floor + price[i] < cost[i] {
+                cost[i] = floor + price[i]
+                cut = cut | (1u8 << i.to_u8())
+            }
+            let off = std.num.max(tone, 0.0) - SHADE_OF[i]
+            cost[i] += off * off + (if i == same { 0.0 } else { TIE })
+        }
+        h.from[x] = best.to_u8()
+        h.cuts[x] = cut
+    }
+    let shade: u64 = 0
+    for i in 1..SHADES { if cost[i] < cost[shade] { shade = i } }
+    let end = last
+    let x = last
+    while x > first {
+        x -= 1
+        let split = x > first && (h.cuts[x] >> shade.to_u8()) & 1 == 1
+        if !split && x > first { continue }
+        if shade > 0 && h.next_count < MOST_RUNS {
+            h.runs[(1 - h.side) * MOST_RUNS + h.next_count] = Dots { row: row.to_u16(), from: x.to_u16(), to: end.to_u16(), shade: shade.to_u16() }
+            h.next_count += 1
+            h.strokes += SHADE_STROKES[shade]
+        }
+        for k in x..end { h.above[k] = shade.to_u8() }
+        end = x
+        if split { shade = h.from[x].to_u64() }
+    }
+}
+
+/// Where a large crater is on a globe that has turned by `spin`: from the middle, as parts of the radius. The last part
+/// is less than 0 on the far side. After them, how much sun it has, and its size.
+pub fn major_at(i: u64, spin: f32) -> (f32, f32, f32, f32, f32) {
+    let (lat, lon, size) = crater_at(i)
+    let (s, c) = std.f32.sin_cos(lon - spin)
+    let (up, flat) = std.f32.sin_cos(lat)
+    let x = POLE.0 * up + flat * (FRONT.0 * c + SIDE.0 * s)
+    let y = POLE.1 * up + flat * (FRONT.1 * c + SIDE.1 * s)
+    let z = POLE.2 * up + flat * (FRONT.2 * c + SIDE.2 * s)
+    (x, y, z, dot((x, y, z), SUN), size)
+}

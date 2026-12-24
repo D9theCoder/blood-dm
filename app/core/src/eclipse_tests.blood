@@ -169,9 +169,9 @@ test "the usual theme has exactly its old colors, and the Blood Moon those of th
     assert dark.ground == solid(0x0E0B0C) && dark.panel == solid(0x171314) && dark.raised == solid(0x221C1E)
     assert dark.line == solid(0x3A2E32) && dark.text == solid(0xF6F0F0) && dark.quiet == solid(0xB3A6A9)
     assert dark.blood == solid(0xC81E3A) && dark.fresh == solid(0xD8324C) && dark.lit == solid(0xFF6176) && dark.row.a == 0.0
-    assert moon.ground == solid(0x15161B) && moon.blood == solid(0xDC1F3A) && moon.wet == solid(0xF46876)
-    assert moon.lit == solid(0xFF4258) && moon.stamp_ink == solid(0x0A0A0A) && moon.panel == ui.Color.from_rgb(0x1B1C22, 0.84)
-    assert dark.round(6.0) == 6.0 && moon.round(6.0) == 4.0
+    assert moon.ground == solid(0x141519) && moon.blood == solid(0xDC1F3A) && moon.wet == solid(0xF46876)
+    assert moon.lit == solid(0xFF4258) && moon.stamp_ink == solid(0x0A0A0A) && moon.panel == ui.Color.from_rgb(0x1A1B20, 0.82) && moon.line == solid(0x2B2D35)
+    assert dark.round(6.0) == 6.0 && moon.round(6.0) < 3.0 && moon.round(6.0) >= 2.0
     let last = dark
     for i in 1..=20 {
         let next = Palette.at(i.to_f64().to_f32() / 20.0)
@@ -297,7 +297,7 @@ test "the whole storm stays inside the limits of the graphics card, in every win
         let gone = watch_frames(mut b, 7.4, usual)
         assert b.rig.model.eclipse.phase == .Idle
         for (tris, quads, strokes) in [awake, gone] {
-            assert tris > 1500 && tris < 4096 && quads < 4096 && strokes < 4096
+            assert tris > 300 && tris < 4096 && quads < 4096 && strokes > 2000 && strokes < 4096
         }
     }
 }
@@ -322,7 +322,7 @@ test "nothing in the storm grows without an end or loses its place" {
             let e = m.eclipse
             assert e.drops.len() == MAX_DROPS && e.spray.len() == MAX_SPRAY && e.ripples.len() == MAX_RIPPLES && e.rings.len() == MAX_RINGS
             assert e.veins.len() <= MAX_VEINS && e.shards.len() <= SHARDS && e.bats.len() == FAR_BATS + MID_BATS + NEAR_BATS
-            assert e.hold >= 0.0 && e.hold <= 1.0 && e.wave >= 0.0 && e.wave <= 1.0 && e.moon >= 0.0 && e.moon <= 1.0 && e.pool >= 0.0 && e.pool <= 1.0
+            assert e.hold >= 0.0 && e.hold <= 1.0 && e.wave >= 0.0 && e.wave <= 1.0 && e.moon >= 0.0 && e.moon <= 1.0 && e.mist >= 0.0 && e.mist <= 1.0
             assert e.heart >= 0.0 && e.heart < 1.0
             for d in e.drops { sound([d.x, d.y, d.long, d.wide, d.speed]) }
             for s in e.spray { sound([s.x, s.y, s.vx, s.vy, s.size]) }
@@ -340,7 +340,7 @@ test "the calm rain is light, and the storm is heavy" {
     let m = moonlit()
     play(mut m, mut [], 60, 6.0)
     let calm = m.eclipse.drops.filter({ d => d.falls }).len()
-    assert calm >= 20 && calm <= 48
+    assert calm >= 26 && calm <= 60
     on(mut m, .ReplayRitual, mut [])
     play(mut m, mut [], 60, 2.0)
     assert m.eclipse.drops.filter({ d => d.falls }).len() > 90
