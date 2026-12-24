@@ -38,6 +38,8 @@ pub struct Download<P> {
     priv crowded: bool = false
     /// A response has confirmed `url`, so every worker uses it and redirects count as expiry.
     priv pinned: bool = false
+    /// The server refuses a request for a part of the file, so the first one asks for all of it.
+    priv plain: bool = false
     /// Bytes arrived since the last `Begin`.
     priv progress: bool = false
     priv begin_due: bool = false
@@ -229,7 +231,7 @@ priv fn carry_out<P: engine.Policy>(mut d: Download<P>, commands: Vec<engine.Com
         if d.end.is_some() { return }
         match cmd {
             .Start { worker, span, open_ended } => start(mut d, worker.to_u64(), span, open_ended)
-            .Shrink { worker, end } => { d.slots[worker].end = end }
+            .Shrink { worker, end } | .Extend { worker, end } => { d.slots[worker].end = end }
             .Cancel { worker } => drop_request(mut d, worker.to_u64())
             .Restart => restart(mut d)
             .Refresh => refresh(mut d)
@@ -262,11 +264,12 @@ priv fn request<P: engine.Policy>(mut d: Download<P>, i: u64) needs { transport.
     if !d.crowded && d.policy.edge(i.to_u32()) is .Some(edge) && edge.to_u64() < d.addresses.len() {
         edge_ip = .Some(d.addresses[edge].clone())
     }
+    let range = if d.plain && d.slots[i].pos == 0 { Option<engine.Span>.None } else { Option<engine.Span>.Some(engine.Span { start: d.slots[i].pos, end }) }
     transport.Transport.start(id, transport.Request {
         url: d.url.clone()
         headers: d.headers.clone()
-        range: .Some(engine.Span { start: d.slots[i].pos, end })
-        if_range: d.validator.if_range()
+        range
+        if_range: if range.is_some() { d.validator.if_range() } else { .None }
         pool: if d.crowded { .Multiplexed } else { .Dedicated }
         edge_ip
     })
@@ -314,6 +317,7 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     let at = d.slots[i].pos
     // An empty file has no byte 0, so a range request for it cannot succeed.
     let empty = head.status == 416 && at == 0 && (header(head, "content-range") ?? "").trim() == "bytes */0"
+    if !empty && ask_differently(mut d, i, head.status) { return }
     let retry_ms: Option<u64> = .None
     if header(head, "retry-after") is .Some(value) {
         // The server's own clock counts, because the PC's clock can be wrong.
@@ -384,6 +388,22 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
         drop_request(mut d, i)
         tell(mut d, now_ns, .Finished { worker: i.to_u32() })
     }
+}
+
+/// Asks a server once more that refused the first request, in a way that it may like better. Returns whether it did.
+priv fn ask_differently<P: engine.Policy>(mut d: Download<P>, i: u64, status: u16) -> bool needs { transport.Transport } {
+    if d.pinned { return false }
+    let lent: Option<Vec<engine.Header>> = if status == 403 { engine.with_referer(d.headers, d.url, d.job.page_url) } else { .None }
+    if lent is .Some(headers) {
+        d.headers = headers
+    } else if !d.plain && d.done.total() == 0 && (status == 400 || status == 403 || status == 416 || status == 501) {
+        d.plain = true
+    } else {
+        return false
+    }
+    drop_request(mut d, i)
+    request(mut d, i)
+    true
 }
 
 priv fn on_redirect<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head: transport.Head)

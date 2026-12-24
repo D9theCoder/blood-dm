@@ -189,6 +189,7 @@ test "meta statuses map to failures" {
         (206, .None),
         (429, .Some(Failure.Busy { retry_after_ms: wait })),
         (503, .Some(Failure.Busy { retry_after_ms: wait })),
+        (401, .Some(Failure.Expired)),
         (403, .Some(Failure.Expired)),
         (410, .Some(Failure.Expired)),
         (412, .Some(Failure.Changed)),

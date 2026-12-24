@@ -53,6 +53,8 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
                         uint32_t allow_compression);
 /* Counts for the requests that start after it. An empty text means none. Returns an error kind. */
 uint32_t bdm_curl_set_proxy(uint64_t handle, const uint8_t *proxy, size_t len);
+/* For tests: speaks HTTP/2 to http URLs, without a word before it. */
+void bdm_curl_test_http2(uint64_t handle, uint32_t on);
 void bdm_curl_cancel(uint64_t handle, uint64_t id);
 /* While `on` is not 0, poll announces no body bytes and no DONE for the request. */
 void bdm_curl_hold(uint64_t handle, uint64_t id, uint32_t on);

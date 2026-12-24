@@ -141,6 +141,11 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
         match cause {
             .Expired => {
                 fetch_stop(mut f)
+                if head.status == 403 && engine.with_referer(f.headers, f.url, "") is .Some(headers) {
+                    f.headers = headers
+                    fetch_send(mut f, now_ns, next)
+                    return true
+                }
                 f.end = .Some(.Refused)
             }
             .Rejected { status } if status < 500 => {

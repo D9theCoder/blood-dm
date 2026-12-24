@@ -46,6 +46,8 @@ pub shareable extern service Native {
     ) -> u32 = "bdm_curl_start";
     /// Counts for the requests that start after it. Answers 0 or an error kind.
     fn set_proxy(ctx: u64, proxy: [u8]) -> u32 = "bdm_curl_set_proxy";
+    /// For tests: speaks HTTP/2 to `http` addresses, without a word before it.
+    fn test_http2(ctx: u64, on: u32) -> () = "bdm_curl_test_http2";
     fn cancel(ctx: u64, id: u64) -> () = "bdm_curl_cancel";
     fn hold(ctx: u64, id: u64, on: u32) -> () = "bdm_curl_hold";
     fn poll(
@@ -147,7 +149,7 @@ priv fn curl_start(mut s: CurlState, id: u64, req: transport.Request) needs { Na
     let if_range = req.if_range ?? ""
     let edge_ip = req.edge_ip ?? ""
     let span = req.range ?? engine.Span { start: 0, end: engine.UNKNOWN_END }
-    let lines = curl_header_lines(req.headers)
+    let lines = curl_header_lines(engine.with_browser_defaults(req.headers))
     if lines.is_none() || !curl_safe(if_range) || !curl_safe(edge_ip) || span.is_empty() {
         s.pending.push(curl_failed(id, .Protocol, "bad request header or empty range"))
         return

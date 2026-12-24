@@ -18,7 +18,9 @@
 #define MAX_WAITFDS 256
 #define SECOND_POOL_WAIT_MS 10
 #define H3_HOSTS 16
+#define H1_HOSTS 16
 #define MAX_HOST 256
+#define MAX_PLACE (MAX_HOST + 8)
 /* A QUIC transfer that is given up after this long without a byte counts as a failure of QUIC. */
 #define H3_SILENCE_MS 3000
 /* A round costs about the same for one packet as for many. When several transfers bring only a few
@@ -74,6 +76,9 @@ typedef struct transfer {
     /* The host of an https URL on port 443, else empty. */
     char host[MAX_HOST];
     int asked_h3;
+    /* host:port, or empty for a URL that curl refuses anyway. */
+    char place[MAX_PLACE];
+    int downgraded;
     ULONGLONG heard_at;
 
     int finished;
@@ -100,6 +105,10 @@ struct context {
      * gives QUIC a head start over TCP. */
     char h3_hosts[H3_HOSTS][MAX_HOST];
     size_t h3_next;
+    /* Places whose HTTP/2 or HTTP/3 broke. They get HTTP/1.1 from then on. */
+    char h1_places[H1_HOSTS][MAX_PLACE];
+    size_t h1_next;
+    int test_http2;
     struct curl_waitfd fds[MAX_WAITFDS];
 };
 
@@ -150,6 +159,8 @@ static uint32_t error_kind(CURLcode code) {
     case CURLE_GOT_NOTHING:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
+    case CURLE_HTTP3:
+    case CURLE_QUIC_CONNECT_ERROR:
         return BDM_CURL_RESET;
     default:
         return BDM_CURL_PROTOCOL;
@@ -182,6 +193,13 @@ static void note_offer(transfer *t, const char *line, size_t len) {
 static void forget_h3(transfer *t) {
     char *known = t->asked_h3 ? find_h3(t->owner, t->host) : NULL;
     if (known) *known = 0;
+}
+
+static int is_h1(const context *ctx, const char *place) {
+    for (size_t i = 0; *place && i < H1_HOSTS; i++) {
+        if (strcmp(ctx->h1_places[i], place) == 0) return 1;
+    }
+    return 0;
 }
 
 static bdm_curl_event *emit(output *out, const transfer *t, uint32_t kind) {
@@ -337,8 +355,32 @@ static void release(transfer *t) {
     free(t);
 }
 
+/* Some servers and middleboxes break HTTP/2 or HTTP/3 and serve HTTP/1.1 well. Returns 1 when the
+ * request runs again. */
+static int downgrade(transfer *t, CURLcode code) {
+    context *ctx = t->owner;
+    if (code != CURLE_HTTP2 && code != CURLE_HTTP2_STREAM && code != CURLE_HTTP3 && code != CURLE_QUIC_CONNECT_ERROR) {
+        return 0;
+    }
+    if (*t->place && !is_h1(ctx, t->place)) {
+        snprintf(ctx->h1_places[ctx->h1_next], MAX_PLACE, "%s", t->place);
+        ctx->h1_next = (ctx->h1_next + 1) % H1_HOSTS;
+    }
+    if (t->downgraded || t->head_ready || t->head_too_large) return 0;
+    t->downgraded = 1;
+    forget_h3(t);
+    t->asked_h3 = 0;
+    t->head_len = 0;
+    t->detail[0] = 0;
+    t->heard_at = GetTickCount64();
+    curl_multi_remove_handle(ctx->multi[t->pool], t->easy);
+    return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1) == CURLE_OK &&
+           curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK &&
+           curl_multi_add_handle(ctx->multi[t->pool], t->easy) == CURLM_OK;
+}
+
 static void finish(transfer *t, CURLcode code) {
-    if (t->finished) return;
+    if (t->finished || downgrade(t, code)) return;
     t->finished = 1;
     t->error = error_kind(code);
     if (t->head_too_large) {
@@ -395,6 +437,7 @@ static int set_address(transfer *t, const char *url, const char *ip) {
     curl_url_cleanup(parts);
     return ok;
 }
+
 /* HTTP/3 for a host that offered it. curl goes on over TCP when QUIC does not connect. */
 static int set_version(transfer *t, const char *url) {
     CURLU *parts = curl_url();
@@ -402,17 +445,20 @@ static int set_version(transfer *t, const char *url) {
     char *host = NULL;
     char *port = NULL;
     if (parts && curl_url_set(parts, CURLUPART_URL, url, 0) == CURLUE_OK &&
-        curl_url_get(parts, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK && strcmp(scheme, "https") == 0 &&
+        curl_url_get(parts, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
         curl_url_get(parts, CURLUPART_HOST, &host, 0) == CURLUE_OK && strlen(host) < MAX_HOST &&
-        curl_url_get(parts, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK && strcmp(port, "443") == 0) {
-        snprintf(t->host, sizeof(t->host), "%s", host);
+        curl_url_get(parts, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK) {
+        snprintf(t->place, sizeof(t->place), "%s:%s", host, port);
+        if (strcmp(scheme, "https") == 0 && strcmp(port, "443") == 0) snprintf(t->host, sizeof(t->host), "%s", host);
     }
     curl_free(scheme);
     curl_free(host);
     curl_free(port);
     curl_url_cleanup(parts);
-    t->asked_h3 = t->pool == BDM_CURL_DEDICATED && find_h3(t->owner, t->host) != NULL;
-    long version = t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
+    int plain = is_h1(t->owner, t->place);
+    t->asked_h3 = !plain && t->pool == BDM_CURL_DEDICATED && find_h3(t->owner, t->host) != NULL;
+    long version = plain ? CURL_HTTP_VERSION_1_1 : t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
+    if (!plain && t->owner->test_http2) version = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
     return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, version) == CURLE_OK;
 }
 
@@ -569,6 +615,8 @@ uint32_t bdm_curl_set_proxy(uint64_t handle, const uint8_t *proxy, size_t len) {
     ctx->proxy = text;
     return BDM_CURL_OK;
 }
+
+void bdm_curl_test_http2(uint64_t handle, uint32_t on) { from_handle(handle)->test_http2 = on != 0; }
 
 void bdm_curl_cancel(uint64_t handle, uint64_t id) {
     for (transfer **at = &from_handle(handle)->first; *at; at = &(*at)->next) {

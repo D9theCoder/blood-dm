@@ -178,6 +178,9 @@ priv fn execute(mut sim: Sim, net: Net, cmd: engine.Command, edge: Option<u32>) 
     match cmd {
         .Start { worker, span, open_ended } => start(mut sim, net, worker, span, open_ended, edge)
         .Shrink { worker, end } => shrink(mut sim, worker, end)
+        .Extend { worker, end } => {
+            if worker.to_u64() < sim.conns.len() && sim.conns[worker].active { sim.conns[worker].end = end } else { sim.status = .Bug }
+        }
         .Cancel(worker) => {
             if worker.to_u64() < sim.conns.len() {
                 cut(mut sim, net, worker.to_u64())

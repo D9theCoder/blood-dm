@@ -179,6 +179,77 @@ test "an expired address is resolved again and no byte is lost" {
     }
 }
 
+test "a server that refuses parts of a file gets one request for all of it" {
+    for status in [400u16, 403, 416, 501] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page(CDN, 9 * MIB)
+            p.refuses_ranges = status
+            transport.scripted.Script.page(p)
+            let j = job(CDN)
+            j.headers.push(engine.Header { name: "Referer", value: "https://site.example/" })
+            assert run(move j, fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 1, 9 * MIB)
+            let seen = transport.scripted.Script.seen()
+            assert seen.len() == 2 && seen[0].request.range.is_some() && seen[1].request.range.is_none()
+        }
+    }
+}
+
+test "a server that wants to see a page gets one, and still sends the file over several connections" {
+    for (page_url, referer) in [("", "https://cdn.example/"), ("https://site.example/a?b=1", "https://site.example/")] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page(CDN, 24 * MIB)
+            p.wants_referer = true
+            transport.scripted.Script.page(p)
+            let j = job(CDN)
+            j.page_url = page_url.clone()
+            assert run(move j, fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 1, 24 * MIB)
+            let seen = transport.scripted.Script.seen()
+            assert seen.len() >= 5 && !seen_header(seen[0], "Referer")
+            for i in 1..seen.len() {
+                assert seen[i].request.headers == [engine.Header { name: "Referer", value: referer.clone() }] && seen[i].request.range.is_some()
+            }
+        }
+    }
+}
+
+test "a server that refuses in every way is asked three times" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        transport.scripted.Script.page(transport.scripted.Page { url: CDN, status: 403 })
+        assert run(job(CDN), fast()) == .NeedsRefresh
+        assert transport.scripted.Script.seen().len() == 3
+    }
+}
+
+test "a host that serves one connection only sends the whole file over it" {
+    for over in [403u16, 404, 429, 503] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page(CDN, 24 * MIB)
+            p.most = 1
+            p.over = over
+            transport.scripted.Script.page(p)
+            assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 1, 24 * MIB)
+        }
+    }
+}
+
+test "a link that works only once brings the whole file with its first request" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let once = page(CDN, 24 * MIB)
+        once.uses = 1
+        transport.scripted.Script.page(once)
+        transport.scripted.Script.page(transport.scripted.Page { url: CDN, status: 403 })
+        assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+    }
+}
+
 test "an address that the server refuses asks for a fresh one" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         let gone = page(CDN, 0)

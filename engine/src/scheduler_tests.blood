@@ -159,12 +159,54 @@ test "an expired URL keeps the finished bytes and resumes after a refresh" {
     let _ = send(mut s, 0, .Begin)
     let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
     let _ = send(mut s, 200, .Received { worker: 0, len: 3 * SCHED_MIB })
-    let out = send(mut s, 300, .Failed { worker: 1, cause: .Expired })
+    let _ = send(mut s, 250, .Failed { worker: 1, cause: .Expired })
+    let out = send(mut s, 300, .Failed { worker: 0, cause: .Expired })
     assert out[out.len() - 1] == .Refresh
     assert s.active_workers() == 0 && s.deadline_ns() is .None
     let again = send(mut s, 9000, .Begin)
     assert again.len() == 1
     assert again[0] == .Start { worker: 0, span: Span { start: 3 * SCHED_MIB, end: 100 * SCHED_MIB }, open_ended: true }
+}
+
+test "a server that refuses all but one connection keeps that one, and it takes its bytes back" {
+    for cause in [Failure.Expired, .Rejected { status: 404 }] {
+        let s = Scheduler.new(four_workers())
+        let _ = send(mut s, 0, .Begin)
+        let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+        let _ = send(mut s, 200, .Received { worker: 0, len: SCHED_MIB })
+        let ends: Vec<u64> = []
+        for worker in [2u32, 1, 3] {
+            for c in send(mut s, 210, .Failed { worker, cause }) {
+                match c {
+                    .Extend { worker: grown, end } => {
+                        assert grown == 0
+                        ends.push(end)
+                    }
+                    _ => { assert false }
+                }
+            }
+        }
+        // Worker 1 stood next to worker 0. The last refusal frees the end of the file.
+        assert ends[ends.len() - 1] == 100 * SCHED_MIB && s.worker_span(0) == .Some(Span { start: SCHED_MIB, end: 100 * SCHED_MIB })
+        assert send(mut s, 400, .Tick).is_empty() && s.active_workers() == 1
+        assert s.learned() == .Some(Learned { workers: 1, refused: true })
+        assert send(mut s, 500, .Received { worker: 0, len: 99 * SCHED_MIB }).is_empty()
+        assert send(mut s, 500, .Finished { worker: 0 }) == [.Complete]
+    }
+}
+
+test "bytes that others brought stay when only one connection is left" {
+    let s = Scheduler.new(four_workers())
+    let _ = send(mut s, 0, .Begin)
+    let _ = send(mut s, 100, opened(0, 100 * SCHED_MIB))
+    let last = s.worker_span(1) ?? Span { start: 0, end: 0 }
+    let _ = send(mut s, 110, opened(1, 100 * SCHED_MIB))
+    let _ = send(mut s, 200, .Received { worker: 1, len: SCHED_MIB })
+    let _ = send(mut s, 210, .Failed { worker: 1, cause: .Reset })
+    for worker in 1..4u32 { if s.worker_span(worker).is_some() { let _ = send(mut s, 300, .Failed { worker, cause: .Expired }) } }
+    let first = s.worker_span(0) ?? Span { start: 0, end: 0 }
+    assert first.end == last.start || first.end == 100 * SCHED_MIB
+    assert s.active_workers() == 1
 }
 
 test "a permanent refusal aborts" {
@@ -333,6 +375,10 @@ priv fn lab_apply(mut lab: Lab, cmds: Vec<Command>) {
                 if !lab.workers[worker].active || end < lab.workers[worker].pos || end > lab.workers[worker].end { lab.broken = "bad shrink" }
                 lab.workers[worker].end = end
             }
+            .Extend { worker, end } => {
+                if !lab.workers[worker].active || end <= lab.workers[worker].end || end > lab.size { lab.broken = "bad extend" }
+                lab.workers[worker].end = end
+            }
             .Cancel { worker } => lab.workers[worker].active = false
             .Complete => {
                 lab.complete = true
@@ -359,6 +405,10 @@ priv fn lab_event(mut lab: Lab, worker: u32, mut r: std.rand.Rng) -> Event {
         lab.workers[worker].active = false
         return .Failed { worker, cause: if roll == 0 { .Busy { retry_after_ms: .None } } else { .Reset } }
     }
+    if roll < 6 && lab_second(lab, worker) {
+        lab.workers[worker].active = false
+        return .Failed { worker, cause: if roll == 3 { .Rejected { status: 404 } } else { .Expired } }
+    }
     if !lab.workers[worker].opened {
         lab.workers[worker].opened = true
         return .Opened { worker, size: .Some(lab.size), ranges: true }
@@ -374,6 +424,13 @@ priv fn lab_event(mut lab: Lab, worker: u32, mut r: std.rand.Rng) -> Event {
     lab.fetched += len
     let _ = lab.covered.add(Span { start: from, end: from + len })
     .Received { worker, len }
+}
+
+/// Whether worker `worker` still waits for its answer while another one has one.
+priv fn lab_second(lab: Lab, worker: u32) -> bool {
+    if lab.workers[worker].opened { return false }
+    for i in 0..lab.workers.len() { if i != worker.to_u64() && lab.workers[i].active && lab.workers[i].opened { return true } }
+    false
 }
 
 priv fn lab_run(size: u64, seed: u64) -> Lab {

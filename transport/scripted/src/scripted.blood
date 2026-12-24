@@ -35,6 +35,13 @@ pub struct Page {
     pub cut_after: u64 = 0
     /// Requests this page answers before the next page with the same URL takes over. 0 = no limit.
     pub uses: u64 = 0
+    /// The answer to every request with a `Range` header. 0: a normal one.
+    pub refuses_ranges: u16 = 0
+    /// Answers 403 to requests without a `Referer`.
+    pub wants_referer: bool = false
+    /// Answers `over` while it sends this many bodies. 0 = no limit.
+    pub most: u64 = 0
+    pub over: u16 = 403
 }
 
 /// A request as the server saw it.
@@ -121,6 +128,7 @@ priv enum NetEnd { Done, Cut }
 
 priv struct NetConn {
     priv id: u64
+    priv page: u64 = 0
     /// `.None` once it is delivered.
     priv head: Option<transport.Head> = .None
     /// The request fails without a response.
@@ -205,12 +213,22 @@ priv fn net_start(mut s: NetState, id: u64, req: transport.Request) {
         let spent = s.pages[i].page.uses > 0 && s.pages[i].used >= s.pages[i].page.uses
         if !spent && s.pages[i].page.url == req.url {
             s.pages[i].used += 1
-            let conn = net_answer(s.pages[i].page, id, s.now_ns, req)
+            let page = s.pages[i].page.clone()
+            let refusal = net_refusal(page, req, s.conns.count({ c => c.page == i && c.len > 0 }))
+            if refusal != 0 { page = Page { url: page.url.clone(), status: refusal, first_byte_ms: page.first_byte_ms, etag: .None } }
+            let conn = net_answer(page, id, s.now_ns, req)
+            conn.page = i
             s.conns.push(conn)
             return
         }
     }
     net_refuse(mut s, id, .Connect, "no scripted page answers ${req.url}")
+}
+
+priv fn net_refusal(p: Page, req: transport.Request, busy: u64) -> u16 {
+    if p.wants_referer && !req.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "referer") }) { return 403 }
+    if p.refuses_ranges != 0 && req.range.is_some() { return p.refuses_ranges }
+    if p.most > 0 && busy >= p.most { p.over } else { 0 }
 }
 
 priv fn net_hold(mut s: NetState, id: u64, on: bool) {

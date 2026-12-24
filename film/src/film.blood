@@ -381,7 +381,7 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
                 .Err(e) => give_up(mut f, now_ns, .Failed { reason: media_reason(e) })
                 .Ok(m) => {
                     // The segments belong to the address that the manifest really has.
-                    f.headers = engine.redirect_headers(f.headers, f.job.url, url)
+                    f.headers = f.first.headers.clone()
                     if f.job.name.is_empty() { f.job.name = name_for(f, f.job.url) }
                     on_manifest(mut f, now_ns, m)
                 }

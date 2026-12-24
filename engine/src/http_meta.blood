@@ -160,7 +160,7 @@ pub fn failure_for_status(status: u16, retry_after_ms: Option<u64>) -> Option<Fa
     match status {
         200 | 206 => .None,
         429 | 503 => .Some(Failure.Busy { retry_after_ms }),
-        403 | 410 => .Some(Failure.Expired),
+        401 | 403 | 410 => .Some(Failure.Expired),
         412 | 416 => .Some(Failure.Changed),
         _ => .Some(Failure.Rejected { status }),
     }

@@ -1,0 +1,27 @@
+namespace engine
+
+priv fn lent(url: str, page_url: str) -> str {
+    let headers = with_referer([Header { name: "Cookie", value: "a=b" }], url, page_url) ?? []
+    if headers.len() == 2 && headers[0].name == "Cookie" && headers[1].name == "Referer" { headers[1].value.clone() } else { "none" }
+}
+
+test "a request without browser headers gets them, and what is there stays" {
+    let plain = with_browser_defaults([])
+    assert plain.len() == 3 && plain[0].value.starts_with("Mozilla/5.0 (Windows NT 10.0") && plain[1].value == "*/*"
+    let own: Vec<Header> = [
+        Header { name: "user-agent", value: "Mine/1" }
+        Header { name: "ACCEPT", value: "video/*" }
+        Header { name: "Accept-Language", value: "" }
+    ]
+    assert with_browser_defaults(own) == own
+    assert with_browser_defaults([Header { name: "User-Agent", value: "Mine/1" }]).len() == 3
+}
+
+test "a lent Referer is the page as a browser names it, or the site of the link" {
+    assert lent("https://cdn.example:444/a/b?c=d", "") == "https://cdn.example:444/"
+    assert lent("https://a.example/f", "https://a.example/page?x=1#part") == "https://a.example/page?x=1"
+    assert lent("https://a.example/f", "https://b.example/page?secret=1") == "https://b.example/"
+    assert lent("http://a.example/f", "https://b.example/page") == "http://a.example/"
+    assert lent("ftp://a.example/f", "") == "none"
+    assert with_referer([Header { name: "referer", value: "https://x/" }], "https://a.example/f", "").is_none()
+}

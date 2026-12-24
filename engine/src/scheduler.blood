@@ -88,6 +88,8 @@ pub struct Scheduler {
     priv size: Option<u64> = .None
     /// Only worker 0 may run: the file is small, or the server cannot serve ranges.
     priv solo: bool = false
+    /// The server refuses more than one connection, so the others wait until the address changes.
+    priv alone: bool = false
     priv ranges: bool = true
     priv concurrency: Concurrency
     priv budget: HedgeBudget
@@ -124,7 +126,9 @@ pub fn Scheduler.resume(options: SchedulerOptions, size: Option<u64>, move done:
 pub fn Scheduler.done(s: Scheduler) -> view SpanSet { s.done }
 
 /// What this download can tell the next one from the same host.
-pub fn Scheduler.learned(s: Scheduler) -> Option<Learned> { if s.solo { .None } else { s.concurrency.learned() } }
+pub fn Scheduler.learned(s: Scheduler) -> Option<Learned> {
+    if s.solo { .None } else if s.alone { .Some(Learned { workers: 1, refused: true }) } else { s.concurrency.learned() }
+}
 
 pub fn Scheduler.size(s: Scheduler) -> Option<u64> { s.size }
 
@@ -370,8 +374,9 @@ priv fn assign(mut s: Scheduler, thief: u64, free: Option<Span>, behind: Option<
     if free is .Some(gap) {
         let len = lease_len(s, gap.len(), thief_bps)
         // A leftover smaller than half a lease would cost another request for little work.
-        let cut = if s.solo || gap.len() <= len + len / 2 { gap.start } else { align_up(gap.end - len) }
-        start(mut s, thief, now_ns, Span { start: cut, end: gap.end }, .Owner, cut == gap.start && gap.end == size && s.solo, mut out)
+        let single = s.solo || s.alone
+        let cut = if single || gap.len() <= len + len / 2 { gap.start } else { align_up(gap.end - len) }
+        start(mut s, thief, now_ns, Span { start: cut, end: gap.end }, .Owner, cut == gap.start && gap.end == size && single, mut out)
         return true
     }
     if s.solo { return false }
@@ -429,7 +434,7 @@ priv fn fill(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     let .Some(size) = s.size else { return }
     if s.stage != .Running { return }
     if now_ns < s.retry_at_ns || now_ns < s.concurrency.blocked_until_ns() { return }
-    let target: u32 = if s.solo { 1 } else { s.concurrency.target() }
+    let target: u32 = if s.solo || s.alone { 1 } else { s.concurrency.target() }
     while s.active_workers() < target {
         let free = unclaimed(s, size)
         let behind = if free.is_some() { Option<u64>.None } else { slowest(s, now_ns) }
@@ -576,6 +581,35 @@ priv fn resume_work(mut s: Scheduler, now_ns: u64, mut out: Vec<Command>) {
     fill(mut s, now_ns, mut out)
 }
 
+/// The server refused this worker while it serves another one, as hosts do that allow one connection or one use of an
+/// address. Then the others go on alone, and an open-ended request takes its bytes back.
+priv fn go_on_alone(mut s: Scheduler, mut out: Vec<Command>) -> bool {
+    if s.stage != .Running || !s.workers.any({ w => w.role != .Idle && w.opened }) { return false }
+    s.alone = true
+    promote_hedges(mut s)
+    for i in 0..s.workers.len() {
+        let w = s.workers[i]
+        if w.role != .Owner || !w.opened || !w.open_ended || w.end >= w.requested_end { continue }
+        let end = free_until(s, i)
+        if end == w.end { continue }
+        s.workers[i].end = end
+        out.push(.Extend { worker: i.to_u32(), end })
+    }
+    true
+}
+
+/// How far worker `i` can go on after its end before it meets bytes that are there or that another worker fetches.
+priv fn free_until(s: Scheduler, i: u64) -> u64 {
+    let from = s.workers[i].end
+    let limit = s.workers[i].requested_end
+    for span in s.done.spans() { if span.end > from { limit = std.num.min(limit, std.num.max(span.start, from)) } }
+    for k in 0..s.workers.len() {
+        let w = s.workers[k]
+        if k != i && w.role != .Idle && w.end > from { limit = std.num.min(limit, std.num.max(w.pos, from)) }
+    }
+    limit
+}
+
 priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out: Vec<Command>) {
     let active = s.active_workers()
     let parting: Parting = match cause {
@@ -596,6 +630,7 @@ priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out
             retry(mut s, i, now_ns, cause, mut out)
         }
         .Expired => {
+            if go_on_alone(mut s, mut out) { return }
             cancel_all(mut s, now_ns, mut out)
             s.stage = .Refreshing
             out.push(.Refresh)
@@ -605,7 +640,7 @@ priv fn on_failed(mut s: Scheduler, i: u64, now_ns: u64, cause: Failure, mut out
             if status >= 500 {
                 s.concurrency.on_reset(now_ns, active)
                 retry(mut s, i, now_ns, cause, mut out)
-            } else {
+            } else if !go_on_alone(mut s, mut out) {
                 abort(mut s, now_ns, cause, mut out)
             }
         }
@@ -634,7 +669,10 @@ impl Policy for Scheduler {
     fn on(mut p: Scheduler, now_ns: u64, ev: Event, mut out: Vec<Command>) -> () {
         if p.stage == .Done { return }
         match ev {
-            .Begin => probe(mut p, now_ns, mut out)
+            .Begin => {
+                p.alone = false
+                probe(mut p, now_ns, mut out)
+            }
             .Opened { worker, size, ranges } => on_opened(mut p, worker.to_u64(), now_ns, size, ranges, mut out)
             .Received { worker, len } => on_received(mut p, worker.to_u64(), now_ns, len, mut out)
             .Finished { worker } => on_finished(mut p, worker.to_u64(), now_ns, mut out)

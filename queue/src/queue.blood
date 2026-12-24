@@ -253,12 +253,15 @@ pub fn Queue.refresh(
     true
 }
 
-/// The download that waits for a new address and gets one with `a`: the same file, started again from the same page.
+/// The download that waits for a new address and gets one with `a`: the same link, or the same file started again from
+/// the same page.
 pub fn Queue.expired_for(q: Queue, a: Addition) -> Option<i64> {
     let page = without_fragment(a.page_url)
-    if page.is_empty() { return .None }
     for e in q.entries {
-        if e.record.status != .NeedsRefresh || without_fragment(e.record.page_url) != page || e.record.film.is_empty() != a.film.is_none() { continue }
+        if e.record.status != .NeedsRefresh || e.record.film.is_empty() != a.film.is_none() { continue }
+        // The user has opened the refused link itself in the browser.
+        if without_fragment(e.record.source_url) == without_fragment(a.url) { return .Some(e.record.id) }
+        if page.is_empty() || without_fragment(e.record.page_url) != page { continue }
         let same = if a.film.is_some() {
             path_of(a.url) == path_of(e.record.source_url)
         } else {
@@ -943,6 +946,7 @@ priv fn job_of(q: Queue, e: Entry) -> download.Job {
         id: r.id.to_u64()
         url: r.source_url.clone()
         headers: with_defaults(q, e.headers)
+        page_url: r.page_url.clone()
         dir: r.dir.clone()
         name: if r.name.is_empty() { .None } else { .Some(r.name.clone()) }
     }

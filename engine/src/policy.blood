@@ -17,7 +17,7 @@ pub enum Failure {
     Reset
     /// `429`, `503` or `GOAWAY`: the host wants fewer or later requests.
     Busy { retry_after_ms: Option<u64> }
-    /// `403` or `410`: the signed URL needs a refresh.
+    /// `401`, `403` or `410`: the signed URL needs a refresh.
     Expired
     /// The validator no longer matches, so earlier bytes belong to another version of the file.
     Changed
@@ -50,6 +50,8 @@ pub enum Command {
     Start { worker: u32, span: Span, open_ended: bool }
     /// Move the end of the worker's current span back to `end`, at or after its position.
     Shrink { worker: u32, end: u64 }
+    /// Move the end of an open-ended request forward again to `end`, which its answer still covers.
+    Extend { worker: u32, end: u64 }
     Cancel { worker: u32 }
     /// Discard every byte written so far. New `Start`s follow.
     Restart

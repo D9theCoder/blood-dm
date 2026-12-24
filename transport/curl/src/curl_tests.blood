@@ -442,6 +442,41 @@ test "the wire request is exact, 1xx heads are skipped and a short body fails wi
 }
 
 /// Polls until request 0 has at least `events` events.
+test "a server whose HTTP/2 is broken gets HTTP/1.1 at once, and for every later request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork {
+                let seen: Vec<str> = []
+                seen.push(test_answer_once(listener, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")?)
+                for _ in 0..2u32 { seen.push(test_answer_once(listener, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab")?) }
+                seen
+            }
+            let s = CurlState {}
+            s.ctx = Native.open()
+            Native.test_http2(s.ctx, 1)
+            let batch = transport.Batch {}
+            let begun = std.sys.Clock.now()
+            for id in 0..2u64 {
+                let replies: Vec<TestReply> = [TestReply {}, TestReply {}]
+                curl_start(mut s, id, transport.Request { url: test_url(port) })
+                while !replies[id].done && replies[id].failed.is_none() {
+                    assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                    curl_poll(mut s, 100, mut batch)
+                    let _ = test_note(mut replies, [0, 0], batch)
+                }
+                assert replies[id].done && replies[id].status == 200 && replies[id].body_len == 2
+                assert Native.running(s.ctx, 0) == 0
+            }
+            curl_close(mut s)
+            let seen = server.join()?
+            assert seen[0].starts_with("PRI * HTTP/2.0") && seen[1].starts_with("GET /file HTTP/1.1") && seen[2].starts_with("GET /file HTTP/1.1")
+        }
+    }
+}
+
 priv fn test_until(mut replies: Vec<TestReply>, events: u64) needs { transport.Transport, std.sys.Clock } {
     let batch = transport.Batch {}
     let begun = std.sys.Clock.now()

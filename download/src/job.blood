@@ -7,6 +7,8 @@ pub struct Job {
     pub url: str
     /// Sent to the origin of `url` only, except for headers that carry no credentials.
     pub headers: Vec<engine.Header> = []
+    /// The web page with the link. Empty when nobody knows.
+    pub page_url: str = ""
     pub dir: str
     /// Replaces the name that the server suggests.
     pub name: Option<str> = .None

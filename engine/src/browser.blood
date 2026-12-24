@@ -1,0 +1,33 @@
+namespace engine
+
+/// Many servers refuse a request that names no browser.
+const BROWSER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+
+priv fn browser_has(headers: Vec<Header>, name: str) -> bool { headers.any({ h => std.text.eq_ignore_ascii_case(h.name, name) }) }
+
+/// The headers, and what every browser sends beside them. A header that is there stays as it is.
+pub fn with_browser_defaults(headers: Vec<Header>) -> Vec<Header> {
+    let out = headers.clone()
+    for (name, value) in [("User-Agent", BROWSER_AGENT), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9")] {
+        if !browser_has(headers, name) { out.push(Header { name: name.clone(), value: value.clone() }) }
+    }
+    out
+}
+
+/// For another try after a 403: servers that protect their files from links on other sites want to see a page of their
+/// own. `page_url` is where the link was, or empty. `.None` when the headers name a page already.
+pub fn with_referer(headers: Vec<Header>, url: str, page_url: str) -> Option<Vec<Header>> {
+    if browser_has(headers, "Referer") { return .None }
+    let to = parse_origin(url)?
+    let referer = origin_text(to)
+    // As browsers do it: the whole address for the same origin, only the origin for others, and nothing on the way from
+    // HTTPS to HTTP.
+    if parse_origin(page_url) is .Some(from) {
+        if from == to { referer = page_url[..page_url.find("#") ?? page_url.len()].clone() } else if from.scheme == "http" || to.scheme == "https" { referer = origin_text(from) }
+    }
+    let out = headers.clone()
+    out.push(Header { name: "Referer", value: referer })
+    .Some(out)
+}
+
+priv fn origin_text(o: Origin) -> str { meta_build_url(o, "/") }

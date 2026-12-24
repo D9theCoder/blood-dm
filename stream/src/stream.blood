@@ -628,11 +628,6 @@ priv fn lose(mut s: Stream, i: u64, now_ns: u64, cause: engine.Failure) needs { 
             stop(mut s, .Failed { reason: "the file changed on the server" })
             return
         }
-        // Video servers also answer so to an address that ended.
-        .Rejected { status } if status == 401 => {
-            stop(mut s, .NeedsRefresh)
-            return
-        }
         .Rejected { status } if status < 500 => {
             stop(mut s, .Failed { reason: s.last_error.clone() })
             return
@@ -671,6 +666,14 @@ priv fn header(head: transport.Head, name: str) -> Option<str> {
 priv fn on_head(mut s: Stream, i: u64, now_ns: u64, head: transport.Head) needs { transport.Transport, disk.Disk } {
     if head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308 {
         on_redirect(mut s, i, head)
+        return
+    }
+    if head.status == 403 && engine.with_referer(s.slots[i].headers, s.slots[i].url, "") is .Some(headers) {
+        // The next pieces come from the same place.
+        if engine.with_referer(s.job.headers, s.slots[i].url, "") is .Some(all) { s.job.headers = all }
+        transport.Transport.cancel(s.slots[i].request)
+        s.slots[i].headers = headers
+        request(mut s, i)
         return
     }
     let retry_ms: Option<u64> = .None
