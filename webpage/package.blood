@@ -1,0 +1,7 @@
+/// Finds videos, playlists and files in the text of a web page. Pure text in, no I/O.
+Package {
+    name: "webpage"
+    caps: []
+    deps: [Dep { name: "engine" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

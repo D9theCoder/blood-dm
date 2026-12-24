@@ -1,0 +1,153 @@
+namespace kit
+
+priv const DIR: str = "/data/tools"
+priv const SUM: str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
+priv const BASE: str = "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/"
+
+priv fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn serve(url: str, text: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page { url: url.clone(), body: bytes_of(text) })
+}
+
+priv fn serve_yt_dlp(program: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: "https://github.com/yt-dlp/yt-dlp/releases/latest"
+        status: 302
+        headers: [engine.Header { name: "Location", value: "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12" }]
+    })
+    serve("${BASE}SHA2-256SUMS", "bad line\n$SUM  yt-dlp.exe\n$SUM  yt-dlp_x86.exe\n")
+    serve("${BASE}yt-dlp.exe", program)
+}
+
+/// Runs to the end. `hash` is the answer for every file.
+priv fn drive(mut i: Installer, hash: str) -> Vec<Chore> needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let chores: Vec<Chore> = []
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    i.begin(batch.now_ns)
+    for _ in 0..5000 {
+        if i.ended() { break }
+        if i.chore() is .Some(chore) {
+            chores.push(chore.clone())
+            let result: Result<str, str> = match chore {
+                .Hash { .. } => .Ok(hash.clone())
+                .Unpack { archive, out } => {
+                    let stop = std.sync.Atomic.new<bool>(false)
+                    let done = try unpack(archive, out, stop)
+                    if done is .Err(e) { .Err("$e") } else { .Ok("") }
+                }
+            }
+            i.chore_done(batch.now_ns, result)
+            continue
+        }
+        let wait_ns = (i.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns)
+        transport.Transport.poll(std.num.min(wait_ns / 1_000_000 + 1, 100), mut batch)
+        for ev in batch.events { i.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        i.on_time(batch.now_ns)
+    }
+    chores
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+test "yt-dlp is installed with its version, and nothing else stays" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_yt_dlp("program")
+        let i = Installer.new(DIR, [.YtDlp], 5)
+        let chores = drive(mut i, SUM)
+        assert i.ended()
+        assert i.status().error == ""
+        assert chores.len() == 1
+        assert std.sys.Fs.read_text(tool_path(DIR, .YtDlp))? == "program"
+        assert installed(DIR) == Installed { yt_dlp: "2026.12.12" }
+        assert !there("$DIR/new")
+    }
+}
+
+test "the newest version is not loaded again" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_yt_dlp("program")
+        let first = Installer.new(DIR, [.YtDlp], 5)
+        let _ = drive(mut first, SUM)
+        let again = Installer.new(DIR, [.YtDlp], 6)
+        assert drive(mut again, SUM) == []
+        assert again.status().error == ""
+        assert transport.scripted.Script.seen().filter({ s => s.request.url.ends_with("yt-dlp.exe") }).len() == 1
+    }
+}
+
+test "a file with another hash is refused, and the old tool stays" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.write_text(tool_path(DIR, .YtDlp), "old")?
+        serve_yt_dlp("evil")
+        let i = Installer.new(DIR, [.YtDlp], 5)
+        let _ = drive(mut i, FFMPEG_SHA256)
+        assert i.ended()
+        assert i.status().error.contains("does not match its published checksum")
+        assert std.sys.Fs.read_text(tool_path(DIR, .YtDlp))? == "old"
+        assert installed(DIR) == Installed {}
+        assert !there("$DIR/new")
+    }
+}
+
+test "ffmpeg comes out of its archive" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let archive = zip.Archive.new()
+        archive.put("ffmpeg-9.1-essentials_build/README.txt", bytes_of("read me"), .Stored)?
+        archive.put("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", bytes_of("joins films"), .Deflated)?
+        transport.scripted.Script.page(transport.scripted.Page { url: FFMPEG_URL, body: archive.to_bytes() })
+        let i = Installer.new(DIR, [.Ffmpeg], 5)
+        let chores = drive(mut i, FFMPEG_SHA256)
+        assert i.status().error == ""
+        assert chores.len() == 2
+        assert std.sys.Fs.read_text(tool_path(DIR, .Ffmpeg))? == "joins films"
+        assert installed(DIR) == Installed { ffmpeg: FFMPEG_VERSION }
+        assert !there("$DIR/new")
+    }
+}
+
+test "an archive without the program is an error" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        transport.scripted.Script.page(transport.scripted.Page { url: FFMPEG_URL, body: zip.Archive.new().to_bytes() })
+        let i = Installer.new(DIR, [.Ffmpeg], 5)
+        let _ = drive(mut i, FFMPEG_SHA256)
+        assert i.status().error.contains("no /bin/ffmpeg.exe")
+    }
+}
+
+test "a server that does not know the version ends the installation with a reason" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let i = Installer.new(DIR, [.YtDlp, .Ffmpeg], 5)
+        let _ = drive(mut i, SUM)
+        assert i.ended()
+        assert !i.status().error.is_empty()
+        assert !there("$DIR/new")
+    }
+}
+
+test "stop leaves nothing unfinished behind" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_yt_dlp("program")
+        let i = Installer.new(DIR, [.YtDlp], 5)
+        i.begin(0)
+        i.stop()
+        assert i.ended()
+        i.chore_done(0, .Ok(SUM))
+        assert !there(tool_path(DIR, .YtDlp))
+        assert !there("$DIR/new")
+    }
+}
+
+test "only a plain version becomes a part of an address" {
+    assert version_in("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12") == .Some("2026.12.12")
+    assert version_in("https://github.com/yt-dlp/yt-dlp/releases/tag/../../x") == .None
+    assert version_in("https://github.com/login") == .None
+}
+
+test "a list of checksums is read by exact name" {
+    assert listed_sum("$SUM  yt-dlp_x86.exe\n", "yt-dlp.exe") == .None
+    assert listed_sum("$SUM *yt-dlp.exe\r\n", "yt-dlp.exe") == .Some(SUM)
+    assert listed_sum("zz  yt-dlp.exe\nä$SUM  yt-dlp.exe", "yt-dlp.exe") == .None
+}

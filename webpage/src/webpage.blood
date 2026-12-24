@@ -1,0 +1,463 @@
+namespace webpage
+
+/// How much of a page is worth reading. Players and playlists stand near its start.
+pub const MAX_PREFIX: u64 = 524_288
+
+priv const MAX_MEDIA: u64 = 20
+priv const MAX_LINKS: u64 = 40
+priv const MAX_ADDRESS: u64 = 8192
+priv const MAX_LABEL: u64 = 120
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Video
+    Audio
+    /// An HLS playlist or a DASH manifest.
+    Manifest
+    /// The player page of a video site inside this page.
+    Embed
+    File
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub url: str
+    pub kind: Kind
+    /// What the page calls it, or else the name of the file.
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub struct Scan {
+    pub title: str = ""
+    /// What the page itself plays, the best first.
+    pub media: Vec<Link> = []
+    /// Where the page sends the browser by itself.
+    pub forward: Option<str> = .None
+    /// Files that the page links to.
+    pub links: Vec<Link> = []
+}
+
+/// Something that the page plays, with its rank. The lowest is the best.
+priv struct Candidate {
+    link: Link
+    rank: u64
+}
+
+priv struct Reader {
+    base: str
+    title: str = ""
+    og_title: str = ""
+    forward: Option<str> = .None
+    found: Vec<Candidate> = []
+    links: Vec<Link> = []
+    /// An open `<a>` that leads to a file, and where its text starts.
+    anchor: Option<(str, u64)> = .None
+    /// The open `<video>` or `<audio>` only decorates the page.
+    decoration: bool = false
+}
+
+priv struct Attribute {
+    name: str
+    value: str
+}
+
+/// Finds what a page plays and which files it offers. `base` is the address that the page really has. `html` can end
+/// anywhere.
+pub fn scan(html: str, base: str) -> Scan {
+    let r = Reader { base: base.clone() }
+    let low = std.text.ascii_lower_str(html)
+    let at: u64 = 0
+    while at < html.len() {
+        let open = low.find_from("<", at) ?? break
+        if low[open..].starts_with("<!--") {
+            at = (low.find_from("-->", open + 4) ?? break) + 3
+            continue
+        }
+        let from = open + 1
+        let closing = from < low.len() && low.byte(from) == '/'
+        if closing { from += 1 }
+        let end = from
+        while end < low.len() && is_name_byte(low.byte(end)) { end += 1 }
+        if end == from {
+            at = open + 1
+            continue
+        }
+        let tag = low[from..end].clone()
+        if closing {
+            if tag == "a" { close_anchor(mut r, html, open) }
+            if tag == "video" || tag == "audio" { r.decoration = false }
+            at = end
+            continue
+        }
+        let (attributes, after) = read_attributes(html, end)
+        at = after
+        if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" {
+            let stop = low.find_from("</$tag", after) ?? low.len()
+            if tag == "title" && r.title.is_empty() { r.title = clean_text(html[after..stop]) }
+            if tag == "script" { read_script(mut r, attributes, html[after..stop]) }
+            at = stop
+            continue
+        }
+        read_tag(mut r, tag, attributes, after)
+    }
+    close_anchor(mut r, html, html.len())
+    finish(move r)
+}
+
+priv fn finish(move r: Reader) -> Scan {
+    let Reader { title, og_title, forward, found, links, .. } = move r
+    let media: Vec<Link> = []
+    for rank in 0..RANKS {
+        for c in found {
+            if c.rank == rank && media.len() < MAX_MEDIA && !media.any({ m => m.url == c.link.url }) { media.push(c.link.clone()) }
+        }
+    }
+    Scan { title: if og_title.is_empty() { title } else { og_title }, media, forward, links }
+}
+
+priv const RANKS: u64 = 8
+priv const RANK_PLAYLIST: u64 = 0
+priv const RANK_DATA: u64 = 1
+priv const RANK_PLAYER: u64 = 2
+priv const RANK_META: u64 = 3
+priv const RANK_SCRIPT_LIST: u64 = 4
+priv const RANK_SCRIPT_FILE: u64 = 5
+priv const RANK_AUDIO: u64 = 6
+priv const RANK_EMBED: u64 = 7
+
+priv fn is_name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == ':' }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+/// The attributes from `from` on, with names in lower case, and the place after the `>`.
+priv fn read_attributes(html: str, from: u64) -> (Vec<Attribute>, u64) {
+    let out: Vec<Attribute> = []
+    let at = from
+    while at < html.len() {
+        let b = html.byte(at)
+        if b == '>' { return (out, at + 1) }
+        if is_space(b) || b == '/' {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < html.len() && !is_space(html.byte(at)) && html.byte(at) != '=' && html.byte(at) != '>' && html.byte(at) != '/' { at += 1 }
+        // A lone `=` would otherwise stand still.
+        if at == start { at += 1 }
+        let name = std.text.ascii_lower_str(slice(html, start, at))
+        while at < html.len() && is_space(html.byte(at)) { at += 1 }
+        if at >= html.len() || html.byte(at) != '=' {
+            out.push(Attribute { name, value: "" })
+            continue
+        }
+        at += 1
+        while at < html.len() && is_space(html.byte(at)) { at += 1 }
+        if at >= html.len() { break }
+        let quote = html.byte(at)
+        let value_from = at
+        if quote == '"' || quote == '\'' {
+            value_from = at + 1
+            at = value_from
+            while at < html.len() && html.byte(at) != quote { at += 1 }
+        } else {
+            while at < html.len() && !is_space(html.byte(at)) && html.byte(at) != '>' { at += 1 }
+        }
+        out.push(Attribute { name, value: decode_entities(slice(html, value_from, at)) })
+        if at < html.len() && (quote == '"' || quote == '\'') { at += 1 }
+    }
+    (out, html.len())
+}
+
+/// The bounds stand beside ASCII signs, or at the end of the text.
+priv fn slice(text: str, from: u64, to: u64) -> str {
+    let a = text.floor_char_boundary(from)
+    let b = text.floor_char_boundary(to)
+    if a >= b { "" } else { text[a..b].clone() }
+}
+
+priv fn attribute(list: Vec<Attribute>, name: str) -> str {
+    for a in list { if a.name == name { return a.value.trim() } }
+    ""
+}
+
+priv fn has(list: Vec<Attribute>, name: str) -> bool { list.any({ a => a.name == name }) }
+
+priv fn read_tag(mut r: Reader, tag: str, list: Vec<Attribute>, after: u64) {
+    match tag {
+        "base" => if absolute(r.base, attribute(list, "href")) is .Some(url) { r.base = url }
+        "meta" => read_meta(mut r, list)
+        "video" | "audio" | "source" => read_player(mut r, tag, list)
+        "iframe" | "embed" => if absolute(r.base, attribute(list, "src")) is .Some(url) && is_player_page(url) {
+            add(mut r, url, .Embed, RANK_EMBED, attribute(list, "title"))
+        }
+        "a" => {
+            r.anchor = .None
+            let .Some(url) = absolute(r.base, attribute(list, "href")) else { return }
+            if kind_of(url, "").is_some() || has(list, "download") { r.anchor = .Some((url, after)) }
+        }
+        _ => ()
+    }
+}
+
+priv fn read_player(mut r: Reader, tag: str, list: Vec<Attribute>) {
+    if tag != "source" {
+        // A silent film in a loop without controls is wallpaper.
+        r.decoration = has(list, "muted") && has(list, "loop") && has(list, "autoplay") && !has(list, "controls")
+    }
+    if r.decoration { return }
+    for name in ["src", "data-src"] {
+        let address = attribute(list, name)
+        let .Some(url) = absolute(r.base, address) else { continue }
+        let declared = attribute(list, "type")
+        // `<source>` also stands in `<picture>`.
+        if tag == "source" && declared.starts_with("image/") { continue }
+        let kind = kind_of(url, declared) ?? (if tag == "video" { Kind.Video } else if tag == "audio" { Kind.Audio } else { continue })
+        if kind == .File { continue }
+        add(mut r, url, kind, if kind == .Manifest { RANK_PLAYLIST } else if kind == .Audio { RANK_AUDIO } else { RANK_PLAYER }, "")
+    }
+}
+
+priv fn read_meta(mut r: Reader, list: Vec<Attribute>) {
+    let content = attribute(list, "content")
+    if std.text.ascii_lower_str(attribute(list, "http-equiv")) == "refresh" {
+        if r.forward.is_none() { r.forward = refresh_target(r.base, content) }
+        return
+    }
+    let name = std.text.ascii_lower_str(attribute(list, "property"))
+    if name.is_empty() { name = std.text.ascii_lower_str(attribute(list, "name")) }
+    match name {
+        "og:title" => if r.og_title.is_empty() { r.og_title = clean_text(content) }
+        "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream" | "og:audio" | "og:audio:url" | "og:audio:secure_url" => {
+            let .Some(url) = absolute(r.base, content) else { return }
+            if is_player_page(url) {
+                add(mut r, url, .Embed, RANK_EMBED, "")
+                return
+            }
+            // Without a known ending this is often a player page and no file.
+            let kind = kind_of(url, "") ?? return
+            if kind == .File { return }
+            add(mut r, url, kind, if kind == .Manifest { RANK_PLAYLIST } else if kind == .Audio { RANK_AUDIO } else { RANK_META }, "")
+        }
+        _ => ()
+    }
+}
+
+/// `5; url=next.html`. A page that only loads itself again goes nowhere.
+priv fn refresh_target(base: str, content: str) -> Option<str> {
+    let at = std.text.ascii_lower_str(content).find("url=") ?? return .None
+    let text = content[at + 4..].trim()
+    if text.len() >= 2 && (text.byte(0) == '"' || text.byte(0) == '\'') {
+        text = text[1..].clone()
+        text = text[..text.find("\"") ?? text.find("'") ?? text.len()].clone()
+    }
+    let url = absolute(base, text)?
+    if url == (absolute(base, base) ?? "") { .None } else { .Some(url) }
+}
+
+priv fn read_script(mut r: Reader, list: Vec<Attribute>, text: str) {
+    if std.text.ascii_lower_str(attribute(list, "type")).contains("ld+json") { read_data(mut r, text) }
+    for (ending, rank) in [(".m3u8", RANK_SCRIPT_LIST), (".mpd", RANK_SCRIPT_LIST), (".mp4", RANK_SCRIPT_FILE), (".webm", RANK_SCRIPT_FILE)] {
+        let at: u64 = 0
+        let seen: u64 = 0
+        while seen < MAX_MEDIA {
+            let hit = text.find_from(ending, at) ?? break
+            seen += 1
+            at = hit + ending.len()
+            let raw = quoted_around(text, hit) ?? continue
+            let url = absolute(r.base, unescape(raw)) ?? continue
+            let kind = kind_of(url, "") ?? continue
+            add(mut r, url, kind, rank, "")
+        }
+    }
+}
+
+/// The text between the two quotes around `at`.
+priv fn quoted_around(text: str, at: u64) -> Option<str> {
+    let from = at
+    while from > 0 && !ends_address(text.byte(from - 1)) {
+        from -= 1
+        if at - from > MAX_ADDRESS { return .None }
+    }
+    if from == 0 { return .None }
+    let quote = text.byte(from - 1)
+    if quote != '"' && quote != '\'' && quote != '`' { return .None }
+    let to = at
+    while to < text.len() && !ends_address(text.byte(to)) {
+        to += 1
+        if to - from > MAX_ADDRESS { return .None }
+    }
+    if to == text.len() { return .None }
+    // In JSON inside a JSON text the quote itself has a backslash.
+    while to > from && text.byte(to - 1) == '\\' { to -= 1 }
+    .Some(slice(text, from, to))
+}
+
+priv fn ends_address(b: u8) -> bool { b == '"' || b == '\'' || b == '`' || b == '<' || b == '>' || is_space(b) }
+
+/// The `VideoObject` and `AudioObject` of schema.org.
+priv fn read_data(mut r: Reader, text: str) {
+    let low = std.text.ascii_lower_str(text)
+    if !low.contains("videoobject") && !low.contains("audioobject") { return }
+    for (key, rank) in [("\"contenturl\"", RANK_DATA), ("\"embedurl\"", RANK_EMBED)] {
+        let at: u64 = 0
+        while true {
+            let hit = low.find_from(key, at) ?? break
+            at = hit + key.len()
+            while at < text.len() && (is_space(text.byte(at)) || text.byte(at) == ':') { at += 1 }
+            if at >= text.len() || text.byte(at) != '"' { continue }
+            let end = at + 1
+            while end < text.len() && text.byte(end) != '"' { end += 1 }
+            let url = absolute(r.base, unescape(slice(text, at + 1, end))) ?? continue
+            at = end
+            if is_player_page(url) {
+                add(mut r, url, .Embed, RANK_EMBED, "")
+            } else if rank == RANK_DATA {
+                let kind = kind_of(url, "") ?? .Video
+                add(mut r, url, kind, if kind == .Manifest { RANK_PLAYLIST } else { rank }, "")
+            }
+        }
+    }
+}
+
+/// `\/` and `\u0026`, however often a script inside a script repeats the backslash.
+priv fn unescape(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.byte(at) != '\\' {
+            out.push_byte(raw.byte(at))
+            at += 1
+            continue
+        }
+        while at < raw.len() && raw.byte(at) == '\\' { at += 1 }
+        if at + 4 < raw.len() && raw.byte(at) == 'u' {
+            let code = hex_value(raw, at + 1, at + 5)
+            if code is .Some(c) && c > 0 && c < 128 {
+                out.push_byte(c.to_u8())
+                at += 5
+                continue
+            }
+            // A sign that no address has as it is.
+            out.push_byte('\\')
+        }
+    }
+    decode_entities(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn hex_value(text: str, from: u64, to: u64) -> Option<u64> {
+    let value: u64 = 0
+    if to > text.len() || from >= to || to - from > 8 { return .None }
+    for i in from..to {
+        let b = std.text.ascii_lower(text.byte(i))
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        value = value * 16 + digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// The entities that addresses and titles use. Others stay as they are.
+priv fn decode_entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let amp = text.find_from("&", at) ?? text.len()
+        out.push(text[at..amp])
+        if amp == text.len() { break }
+        let end = text.find_from(";", amp) ?? text.len()
+        let sign: Option<str> = if end - amp <= 10 { entity(text[amp + 1..end].clone()) } else { .None }
+        if sign is .Some(s) {
+            out.push(s)
+            at = end + 1
+        } else {
+            out.push("&")
+            at = amp + 1
+        }
+    }
+    out
+}
+
+priv fn entity(name: str) -> Option<str> {
+    match name {
+        "amp" => return .Some("&")
+        "quot" => return .Some("\"")
+        "apos" => return .Some("'")
+        "lt" => return .Some("<")
+        "gt" => return .Some(">")
+        "nbsp" => return .Some(" ")
+        _ => ()
+    }
+    if name.len() < 2 || name.byte(0) != '#' { return .None }
+    let code = if name.byte(1) == 'x' || name.byte(1) == 'X' { hex_value(name, 2, name.len())? } else { (try std.num.parse_u64(name[1..])).ok()? }
+    if code == 0 || code > 0x10ffff { return .None }
+    let out = ""
+    out.push_char(std.text.Char.check(code.to_u32())?)
+    .Some(out)
+}
+
+/// One line without tags.
+priv fn clean_text(raw: str) -> str {
+    let plain = std.bytes.Bytes.new()
+    let inside = false
+    let gap = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '<' { inside = true }
+        if inside || is_space(b) {
+            gap = true
+        } else {
+            if gap && !plain.is_empty() { plain.push_byte(' ') }
+            gap = false
+            plain.push_byte(b)
+        }
+        if b == '>' { inside = false }
+    }
+    let text = decode_entities(std.bytes.Bytes.into_str_lossy(move plain))
+    slice(text, 0, std.num.min(text.len(), MAX_LABEL)).trim()
+}
+
+priv fn close_anchor(mut r: Reader, html: str, end: u64) {
+    let open = std.mem.replace(mut r.anchor, .None)
+    let .Some((url, from)) = open else { return }
+    if r.links.len() >= MAX_LINKS || r.links.any({ l => l.url == url }) { return }
+    let label = clean_text(slice(html, from, std.num.min(end, from + 4096)))
+    let name = engine.filename_from_url(url) ?? ""
+    r.links.push(Link { kind: kind_of(url, "") ?? .File, label: if label.is_empty() { slice(name, 0, std.num.min(name.len(), MAX_LABEL)) } else { label }, url })
+}
+
+priv fn add(mut r: Reader, url: str, kind: Kind, rank: u64, label: str) {
+    if r.found.len() >= MAX_MEDIA * 4 || r.found.any({ c => c.link.url == url && c.rank <= rank }) { return }
+    let name = if label.is_empty() { engine.filename_from_url(url) ?? "" } else { label.clone() }
+    r.found.push(Candidate { link: Link { url: url.clone(), kind, label: slice(name, 0, std.num.min(name.len(), MAX_LABEL)) }, rank })
+}
+
+/// The whole web address of `text`. `.None` for other schemes, such as `blob:` and `javascript:`.
+priv fn absolute(base: str, text: str) -> Option<str> {
+    if text.is_empty() || text.len() > MAX_ADDRESS { return .None }
+    let url = engine.resolve_redirect(base, text)?
+    // Browsers accept spaces, but a request line does not.
+    .Some(url.replace(" ", "%20"))
+}
+
+/// What an address leads to, by the type that the page declares or by its ending.
+priv fn kind_of(url: str, declared: str) -> Option<Kind> {
+    let kind = std.text.ascii_lower_str(declared)
+    if kind.contains("mpegurl") || kind.contains("dash+xml") { return .Some(.Manifest) }
+    let name = std.text.ascii_lower_str(engine.filename_from_url(url) ?? "")
+    let dot = (try std.text.rfind(name, ".")).ok()
+    // Scripts also hold a lone ending, to compare names with it.
+    if dot is .Some(at) && at > 0 {
+        match name[at + 1..].clone() {
+            "m3u8" | "mpd" => return .Some(.Manifest)
+            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi" | "ogv" | "flv" | "wmv" | "mpg" | "mpeg" => return .Some(.Video)
+            "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "wav" | "wma" => return .Some(.Audio)
+            "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "img" | "exe" | "msi" | "msix" | "apk" | "dmg"
+                | "pkg" | "deb" | "rpm" | "appimage" | "jar" | "pdf" | "epub" | "mobi" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
+                | "csv" | "torrent" | "srt" | "vtt" | "ass" | "psd" | "ttf" | "otf" | "bin" => return .Some(.File)
+            _ => ()
+        }
+    }
+    if kind.starts_with("video/") { return .Some(.Video) }
+    if kind.starts_with("audio/") { .Some(.Audio) } else { .None }
+}

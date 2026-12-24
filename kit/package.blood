@@ -1,0 +1,15 @@
+/// Installs yt-dlp.exe and ffmpeg.exe into the folder of the app. The owner gives it the transport's events, the time
+/// and a thread for slow work.
+Package {
+    name: "kit"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "disk" }
+        Dep { name: "download" }
+        Dep { name: "engine" }
+        Dep { name: "transport" }
+        Dep { name: "zip", source: .Blood }
+    ]
+    test_deps: [Dep { name: "transport.scripted" }]
+    test_caps: [.Fs]
+}

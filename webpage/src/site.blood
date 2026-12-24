@@ -1,0 +1,111 @@
+namespace webpage
+
+priv fn host_of(url: str) -> str { if engine.parse_origin(url) is .Some(o) { o.host } else { "" } }
+
+/// `site` itself or a part of it, such as `m.site`.
+priv fn belongs_to(host: str, site: str) -> bool { host == site || host.ends_with(".$site") }
+
+/// The path without the query, in its own case.
+priv fn path_of(url: str) -> str {
+    let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    let from = (url[..end].find("://") ?? return "") + 3
+    let slash = url[from..end].find("/") ?? return ""
+    url[from + slash..end].clone()
+}
+
+priv fn query_of(url: str) -> str {
+    let end = url.find("#") ?? url.len()
+    let from = url[..end].find("?") ?? return ""
+    url[from + 1..end].clone()
+}
+
+priv fn parameter(url: str, name: str) -> str {
+    for part in query_of(url).split("&") { if part.starts_with("$name=") { return part[name.len() + 1..].clone() } }
+    ""
+}
+
+/// Letters, digits, `-` and `_`, as the ids of these sites are.
+priv fn is_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn is_youtube(host: str) -> bool { belongs_to(host, "youtube.com") || host == "youtu.be" || belongs_to(host, "youtube-nocookie.com") }
+
+/// Whether yt-dlp gives far more than the text of the page, which has one small version of the video at best.
+pub fn is_video_site(url: str) -> bool {
+    let host = host_of(url)
+    if is_youtube(host) { return true }
+    for site in [
+        "vimeo.com", "twitch.tv", "tiktok.com", "twitter.com", "x.com", "bilibili.com", "b23.tv", "dailymotion.com", "dai.ly"
+        "facebook.com", "fb.watch", "instagram.com", "reddit.com", "redd.it", "soundcloud.com", "nicovideo.jp", "rumble.com"
+        "odysee.com", "streamable.com", "kick.com", "vk.com", "ok.ru", "rutube.ru", "ted.com", "bandcamp.com"
+    ] {
+        if belongs_to(host, site) { return true }
+    }
+    false
+}
+
+/// The page of one video, as players stand inside other pages.
+priv fn is_player_page(url: str) -> bool {
+    let host = host_of(url)
+    let path = path_of(url)
+    if is_youtube(host) { return path.starts_with("/embed/") || path == "/watch" || path.starts_with("/shorts/") || path.starts_with("/v/") }
+    (host == "player.vimeo.com" && path.starts_with("/video/")) || (belongs_to(host, "dailymotion.com") && path.contains("/embed/"))
+        || (host == "geo.dailymotion.com") || host == "player.twitch.tv" || host == "clips.twitch.tv"
+        || host == "player.bilibili.com" || (belongs_to(host, "streamable.com") && path.len() > 1)
+}
+
+/// A YouTube address for one video without the playlist around it. Other addresses stay as they are.
+pub fn single_video(url: str) -> str {
+    let host = host_of(url)
+    if !is_youtube(host) { return url.clone() }
+    let path = path_of(url)
+    let id = ""
+    if host == "youtu.be" { id = path[std.num.min(1u64, path.len())..].clone() }
+    if path == "/watch" { id = parameter(url, "v") }
+    for start in ["/embed/", "/v/"] { if path.starts_with(start) { id = path[start.len()..].clone() } }
+    // `/embed/videoseries?list=...` plays a list.
+    if !is_id(id) || id == "videoseries" { return url.clone() }
+    "https://www.youtube.com/watch?v=$id"
+}
+
+/// A YouTube address that names many videos and not one of them.
+pub fn is_playlist(url: str) -> bool {
+    if !is_youtube(host_of(url)) { return false }
+    let path = path_of(url)
+    if path == "/playlist" || path == "/embed/videoseries" { return true }
+    if path == "/watch" { return parameter(url, "v").is_empty() && !parameter(url, "list").is_empty() }
+    path.starts_with("/@") || path.starts_with("/channel/") || path.starts_with("/c/") || path.starts_with("/user/")
+}
+
+/// The address of the file behind a page that only shows it. `.None` when `url` is no such page.
+pub fn direct_link(url: str) -> Option<str> {
+    let host = host_of(url)
+    let path = path_of(url)
+    if host == "www.dropbox.com" || host == "dropbox.com" {
+        if !path.starts_with("/s/") && !path.starts_with("/scl/fi/") { return .None }
+        let kept: Vec<str> = []
+        for part in query_of(url).split("&") { if !part.is_empty() && !part.starts_with("dl=") && !part.starts_with("raw=") { kept.push(part.clone()) } }
+        kept.push("dl=1")
+        let direct = "https://www.dropbox.com$path?${std.text.join(kept, "&")}"
+        return if direct == url { .None } else { .Some(direct) }
+    }
+    if host == "drive.google.com" {
+        let id = if path.starts_with("/file/d/") {
+            let rest = path["/file/d/".len()..].clone()
+            rest[..rest.find("/") ?? rest.len()].clone()
+        } else if path == "/open" { parameter(url, "id") } else { "" }
+        return if is_id(id) { .Some("https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t") } else { .None }
+    }
+    if host == "github.com" {
+        let parts = path.split("/")
+        if parts.len() < 6 || parts[3] != "blob" { return .None }
+        return .Some("https://github.com${path.replace("/${parts[1]}/${parts[2]}/blob/", "/${parts[1]}/${parts[2]}/raw/")}")
+    }
+    .None
+}

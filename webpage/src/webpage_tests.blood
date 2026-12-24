@@ -1,0 +1,130 @@
+namespace webpage
+
+priv const PAGE: str = "https://site.example/watch/page.html?x=1"
+
+priv fn media_of(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in scan(html, PAGE).media {
+        let kind = match m.kind {
+            .Video => "Video"
+            .Audio => "Audio"
+            .Manifest => "Manifest"
+            .Embed => "Embed"
+            .File => "File"
+        }
+        out.push("$kind ${m.url}")
+    }
+    out
+}
+
+test "a player and its sources are found, the playlist first" {
+    let html = "<title>My &amp; film</title><video poster='p.jpg'><source src='low.mp4' type=\"video/mp4\"><source src=/hd/master.m3u8 type=application/x-mpegURL></video>"
+    assert scan(html, PAGE).title == "My & film"
+    assert media_of(html) == ["Manifest https://site.example/hd/master.m3u8", "Video https://site.example/watch/low.mp4"]
+}
+
+test "sources without an ending count by their type, pictures do not" {
+    assert media_of("<video><source src=\"/get?id=5&amp;q=1\" type='video/webm'></video>") == ["Video https://site.example/get?id=5&q=1"]
+    assert media_of("<picture><source srcset='a.webp' src='a.mp4' type='image/webp'></picture>") == []
+    assert media_of("<audio src='song.ogg'></audio>") == ["Audio https://site.example/watch/song.ogg"]
+}
+
+test "wallpaper films, blobs and scripts are no videos" {
+    assert media_of("<video muted loop autoplay src='bg.mp4'></video>") == []
+    assert media_of("<video muted loop autoplay><source src='bg.mp4'></video><video src='real.mp4'></video>") == ["Video https://site.example/watch/real.mp4"]
+    assert media_of("<video src='blob:https://site.example/1'></video><video src='javascript:x.mp4'></video>") == []
+}
+
+test "meta tags give the film and the title" {
+    let html = "<title>Site</title><meta property=og:title content='Film One'><meta property='og:video' content='https://cdn.example/a.mp4'><meta name='twitter:player:stream' content='https://cdn.example/b.webm'><meta property='og:video:url' content='https://site.example/player/5'>"
+    assert scan(html, PAGE).title == "Film One"
+    assert media_of(html) == ["Video https://cdn.example/a.mp4", "Video https://cdn.example/b.webm"]
+}
+
+test "structured data gives the address with its escapes" {
+    let html = "<script type='application/ld+json'>{\"@type\":\"VideoObject\",\"contentUrl\" : \"https:\\/\\/cdn.example\\/v?id=1\\u0026t=2\",\"embedUrl\":\"https://www.youtube.com/embed/abc\"}</script>"
+    assert media_of(html) == ["Video https://cdn.example/v?id=1&t=2", "Embed https://www.youtube.com/embed/abc"]
+    assert media_of("<script type='application/ld+json'>{\"@type\":\"Article\",\"contentUrl\":\"https://cdn.example/v\"}</script>") == []
+}
+
+test "playlists inside scripts are found, also in JSON inside JSON" {
+    assert media_of("<script>player({file:'https://cdn.example/a/master.m3u8?t=1&u=2'})</script>") == ["Manifest https://cdn.example/a/master.m3u8?t=1&u=2"]
+    assert media_of("<script>x = \"{\\\"hls\\\":\\\"https:\\\\/\\\\/cdn.example\\\\/b.m3u8\\\"}\"</script>") == ["Manifest https://cdn.example/b.m3u8"]
+    assert media_of("<script>var a = '/v/film.mpd', b = \"/v/film.mp4\"; if (x.endsWith('.m3u8')) {}</script>") == ["Manifest https://site.example/v/film.mpd", "Video https://site.example/v/film.mp4"]
+}
+
+test "players of video sites are embeds, other frames are not" {
+    let html = "<iframe src='//www.youtube.com/embed/aqz-KE-bpKQ?rel=0' title='Bunny'></iframe><iframe src='https://ads.example/x'></iframe>"
+    let s = scan(html, PAGE)
+    assert s.media == [Link { url: "https://www.youtube.com/embed/aqz-KE-bpKQ?rel=0", kind: .Embed, label: "Bunny" }]
+}
+
+test "files that the page links to come with their names" {
+    let html = "<a href='/f/setup.zip'><b>Get</b> it\n now</a><a href='about.html'>About</a><a href='doc.pdf'></a><a href='/f/setup.zip'>again</a><a download href='/get/5'>Data</a><a href='mailto:a@b.example'>x.zip</a>"
+    assert scan(html, PAGE).links == [
+        Link { url: "https://site.example/f/setup.zip", kind: .File, label: "Get it now" }
+        Link { url: "https://site.example/watch/doc.pdf", kind: .File, label: "doc.pdf" }
+        Link { url: "https://site.example/get/5", kind: .File, label: "Data" }
+    ]
+}
+
+test "a refresh sends the page on, and to itself it does not" {
+    assert scan("<meta http-equiv='Refresh' content='0; URL=/get/file.zip'>", PAGE).forward == .Some("https://site.example/get/file.zip")
+    assert scan("<meta http-equiv=refresh content=\"3;url='next'\">", PAGE).forward == .Some("https://site.example/watch/next")
+    assert scan("<meta http-equiv=refresh content=30>", PAGE).forward == .None
+    assert scan("<meta http-equiv=refresh content='5;url=$PAGE'>", PAGE).forward == .None
+}
+
+test "comments and base count, in any case" {
+    assert media_of("<!-- <video src='no.mp4'></video> --><BASE HREF='https://cdn.example/x/'><VIDEO SRC=yes.mp4></VIDEO>") == ["Video https://cdn.example/x/yes.mp4"]
+}
+
+priv fn all_are_web(s: Scan) -> bool {
+    for l in s.media { if !l.url.starts_with("https://") { return false } }
+    for l in s.links { if !l.url.starts_with("https://") { return false } }
+    true
+}
+
+test "text that ends or breaks anywhere is no problem" {
+    let html = "<title>Ä film</title><video src='a.mp4'><meta property='og:title' content='\"é&#x1F600;&#0;&bad'><a href='ü.zip'>Ü</a><script>'x.m3u8'</script><!-- end"
+    for i in 0..html.len() + 1 {
+        if html.is_char_boundary(i) { assert all_are_web(scan(html[..i].clone(), PAGE)) }
+    }
+    for odd in ["<", "</", "<a", "<a =", "<a ='", "<a href", "<a href=", "<>", "< a>", "&;&#;&#x;", "<script", "<script>\\u00", "<meta content='url='>"] { assert all_are_web(scan(odd, PAGE)) }
+}
+
+test "many files give a short list" {
+    let html = ""
+    for i in 0..500 { html.push("<a href='$i.zip'>$i</a><video src='$i.mp4'></video>") }
+    let s = scan(html, PAGE)
+    assert s.links.len() == MAX_LINKS
+    assert s.media.len() == MAX_MEDIA
+}
+
+test "video sites are known by their host only" {
+    for url in ["https://www.youtube.com/watch?v=a", "https://youtu.be/a", "https://m.youtube.com/", "https://vimeo.com/1", "https://X.com/a/status/1"] { assert is_video_site(url) }
+    for url in ["https://youtube.com.evil.example/watch?v=a", "https://notyoutube.com/", "https://site.example/?u=youtube.com", "https://netflix.example/x.com"] { assert !is_video_site(url) }
+}
+
+test "one video of a list stays one video" {
+    assert single_video("https://www.youtube.com/watch?list=PL1&v=aqz-KE-bpKQ&index=3") == "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+    assert single_video("https://youtu.be/aqz-KE-bpKQ?si=x") == "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+    assert single_video("https://www.youtube-nocookie.com/embed/abc") == "https://www.youtube.com/watch?v=abc"
+    assert single_video("https://www.youtube.com/shorts/abc") == "https://www.youtube.com/shorts/abc"
+    assert single_video("https://site.example/watch?v=1&list=2") == "https://site.example/watch?v=1&list=2"
+}
+
+test "lists and channels are no single video" {
+    for url in ["https://www.youtube.com/playlist?list=PL1", "https://www.youtube.com/watch?list=PL1", "https://www.youtube.com/@name/videos", "https://www.youtube.com/embed/videoseries?list=PL1"] { assert is_playlist(url) }
+    for url in ["https://www.youtube.com/watch?v=a&list=PL1", "https://youtu.be/a", "https://site.example/playlist?list=1"] { assert !is_playlist(url) }
+}
+
+test "share pages lead to their files" {
+    assert direct_link("https://www.dropbox.com/scl/fi/ab/film.mp4?rlkey=k&dl=0") == .Some("https://www.dropbox.com/scl/fi/ab/film.mp4?rlkey=k&dl=1")
+    assert direct_link("https://www.dropbox.com/s/ab/film.mp4") == .Some("https://www.dropbox.com/s/ab/film.mp4?dl=1")
+    assert direct_link("https://www.dropbox.com/s/ab/film.mp4?dl=1") == .None
+    assert direct_link("https://drive.google.com/file/d/1AbC_-9/view?usp=sharing") == .Some("https://drive.usercontent.google.com/download?id=1AbC_-9&export=download&confirm=t")
+    assert direct_link("https://github.com/a/b/blob/main/x/blob/app.zip") == .Some("https://github.com/a/b/raw/main/x/blob/app.zip")
+    assert direct_link("https://github.com/a/b") == .None
+    assert direct_link("https://dropbox.com.evil.example/s/ab/f?dl=0") == .None
+}

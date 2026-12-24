@@ -1,0 +1,91 @@
+namespace kit
+
+@derive(Copy, Eq, Show)
+pub enum Tool { YtDlp, Ffmpeg }
+
+/// The versions that this app installed. Empty for a tool that it did not install.
+@derive(Eq, Show)
+pub struct Installed {
+    pub yt_dlp: str = ""
+    pub ffmpeg: str = ""
+}
+
+/// What the folder of the tools remembers about one of them.
+@derive(Eq, Show, std.Json)
+priv struct Note {
+    version: str = ""
+    /// Of the file that was downloaded.
+    sha256: str = ""
+}
+
+/// Redirects to the page of the newest version.
+priv const YT_DLP_LATEST: str = "https://github.com/yt-dlp/yt-dlp/releases/latest"
+priv const YT_DLP_BASE: str = "https://github.com/yt-dlp/yt-dlp/releases/download/"
+priv const YT_DLP_SUMS: str = "SHA2-256SUMS"
+priv const YT_DLP_FILE: str = "yt-dlp.exe"
+
+/// This version is pinned: the publisher keeps numbered releases, and the hash is in the program. A newer one comes
+/// with an update of blood-dm.
+priv const FFMPEG_VERSION: str = "9.1"
+priv const FFMPEG_URL: str = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+priv const FFMPEG_SHA256: str = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+
+priv fn tool_file(tool: Tool) -> str {
+    match tool {
+        .YtDlp => "yt-dlp.exe"
+        .Ffmpeg => "ffmpeg.exe"
+    }
+}
+
+/// Where the installer puts `tool`, there or not.
+pub fn tool_path(folder: str, tool: Tool) -> str { std.path.join(folder, tool_file(tool)) }
+
+priv fn note_path(folder: str, tool: Tool) -> str { std.path.join(folder, "${tool_file(tool)}.json") }
+
+/// `.None` when the tool or the note about it is missing.
+priv fn read_note(folder: str, tool: Tool) -> Option<Note> needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(tool_path(folder, tool))).ok() ?? false) { return .None }
+    let text = (try std.sys.Fs.read_text(note_path(folder, tool))).ok()?
+    (try std.json.decode<Note>(text)).ok()
+}
+
+pub fn installed(folder: str) -> Installed needs { std.sys.Fs } {
+    Installed {
+        yt_dlp: if read_note(folder, .YtDlp) is .Some(n) { n.version } else { "" }
+        ffmpeg: if read_note(folder, .Ffmpeg) is .Some(n) { n.version } else { "" }
+    }
+}
+
+/// The SHA-256 of the file `name` in a list with lines of the form `hash  name`.
+priv fn listed_sum(list: str, name: str) -> Option<str> {
+    for line in list.lines() {
+        let text = line.trim()
+        if text.len() < 66 || !is_sum(text[..std.text.floor_char_boundary(text, 64)].clone()) { continue }
+        let rest = text[64..].trim()
+        // `*` stands for a file that was read as bytes.
+        if rest == name || rest == "*$name" { return .Some(std.text.ascii_lower_str(text[..64].clone())) }
+    }
+    .None
+}
+
+priv fn is_sum(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let b = std.text.ascii_lower(text.byte(i))
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// `2026.12.12` for `https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12`. It becomes a part of an address, so
+/// nothing but digits and dots gets through.
+priv fn version_in(address: str) -> Option<str> {
+    let at = address.find("/releases/tag/") ?? return .None
+    let version = address[at + "/releases/tag/".len()..].trim()
+    if version.is_empty() || version.len() > 32 { return .None }
+    for i in 0..version.len() {
+        let b = version.byte(i)
+        if b != '.' && !(b >= '0' && b <= '9') { return .None }
+    }
+    .Some(version)
+}

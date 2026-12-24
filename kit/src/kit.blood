@@ -1,0 +1,322 @@
+namespace kit
+
+/// Unfinished files live here, below the folder of the tools, and nothing in it outlives an installation.
+priv const WORK: str = "new"
+priv const FEW: u32 = 4
+/// The question for the newest version. A download counts its own requests from 1, so this number is free.
+priv const QUESTION: u64 = 0xffff_ffff
+priv const LANE_BITS: u64 = 32
+priv const ANSWER_NS: u64 = 15_000_000_000
+priv const MAX_TRIES: u32 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Asks which version is the newest.
+    Listing
+    Downloading
+    /// Compares the hash.
+    Checking
+    Unpacking
+}
+
+/// What the window shows.
+@derive(Eq, Show)
+pub struct Status {
+    pub running: bool = false
+    pub tool: Tool = .YtDlp
+    pub step: Step = .Listing
+    pub done: u64 = 0
+    pub size: Option<u64> = .None
+    /// Why the installation ended without all tools. Empty when it did not.
+    pub error: str = ""
+}
+
+/// Slow work that the owner carries out on another thread, see `Installer.chore`.
+@derive(Eq, Show)
+pub enum Chore {
+    /// The SHA-256 of a file in lower-case hex digits.
+    Hash { path: str }
+    /// See `unpack`.
+    Unpack { archive: str, out: str }
+}
+
+/// Installs or updates tools, one after the other. The owner passes in the transport's events and the time, as with
+/// `download.Download`, whose numbers must not have the same `lane`.
+pub struct Installer {
+    priv folder: str
+    priv tools: Vec<Tool>
+    priv lane: u32
+    /// Place in `tools`.
+    priv at: u64 = 0
+    priv step: Step = .Listing
+    /// None or one. As a list, it can change in place.
+    priv downloads: Vec<download.Download<engine.Scheduler>> = []
+    /// Until when the server may take to name the newest version. `.None`: no such question is open.
+    priv answer_by_ns: Option<u64> = .None
+    priv tries: u32 = 0
+    priv chore: Option<Chore> = .None
+    /// A chore is on its way, so that a late answer to nothing counts for nothing.
+    priv waits: bool = false
+    /// What the current tool must be.
+    priv want: Note = Note {}
+    priv archive: str = ""
+    priv error: str = ""
+    priv ended: bool = false
+}
+
+pub fn Installer.new(folder: str, tools: Vec<Tool>, lane: u32) -> Installer { Installer { folder: folder.clone(), tools: tools.clone(), lane } }
+
+/// Whether a transport event with this request number belongs here.
+pub fn Installer.owns(i: Installer, id: u64) -> bool { id >> LANE_BITS == i.lane.to_u64() }
+
+pub fn Installer.ended(i: Installer) -> bool { i.ended }
+
+pub fn Installer.status(i: Installer) -> Status {
+    let s = Status { running: !i.ended, step: i.step, error: i.error.clone() }
+    if i.at < i.tools.len() { s.tool = i.tools[i.at] }
+    if i.step == .Downloading {
+        for d in i.downloads {
+            s.done = d.policy().done().total()
+            s.size = d.size()
+        }
+    }
+    s
+}
+
+/// When `on_time` is needed next, if at all.
+pub fn Installer.deadline_ns(i: Installer) -> Option<u64> {
+    for d in i.downloads { return d.deadline_ns() }
+    i.answer_by_ns
+}
+
+/// Work for another thread, once. Its result goes to `chore_done`.
+pub fn Installer.chore(mut i: Installer) -> Option<Chore> { std.mem.replace(mut i.chore, .None) }
+
+pub fn Installer.begin(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    clear_work(i)
+    let made = try std.sys.Fs.make_dir_all(std.path.join(i.folder, WORK))
+    if made is .Err(e) {
+        give_up(mut i, "cannot write to ${i.folder}: ${e.kind.message()}")
+        return
+    }
+    next_tool(mut i, now_ns)
+}
+
+pub fn Installer.on_event(mut i: Installer, now_ns: u64, ev: transport.Event, data: [u8]) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if i.ended { return }
+    if i.answer_by_ns.is_some() {
+        on_answer(mut i, now_ns, ev)
+        return
+    }
+    for d in mut i.downloads { d.on_event(now_ns, ev, data) }
+    after_download(mut i, now_ns)
+}
+
+pub fn Installer.on_time(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if i.ended { return }
+    if i.answer_by_ns is .Some(at) && now_ns >= at { ask_again(mut i, now_ns, "the server took too long to answer") }
+    for d in mut i.downloads { d.on_time(now_ns) }
+    after_download(mut i, now_ns)
+}
+
+/// `result` is the hash for `Chore.Hash` and any text for `Chore.Unpack`, or why it did not work.
+pub fn Installer.chore_done(mut i: Installer, now_ns: u64, result: Result<str, str>) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if i.ended || !i.waits { return }
+    i.waits = false
+    let text = match result {
+        .Ok(t) => t.clone()
+        .Err(reason) => {
+            give_up(mut i, reason)
+            return
+        }
+    }
+    if i.step == .Unpacking {
+        put_in_place(mut i, now_ns, work_path(i, "ffmpeg.exe"))
+        return
+    }
+    if std.text.ascii_lower_str(text.trim()) != i.want.sha256 {
+        give_up(mut i, "the downloaded ${tool_name(i.tools[i.at])} does not match its published checksum")
+        return
+    }
+    if i.tools[i.at] == .YtDlp {
+        put_in_place(mut i, now_ns, i.archive.clone())
+        return
+    }
+    i.step = .Unpacking
+    ask(mut i, .Unpack { archive: i.archive.clone(), out: work_path(i, "ffmpeg.exe") })
+}
+
+/// Ends the work and removes what is unfinished. Tools that are complete stay.
+pub fn Installer.stop(mut i: Installer) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if !i.ended { give_up(mut i, "stopped") }
+}
+
+priv fn tool_name(tool: Tool) -> str {
+    match tool {
+        .YtDlp => "yt-dlp"
+        .Ffmpeg => "ffmpeg"
+    }
+}
+
+priv fn work_path(i: Installer, name: str) -> str { std.path.join(std.path.join(i.folder, WORK), name) }
+
+priv fn ask(mut i: Installer, move chore: Chore) {
+    i.chore = .Some(move chore)
+    i.waits = true
+}
+
+priv fn clear_work(i: Installer) needs { std.sys.Fs } {
+    // What cannot go now goes with the next installation.
+    let _ = (try std.sys.Fs.remove_tree(std.path.join(i.folder, WORK))).is_ok()
+}
+
+priv fn give_up(mut i: Installer, reason: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    i.error = reason.clone()
+    finish(mut i)
+}
+
+priv fn finish(mut i: Installer) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    end_question(mut i)
+    for d in mut i.downloads { if d.ended().is_none() { d.pause() } }
+    i.downloads.clear()
+    i.chore = .None
+    i.waits = false
+    i.ended = true
+    clear_work(i)
+}
+
+priv fn next_tool(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if i.at >= i.tools.len() {
+        finish(mut i)
+        return
+    }
+    match i.tools[i.at] {
+        .YtDlp => {
+            i.step = .Listing
+            i.want = Note {}
+            i.tries = 0
+            ask_version(mut i, now_ns)
+        }
+        .Ffmpeg => {
+            i.want = Note { version: FFMPEG_VERSION, sha256: FFMPEG_SHA256 }
+            if is_current(i) { skip(mut i, now_ns) } else {
+                i.step = .Downloading
+                fetch(mut i, now_ns, FFMPEG_URL, "ffmpeg.zip")
+            }
+        }
+    }
+}
+
+priv fn question_id(i: Installer) -> u64 { (i.lane.to_u64() << LANE_BITS) | QUESTION }
+
+priv fn ask_version(mut i: Installer, now_ns: u64) needs { transport.Transport } {
+    i.answer_by_ns = .Some(now_ns.saturating_add(ANSWER_NS))
+    transport.Transport.start(question_id(i), transport.Request { url: YT_DLP_LATEST })
+}
+
+priv fn end_question(mut i: Installer) needs { transport.Transport } {
+    if i.answer_by_ns.is_some() { transport.Transport.cancel(question_id(i)) }
+    i.answer_by_ns = .None
+}
+
+priv fn ask_again(mut i: Installer, now_ns: u64, reason: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    end_question(mut i)
+    i.tries += 1
+    if i.tries >= MAX_TRIES { give_up(mut i, reason) } else { ask_version(mut i, now_ns) }
+}
+
+/// Only the redirect counts: it names the version, and nothing behind it is loaded.
+priv fn on_answer(mut i: Installer, now_ns: u64, ev: transport.Event) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    match ev {
+        .Head { id, head } if id == question_id(i) => {
+            end_question(mut i)
+            for h in head.headers {
+                if !std.text.eq_ignore_ascii_case(h.name, "location") { continue }
+                let .Some(version) = version_in(h.value) else { continue }
+                i.want = Note { version }
+                fetch(mut i, now_ns, "$YT_DLP_BASE${i.want.version}/$YT_DLP_SUMS", YT_DLP_SUMS)
+                return
+            }
+            give_up(mut i, "the server answered HTTP ${head.status}")
+        }
+        .Failed { id, error } if id == question_id(i) => {
+            // The request is over already.
+            i.answer_by_ns = .None
+            ask_again(mut i, now_ns, if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() })
+        }
+        _ => ()
+    }
+}
+
+priv fn is_current(i: Installer) -> bool needs { std.sys.Fs } {
+    if read_note(i.folder, i.tools[i.at]) is .Some(note) { note.sha256 == i.want.sha256 } else { false }
+}
+
+priv fn skip(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    i.at += 1
+    next_tool(mut i, now_ns)
+}
+
+priv fn fetch(mut i: Installer, now_ns: u64, url: str, name: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let job = download.Job { id: i.at + 1, url: url.clone(), dir: std.path.join(i.folder, WORK), name: .Some(name.clone()) }
+    let options = engine.SchedulerOptions { concurrency: engine.ConcurrencyOptions { min: 1, start: 2, max: FEW } }
+    let policy = engine.Scheduler.resume(options, .None, engine.SpanSet.new())
+    let d = download.Download.new(move job, move policy, i.lane)
+    d.begin(now_ns)
+    i.downloads.clear()
+    i.downloads.push(move d)
+    after_download(mut i, now_ns)
+}
+
+/// The download may have ended.
+priv fn after_download(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if i.downloads.is_empty() { return }
+    let .Some(end) = i.downloads[0].ended() else { return }
+    i.downloads.clear()
+    match end {
+        .Complete { path } => {
+            if i.step == .Listing { read_list(mut i, now_ns, path) } else {
+                i.archive = path.clone()
+                i.step = .Checking
+                ask(mut i, .Hash { path: path.clone() })
+            }
+        }
+        .DiskFull => give_up(mut i, "the disk is full")
+        .NeedsRefresh => give_up(mut i, "the server refuses the download of ${tool_name(i.tools[i.at])}")
+        .Failed { reason } => give_up(mut i, reason)
+        .Paused => give_up(mut i, "stopped")
+    }
+}
+
+priv fn read_list(mut i: Installer, now_ns: u64, path: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    let .Some(sum) = listed_sum(text, YT_DLP_FILE) else {
+        give_up(mut i, "the list of checksums has no $YT_DLP_FILE")
+        return
+    }
+    i.want.sha256 = sum
+    if is_current(i) {
+        skip(mut i, now_ns)
+        return
+    }
+    i.step = .Downloading
+    fetch(mut i, now_ns, "$YT_DLP_BASE${i.want.version}/$YT_DLP_FILE", YT_DLP_FILE)
+}
+
+priv fn put_in_place(mut i: Installer, now_ns: u64, from: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let tool = i.tools[i.at]
+    let done = try {
+        // Without its note the old program counts as unknown, so an interruption here only means another download.
+        if std.sys.Fs.exists(note_path(i.folder, tool))? { std.sys.Fs.remove(note_path(i.folder, tool))? }
+        std.sys.Fs.rename(from, tool_path(i.folder, tool))?
+        std.sys.write_text(note_path(i.folder, tool), std.json.encode(i.want))?
+    }
+    if done is .Err(e) {
+        give_up(mut i, "cannot replace ${tool_file(tool)}: ${e.kind.message()}")
+        return
+    }
+    if tool == .Ffmpeg { let _ = (try std.sys.Fs.remove(i.archive)).is_ok() }
+    i.at += 1
+    next_tool(mut i, now_ns)
+}
