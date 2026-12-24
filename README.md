@@ -17,7 +17,7 @@ A native Windows 10/11 (x86-64), local-first, high-speed desktop download manage
 
 See [docs/install.md](docs/install.md) for the portable version, other Firefox-based browsers, updates and uninstalling.
 
-Optional tools on `PATH`: `ffmpeg.exe` (lossless MP4/MKV remuxing for HLS/DASH streams) and `yt-dlp.exe` (optional fallback for manually pasted URLs).
+Optional tools (`ffmpeg.exe` for lossless MP4/MKV remuxing and `yt-dlp.exe` for video pages): install or update them in one click inside `blood-dm` (stored under `%LOCALAPPDATA%\blood-dm\tools\`), or point Settings / `PATH` to your own copies.
 
 ## Architecture at a Glance
 
@@ -25,7 +25,7 @@ Optional tools on `PATH`: `ffmpeg.exe` (lossless MP4/MKV remuxing for HLS/DASH s
 - **Blood-Owned Headless Core Engine:** Pure, deterministically tested Blood scheduler (`engine/`, `caps: []`) featuring zero-extra-RTT start, dual-timescale EWMA adaptive leases, speed-weighted work-stealing, closed-loop adaptive concurrency, connection-isolation vs. HTTP/2-3 multiplexing with multi-IP CDN fan-out, and endgame tail hedging.
 - **Zero-Rebuild Windows NTFS Disk I/O:** Coalesced aligned write buffers with `CURL_WRITEFUNC_PAUSE` backpressure, sparse pre-sized files (`FSCTL_SET_SPARSE` with non-NTFS fallback), positioned `OVERLAPPED` writes, `FlushFileBuffers` before SQLite checkpointing, and atomic rename on completion.
 - **Mature HTTPS Transport via FFI:** External HTTP/TLS traffic runs behind a typed Blood service backed by `libcurl` (`curl_multi`, HTTP/2 & HTTP/3) over tightly isolated FFI—never Blood's unaudited pre-alpha `pkg/tls`. Blood's `pkg/http` is used only for the authenticated `127.0.0.1` IPC server and local test mocks.
-- **Media & Browser Pipeline:** Thin Manifest V3 extension (shared source for Chromium & Firefox) with read-only `webRequest` non-DRM media sniffing, toggleable `downloads` interception, Native Messaging auto-launch + constant-time bearer-token IPC, silent token refresh, concurrent HLS/DASH fetching, lossless `ffmpeg.exe` remuxing, and optional `yt-dlp.exe` fallback.
+- **Media & Browser Pipeline:** Manifest V3 extension (shared source for Chromium & Firefox) with IDM-style configurable floating "Download this video" panel (on by default, toggleable globally and per-site), multi-signal non-DRM media sniffing (YouTube SABR/UMP, DOM `<video>`/`<audio>`, HLS/DASH, progressive streams), toggleable `downloads` interception, Native Messaging auto-launch + constant-time bearer-token IPC, live session handoff & silent token refresh, smart 4-tier URL resolution (`webpage/` HTML scanner + `extract/` `yt-dlp`), concurrent HLS/DASH fetching, lossless `ffmpeg.exe` remuxing, and 1-click managed tool installs (`kit/`).
 
 See [PRODUCT.md](PRODUCT.md) for the full specification, architecture tradeoffs, and design details.
 
@@ -89,7 +89,8 @@ ipc/ & ipc/win32/       # Authenticated 127.0.0.1 HTTP server + user-ACL bearer 
 power/                  # Handle-based PowerCreateRequest sleep lock + suspend checkpoint hook
 system/ & system/win32/ # Single-instance mutex, CNG SHA-256/AES-128, MOTW, sandboxed runner
 media/ stream/ remux/   # HLS/DASH parsers, parallel segment fetcher, ffmpeg remuxer
-extract/ & film/        # Optional yt-dlp fallback + stream download orchestrator
+webpage/ kit/           # Pure-Blood HTML/share-link scanner & managed yt-dlp/ffmpeg installer
+extract/ & film/        # yt-dlp page extractor (with short-lived cookie handoff) & stream orchestrator
 sim/ loopback/ bench/   # Deterministic network simulator & real-socket loopback benchmark suite
 extension/              # Shared Manifest V3 extension (Chromium + Firefox) + Node test suite
 smoke/                  # Phase 0 C FFI and D3D12 UI smoke packages

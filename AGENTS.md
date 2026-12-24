@@ -16,8 +16,8 @@ These guidelines apply to every coding agent working in this repository.
 ## 2. Hard Architectural Rules
 
 1. **Windows-first, decoupled pure Blood core:**
-   - The native desktop UI (`pkg/ui` on D3D12 + `pkg/motion` + `pkg/ui/inbox`), download scheduler, work-stealing math, adaptive concurrency controller, endgame hedging, HLS/DASH orchestration, and `bsqlite` persistence live in safe Blood.
-   - Keep core packages (`engine`, `transport`, `disk`, `store`, `ipc`, `media`) strictly decoupled from `pkg/ui` so they can run and benchmark via a headless CLI/TUI harness independently of UI work.
+   - The native desktop UI (`pkg/ui` on D3D12 + `pkg/motion` + `pkg/ui/inbox`), download scheduler, work-stealing math, adaptive concurrency controller, endgame hedging, HTML/share-link scanning (`webpage`), managed tool orchestration (`kit`), HLS/DASH orchestration, and `bsqlite` persistence live in safe Blood.
+   - Keep core packages (`engine`, `transport`, `disk`, `store`, `ipc`, `media`, `webpage`, `kit`) strictly decoupled from `pkg/ui` so they can run and benchmark via a headless CLI/TUI harness independently of UI work.
    - Do **not** introduce Electron, Tauri, WebView2, or a local web UI dashboard.
 2. **Never use Blood's `pkg/tls` for external HTTPS:**
    - Blood's `pkg/tls` and `std.crypto` are unaudited pre-alpha. Never route external internet HTTPS downloads through `pkg/tls` or `pkg/http/tls`.
@@ -28,8 +28,9 @@ These guidelines apply to every coding agent working in this repository.
    - Entry binary packages (`cli`, desktop `app`) may declare `allow_ffi: true` **only** on `Dep` lines referencing our own isolated platform packages and `ui`/`ui.app` so `main()` can `provide` their layers, while keeping zero `ffi:` blocks, zero `extern service`, and zero `std.Unsafe`. All core logic packages must stay completely without `allow_ffi`.
    - Keep all scheduling, state machines, UI logic, filename sanitization, and persistence in safe Blood with zero `std.Unsafe`.
    - Prefer a small C polling shim (`c_sources`) around `curl_multi` instead of re-entrant Blood `@c_fn` callbacks, using two `CURLM` pools (`CURLPIPE_NOTHING` primary, `CURLPIPE_MULTIPLEX` fallback) and `CURL_WRITEFUNC_PAUSE` for backpressure.
-4. **Local IPC & redirect security:**
+4. **Local IPC, cookie handoff & redirect security:**
    - Never expose an unauthenticated localhost HTTP endpoint. Enforce strict `Host` check, strict `Origin` check, and a per-install random bearer token stored with user-only ACLs under `%LOCALAPPDATA%\blood-dm\`.
+   - When the browser extension forwards live cookies for a non-DRM page-video lookup (`yt-dlp`), write them only to a short-lived user-private temp file for that single lookup, delete the temp file immediately when the helper finishes, and never log or persist raw cookies to `bsqlite`.
    - Resolve redirects manually on Worker 0 (`CURLOPT_FOLLOWLOCATION = 0`), strip `Cookie`, `Authorization`, and custom auth headers on cross-origin redirects, pin Workers `1..N` to the final CDN URL, and always send `Accept-Encoding: identity` on range/binary downloads.
 5. **Non-DRM capture only:**
    - Browser sniffing and media pipelines are strictly for non-DRM media (unencrypted streams and standard HLS `AES-128` when the key URI is openly served to the browser). Do not implement DRM bypasses or decryption of protected streams (`Widevine`, `PlayReady`, `FairPlay`, `SAMPLE-AES` DRM).

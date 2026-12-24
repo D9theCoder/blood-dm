@@ -42,12 +42,12 @@ Firefox removes the extension when it closes, so do these steps again after each
 
 Download `blood-dm-<version>-windows-x64.zip` from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest), extract it and start `blood-dm.exe`. Keep the other files beside it. To connect the browsers too, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` in that folder.
 
-## Optional tools
-
-Put these on `PATH`:
+## Video tools (`ffmpeg.exe` and `yt-dlp.exe`)
 
 - `ffmpeg.exe` joins video and audio streams into one MP4 or MKV file.
-- `yt-dlp.exe` helps with addresses that you paste by hand.
+- `yt-dlp.exe` extracts video formats from pages like YouTube.
+
+You can install or update both in one click inside **blood-dm** (from the Add Download dialog when needed, or in **Settings → Videos**). Managed copies are stored in `%LOCALAPPDATA%\blood-dm\tools\`. You can also set custom paths in Settings or place them on `PATH`.
 
 ## Update and uninstall
 

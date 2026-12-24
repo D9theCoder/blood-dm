@@ -28,21 +28,29 @@ Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download 
   - Store download metadata, ETag/Last-Modified validators, completed byte ranges, and crash-safe resume state in `bsqlite` (`pkg/sql` + `pkg/bsqlite`) under `%LOCALAPPDATA%\blood-dm\`.
   - Default download destination: the user's Windows Downloads folder (resolved via Win32 Known Folder API, with fallback to `%USERPROFILE%\Downloads`).
 
-### 2.2 Thin Browser Integration (Manifest V3 Extension — Chromium & Firefox)
-- **Passive Media & Playlist Sniffing:** Passively sniffs non-DRM embedded media and playlists (`.m3u8`, `.mpd`, active video/audio streams) from live browser traffic using read-only `webRequest`, and provides a minimal toolbar popup and badge count to send detected streams to the Blood desktop app over `127.0.0.1`.
+### 2.2 Browser Integration (Manifest V3 Extension — Chromium & Firefox)
+- **IDM-Style Multi-Signal Media Recognition (Non-DRM):** Combines three signals to catch videos reliably across modern players (including YouTube SABR/UMP, HTML5 embeds, HLS `.m3u8`, and DASH `.mpd`):
+  1. **Read-only `webRequest` sniffing:** Detects playlists (`.m3u8`, `.mpd`), progressive media (including `application/octet-stream` with media file extensions and unknown-length streams), and YouTube SABR/UMP (`POST /videoplayback`, `application/vnd.yt-ump`, `/youtubei/v1/player`) without discarding active streams on SPA navigation.
+  2. **Content-script DOM & page awareness:** Detects active `<video>`/`<audio>`/`<source>` elements (including cached embeds) and known video watch pages, grouping split adaptive streams cleanly and rendering a compact, Shadow DOM **IDM-style floating "Download this video" panel** near the active player.
+  3. **Configurable extension settings:** The floating IDM-style panel is **enabled by default** and configurable globally or per-site (hide/allow list) alongside the toolbar badge/popup.
 - **Download Interception (`downloads` API):** Intercepts standard browser file downloads via the Chromium/Firefox `downloads` API behind a toggleable enable/disable switch, cancelling the browser's native transfer and forwarding the URL plus live `Cookie`, `Referer`, and `User-Agent` headers to the Blood desktop app.
   - Skip non-network schemes (`blob:`, `data:`, `filesystem:`), support optional domain/size bypasses, and handle single-use or `POST`-triggered downloads gracefully (falling back to native browser download when a URL cannot be re-fetched via `GET`).
+- **Live Browser Session Handoff:** When sending a detected video page (such as YouTube or a logged-in non-DRM site) from the extension to `blood-dm`, forward the page URL, title, and live tab headers (`Cookie`, `Referer`, `User-Agent`) over the authenticated `127.0.0.1` IPC so `blood-dm` resolves qualities using the active browser session.
 - **Cross-browser support:** Support both Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera) and Gecko/Firefox browsers (Firefox, Zen, LibreWolf, Floorp) from one shared `extension/src/` codebase (using a Firefox MV3 manifest with `background.scripts` + `browser_specific_settings.gecko.id`, feature-detecting Chromium's `extraHeaders` in `webRequest`, and registering both Chromium and Mozilla Native Messaging host manifests).
 - **Silent Token Refresh:** Re-reads active stream URLs/headers from the originating tab when signed URLs expire mid-transfer.
 
-### 2.3 Stream & Media Pipeline
-- Supports segmented streaming formats: HLS (`.m3u8`), DASH (`.mpd`), and split audio/video streams using concurrent segment downloads orchestrated by Blood.
+### 2.3 Smart URL Resolver, Stream Pipeline & Managed Tools
+- **4-Tier Smart "Add Download" Resolver:** Pasting or handing off any HTTP/HTTPS URL resolves cleanly without stubborn false `"This is a web page, not a file"` dead ends:
+  1. **Tier 1 — Direct file or manifest:** Immediate zero-extra-RTT start for direct files and `.m3u8`/`.mpd` playlists.
+  2. **Tier 2 — Native pure-Blood HTML & share-link scanner (`webpage/`):** Inspects a bounded HTML prefix in safe Blood for `<video>`/`<audio>`/`<source>`, OpenGraph/Twitter video meta tags, JSON-LD `VideoObject`, embedded `.m3u8`/`.mpd` URLs, direct-download link rewrites (`<meta http-equiv="refresh">`, share-link transforms), and downloadable links on the page—working with zero external binaries.
+  3. **Tier 3 — Managed `yt-dlp.exe` + live cookie handoff (`extract/`):** Resolves multi-resolution video+audio+subtitle formats for rich video sites (YouTube, Vimeo, TikTok, etc.). When live cookies are supplied by the extension, write them to a short-lived user-private Netscape cookie file for the single `yt-dlp` lookup and delete it immediately afterward (never persisted to `bsqlite` or logged). Surface actionable errors (e.g., missing/outdated `yt-dlp`) instead of collapsing failures into a generic webpage warning.
+  4. **Tier 4 — Smart plain-webpage fallback:** Never silently download raw HTML on Enter/Add. Present discovered media/file links on the page when found, or an explicit "Download HTML page anyway" choice.
+- **Segmented streaming formats:** Supports HLS (`.m3u8`), DASH (`.mpd`), and split audio/video streams using concurrent segment downloads orchestrated by Blood.
   - Handle modern HLS/DASH features: fMP4 initialization segments (`#EXT-X-MAP`), byte-range segments (`#EXT-X-BYTERANGE`), and master/manifest variant selection (resolution, bitrate, codec, and separate audio/subtitle tracks surfaced in the UI before download).
   - Clearly separate non-DRM transport encryption (unencrypted streams and standard HLS `AES-128` when the key URI is openly served to the browser) from out-of-scope DRM (`Widevine`, `PlayReady`, `FairPlay`, `SAMPLE-AES` DRM).
   - A piece whose place in the part file is known in advance (a piece of a one-file track, or a byte-range segment without encryption) goes straight there, and the file is sparse. Only other segments wait in memory for an earlier one, up to 64 MiB.
   - When no new work can start, a second request races a segment that is later than the p95 of those before it, for the missing rest if its place is known. These requests take at most 5 % of the bytes plus 4 MiB.
-- Lossless remuxing into final containers via external `ffmpeg.exe`.
-- Supports `yt-dlp.exe` strictly as an optional fallback for URLs pasted manually into the desktop app without an open browser tab.
+- **Managed `yt-dlp.exe` & `ffmpeg.exe` (`kit/`):** Lossless remuxing via `ffmpeg.exe` and page extraction via `yt-dlp.exe`. Resolve tools in order: explicit Settings path → `%LOCALAPPDATA%\blood-dm\tools\` → beside app binary → `PATH`. Provide 1-click **Install / Update** actions (in Settings and inline in the Add dialog when needed) that fetch official verified builds over `blood-dm`'s `libcurl` transport (never `pkg/tls`) and install atomically into `%LOCALAPPDATA%\blood-dm\tools\`.
 
 ---
 
@@ -107,8 +115,9 @@ Avoid wasting a round trip on a separate `HEAD` request before transferring, and
 
 ## 4. Website & Media Capture Mechanics
 
-### 4.1 Browser-Side Sniffing & Download Interception (Non-DRM)
-- **Read-only `webRequest` sniffing:** Passively observe already-resolved browser network requests to detect playlists (`.m3u8`/`.mpd`) and active non-DRM media streams (e.g., `googlevideo.com/videoplayback`, stripping ephemeral playback `range` query parameters). Surface detected streams via a minimal toolbar badge and popup so the user can send them to the Blood app over `127.0.0.1`.
+### 4.1 Browser-Side Sniffing, Floating Overlay & Download Interception (Non-DRM)
+- **Multi-signal non-DRM detection:** Combine read-only `webRequest` sniffing (`.m3u8`/`.mpd`, progressive media including extension-matched `octet-stream` and unknown-length streams, YouTube SABR `POST /videoplayback` + `application/vnd.yt-ump` + `/youtubei/v1/player` activity) with a lightweight content script that detects `<video>`/`<audio>`/`<source>` elements and active video watch pages while surviving SPA navigations.
+- **Configurable IDM-style floating panel:** Show a Shadow DOM "Download this video" pill near active videos (**enabled by default**, toggleable globally and per-site in extension settings) in addition to the toolbar badge and popup. Forward detected streams or page-video handoffs (URL, title, and live `Cookie`/`Referer`/`User-Agent` headers) to `blood-dm` over authenticated `127.0.0.1` IPC.
 - **`downloads` API interception:** When enabled via the extension's toggle switch, listen to `chrome.downloads.onCreated`, cancel eligible `http://`/`https://` native downloads (`downloads.cancel` + `downloads.erase`), gather live `Cookie`, `Referer`, and `User-Agent` headers, and hand them off to the Blood desktop app. Never intercept `blob:`/`data:`/`filesystem:` URLs, and let `POST`-only/one-time-token downloads fall back cleanly to the browser.
 - **Strictly non-DRM:** Do not attempt to circumvent Widevine, PlayReady, FairPlay, or encrypted media protection.
 
