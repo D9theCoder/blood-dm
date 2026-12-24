@@ -100,13 +100,20 @@ pub struct History {
     pub speeds: Speeds = Speeds {}
 }
 
-/// The settings page has one text per row, in this order. The last row is the total speed limit.
-pub const SETTINGS: u64 = 12
+/// The settings page has one text per row, in this order. After the total speed limit come those that the browser
+/// extension has too.
+pub const SETTINGS: u64 = 17
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
 pub const BATTERY_ROW: u64 = 9
 pub const TRAY_ROW: u64 = 10
+/// These two are switches as well.
+pub const TAKE_OVER_ROW: u64 = 12
+pub const BUTTON_ROW: u64 = 13
+pub const SMALLEST_ROW: u64 = 14
+pub const NOT_FROM_ROW: u64 = 15
+pub const HIDDEN_ROW: u64 = 16
 
 pub fn setting_key(row: u64) -> str {
     match row {
@@ -121,6 +128,11 @@ pub fn setting_key(row: u64) -> str {
         8 => "mark"
         9 => "battery"
         10 => "tray"
+        12 => "browser.take_over"
+        13 => "browser.button"
+        14 => "browser.smallest"
+        15 => "browser.not_from"
+        16 => "browser.hidden_on"
         _ => ""
     }
 }
@@ -131,7 +143,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", ""]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", ""]
 }
 
 pub struct Model {
@@ -210,6 +222,8 @@ pub enum Msg {
     Moved(queue.Snapshot)
     /// The stored settings, once at the start.
     Stored(Vec<str>)
+    /// What the app shares with the browser extension, at the start and after each change on either side.
+    Browser(ipc.BrowserSettings)
     Trouble(str)
     /// A link from another program start.
     Offer(str)
@@ -393,6 +407,14 @@ pub fn Model.use_settings(mut m: Model, values: Vec<str>) {
     }
 }
 
+/// A text that the user is just writing stays.
+priv fn show_browser_rows(mut m: Model, b: ipc.BrowserSettings) {
+    for (row, value) in browser_rows(b) {
+        if m.drafts[row].trim() == m.saved[row] { m.drafts[row] = value.clone() }
+        m.saved[row] = value.clone()
+    }
+}
+
 priv fn whole(text: str) -> Option<u64> {
     let n = std.num.parse_u64(text.trim()) catch {
         std.Malformed { .. } => return .None
@@ -402,6 +424,8 @@ priv fn whole(text: str) -> Option<u64> {
 }
 
 pub const HEADERS_ROW: u64 = 5
+
+priv fn is_switch(row: u64) -> bool { (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW }
 
 /// Whether a switch is on, as the queue reads the stored text.
 pub fn switch_on(m: Model, row: u64) -> bool {
@@ -420,6 +444,7 @@ pub fn setting_problem(m: Model, row: u64) -> str {
         return if parse_limit(text).is_some() { "" } else { "Use a whole number, or leave it empty for no limit." }
     }
     if row == HEADERS_ROW { return headers_problem(text) }
+    if row == SMALLEST_ROW { return if parse_smallest(text).is_some() { "" } else { "Use a number of MB, or leave it empty for all files." } }
     if row < 1 || row > 3 { return "" }
     let most = engine.ConcurrencyOptions {}.max.to_u64()
     let low = if row > 1 { whole(m.saved[row - 1]) ?? 1 } else { 1 }
@@ -689,6 +714,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             // A link from the start of the program can be here before the settings.
             if m.dialog == .Add && m.add_dir.is_empty() { m.add_dir = m.saved[0].clone() }
         }
+        .Browser(shared) => show_browser_rows(mut m, shared)
         .Trouble(text) => m.trouble = text
         .Offer(url) => m.offered.push(Offered { url })
         .OfferPage(page) => {
@@ -781,7 +807,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .PauseAll => for item in m.snapshot.items { if actions(item.status).pause { orders.push(.Pause { id: item.id }) } }
         .ResumeAll => for item in m.snapshot.items { if item.status == .Paused { orders.push(.Resume { id: item.id }) } }
         .CloseWindow => {}
-        .Flip(row) => if row == MARK_ROW || row == BATTERY_ROW || row == TRAY_ROW {
+        .Flip(row) => if is_switch(row) {
             m.drafts[row] = switch_value(row, !switch_on(m, row))
             save(mut m, row, mut orders)
         }

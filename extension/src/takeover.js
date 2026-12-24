@@ -23,13 +23,15 @@ export class Takeover {
   #app;
   #sniffer;
   #refresh;
+  #sync;
   #pending = new Map();
 
-  constructor(browser, app, sniffer, refresh) {
+  constructor(browser, app, sniffer, refresh, sync) {
     this.#browser = browser;
     this.#app = app;
     this.#sniffer = sniffer;
     this.#refresh = refresh;
+    this.#sync = sync;
     this.ready = this.#recover();
   }
 
@@ -39,6 +41,7 @@ export class Takeover {
     const { item, request } = await this.#details(created);
     if (!request) return;
     const page = await this.#pageOf(request, item);
+    await this.#sync.soon();
     const settings = await readSettings(this.#browser);
     if (!letsAppHave(settings, item.totalBytes ?? null, [page, item.url, item.finalUrl])) return;
     if (!(await this.#app.isInstalled())) return;

@@ -269,6 +269,18 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if named.is_some() { 204 } else { 400 }, "", "", now)
         return
     }
+    if c.route is .Settings {
+        srv_settings(mut c, Inbox.settings(), now)
+        return
+    }
+    if c.route is .NewSettings {
+        let .Some(theirs) = gate_settings(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+            srv_answer(mut c, 400, "", "", now)
+            return
+        }
+        srv_settings(mut c, Inbox.sync_settings(theirs), now)
+        return
+    }
     let .Some(handoff) = gate_handoff(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
         srv_answer(mut c, 400, "", "", now)
         return
@@ -287,6 +299,10 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         return
     }
     srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now)
+}
+
+priv fn srv_settings(mut c: SrvConn, settings: Option<BrowserSettings>, now: u64) needs { std.sys.Net } {
+    if settings is .Some(s) { srv_answer(mut c, 200, "", std.json.encode(s), now) } else { srv_answer(mut c, 503, "", "", now) }
 }
 
 priv fn srv_register(mut origins: Vec<str>, origin: str) {

@@ -29,6 +29,11 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
         let known = known_id(id) ?? return false
         ask(mail, bells, .Refresh { id: known, what: addition(h) }, ANSWER_NS) is .Done { .. }
     }
+    fn settings() -> Option<ipc.BrowserSettings> { mail.with({ mut m => m.browser() }) }
+    fn sync_settings(theirs: ipc.BrowserSettings) -> Option<ipc.BrowserSettings> {
+        if !(ask(mail, bells, .Browser { theirs: theirs.clone() }, ANSWER_NS) is .Done { .. }) { return .None }
+        mail.with({ mut m => m.browser() })
+    }
 }
 
 /// The id comes from outside, and the store counts in `i64`.

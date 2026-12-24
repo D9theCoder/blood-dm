@@ -8,6 +8,8 @@ pub enum Wish {
     State { id: i64 }
     /// The browser keeps this unfinished download itself.
     GiveBack { id: i64 }
+    /// The settings that the extension has.
+    Browser { theirs: ipc.BrowserSettings }
 }
 
 pub struct Call {
@@ -34,6 +36,8 @@ pub struct News {
     /// From `Queue.running`, for the last snapshot. Never together with a new one.
     pub running: Option<queue.Snapshot> = .None
     pub settings: Option<Vec<str>> = .None
+    /// What the app shares with the extension, when it changed.
+    pub browser: Option<ipc.BrowserSettings> = .None
     pub trouble: str = ""
     /// Web pages from the browser, for the add dialog.
     pub pages: Vec<Offered> = []
@@ -56,6 +60,9 @@ pub struct Mailbox {
     priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
     priv settings: Option<Vec<str>> = .None
+    priv browser: Option<ipc.BrowserSettings> = .None
+    /// The window has not seen `browser` yet.
+    priv browser_new: bool = false
     priv store_trouble: str = ""
     priv listener_trouble: str = ""
     /// The window holds one ticket. The worker finishes it when a snapshot is ready.
@@ -159,6 +166,8 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         trouble: if m.store_trouble.is_empty() { m.listener_trouble.clone() } else { m.store_trouble.clone() }
         pages: std.mem.replace(mut m.pages, [])
     }
+    if m.browser_new { news.browser = m.browser.clone() }
+    m.browser_new = false
     let finished: Vec<ui.inbox.Completed> = []
     if m.tickets.drain(mut finished, 1) > 0 {
         news.snapshot = std.mem.replace(mut m.newest, .None)
@@ -171,6 +180,14 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
 pub fn Mailbox.waiting_for_refresh(m: Mailbox) -> Vec<queue.Stale> { m.refreshes.clone() }
 
 pub fn Mailbox.show_settings(mut m: Mailbox, move values: Vec<str>) { m.settings = .Some(move values) }
+
+pub fn Mailbox.show_browser(mut m: Mailbox, move settings: ipc.BrowserSettings) {
+    m.browser = .Some(move settings)
+    m.browser_new = true
+}
+
+/// `.None` until the worker has read the store.
+pub fn Mailbox.browser(m: Mailbox) -> Option<ipc.BrowserSettings> { m.browser.clone() }
 
 /// An empty text takes the line away.
 pub fn Mailbox.set_store_trouble(mut m: Mailbox, text: str) { m.store_trouble = text.clone() }

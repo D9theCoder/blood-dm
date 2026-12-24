@@ -41,6 +41,23 @@ pub enum State {
     Refused
 }
 
+/// The most MB that `smaller_than` can have.
+pub const LARGEST_SMALLEST: f64 = 1000000.0
+
+/// What the app and the extension both show and change. The newer one of two counts.
+@derive(Eq, Show, std.Json)
+pub struct BrowserSettings {
+    /// When somebody changed one of them last, in milliseconds since 1970. 0: never.
+    pub changed: u64 = 0
+    pub take_over: bool = true
+    pub floating_button: bool = true
+    /// In MB. The browser keeps smaller files.
+    pub smaller_than: f64 = 0.0
+    /// One site on each line.
+    pub not_from: str = ""
+    pub hidden_on: str = ""
+}
+
 /// What the listener does with accepted requests. The app implements it.
 /// Calls run on the listener's thread, so an answer that takes long holds up other requests.
 pub service Inbox {
@@ -55,6 +72,10 @@ pub service Inbox {
     fn refreshes() -> Vec<Refresh>;
     /// `false`: unknown id.
     fn refreshed(id: u64, h: Handoff) -> bool;
+    /// `.None`: the app cannot say it now.
+    fn settings() -> Option<BrowserSettings>;
+    /// Keeps `theirs` when they are newer, and returns those that count now.
+    fn sync_settings(theirs: BrowserSettings) -> Option<BrowserSettings>;
 }
 
 pub struct Options {

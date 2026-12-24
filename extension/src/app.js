@@ -74,6 +74,11 @@ export class App {
     await this.#call("POST", `/v1/refreshes/${id}`, { body: download });
   }
 
+  /** Gives the app the settings of this browser, and returns those that count: the newer ones. */
+  async syncSettings(settings) {
+    return this.#call("PUT", "/v1/settings", { body: settings });
+  }
+
   async #call(method, path, { body, start = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");

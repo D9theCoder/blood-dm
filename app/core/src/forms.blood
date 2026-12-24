@@ -211,6 +211,9 @@ priv fn setting_words(row: u64) -> (str, str) {
         5 => ("Extra header", "Name: value")
         6 => ("Place of ffmpeg.exe", "blood-dm looks for it itself")
         7 => ("Place of yt-dlp.exe", "blood-dm looks for it itself")
+        SMALLEST_ROW => ("Leave files smaller than, in MB", "0")
+        NOT_FROM_ROW => ("Never take files from", "example.com, example.org")
+        HIDDEN_ROW => ("No button on", "example.com, example.org")
         _ => ("Limit for all downloads, in KB/s", "No limit")
     }
 }
@@ -260,7 +263,13 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
             "Downloads wait until the PC is plugged in, and the PC can go to sleep.", switch_on(m, BATTERY_ROW), w, .Flip(BATTERY_ROW))
         group(p, mut v, "connections", "Connections", "blood-dm opens several connections for one file and finds the best number itself.", w)
         for i in 1..5 { setting(m, p, i, w, mut v) }
-        group(p, mut v, "browser", "Browser", "One line that every request sends, for example Referer: https://example.com", w)
+        group(p, mut v, "extension", "Browser integration", "The browser extension has these settings too. A change here or there counts in both.", w)
+        switch(p, mut v, "take-over", "Use blood-dm as default browser downloader",
+            "blood-dm gets the files that you download in your browser.", switch_on(m, TAKE_OVER_ROW), w, .Flip(TAKE_OVER_ROW))
+        switch(p, mut v, "button", "Show download button on videos",
+            "The button lies on the video in your browser.", switch_on(m, BUTTON_ROW), w, .Flip(BUTTON_ROW))
+        for i in SMALLEST_ROW..SETTINGS { setting(m, p, i, w, mut v) }
+        group(p, mut v, "browser", "Requests", "One line that every request sends, for example Referer: https://example.com", w)
         setting(m, p, HEADERS_ROW, w, mut v)
         group(p, mut v, "videos", "Videos", "Two free programs for videos that come in parts. ffmpeg joins picture and sound, yt-dlp reads video pages.", w)
         tools_state(m, p, w, mut v)
@@ -299,7 +308,7 @@ priv fn setting(m: Model, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
         if i == 0 {
             v.col("value", ui.Box { w: .Fill }) { mut v => folder_field(p, mut v, "folder", m.drafts[0], .Settings, .ApplySetting(0)) }
         } else {
-            let short = i == LIMIT_ROW || i <= 3
+            let short = i == LIMIT_ROW || i == SMALLEST_ROW || i <= 3
             let spec = field_spec(p, mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i], !wrong.is_empty())
             v.field("value", hint, m.drafts[i], spec) { move text => .SettingText { row: i, text } }
             v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))

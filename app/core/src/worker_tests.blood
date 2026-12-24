@@ -180,7 +180,7 @@ test "on battery the downloads wait and the PC may sleep, if the user wants that
         PowerLog.unplug(true)
         let w = worker_open(mail, mut s, test_places())?
         put(mail, .Setting { key: "battery", value: "pause" })
-        assert grant(mut w, mut s, add("https://cdn.example/a.bin"))? is .Done { .. }
+        assert grant(mut w, mut s, mail, add("https://cdn.example/a.bin"))? is .Done { .. }
         for _ in 0..5 { worker_turn(mut w, mut s, mail, bells) }
         assert !w.q.busy() && PowerLog.held() == 0 && transport.scripted.Script.seen().is_empty()
         assert (news(mail).snapshot ?? queue.Snapshot {}).on_battery
@@ -218,18 +218,18 @@ test "the browser sees that a download starts, and can take an unfinished one ba
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         for name in ["a.bin", "b.bin", "c.bin"] {
-            assert grant(mut w, mut s, add("https://cdn.example/$name"))? is .Done { .. }
+            assert grant(mut w, mut s, mail, add("https://cdn.example/$name"))? is .Done { .. }
         }
-        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Waiting }
-        assert grant(mut w, mut s, .State { id: 9 })? == .Refused
+        assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Waiting }
+        assert grant(mut w, mut s, mail, .State { id: 9 })? == .Refused
         for _ in 0..8 { worker_turn(mut w, mut s, mail, bells) }
-        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Running }
+        assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Running }
         for _ in 0..200 { worker_turn(mut w, mut s, mail, bells) }
-        assert grant(mut w, mut s, .State { id: 2 })? == .State { state: .Complete }
-        assert grant(mut w, mut s, .State { id: 3 })? == .State { state: .Refused }
-        assert grant(mut w, mut s, .GiveBack { id: 2 })? == .Refused && holds("/dl/b.bin", 2, MIB)
-        assert grant(mut w, mut s, .GiveBack { id: 3 })? == .Done { id: 3 }
-        assert grant(mut w, mut s, .State { id: 3 })? == .Refused
+        assert grant(mut w, mut s, mail, .State { id: 2 })? == .State { state: .Complete }
+        assert grant(mut w, mut s, mail, .State { id: 3 })? == .State { state: .Refused }
+        assert grant(mut w, mut s, mail, .GiveBack { id: 2 })? == .Refused && holds("/dl/b.bin", 2, MIB)
+        assert grant(mut w, mut s, mail, .GiveBack { id: 3 })? == .Done { id: 3 }
+        assert grant(mut w, mut s, mail, .State { id: 3 })? == .Refused
         worker_end(mut w, mut s, mail, bells)?
     }
 }
@@ -258,26 +258,26 @@ test "an expired download that the browser starts again goes on, and the browser
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
-        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=1"))? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, from_page("https://cdn.example/a.bin?sig=1"))? == .Done { id: 1 }
         for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
         let had = if w.q.state(1) is .Some(state) { state.received } else { 0 }
         assert had > 0 && w.q.waiting_for_refresh().len() == 1
 
         // The new address is refused too, so the browser keeps its own download.
-        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=2"))? == .Done { id: 1 }
-        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Waiting }
+        assert grant(mut w, mut s, mail, from_page("https://cdn.example/a.bin?sig=2"))? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Waiting }
         for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
-        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Refused }
-        assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Refused }
+        assert grant(mut w, mut s, mail, .GiveBack { id: 1 })? == .Done { id: 1 }
         assert w.q.state(1) == .Some(queue.State { status: .NeedsRefresh, received: had })
 
         // The browser is faster and takes its start back.
-        assert grant(mut w, mut s, from_page("https://cdn.example/a.bin?sig=3"))? == .Done { id: 1 }
-        assert grant(mut w, mut s, .GiveBack { id: 1 })? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, from_page("https://cdn.example/a.bin?sig=3"))? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, .GiveBack { id: 1 })? == .Done { id: 1 }
         assert w.q.state(1) == .Some(queue.State { status: .Paused, received: had })
         w.q.order(mut s, w.now, .Resume { id: 1 })?
         for _ in 0..400 { worker_turn(mut w, mut s, mail, bells) }
-        assert grant(mut w, mut s, .State { id: 1 })? == .State { state: .Complete }
+        assert grant(mut w, mut s, mail, .State { id: 1 })? == .State { state: .Complete }
         assert holds("/dl/a.bin", 1, 24 * MIB)
         worker_end(mut w, mut s, mail, bells)?
     }

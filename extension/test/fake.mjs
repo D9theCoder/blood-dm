@@ -3,6 +3,7 @@ import { App } from "../src/app.js";
 import { Refresh } from "../src/refresh.js";
 import { Requests } from "../src/requests.js";
 import { Sniffer } from "../src/sniffer.js";
+import { Sync } from "../src/sync.js";
 import { Takeover } from "../src/takeover.js";
 
 export const OWN_ID = "jfkpkoffdaclggofoacehilaefkdgjib";
@@ -123,9 +124,10 @@ export function wake(browser) {
   const app = new App(browser);
   const sniffer = new Sniffer(browser, app);
   const refresh = new Refresh(browser, app, sniffer);
-  const takeover = new Takeover(browser, app, sniffer, refresh);
-  const requests = new Requests(browser, app, sniffer, refresh);
-  return { app, sniffer, refresh, takeover, requests };
+  const sync = new Sync(browser, app);
+  const takeover = new Takeover(browser, app, sniffer, refresh, sync);
+  const requests = new Requests(browser, app, sniffer, refresh, sync);
+  return { app, sniffer, refresh, sync, takeover, requests };
 }
 
 export const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -145,7 +147,7 @@ export async function load(sniffer, url, { headers = {}, sent = { "User-Agent": 
 
 /** The app behind a real local server. `states(id)` says how a download goes on. */
 export async function fakeApp(test, { token = "secret", states = () => "running", status = 201 } = {}) {
-  const app = { token, states, status, added: new Map(), pages: [], pageStatus: 204, removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0 };
+  const app = { token, states, status, added: new Map(), pages: [], pageStatus: 204, removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -154,6 +156,13 @@ export async function fakeApp(test, { token = "secret", states = () => "running"
       response.writeHead(code, { "Content-Type": "application/json" });
       response.end(value === undefined ? "" : JSON.stringify(value));
     };
+    if (request.url === "/v1/settings" && request.headers.authorization === `Bearer ${app.token}`) {
+      if (!app.settings) return answer(404);
+      const theirs = JSON.parse(body);
+      app.synced.push(theirs);
+      if (theirs.changed > app.settings.changed) app.settings = theirs;
+      return answer(200, app.settings);
+    }
     app.calls.push(`${request.method} ${request.url}`);
     if (app.forbidden > 0) {
       app.forbidden--;

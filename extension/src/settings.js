@@ -2,8 +2,24 @@ import { isWeb, parse } from "./rules.js";
 
 export const DEFAULTS = { takeOver: true, smallerThan: 0, notFrom: "", floatingButton: true, hiddenOn: "" };
 
+/** When somebody changed a setting last, here or in the app. */
+export const CHANGED = "settingsChanged";
+
 export async function readSettings(browser) {
   return { ...DEFAULTS, ...(await browser.storage.local.get(Object.keys(DEFAULTS))) };
+}
+
+/** Keeps a change that a person made. */
+export async function saveSettings(browser, change) {
+  const { [CHANGED]: last = 0 } = await browser.storage.local.get(CHANGED);
+  await browser.storage.local.set({ ...change, [CHANGED]: Math.max(browser.now(), last + 1) });
+}
+
+/** Settings from before the app knew them have no time, but they count more than those that nobody ever changed. */
+export async function settingsTime(browser) {
+  const stored = await browser.storage.local.get([CHANGED, ...Object.keys(DEFAULTS)]);
+  if (CHANGED in stored) return stored[CHANGED];
+  return Object.entries(stored).some(([key, value]) => value !== DEFAULTS[key]) ? 1 : 0;
 }
 
 /** The hosts in a text with one site per line. People also paste whole addresses. */

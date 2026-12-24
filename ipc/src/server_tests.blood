@@ -38,6 +38,8 @@ priv layer TestMemory: TestProbe {
     fn log() -> TestLog { std.sync.Mutex.with(store, { mut l => l.clone() }) }
 }
 
+priv const TEST_SETTINGS: BrowserSettings = BrowserSettings { changed: 5, take_over: false, smaller_than: 0.5, hidden_on: "a.example\nb.example" }
+
 priv layer TestInbox: Inbox needs { TestProbe } {
     fn add(h: Handoff) -> u64 {
         let id = TestProbe.change(.None, h)
@@ -67,6 +69,14 @@ priv layer TestInbox: Inbox needs { TestProbe } {
         [Refresh { id: 7, page_url: "https://a.example/\"q\"", url: "https://a.example/f?sig=1", stream: true }]
     }
     fn refreshed(id: u64, h: Handoff) -> bool { TestProbe.change(.Some(id), h) == 7 }
+    fn settings() -> Option<BrowserSettings> {
+        TestProbe.look()
+        .Some(TEST_SETTINGS)
+    }
+    fn sync_settings(theirs: BrowserSettings) -> Option<BrowserSettings> {
+        TestProbe.look()
+        if theirs.not_from == "busy" { .None } else if theirs.changed > 5 { .Some(theirs.clone()) } else { .Some(TEST_SETTINGS) }
+    }
 }
 
 priv fn test_options() -> Options { Options { token: TEST_TOKEN, extension_ids: [TEST_ID] } }
@@ -229,6 +239,11 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("origin with a path", "400", test_post("/v1/origins", port, "{\"origin\":\"$TEST_MOZ/\"}")),
         test_case("origin in capitals", "400", test_post("/v1/origins", port, "{\"origin\":\"moz-extension://0123456A-89ab-cdef-0123-456789abcdef\"}")),
         test_case("origin without dashes", "400", test_post("/v1/origins", port, "{\"origin\":\"moz-extension://0123456789ab0cdef001230456789abcdef00\"}")),
+        test_case("post on settings", "405", test_request("POST /v1/settings", "$good$json$sized", TEST_BODY)),
+        test_case("delete on settings", "405", test_request("DELETE /v1/settings", good, "")),
+        test_case("put on another route", "405", test_request("PUT /v1/downloads", "$good$json$sized", TEST_BODY)),
+        test_case("put of a page", "415", test_request("PUT /v1/settings", "$good$sized", TEST_BODY)),
+        test_case("put without a length", "411", test_request("PUT /v1/settings", "$good$json", "")),
         test_case("unknown method", "405", test_request("STEAL /v1/refreshes", good, "")),
         test_case("preflight", "405", test_request(
             "OPTIONS /v1/downloads",
@@ -348,6 +363,44 @@ test "every route answers and the engine's own headers are dropped" {
                 ],
             }
             assert l.refreshed[0].page_url == "" && l.refreshed[0].file_name.is_none()
+        }
+    }
+}
+
+priv fn put(port: u16, body: str) -> str needs { std.sys.Net } {
+    let lines = "Host: 127.0.0.1:$port\r\nOrigin: chrome-extension://$TEST_ID\r\n${test_auth()}Content-Type: application/json\r\n"
+    test_ask(port, test_request("PUT /v1/settings", "${lines}Content-Length: ${body.len()}\r\n", body))
+}
+
+priv fn whole(changed: str, size: str, sites: str) -> str {
+    "{\"changed\":$changed,\"take_over\":true,\"floating_button\":false,\"smaller_than\":$size,\"not_from\":\"$sites\",\"hidden_on\":\"\"}"
+}
+
+test "the shared settings come out, and newer ones go in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let good = "Host: 127.0.0.1:$port\r\nOrigin: chrome-extension://$TEST_ID\r\n${test_auth()}"
+            let ours = "{\"changed\":5,\"take_over\":false,\"floating_button\":true,\"smaller_than\":0.5,\"not_from\":\"\",\"hidden_on\":\"a.example\\nb.example\"}"
+            let now = test_ask(port, test_request("GET /v1/settings", good, ""))
+            assert test_status(now) == "200" && now.ends_with("\r\n\r\n$ours")
+            assert put(port, whole("5", "0", "")).ends_with(ours)
+            let newer = put(port, whole("6", "3", "c.example\\nd.example"))
+            assert test_status(newer) == "200" && newer.contains("\"changed\":6") && newer.contains("c.example\\nd.example")
+            assert test_status(put(port, whole("6", "1", "busy"))) == "503"
+            for bad in ["", "{}x", "[]", "{\"changed\":\"6\"}", whole("6", "-1", ""), whole("6", "1e99", ""), whole("9007199254740992", "0", ""), whole("-1", "0", ""), whole("6", "0", "a".repeat(70_000))] {
+                assert test_status(put(port, bad)) == "400"
+            }
+            for (origin, status) in [("Origin: https://evil.example\r\n", "403"), ("", "401")] {
+                let lines = if origin.is_empty() { "Host: 127.0.0.1:$port\r\n" } else { "Host: 127.0.0.1:$port\r\n${test_auth()}$origin" }
+                for first in ["GET", "PUT"] { assert test_status(test_ask(port, test_request("$first /v1/settings", lines, ""))) == status }
+            }
+            stop.store(true, .Release)
+            server.join()?
         }
     }
 }

@@ -31,6 +31,7 @@ priv struct Worker {
     awake: bool = false
     /// Expired downloads that the browser started again, and what they had by then.
     again: Vec<(i64, u64)> = []
+    browser: ipc.BrowserSettings = ipc.BrowserSettings {}
 }
 
 /// Lets the other tasks start. Calls into C keep their place in the task pool, so on a PC with one or two CPUs
@@ -100,14 +101,18 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     let settings: Vec<str> = []
     for row in 0..LIMIT_ROW { settings.push(s.get_setting(setting_key(row))? ?? "") }
     for key in [MOON_UNLOCKED, MOON_ACTIVE] { settings.push(s.get_setting(key)? ?? "") }
+    let browser = load_browser(mut s)?
     let folder = folder_of(settings[0], places)
     let q = queue.Queue.load(mut s)?
     // A program can only start from a full path.
     q.use_data(std.sys.Fs.resolve(places.data) ?? places.data)
     let battery = power.Power.on_battery()
     q.power(battery)
-    mail.with({ mut m => m.show_settings(settings.clone()) })
-    Worker { q: move q, places: places.clone(), folder, battery }
+    mail.with({ mut m =>
+        m.show_settings(settings.clone())
+        m.show_browser(browser.clone())
+    })
+    Worker { q: move q, places: places.clone(), folder, battery, browser }
 }
 
 priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
@@ -174,6 +179,13 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     needs { queue.Services } {
     let failure: Option<str> = .None
     for o in work.orders {
+        if o is .Setting { key, value } && key.starts_with(BROWSER_KEYS) {
+            if change_browser(mut w.browser, key, value) {
+                stamp_browser(mut w.browser)
+                if (try save_browser(w.browser, mut s, mail)) is .Err(e) { failure = .Some("$e") }
+            }
+            continue
+        }
         if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
         let done = if o is .Add { url, dir, name, film, sha256 } {
             let placed = queue.Order.Add {
@@ -190,7 +202,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
         if done is .Err(e) { failure = .Some("$e") }
     }
     for c in work.calls {
-        let done = try grant(mut w, mut s, c.wish)
+        let done = try grant(mut w, mut s, mail, c.wish)
         if done is .Err(e) { failure = .Some("$e") }
         let reply = done.ok() ?? .Refused
         mail.with({ mut m => m.answer(c.no, reply) })
@@ -199,7 +211,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     failure
 }
 
-priv fn grant(mut w: Worker, mut s: store.Store, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
+priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
         .Add { what } => {
             if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }
@@ -209,6 +221,13 @@ priv fn grant(mut w: Worker, mut s: store.Store, wish: Wish) -> Reply needs { qu
         }
         .Refresh { id, what } => if w.q.refresh(mut s, w.now, id, what.url, what.headers)? { .Done { id } } else { .Refused }
         .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state, had_before(w, id) ?? 0) } } else { .Refused }
+        .Browser { theirs } => {
+            if theirs.changed > w.browser.changed {
+                w.browser = theirs.clone()
+                save_browser(w.browser, mut s, mail)?
+            }
+            .Done { id: 0 }
+        }
         .GiveBack { id } => {
             let state = w.q.state(id) ?? return .Refused
             if state.status == .Complete { return .Refused }

@@ -3,14 +3,17 @@ import { browser } from "./src/browser.js";
 import { placeInOpenTabs } from "./src/place.js";
 import { ALARM, Refresh } from "./src/refresh.js";
 import { Requests } from "./src/requests.js";
+import { CHANGED } from "./src/settings.js";
 import { Sniffer } from "./src/sniffer.js";
+import { Sync } from "./src/sync.js";
 import { Takeover } from "./src/takeover.js";
 
 const app = new App(browser);
 const sniffer = new Sniffer(browser, app);
 const refresh = new Refresh(browser, app, sniffer);
-const takeover = new Takeover(browser, app, sniffer, refresh);
-const requests = new Requests(browser, app, sniffer, refresh);
+const sync = new Sync(browser, app);
+const takeover = new Takeover(browser, app, sniffer, refresh, sync);
+const requests = new Requests(browser, app, sniffer, refresh, sync);
 
 const watched = {
   urls: ["http://*/*", "https://*/*"],
@@ -28,7 +31,11 @@ browser.tabs.onUpdated.addListener((tabId, change) => void sniffer.tabUpdated(ta
 browser.tabs.onRemoved.addListener((tabId) => void sniffer.tabRemoved(tabId));
 browser.downloads.onCreated.addListener((item) => void takeover.created(item));
 browser.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM) void refresh.run();
+  if (alarm.name === ALARM) void refresh.run().then(() => sync.soon());
+});
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && CHANGED in changes) void sync.changed();
 });
 
 browser.runtime.onMessage.addListener((message, sender, answer) => {

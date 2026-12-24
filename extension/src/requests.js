@@ -1,7 +1,7 @@
 import { headersFor } from "./headers.js";
 import { OFTEN } from "./refresh.js";
 import { isWeb, postOnX, wholeAddress, withoutFragment } from "./rules.js";
-import { isHidden, readSettings, withSite } from "./settings.js";
+import { isHidden, readSettings, saveSettings, withSite } from "./settings.js";
 import { kindWords, nameForApp, nameWords, reasonWords } from "./words.js";
 
 const MOST_SOURCES = 20;
@@ -34,12 +34,14 @@ export class Requests {
   #app;
   #sniffer;
   #refresh;
+  #sync;
 
-  constructor(browser, app, sniffer, refresh) {
+  constructor(browser, app, sniffer, refresh, sync) {
     this.#browser = browser;
     this.#app = app;
     this.#sniffer = sniffer;
     this.#refresh = refresh;
+    this.#sync = sync;
   }
 
   answer(message, sender) {
@@ -60,7 +62,11 @@ export class Requests {
   async #answerPage(message, sender) {
     const { type, url } = message;
     const tabId = sender.tab.id;
-    if (type === "overlay-state") return { show: await this.#showsButton(sender) };
+    if (type === "overlay-state") {
+      // A change in the app reaches the page a moment later, through the storage.
+      void this.#sync.soon();
+      return { show: await this.#showsButton(sender) };
+    }
     if (type === "overlay-seen") {
       await this.#sniffer.reported(sender, sourcesIn(message.sources), typeof message.post === "string" ? message.post : "");
       return {};
@@ -81,7 +87,7 @@ export class Requests {
     }
     if (type === "overlay-hide") {
       const { hiddenOn } = await readSettings(this.#browser);
-      await this.#browser.storage.local.set({ hiddenOn: withSite(hiddenOn, this.#siteOf(sender)) });
+      await saveSettings(this.#browser, { hiddenOn: withSite(hiddenOn, this.#siteOf(sender)) });
       return {};
     }
     return null;
@@ -99,7 +105,10 @@ export class Requests {
 
   async #state() {
     const state = await this.#app.state();
-    if (state === "ready") await this.#refresh.schedule(OFTEN);
+    if (state === "ready") {
+      await this.#refresh.schedule(OFTEN);
+      void this.#sync.run();
+    }
     return state;
   }
 

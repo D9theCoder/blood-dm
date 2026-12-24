@@ -170,13 +170,17 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
         }
     }
-    let News { snapshot, running, settings, trouble, pages } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, browser, trouble, pages } = mail.with({ mut m => m.take_news() })
     for page in pages {
         reveal(mut d)
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
     }
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)
+        changed = true
+    }
+    if browser is .Some(shared) {
+        on(mut d.model, .Browser(shared.clone()), mut d.orders)
         changed = true
     }
     if trouble != d.model.trouble {

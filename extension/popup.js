@@ -1,7 +1,7 @@
 import { browser } from "./src/browser.js";
 import { showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
-import { isHidden, readSettings, withoutSite } from "./src/settings.js";
+import { isHidden, readSettings, saveSettings, withoutSite } from "./src/settings.js";
 import { APP_WORDS } from "./src/words.js";
 
 const find = (id) => document.getElementById(id);
@@ -24,15 +24,20 @@ async function showFound() {
   showCheck({ check: find("check"), reason: find("check-reason") }, isPossible, () => ask({ type: "check", tabId: tab.id }));
 }
 
-async function showSettings() {
+/** A field that somebody types in keeps its text. */
+async function fillSettings() {
   const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn } = await readSettings(browser);
   find("take-over").checked = takeOver;
-  find("smaller-than").value = smallerThan || "";
-  find("not-from").value = notFrom;
   find("floating-button").checked = floatingButton;
-  find("hidden-on").value = hiddenOn;
+  for (const [id, value] of [["smaller-than", smallerThan || ""], ["not-from", notFrom], ["hidden-on", hiddenOn]]) {
+    if (document.activeElement !== find(id)) find(id).value = value;
+  }
+}
+
+async function showSettings() {
+  await fillSettings();
   // The window can close at any time, so each change is kept at once.
-  const keep = (id, change) => find(id).addEventListener("input", ({ target }) => browser.storage.local.set(change(target)));
+  const keep = (id, change) => find(id).addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
   keep("take-over", ({ checked }) => ({ takeOver: checked }));
   keep("smaller-than", ({ value }) => ({ smallerThan: Math.max(0, Number(value)) }));
   keep("not-from", ({ value }) => ({ notFrom: value }));
@@ -46,10 +51,14 @@ async function showSettings() {
   list.addEventListener("input", showAgain);
   again.addEventListener("click", async () => {
     list.value = withoutSite(list.value, address);
-    await browser.storage.local.set({ hiddenOn: list.value });
+    await saveSettings(browser, { hiddenOn: list.value });
     showAgain();
   });
   showAgain();
+  // The app can change them too.
+  browser.storage.onChanged.addListener((_, area) => {
+    if (area === "local") void fillSettings().then(showAgain);
+  });
 }
 
 find("version").textContent = `blood-dm v${browser.runtime.getManifest().version}`;

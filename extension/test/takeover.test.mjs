@@ -110,6 +110,8 @@ test("a closed app is started", async (t) => {
   all.browser.native = ({ start }) => (start ? { port, token } : { error: "not_running" });
   await download(all);
   assert.deepEqual(all.browser.nativeCalls.map(({ host, start }) => [host, start]), [
+    // For the settings, and to see that the app is installed.
+    ["com.blood_dm.host", false],
     ["com.blood_dm.host", false],
     ["com.blood_dm.host", true],
   ]);

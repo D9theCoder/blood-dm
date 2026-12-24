@@ -10,6 +10,7 @@
   const SMALLEST = { width: 200, height: 120 };
   const SCAN_EVERY = 500;
   const FOLLOW_AFTER = 80;
+  const ASK_AGAIN = 3000;
   const LOOK_EVERY = 1000;
   const MOST_ELEMENTS = 5000;
   const MOST_SOURCES = 20;
@@ -490,7 +491,15 @@
     timer = setTimeout(scan, Math.max(0, lastScan + SCAN_EVERY - performance.now()));
   }
 
+  let askedAt = 0;
+
+  /** Somebody can come back from the app, where the same settings are. */
+  function readStateAgain() {
+    if ((target || window === window.top) && performance.now() - askedAt > ASK_AGAIN) void readState();
+  }
+
   async function readState() {
+    askedAt = performance.now();
     allowed = (await ask({ type: "overlay-state" }))?.show === true;
     place();
   }
@@ -524,6 +533,7 @@
   document.addEventListener("fullscreenchange", placeSoon);
   window.addEventListener("scroll", placeSoon, { capture: true, passive: true });
   window.addEventListener("resize", placeSoon, { passive: true });
+  window.addEventListener("focus", readStateAgain);
   api.storage.onChanged.addListener(settingsChanged);
 
   globalThis[NAME] = { isAlive: () => Boolean(api.runtime?.id), stop };

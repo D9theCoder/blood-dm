@@ -1,0 +1,83 @@
+namespace app.core
+
+priv const SHARED: ipc.BrowserSettings = ipc.BrowserSettings { changed: 9, take_over: false, smaller_than: 2.5, not_from: "a.example\nb.example\n", hidden_on: "c.example" }
+
+test "the settings page shows what the extension has, and keeps what the user is writing" {
+    let m = Model {}
+    let _ = send(mut m, .SettingText { row: NOT_FROM_ROW, text: "mine.example" })
+    assert send(mut m, .Browser(SHARED)).is_empty()
+    assert !switch_on(m, TAKE_OVER_ROW) && switch_on(m, BUTTON_ROW)
+    assert m.saved[SMALLEST_ROW] == "2.5" && m.drafts[SMALLEST_ROW] == "2.5" && m.drafts[HIDDEN_ROW] == "c.example"
+    assert m.saved[NOT_FROM_ROW] == "a.example, b.example" && m.drafts[NOT_FROM_ROW] == "mine.example" && can_save(m, NOT_FROM_ROW)
+    let _ = send(mut m, .Browser(ipc.BrowserSettings {}))
+    assert switch_on(m, TAKE_OVER_ROW) && m.drafts[SMALLEST_ROW].is_empty() && m.drafts[HIDDEN_ROW].is_empty()
+}
+
+test "a change on the settings page is an order, and a wrong size is none" {
+    let m = Model {}
+    assert send(mut m, .Flip(TAKE_OVER_ROW)) == [.Setting { key: "browser.take_over", value: "off" }] && !switch_on(m, TAKE_OVER_ROW)
+    assert send(mut m, .Flip(BUTTON_ROW)) == [.Setting { key: "browser.button", value: "off" }] && !switch_on(m, BUTTON_ROW)
+    for wrong in ["x", "-1", "9999999"] {
+        let _ = send(mut m, .SettingText { row: SMALLEST_ROW, text: wrong.clone() })
+        assert send(mut m, .ApplySetting(SMALLEST_ROW)).is_empty() && !setting_problem(m, SMALLEST_ROW).is_empty()
+    }
+    let _ = send(mut m, .SettingText { row: SMALLEST_ROW, text: " 1.5 " })
+    assert send(mut m, .ApplySetting(SMALLEST_ROW)) == [.Setting { key: "browser.smallest", value: "1.5" }]
+}
+
+test "each text of the page becomes a setting, with one site on each line" {
+    let b = ipc.BrowserSettings {}
+    for (key, value) in [("browser.take_over", "off"), ("browser.button", "off"), ("browser.smallest", "0,5"), ("browser.not_from", " a.example,b.example ;a.example"), ("browser.hidden_on", "c.example\nd.example")] {
+        assert change_browser(mut b, key, value)
+    }
+    assert b == ipc.BrowserSettings { take_over: false, floating_button: false, smaller_than: 0.5, not_from: "a.example\nb.example", hidden_on: "c.example\nd.example" }
+    assert !change_browser(mut b, "browser.smallest", "x") && !change_browser(mut b, "browser.other", "1")
+    let back = browser_rows(b)
+    assert back[2].1 == "0.5" && back[3].1 == "a.example, b.example"
+    assert number_text(5.0) == "5"
+}
+
+test "the newer settings win on both sides, and the store keeps them" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/data")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert news(mail).browser == .Some(ipc.BrowserSettings {}) && news(mail).browser.is_none()
+
+        // The browser had its own settings before.
+        let no = mail.with({ mut m => m.call(.Browser { theirs: SHARED }) }) ?? 0
+        worker_turn(mut w, mut s, mail, bells)
+        assert mail.with({ mut m => m.collect(no) }) == .Some(.Done { id: 0 })
+        assert news(mail).browser == .Some(SHARED)
+
+        put(mail, .Setting { key: "browser.take_over", value: "on" })
+        worker_turn(mut w, mut s, mail, bells)
+        let mine = news(mail).browser ?? ipc.BrowserSettings {}
+        assert mine.changed > 9 && mine.take_over && mine.not_from == SHARED.not_from
+
+        // An older state of the extension changes nothing, and neither does the same one again.
+        for theirs in [SHARED, mine.clone()] {
+            let _ = mail.with({ mut m => m.call(.Browser { theirs: theirs.clone() }) })
+            worker_turn(mut w, mut s, mail, bells)
+            assert news(mail).browser.is_none() && mail.with({ mut m => m.browser() }) == .Some(mine.clone())
+        }
+        // A clock that went back stops nobody.
+        w.browser.changed = 9_000_000_000_000_000
+        put(mail, .Setting { key: "browser.button", value: "off" })
+        worker_turn(mut w, mut s, mail, bells)
+        worker_end(mut w, mut s, mail, bells)?
+
+        let next = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move next)
+        let again = worker_open(next, mut s, test_places())?
+        assert again.browser.changed == 9_000_000_000_000_001 && !again.browser.floating_button && again.browser.take_over
+        assert news(next).browser == .Some(again.browser.clone())
+        worker_end(mut again, mut s, next, bells)?
+    }
+}
