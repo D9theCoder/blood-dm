@@ -218,17 +218,19 @@ test "show_window restores the window with exactly this title" {
             assert system.Instance.show_window(title)
             assert Native.test_minimized(window) == 0
             assert system.Instance.show_window(title)
+            assert Native.show_icon(title) == 1 && Native.show_icon("$title 2") == 0
         }
     }
 }
 
 priv fn test_absolute(path: str) -> bool { path.len() > 3 && path.byte(1) == ':' && path.byte(2) == '\\' }
 
-test "both folders exist and are absolute" {
+test "all folders exist and are absolute" {
     provide { std.sys.Host, Native, Folders } {
         let downloads = system.Folders.downloads() ?? ""
         let data = system.Folders.local_app_data() ?? ""
-        for path in [downloads.clone(), data.clone()] {
+        let program = system.Folders.program() ?? ""
+        for path in [downloads.clone(), data.clone(), program.clone()] {
             assert test_absolute(path)
             assert std.sys.Fs.exists(path)?
         }

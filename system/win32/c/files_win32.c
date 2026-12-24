@@ -69,29 +69,35 @@ uint32_t bdm_system_folder(uint32_t which, uint8_t *out, size_t len, uint64_t *u
     *used = 0;
     if (len > INT32_MAX) return ERROR_INVALID_PARAMETER;
     wchar_t *known = NULL;
-    wchar_t *profile = NULL;
+    wchar_t *own = NULL;
     uint32_t code = 0;
     if (which == 2) {
         DWORD need = GetEnvironmentVariableW(L"USERPROFILE", NULL, 0);
         if (need == 0) return ERROR_ENVVAR_NOT_FOUND;
-        profile = calloc(need, sizeof(wchar_t));
-        if (profile == NULL) return ERROR_NOT_ENOUGH_MEMORY;
-        DWORD got = GetEnvironmentVariableW(L"USERPROFILE", profile, need);
+        own = calloc(need, sizeof(wchar_t));
+        if (own == NULL) return ERROR_NOT_ENOUGH_MEMORY;
+        DWORD got = GetEnvironmentVariableW(L"USERPROFILE", own, need);
         if (got == 0 || got >= need) code = ERROR_ENVVAR_NOT_FOUND;
+    } else if (which == 3) {
+        const DWORD room = 32768;
+        own = calloc(room, sizeof(wchar_t));
+        if (own == NULL) return ERROR_NOT_ENOUGH_MEMORY;
+        DWORD got = GetModuleFileNameW(NULL, own, room);
+        if (got == 0 || got >= room) code = ERROR_PATH_NOT_FOUND;
     } else {
         HRESULT result = SHGetKnownFolderPath(which == 0 ? &FOLDERID_Downloads : &FOLDERID_LocalAppData,
                                               KF_FLAG_DEFAULT, NULL, &known);
         if (FAILED(result)) code = (uint32_t)result;
     }
     if (code == 0) {
-        const wchar_t *path = which == 2 ? profile : known;
+        const wchar_t *path = own != NULL ? own : known;
         int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, (int)wcslen(path), (char *)out, (int)len,
                                         NULL, NULL);
         if (bytes > 0) *used = (uint64_t)bytes;
         else code = path[0] == 0 ? ERROR_PATH_NOT_FOUND : GetLastError();
     }
     CoTaskMemFree(known);
-    free(profile);
+    free(own);
     return code;
 }
 

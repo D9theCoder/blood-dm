@@ -18,6 +18,7 @@ pub layer Instance.Memory(first: bool, messages: view std.sync.Mutex<Vec<str>>):
 pub layer Folders.Memory(downloads: view Option<str>, local_app_data: view Option<str>): Folders {
     fn downloads() -> Option<str> { downloads.to_owned() }
     fn local_app_data() -> Option<str> { local_app_data.to_owned() }
+    fn program() -> Option<str> { .None }
 }
 
 /// `Digest` for tests: looks the hash up by path and reads no file.
@@ -118,6 +119,7 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
 /// `Look` for tests, with a fixed answer.
 pub layer Look.Memory(reduced: bool): Look {
     fn reduced_motion() -> bool { reduced }
+    fn show_icon(_title: str) -> bool { false }
 }
 
 /// What `Program.Memory` was asked to run.

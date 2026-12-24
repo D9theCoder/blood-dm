@@ -86,6 +86,7 @@ if (-not $SkipBuild) {
 
 Set-WindowsGuiSubsystem $appExe
 Copy-Item -Force -LiteralPath $curlDll -Destination (Join-Path $bundleDir "libcurl-x64.dll")
+Copy-Item -Recurse -Force -LiteralPath (Join-Path $repoRoot "assets\fonts") -Destination (Join-Path $bundleDir "fonts")
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $bundleDir "LICENSE")
 
 $extOut = Join-Path $bundleDir "extension"
@@ -129,6 +130,7 @@ function Get-FullPath([string]`$path) {
 `$cli = Join-Path `$Target "blood-dm-cli.exe"
 `$hostExe = Join-Path `$Target "blood-dm-host.exe"
 `$curl = Join-Path `$Target "libcurl-x64.dll"
+`$fonts = Join-Path `$Target "fonts"
 `$extension = Join-Path `$Target "extension"
 `$chromiumManifest = Join-Path `$Target "`$hostName.json"
 `$firefoxManifest = Join-Path `$Target "`$hostName.firefox.json"
@@ -171,15 +173,17 @@ if (`$Uninstall) {
     }
     if ((Test-Path -LiteralPath `$shortcut) -and (Get-ShortcutTarget) -eq `$app) { Remove-Item -LiteralPath `$shortcut }
     Remove-Extension
-    foreach (`$file in `$app, `$cli, `$hostExe, `$curl, `$chromiumManifest, `$firefoxManifest) {
+    foreach (`$file in `$app, `$cli, `$hostExe, `$curl, (Join-Path `$fonts "InterVariable.ttf"), (Join-Path `$fonts "Inter-LICENSE.txt"), `$chromiumManifest, `$firefoxManifest) {
         if (Test-Path -LiteralPath `$file) { Remove-Item -Force -LiteralPath `$file }
     }
-    if ((Test-Path -LiteralPath `$Target) -and -not (Get-ChildItem -Force -LiteralPath `$Target)) { Remove-Item -LiteralPath `$Target }
+    foreach (`$folder in `$fonts, `$Target) {
+        if ((Test-Path -LiteralPath `$folder) -and -not (Get-ChildItem -Force -LiteralPath `$folder)) { Remove-Item -LiteralPath `$folder }
+    }
     Write-Host "Removed blood-dm from '`$Target'. Your downloads and settings in %LOCALAPPDATA%\blood-dm are kept."
     return
 }
 
-`$required = @("blood-dm.exe", "blood-dm-cli.exe", "blood-dm-host.exe", "libcurl-x64.dll")
+`$required = @("blood-dm.exe", "blood-dm-cli.exe", "blood-dm-host.exe", "libcurl-x64.dll", "fonts\InterVariable.ttf", "fonts\Inter-LICENSE.txt")
 foreach (`$name in `$required) {
     `$src = Join-Path `$Source `$name
     if (-not (Test-Path -LiteralPath `$src -PathType Leaf)) {
@@ -199,7 +203,7 @@ function Write-Manifest([string]`$path, [string]`$callers, [string]`$caller) {
     [IO.File]::WriteAllText(`$path, (ConvertTo-Json `$manifest), (New-Object Text.UTF8Encoding `$false))
 }
 
-New-Item -ItemType Directory -Force -Path `$Target, `$StartMenu | Out-Null
+New-Item -ItemType Directory -Force -Path `$Target, `$fonts, `$StartMenu | Out-Null
 foreach (`$name in `$required) {
     Copy-Item -Force -LiteralPath (Join-Path `$Source `$name) -Destination (Join-Path `$Target `$name)
 }
@@ -229,7 +233,7 @@ blood-dm $Version (Windows x64)
 Quick Start
 -----------
 1. Portable run:
-   Double-click blood-dm.exe (keep libcurl-x64.dll in the same folder).
+   Double-click blood-dm.exe (keep libcurl-x64.dll and the folder fonts beside it).
 
 2. Full per-user install + browser integration (Chrome, Edge, Brave, Firefox):
    Run in PowerShell (no admin rights required):

@@ -119,13 +119,14 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
 pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
-    needs { ui.WindowHost, system.Instance, system.Shell, system.Look, std.sys.Clock } {
+    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
     desktop.model.still = system.Look.reduced_motion()
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    for (slot, family, weight) in FACES { r.font(slot, family, weight) }
+    let fonts = font_folder()
+    for (slot, file, family, weight) in FACES { r.font(slot, font_spec(fonts, file, family), weight) }
     let opened = false
     let due: u64 = 0
     r.set_idle_wait_ms(1)
@@ -140,13 +141,15 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, flags: Flags) -> u8
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, move msg, mut cmds) }) {
         if !opened && r.is_open(ui.app.MAIN) {
             opened = true
-            let missing = false
+            // Windows 10 has no Variable faces.
             let _ = r.with_window(ui.app.MAIN, { mut w =>
-                for (slot, family, weight) in FACES {
-                    if !w.font(slot, family, weight) { missing = true }
+                for (slot, file, family, weight) in FACES {
+                    for spec in [font_spec(fonts, file, family), family.clone(), "Segoe UI"] {
+                        if w.font(slot, spec, weight) { break }
+                    }
                 }
             })
-            if missing { for (slot, _, weight) in FACES { r.font(slot, "Segoe UI", weight) } }
+            let _ = system.Look.show_icon(TITLE)
         }
         if desktop.wants_clipboard {
             desktop.wants_clipboard = false

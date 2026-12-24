@@ -7,6 +7,8 @@ const TILE: f32 = 40.0
 /// Room for the buttons of a completed download, so that all bars end at the same place.
 const DEEDS_W: f32 = 238.0
 const GAP: f32 = 14.0
+/// What an empty list shows: the mark, two lines, a button and what is between them.
+const WELCOME_H: f32 = 173.0
 /// `ui` gives 24 points for a notch of the wheel. Three lines, as in other programs, are more.
 const WHEEL_GAIN: f32 = 4.0
 
@@ -52,7 +54,7 @@ priv fn header(m: Model, mut v: ui.View<Msg>) {
     let style = bar(mut v, Ink.panel())
     v.row("header", ui.Box { h: .Fixed { pt: HEADER_H }, gap: 8.0, align: .Center, style }) { mut v =>
         drop(mut v, "mark", 22.0)
-        line(mut v, "name", "blood-dm", 112.0, font(DISPLAY, 16.0), Ink.text())
+        line(mut v, "name", "blood-dm", 112.0, font(STRONG, 16.0), Ink.text())
         if m.page == .Downloads {
             search(m, mut v)
         }
@@ -103,8 +105,8 @@ priv fn tabs(m: Model, mut v: ui.View<Msg>) {
         v.space()
         let running = m.snapshot.items.any({ item => item.status == .Active })
         if running {
-            v.row("total", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                line(mut v, "label", "Total speed", 68.0, font(SMALL, 12.0), Ink.quiet())
+            v.row("total", ui.Box { w: .Hug, align: .Baseline }) { mut v =>
+                line(mut v, "label", "Total speed", 80.0, font(WORDS, 13.0), Ink.quiet())
                 number(mut v, "rate", speed_text(m.snapshot.bps), 84.0, 14.0, Ink.text())
             }
         }
@@ -174,7 +176,7 @@ priv fn rows(m: Model, view_h: f32, short_h: f32, mut v: ui.View<Msg>) {
     }
     v.stack("list", ui.Box { w: .Fill, h: .Fixed { pt: view_h }, style: clip }) { mut v =>
         if count == 0 {
-            empty(m, mut v)
+            empty(m, view_h, mut v)
         } else {
             v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
                 for i in first..end { row(m, m.snapshot.items[m.shown[i]], i, mut v) }
@@ -215,13 +217,16 @@ priv fn rows(m: Model, view_h: f32, short_h: f32, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn empty(m: Model, mut v: ui.View<Msg>) {
+priv fn empty(m: Model, view_h: f32, mut v: ui.View<Msg>) {
     let none = m.snapshot.items.is_empty()
-    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-        if none && m.filter == .All {
+    let welcome = none && m.filter == .All
+    // The middle of the window can be between two pixels, and the mark has straight edges.
+    let top = if welcome { std.num.max(std.f32.round((view_h - WELCOME_H) / 2.0), 0.0) } else { 0.0 }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: if welcome { .Start } else { .Center }, pad: ui.Insets { top } }) { mut v =>
+        if welcome {
             drop(mut v, "mark", 44.0)
             v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
-            let head = v.style(ui.Style { font: font(DISPLAY, 20.0), color: .Some(Ink.text()) })
+            let head = v.style(ui.Style { font: font(STRONG, 20.0), color: .Some(Ink.text()) })
             v.text("title", "Paste a link to start downloading", head)
             let quiet = v.style(ui.Style { font: font(WORDS, 14.0), color: .Some(Ink.quiet()) })
             v.text("hint", "or send downloads here from your browser with the blood-dm extension", quiet)
@@ -293,35 +298,35 @@ priv fn tile(item: queue.Item, mut v: ui.View<Msg>) {
 
 /// The second line. What changes has its own column.
 priv fn facts_line(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
-    let small = font(DIGITS, 12.0)
+    let small = font(DIGITS, 13.0)
     let quiet = Ink.quiet()
     let rest = std.num.max(w - 160.0, 0.0)
-    v.row("facts", ui.Box { h: .Fixed { pt: 17.0 }, align: .Center }) { mut v =>
+    v.row("facts", ui.Box { h: .Fixed { pt: 18.0 }, align: .Baseline }) { mut v =>
         let say = sentence(item)
         if !say.is_empty() {
-            line(mut v, "word", say, w, font(SMALL, 12.0), if item.status == .Failed { Ink.text() } else { Ink.wait() })
+            line(mut v, "word", say, w, font(WORDS, 13.0), if item.status == .Failed { Ink.text() } else { Ink.wait() })
             return
         }
         match item.status {
-            .Active if item.phase == .Preparing => line(mut v, "word", "Getting ready", rest, font(SMALL, 12.0), Ink.text())
-            .Active if item.phase == .Finishing => line(mut v, "word", "Putting the video together", rest, font(SMALL, 12.0), Ink.text())
-            .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(SMALL, 12.0), Ink.text())
+            .Active if item.phase == .Preparing => line(mut v, "word", "Getting ready", rest, font(WORDS, 13.0), Ink.text())
+            .Active if item.phase == .Finishing => line(mut v, "word", "Putting the video together", rest, font(WORDS, 13.0), Ink.text())
+            .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(WORDS, 13.0), Ink.text())
             .Active => {
-                line(mut v, "word", status_text(item.status), 84.0, font(SMALL, 12.0), Ink.text())
+                line(mut v, "word", status_text(item.status), 96.0, font(WORDS, 13.0), Ink.text())
                 line(mut v, "rate", speed_text(item.bps), 84.0, small, Ink.text())
                 let left = seconds_left(item.done, item.size, item.bps)
-                line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - 168.0, small, quiet)
+                line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - 180.0, small, quiet)
             }
             .Complete => {
                 icon(mut v, "icon", "checkmark", 12.0, Ink.good())
                 v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
                 let when = when_text(item.finished_ms, m.now)
-                line(mut v, "word", if when.is_empty() { status_text(item.status) } else { when }, rest - 20.0, small, quiet)
+                line(mut v, "word", if when.is_empty() { status_text(item.status) } else { when }, rest - 20.0, font(WORDS, 13.0), quiet)
             }
-            .Paused => line(mut v, "word", status_text(item.status), rest, font(SMALL, 12.0), Ink.wait())
-            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(SMALL, 12.0), quiet)
+            .Paused => line(mut v, "word", status_text(item.status), rest, font(WORDS, 13.0), Ink.wait())
+            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(WORDS, 13.0), quiet)
         }
-        number(mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else { done_text(item.done, item.size) }, 160.0, 12.0, quiet)
+        number(mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else { done_text(item.done, item.size) }, 160.0, 13.0, quiet)
     }
 }
 

@@ -25,9 +25,9 @@ priv fn detail(m: Model, item: queue.Item, inner: f32, h: f32, mut v: ui.View<Ms
             if history is .Some(at) && !wide {
                 let right = inner - 32.0 - left
                 v.col("speed", ui.Box { w: .Fixed { pt: right }, gap: 4.0 }) { mut v =>
-                    v.row("caption", ui.Box { justify: .SpaceBetween }) { mut v =>
-                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(SMALL, 12.0), Ink.quiet())
-                        number(mut v, "now", speed_text(item.bps), 90.0, 12.0, Ink.text())
+                    v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
+                        line(mut v, "text", "Speed in the last 60 seconds", right - 100.0, font(WORDS, 13.0), Ink.quiet())
+                        number(mut v, "now", speed_text(item.bps), 90.0, 13.0, Ink.text())
                     }
                     speed_graph(mut v, m.histories[at].speeds, right, picture)
                 }
@@ -51,27 +51,27 @@ priv fn caption(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
         .Complete => "Every part of the file is here"
         _ => "Parts of the file that are here"
     }
-    v.row("caption", ui.Box { justify: .SpaceBetween }) { mut v =>
-        line(mut v, "text", text, w - 100.0, font(DIGITS, 12.0), Ink.quiet())
-        number(mut v, "part", percent_text(item.done, item.size), 90.0, 12.0, Ink.text())
+    v.row("caption", ui.Box { align: .Baseline, justify: .SpaceBetween }) { mut v =>
+        line(mut v, "text", text, w - 100.0, font(WORDS, 13.0), Ink.quiet())
+        number(mut v, "part", percent_text(item.done, item.size), 90.0, 13.0, Ink.text())
     }
 }
 
 priv fn fact(mut v: ui.View<Msg>, key: str, label: str, body: (mut ui.View<Msg>) -> ()) {
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        line(mut v, "label", label, LABEL_W, font(SMALL, 12.0), Ink.quiet())
+        line(mut v, "label", label, LABEL_W, font(WORDS, 13.0), Ink.quiet())
         body(mut v)
     }
 }
 
 priv fn plain_fact(mut v: ui.View<Msg>, key: str, label: str, text: str, w: f32) {
-    fact(mut v, key, label) { mut v => line(mut v, "text", text, w, font(DIGITS, 12.0), Ink.text()) }
+    fact(mut v, key, label) { mut v => line(mut v, "text", text, w, font(WORDS, 13.0), Ink.text()) }
 }
 
 priv fn facts(item: queue.Item, w: f32, mut v: ui.View<Msg>) {
     let rest = std.num.max(w - LABEL_W - 16.0, 40.0)
     if !item.error.is_empty() {
-        fact(mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(DIGITS, 12.0), Ink.text()) }
+        fact(mut v, "error", "Error text") { mut v => words(mut v, "text", item.error, rest, font(WORDS, 13.0), Ink.text()) }
     }
     plain_fact(mut v, "folder", "Folder", item.dir, rest)
     if item.checked == .Right { plain_fact(mut v, "sum", "Checksum", "The file is complete and correct", rest) }
@@ -93,7 +93,7 @@ priv fn tune(m: Model, item: queue.Item, w: f32, mut v: ui.View<Msg>) {
         let spec = field_spec(mut v, .Fixed { pt: 96.0 }, m.limit_draft, parse_limit(m.limit_draft).is_none())
         v.field("kbps", "No limit", m.limit_draft, spec) { move text => .LimitText(text) }
         v.on_key(.Enter, ui.Mods {}, .ApplyLimit)
-        line(mut v, "unit", "KB/s", 32.0, font(SMALL, 12.0), Ink.quiet())
+        line(mut v, "unit", "KB/s", 32.0, font(WORDS, 13.0), Ink.quiet())
         if can_limit(m) { button(mut v, "set", "Save", .Plain, true, .ApplyLimit) }
     }
 }

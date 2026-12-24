@@ -24,6 +24,8 @@ pub service Folders {
     fn downloads() -> Option<str>;
     /// The folder for data of this user on this PC, `%LOCALAPPDATA%`.
     fn local_app_data() -> Option<str>;
+    /// The folder that this program was started from.
+    fn program() -> Option<str>;
 }
 
 @derive(Eq, Show)

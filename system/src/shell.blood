@@ -38,4 +38,6 @@ pub fn is_page(url: str) -> bool {
 pub service Look {
     /// The user turned the animations of Windows off.
     fn reduced_motion() -> bool;
+    /// Gives the window with this title the icon of the program. Answers `false` without one.
+    fn show_icon(title: str) -> bool;
 }

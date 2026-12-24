@@ -8,6 +8,7 @@ std-store/
 *.exe
 *.dll
 *.lib
+!system/win32/c/blood-dm-icon.lib
 *.obj
 *.pdb
 *.ilk

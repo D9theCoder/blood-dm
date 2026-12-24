@@ -11,10 +11,11 @@ pub shareable extern service Native {
     fn take(instance: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_take";
     fn close(instance: u64) -> () = "bdm_system_close";
     fn show_window(title: [u8]) -> u32 = "bdm_system_show_window";
+    fn show_icon(title: [u8]) -> u32 = "bdm_system_show_icon";
     /// 1 only when it is certain that this process id belongs to the current user.
     fn same_user(pid: u32) -> u32 = "bdm_system_same_user";
 
-    /// 0 is Downloads, 1 is LocalAppData and 2 is `%USERPROFILE%`. Answers 0 or an error code.
+    /// 0 is Downloads, 1 is LocalAppData, 2 is `%USERPROFILE%` and 3 is the file of this program. Answers 0 or an error code.
     fn folder(which: u32, mut text: [u8], mut len: u64) -> u32 = "bdm_system_folder";
 
     /// These answer 0, a Win32 error code or an NTSTATUS.
@@ -62,6 +63,7 @@ priv const W32_INSTANCE: str = "blood-dm-instance"
 priv const W32_DOWNLOADS: u32 = 0
 priv const W32_LOCAL_APP_DATA: u32 = 1
 priv const W32_PROFILE: u32 = 2
+priv const W32_PROGRAM: u32 = 3
 /// The longest Windows path, 32767 UTF-16 units, as UTF-8.
 priv const W32_MAX_PATH: u64 = 98_301
 priv const W32_SHA_BYTES: u64 = 32
@@ -94,6 +96,7 @@ pub layer Instance: system.Instance needs { Native } {
 pub layer Folders: system.Folders needs { Native } {
     fn downloads() -> Option<str> { w32_downloads() }
     fn local_app_data() -> Option<str> { w32_folder(W32_LOCAL_APP_DATA) }
+    fn program() -> Option<str> { (try std.path.parent_in(.Windows, w32_folder(W32_PROGRAM)?)).ok() }
 }
 
 /// `Digest` over Windows CNG.
@@ -126,6 +129,7 @@ pub layer Shell: system.Shell needs { Native } {
 /// `Look` over the system parameters.
 pub layer Look: system.Look needs { Native } {
     fn reduced_motion() -> bool { Native.reduced_motion() != 0 }
+    fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
 }
 
 /// `Program` over `CreateProcessW` and a job object.

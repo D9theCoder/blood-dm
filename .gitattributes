@@ -17,6 +17,7 @@
 # Binary formats
 *.png binary
 *.ico binary
+*.ttf binary
 *.svg text eol=lf
 *.zip binary
 *.exe binary

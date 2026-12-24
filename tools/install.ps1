@@ -52,6 +52,9 @@ $StartMenu = Get-FullPath $StartMenu
 $app = Join-Path $Target "blood-dm.exe"
 $hostExe = Join-Path $Target "blood-dm-host.exe"
 $curl = Join-Path $Target "libcurl-x64.dll"
+$fonts = Join-Path $Target "fonts"
+$font = Join-Path $fonts "InterVariable.ttf"
+$fontLicense = Join-Path $fonts "Inter-LICENSE.txt"
 $extension = Join-Path $Target "extension"
 $chromiumManifest = Join-Path $Target "$hostName.json"
 $firefoxManifest = Join-Path $Target "$hostName.firefox.json"
@@ -96,10 +99,12 @@ if ($Uninstall) {
     }
     if ((Test-Path -LiteralPath $shortcut) -and (Get-ShortcutTarget) -eq $app) { Remove-Item -LiteralPath $shortcut }
     Remove-Extension
-    foreach ($file in $app, $hostExe, $curl, $chromiumManifest, $firefoxManifest) {
+    foreach ($file in $app, $hostExe, $curl, $font, $fontLicense, $chromiumManifest, $firefoxManifest) {
         if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
     }
-    if ((Test-Path -LiteralPath $Target) -and -not (Get-ChildItem -Force -LiteralPath $Target)) { Remove-Item -LiteralPath $Target }
+    foreach ($folder in $fonts, $Target) {
+        if ((Test-Path -LiteralPath $folder) -and -not (Get-ChildItem -Force -LiteralPath $folder)) { Remove-Item -LiteralPath $folder }
+    }
     Write-Host "Removed blood-dm from '$Target'. Your downloads and settings are still there."
     return
 }
@@ -138,6 +143,8 @@ $files = [ordered]@{
     (Join-Path $Source "app.exe")                                        = $app
     (Join-Path $Source "blood-dm-host.exe")                              = $hostExe
     (Join-Path $repoRoot "third_party\build\curl\dll\libcurl-x64.dll") = $curl
+    (Join-Path $repoRoot "assets\fonts\InterVariable.ttf")              = $font
+    (Join-Path $repoRoot "assets\fonts\Inter-LICENSE.txt")              = $fontLicense
 }
 foreach ($file in $files.Keys) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
@@ -168,7 +175,7 @@ function Write-Manifest([string]$path, [string]$callers, [string]$caller) {
     [IO.File]::WriteAllText($path, (ConvertTo-Json $manifest), (New-Object Text.UTF8Encoding $false))
 }
 
-New-Item -ItemType Directory -Force -Path $Target, $StartMenu | Out-Null
+New-Item -ItemType Directory -Force -Path $Target, $fonts, $StartMenu | Out-Null
 foreach ($file in $files.Keys) { Copy-Item -Force -LiteralPath $file -Destination $files[$file] }
 Set-WindowsProgram $app
 

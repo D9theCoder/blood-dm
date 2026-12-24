@@ -343,20 +343,42 @@ static BOOL CALLBACK bdm_match(HWND window, LPARAM context) {
     return FALSE;
 }
 
-uint32_t bdm_system_show_window(const uint8_t *title, size_t len) {
+/* The visible window of this process with exactly this title. */
+static HWND bdm_find_window(const uint8_t *title, size_t len) {
     wchar_t *wide = NULL;
     if (bdm_wide(title, len, &wide) != 0) return 0;
     /* One unit more than the title, so that a longer title does not look equal. */
     int units = (int)wcslen(wide) + 2;
     bdm_search search = {wide, calloc((size_t)units, sizeof(wchar_t)), units, NULL};
     if (search.text != NULL) EnumWindows(bdm_match, (LPARAM)&search);
-    if (search.found != NULL) {
-        if (IsIconic(search.found)) ShowWindow(search.found, SW_RESTORE);
-        SetForegroundWindow(search.found);
-    }
     free(search.text);
     free(wide);
-    return search.found != NULL;
+    return search.found;
+}
+
+uint32_t bdm_system_show_window(const uint8_t *title, size_t len) {
+    HWND window = bdm_find_window(title, len);
+    if (window == NULL) return 0;
+    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
+    return 1;
+}
+
+/* Windows shows its own picture for a window class without an icon, even when the program has one. */
+uint32_t bdm_system_show_icon(const uint8_t *title, size_t len) {
+    HWND window = bdm_find_window(title, len);
+    if (window == NULL) return 0;
+    UINT dpi = GetDpiForWindow(window);
+    const struct { WPARAM kind; int size; } icons[] = {{ICON_SMALL, SM_CXSMICON}, {ICON_BIG, SM_CXICON}};
+    uint32_t shown = 0;
+    for (int i = 0; i < 2; i++) {
+        int size = GetSystemMetricsForDpi(icons[i].size, dpi);
+        HANDLE icon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_SHARED);
+        if (icon == NULL) continue;
+        SendMessageW(window, WM_SETICON, icons[i].kind, (LPARAM)icon);
+        shown++;
+    }
+    return shown == 2;
 }
 
 /* The functions below are for tests. */
