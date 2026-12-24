@@ -1,0 +1,41 @@
+namespace engine
+
+test "a file name tells its kind, in any case" {
+    for (name, kind) in [
+        ("film.mp4", Category.Video), ("FILM.MKV", .Video), ("list.m3u8", .Video), ("Song.Mp3", .Music), ("a.b.flac", .Music)
+        ("data.tar.gz", .Archive), ("disk.iso", .Archive), ("setup.EXE", .Program), ("app.apk", .Program), ("read me.pdf", .Document)
+        ("notes.txt", .Document), ("photo.jpg", .Other), ("noending", .Other), ("", .Other), (".zip", .Other), ("dot.", .Other)
+        ("D:\\a.zip\\b", .Other), ("D:\\music\\b.ogg", .Music), ("Track #1.mp3", .Music), ("folder/.mp4", .Other)
+    ] { assert Category.of(name) == kind }
+}
+
+test "the kind of an address ignores its query, its fragment and slashes at the end" {
+    for (url, kind) in [
+        ("https://h.example/v/film.mp4?token=a.zip", Category.Video), ("https://h.example/film.MP4/", .Video), ("https://h.example/a.zip#part", .Archive)
+        ("https://h.example/film%2Emp4", .Video), ("https://h.example/get.php?file=a.zip", .Other), ("https://h.example", .Other)
+        ("https://music.zip/", .Other), ("film.mp4?x=1", .Video), ("a.pdf#page=3", .Document), ("film.mp4/", .Video), ("  https://h.example/a.exe  ", .Program)
+    ] { assert Category.of(url) == kind }
+}
+
+test "each kind has a name, and all but the last a folder" {
+    let labels: Vec<str> = []
+    let folders: Vec<str> = []
+    for c in CATEGORIES {
+        labels.push(c.label())
+        folders.push(c.folder())
+    }
+    assert labels == ["Videos", "Music", "Archives", "Programs", "Documents"]
+    assert folders == ["Videos", "Music", "Compressed", "Programs", "Documents"]
+    assert Category.Other.folder() == ""
+    for i in 0..CATEGORY_ENDINGS.len() {
+        for j in i + 1..CATEGORY_ENDINGS.len() { assert CATEGORY_ENDINGS[i].0 != CATEGORY_ENDINGS[j].0 }
+    }
+}
+
+test "files go into the folder of their kind only when the user wants that" {
+    assert resolve_category_dir("D:\\dl", "a.zip", false) == "D:\\dl"
+    assert resolve_category_dir("D:\\dl", "a.zip", true) == std.path.join("D:\\dl", "Compressed")
+    assert resolve_category_dir("D:\\dl", "https://h.example/a.mp4?x", true) == std.path.join("D:\\dl", "Videos")
+    assert resolve_category_dir("D:\\dl", "a.jpg", true) == "D:\\dl"
+    assert resolve_category_dir("D:\\videos\\", "a.mp4", true) == "D:\\videos\\" && resolve_category_dir("Videos", "a.mp4", true) == "Videos"
+}

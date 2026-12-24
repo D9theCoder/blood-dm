@@ -1,0 +1,84 @@
+namespace engine
+
+/// What kind of file a download is, as its name tells.
+@derive(Copy, Eq, Show)
+pub enum Category { Video, Music, Archive, Program, Document, Other }
+
+/// Every kind that has a name for the user, in the order of the window.
+pub const CATEGORIES: [Category; 5] = [.Video, .Music, .Archive, .Program, .Document]
+
+priv const CATEGORY_ENDINGS: [(str, Category); 86] = [
+    ("mp4", .Video), ("mkv", .Video), ("webm", .Video), ("mov", .Video), ("avi", .Video), ("wmv", .Video), ("flv", .Video), ("m4v", .Video)
+    ("mpg", .Video), ("mpeg", .Video), ("ts", .Video), ("m2ts", .Video), ("3gp", .Video), ("ogv", .Video), ("vob", .Video), ("m3u8", .Video), ("mpd", .Video)
+    ("mp3", .Music), ("m4a", .Music), ("aac", .Music), ("flac", .Music), ("wav", .Music), ("ogg", .Music), ("oga", .Music), ("opus", .Music)
+    ("wma", .Music), ("aiff", .Music), ("aif", .Music), ("alac", .Music), ("mid", .Music), ("mka", .Music)
+    ("zip", .Archive), ("rar", .Archive), ("7z", .Archive), ("gz", .Archive), ("tgz", .Archive), ("bz2", .Archive), ("tbz2", .Archive), ("xz", .Archive)
+    ("txz", .Archive), ("zst", .Archive), ("tar", .Archive), ("lz4", .Archive), ("lzma", .Archive), ("cab", .Archive), ("arj", .Archive), ("iso", .Archive), ("img", .Archive)
+    ("exe", .Program), ("msi", .Program), ("msix", .Program), ("msixbundle", .Program), ("appx", .Program), ("appxbundle", .Program), ("apk", .Program), ("xapk", .Program)
+    ("dmg", .Program), ("pkg", .Program), ("deb", .Program), ("rpm", .Program), ("appimage", .Program), ("jar", .Program), ("bat", .Program), ("ps1", .Program)
+    ("pdf", .Document), ("epub", .Document), ("mobi", .Document), ("azw3", .Document), ("djvu", .Document), ("doc", .Document), ("docx", .Document), ("xls", .Document)
+    ("xlsx", .Document), ("ppt", .Document), ("pptx", .Document), ("odt", .Document), ("ods", .Document), ("odp", .Document), ("rtf", .Document), ("txt", .Document)
+    ("csv", .Document), ("tsv", .Document), ("md", .Document), ("tex", .Document), ("pages", .Document), ("numbers", .Document)
+]
+
+/// The kind of a file name or a web address. Case does not matter, and neither does what follows a `?` or a `#`.
+pub fn Category.of(text: str) -> Category {
+    let t = text.trim()
+    if t.contains("://") { return category_by_ending(filename_from_url(t) ?? return .Other) }
+    // `Track #1.mp3` is a good file name, so nothing is cut before it has to be.
+    let whole = category_by_ending(t)
+    if whole != .Other { return whole }
+    let cut = std.num.min(t.find("?") ?? t.len(), t.find("#") ?? t.len())
+    category_by_ending(t[..cut].clone())
+}
+
+priv fn category_by_ending(name: str) -> Category {
+    let end = name.len()
+    while end > 0 && (name.byte(end - 1) == '/' || name.byte(end - 1) == '\\' || name.byte(end - 1) == ' ') { end -= 1 }
+    let from = end
+    while from > 0 && name.byte(from - 1) != '.' {
+        from -= 1
+        if name.byte(from) == '/' || name.byte(from) == '\\' { return .Other }
+    }
+    // Without a name in front of the dot, `.zip` is the name.
+    if from < 2 || name.byte(from - 2) == '/' || name.byte(from - 2) == '\\' { return .Other }
+    let ending: view str = name[from..end]
+    for (known, kind) in CATEGORY_ENDINGS { if std.text.eq_ignore_ascii_case(ending, known) { return kind } }
+    .Other
+}
+
+/// The name of the kind in the window.
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Video => "Videos"
+        .Music => "Music"
+        .Archive => "Archives"
+        .Program => "Programs"
+        .Document => "Documents"
+        .Other => "Other"
+    }
+}
+
+/// The subfolder for the kind. Empty for files that stay in the folder itself.
+pub fn Category.folder(c: Category) -> str {
+    match c {
+        .Video => "Videos"
+        .Music => "Music"
+        .Archive => "Compressed"
+        .Program => "Programs"
+        .Document => "Documents"
+        .Other => ""
+    }
+}
+
+/// Where a file goes. A folder that has the name of the kind already gets no second one inside.
+pub fn resolve_category_dir(base_dir: str, filename: str, auto_sort: bool) -> str {
+    let folder = if auto_sort { Category.of(filename).folder() } else { "" }
+    if folder.is_empty() { return base_dir.clone() }
+    let end = base_dir.len()
+    while end > 0 && (base_dir.byte(end - 1) == '/' || base_dir.byte(end - 1) == '\\') { end -= 1 }
+    let from = end
+    while from > 0 && base_dir.byte(from - 1) != '/' && base_dir.byte(from - 1) != '\\' { from -= 1 }
+    if std.text.eq_ignore_ascii_case(base_dir[from..end], folder) { return base_dir.clone() }
+    std.path.join(base_dir, folder)
+}
