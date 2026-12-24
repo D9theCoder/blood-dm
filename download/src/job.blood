@@ -1,0 +1,35 @@
+namespace download
+
+/// One file to fetch.
+pub struct Job {
+    /// Keeps the part files of downloads with equal names apart.
+    pub id: u64 = 0
+    pub url: str
+    /// Sent to the origin of `url` only, except for headers that carry no credentials.
+    pub headers: Vec<engine.Header> = []
+    pub dir: str
+    /// Replaces the name that the server suggests.
+    pub name: Option<str> = .None
+    pub resume: Option<Saved> = .None
+}
+
+/// What must survive a restart of the app to continue a download.
+pub struct Saved {
+    pub name: str
+    pub part_path: str
+    pub size: Option<u64>
+    pub validator: engine.Validator
+    /// Bytes that are safe on disk.
+    pub done: engine.SpanSet
+}
+
+/// How a download ended. Except after `Complete`, the bytes so far stay in the part file.
+@derive(Eq, Show)
+pub enum End {
+    Complete { path: str }
+    Paused
+    DiskFull
+    /// The server refuses the URL. It needs a fresh one.
+    NeedsRefresh
+    Failed { reason: str }
+}

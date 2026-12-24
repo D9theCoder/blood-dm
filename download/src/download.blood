@@ -1,0 +1,485 @@
+namespace download
+
+priv const MAX_HOPS: u32 = 10
+/// Size and alignment of disk writes, for each worker.
+priv const WRITE_BLOCK: u64 = 1_048_576
+priv const REQUEST_BITS: u64 = 32
+
+/// One worker's request.
+priv struct Slot {
+    /// `0` while the worker is idle.
+    request: u64 = 0
+    open: bool = false
+    pos: u64 = 0
+    /// Where the worker stops. The policy can move it back.
+    end: u64 = 0
+    /// Where the response itself ends.
+    natural_end: u64 = 0
+    open_ended: bool = false
+    sink: disk.Coalescer
+}
+
+/// A running download. The owner passes in the transport's events and the time.
+pub struct Download<P> {
+    priv job: Job
+    priv policy: P
+    priv lane: u64
+    priv requests: u64 = 0
+    /// Where requests go now, with the headers that this origin may see.
+    priv url: str
+    priv headers: Vec<engine.Header>
+    priv hops: u32 = 0
+    /// A response has confirmed `url`, so every worker uses it and redirects count as expiry.
+    priv pinned: bool = false
+    /// Bytes arrived since the last `Begin`.
+    priv progress: bool = false
+    priv begin_due: bool = false
+    priv slots: Vec<Slot> = []
+    priv name: Option<str> = .None
+    priv part_path: str = ""
+    priv file: Option<u64> = .None
+    priv size: Option<u64> = .None
+    priv validator: engine.Validator
+    priv done: engine.SpanSet
+    priv last_error: str = ""
+    priv end: Option<End> = .None
+}
+
+/// `lane` makes this download's request numbers differ from those of others on the same transport.
+/// The policy must know the same saved bytes as `job.resume`.
+pub fn Download.new<P: engine.Policy>(move job: Job, move policy: P, lane: u32) -> Download<P> {
+    let d = Download {
+        url: job.url.clone()
+        headers: job.headers.clone()
+        validator: engine.Validator { etag: .None, last_modified: .None }
+        done: engine.SpanSet.new()
+        lane: lane.to_u64()
+        policy: move policy
+        job: move job
+    }
+    if d.job.resume is .Some(saved) {
+        d.name = .Some(saved.name.clone())
+        d.part_path = saved.part_path.clone()
+        d.size = saved.size
+        d.validator = saved.validator.clone()
+        d.done = saved.done.clone()
+    }
+    d
+}
+
+/// Whether a transport event with this request number belongs to this download.
+pub fn Download.owns<P>(d: Download<P>, id: u64) -> bool { id >> REQUEST_BITS == d.lane }
+
+pub fn Download.ended<P>(d: Download<P>) -> Option<End> { d.end.clone() }
+
+pub fn Download.policy<P>(d: Download<P>) -> view P { d.policy }
+
+pub fn Download.size<P>(d: Download<P>) -> Option<u64> { d.size }
+
+/// The file name, once the server's first answer has settled it.
+pub fn Download.name<P>(d: Download<P>) -> Option<str> { d.name.clone() }
+
+/// When `on_time` is needed next, if at all.
+pub fn Download.deadline_ns<P: engine.Policy>(d: Download<P>) -> Option<u64> {
+    if d.end.is_some() { return .None }
+    if d.begin_due { return .Some(0) }
+    d.policy.deadline_ns()
+}
+
+pub fn Download.begin<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
+    needs { transport.Transport, disk.Disk } {
+    d.begin_due = false
+    d.progress = false
+    tell(mut d, now_ns, .Begin)
+}
+
+pub fn Download.on_time<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
+    needs { transport.Transport, disk.Disk } {
+    if d.end.is_some() { return }
+    if d.begin_due { d.begin(now_ns) }
+    if d.policy.deadline_ns() is .Some(due) && now_ns >= due { tell(mut d, now_ns, .Tick) }
+}
+
+/// `data` is the batch that the event's `Body` positions refer to.
+pub fn Download.on_event<P: engine.Policy>(mut d: Download<P>, now_ns: u64, ev: transport.Event, data: [u8])
+    needs { transport.Transport, disk.Disk } {
+    if d.end.is_some() { return }
+    match ev {
+        .Head { id, head } => {
+            if slot_of(d, id) is .Some(i) { on_head(mut d, i, now_ns, head) }
+        }
+        .Body { id, from, len } => {
+            if slot_of(d, id) is .Some(i) { on_body(mut d, i, now_ns, data[from..from + len]) }
+        }
+        .Done { id } => {
+            if slot_of(d, id) is .Some(i) { on_done(mut d, i, now_ns) }
+        }
+        .Failed { id, error } => {
+            if slot_of(d, id) is .Some(i) { on_lost(mut d, i, now_ns, error) }
+        }
+    }
+}
+
+/// Writes everything received so far to disk and says what a restart needs to go on from there.
+/// `.None` while there is nothing to save yet, or when the disk refused, which ends the download.
+pub fn Download.checkpoint<P: engine.Policy>(mut d: Download<P>) -> Option<Saved>
+    needs { transport.Transport, disk.Disk } {
+    let .Some(name) = d.name.clone() else { return .None }
+    if d.file.is_some() && !sync(mut d) { return .None }
+    .Some(Saved {
+        name
+        part_path: d.part_path.clone()
+        size: d.size
+        validator: d.validator.clone()
+        done: d.done.clone()
+    })
+}
+
+/// Stops all requests. Call `checkpoint` first to keep the bytes that are still in memory.
+pub fn Download.pause<P: engine.Policy>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
+    if d.end.is_none() { stop(mut d, .Paused) }
+}
+
+/// Runs one download to its end on the calling thread.
+pub fn run<P: engine.Policy>(move job: Job, move policy: P) -> End needs { transport.Transport, disk.Disk } {
+    let d = Download.new(move job, move policy, 0)
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    d.begin(batch.now_ns)
+    loop {
+        if d.ended() is .Some(end) { return end }
+        let wait_ns = (d.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns)
+        transport.Transport.poll(std.num.min(wait_ns.saturating_add(999_999) / 1_000_000, 1000), mut batch)
+        for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        d.on_time(batch.now_ns)
+    }
+}
+
+priv fn slot_of<P>(d: Download<P>, id: u64) -> Option<u64> {
+    for i in 0..d.slots.len() {
+        if d.slots[i].request == id && id != 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// Passes an event to the policy and carries out its answer.
+priv fn tell<P: engine.Policy>(mut d: Download<P>, now_ns: u64, ev: engine.Event)
+    needs { transport.Transport, disk.Disk } {
+    let commands: Vec<engine.Command> = []
+    d.policy.on(now_ns, ev, mut commands)
+    for cmd in commands {
+        if d.end.is_some() { return }
+        match cmd {
+            .Start { worker, span, open_ended } => start(mut d, worker.to_u64(), span, open_ended)
+            .Shrink { worker, end } => { d.slots[worker].end = end }
+            .Cancel { worker } => drop_request(mut d, worker.to_u64())
+            .Restart => restart(mut d)
+            .Refresh => refresh(mut d)
+            .Complete => complete(mut d)
+            .Abort { cause } => {
+                let reason = if d.last_error.is_empty() { "$cause" } else { d.last_error.clone() }
+                stop(mut d, .Failed { reason })
+            }
+        }
+    }
+}
+
+priv fn start<P>(mut d: Download<P>, i: u64, span: engine.Span, open_ended: bool)
+    needs { transport.Transport } {
+    while d.slots.len() <= i { d.slots.push(Slot { sink: disk.Coalescer.new(WRITE_BLOCK) }) }
+    d.slots[i].pos = span.start
+    d.slots[i].end = span.end
+    d.slots[i].open_ended = open_ended
+    request(mut d, i)
+}
+
+/// Sends the request of slot `i` to the current URL.
+priv fn request<P>(mut d: Download<P>, i: u64) needs { transport.Transport } {
+    d.requests += 1
+    let id = (d.lane << REQUEST_BITS) | d.requests
+    d.slots[i].request = id
+    d.slots[i].open = false
+    let end = if d.slots[i].open_ended { engine.UNKNOWN_END } else { d.slots[i].end }
+    transport.Transport.start(id, transport.Request {
+        url: d.url.clone()
+        headers: d.headers.clone()
+        range: .Some(engine.Span { start: d.slots[i].pos, end })
+        if_range: d.validator.if_range()
+    })
+}
+
+/// Ends the request of slot `i` early. Bytes that arrived stay in its write buffer.
+priv fn drop_request<P>(mut d: Download<P>, i: u64) needs { transport.Transport } {
+    if i >= d.slots.len() || d.slots[i].request == 0 { return }
+    transport.Transport.cancel(d.slots[i].request)
+    d.slots[i].request = 0
+}
+
+priv fn fail_slot<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, cause: engine.Failure)
+    needs { transport.Transport, disk.Disk } {
+    drop_request(mut d, i)
+    tell(mut d, now_ns, .Failed { worker: i.to_u32(), cause })
+}
+
+priv fn header(head: transport.Head, name: str) -> Option<str> {
+    for h in head.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head: transport.Head)
+    needs { transport.Transport, disk.Disk } {
+    match head.status {
+        301 | 302 | 303 | 307 | 308 => {
+            on_redirect(mut d, i, now_ns, head)
+            return
+        }
+        _ => ()
+    }
+    let at = d.slots[i].pos
+    // An empty file has no byte 0, so a range request for it cannot succeed.
+    let empty = head.status == 416 && at == 0 && (header(head, "content-range") ?? "").trim() == "bytes */0"
+    let retry_ms: Option<u64> = .None
+    if header(head, "retry-after") is .Some(value) {
+        // The server's own clock counts, because the PC's clock can be wrong.
+        let server_now = engine.parse_http_date(header(head, "date") ?? "") ?? 0
+        retry_ms = engine.parse_retry_after_ms(value, server_now)
+    }
+    if !empty && engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
+        d.last_error = "the server answered HTTP ${head.status}"
+        fail_slot(mut d, i, now_ns, cause)
+        return
+    }
+
+    let size: Option<u64> = .None
+    if empty {
+        size = .Some(0)
+        d.slots[i].natural_end = 0
+    } else if head.status == 206 {
+        let part = engine.parse_content_range(header(head, "content-range") ?? "")
+        let .Some(range) = part else {
+            d.last_error = "the server sent a part without saying which one"
+            fail_slot(mut d, i, now_ns, .Rejected { status: 206 })
+            return
+        }
+        if range.start != at {
+            d.last_error = "the server sent another part than requested"
+            fail_slot(mut d, i, now_ns, .Rejected { status: 206 })
+            return
+        }
+        size = range.size
+        d.slots[i].natural_end = range.end
+    } else {
+        // The whole file instead of a part: it changed, or the server cannot send parts.
+        if at > 0 {
+            fail_slot(mut d, i, now_ns, .Changed)
+            return
+        }
+        size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok()
+        d.slots[i].natural_end = size ?? engine.UNKNOWN_END
+    }
+
+    let validator = engine.Validator { etag: header(head, "etag"), last_modified: header(head, "last-modified") }
+    if !d.validator.matches(validator) {
+        fail_slot(mut d, i, now_ns, .Changed)
+        return
+    }
+    if !d.pinned {
+        d.pinned = true
+        if d.done.total() == 0 { d.validator = validator }
+        if size.is_some() { d.size = size }
+        if d.name.is_none() {
+            let chosen = if d.job.name is .Some(name) { engine.sanitize_filename(name) } else {
+                engine.choose_filename(header(head, "content-disposition"), d.url)
+            }
+            d.part_path = std.path.join(d.job.dir, "${engine.numbered_filename(chosen, d.job.id)}.bloodpart")
+            d.name = .Some(chosen)
+        }
+        if d.file.is_none() && !open_file(mut d) { return }
+    }
+    d.slots[i].open = true
+    let id = d.slots[i].request
+    tell(mut d, now_ns, .Opened { worker: i.to_u32(), size, ranges: head.status == 206 })
+    if empty && d.end.is_none() && d.slots[i].request == id {
+        drop_request(mut d, i)
+        tell(mut d, now_ns, .Finished { worker: i.to_u32() })
+    }
+}
+
+priv fn on_redirect<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head: transport.Head)
+    needs { transport.Transport, disk.Disk } {
+    if d.pinned {
+        // The confirmed URL moved, which only a new start from the original URL can follow safely.
+        d.last_error = "the server moved the file during the download"
+        fail_slot(mut d, i, now_ns, .Expired)
+        return
+    }
+    drop_request(mut d, i)
+    let .Some(target) = engine.resolve_redirect(d.url, header(head, "location") ?? "\n") else {
+        stop(mut d, .Failed { reason: "the server redirected to an address that is not allowed" })
+        return
+    }
+    d.hops += 1
+    if d.hops > MAX_HOPS {
+        stop(mut d, .Failed { reason: "the server redirected more than $MAX_HOPS times" })
+        return
+    }
+    d.headers = engine.redirect_headers(d.headers, d.url, target)
+    d.url = target
+    request(mut d, i)
+}
+
+priv fn on_body<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, data: [u8])
+    needs { transport.Transport, disk.Disk } {
+    if !d.slots[i].open { return }
+    let id = d.slots[i].request
+    let at = d.slots[i].pos
+    let len = std.num.min(data.len(), d.slots[i].end - at)
+    if len > 0 {
+        if !store(mut d, i, at, data[..len]) { return }
+        d.slots[i].pos = at + len
+        d.progress = true
+        let _ = d.done.add(engine.Span { start: at, end: at + len })
+        tell(mut d, now_ns, .Received { worker: i.to_u32(), len })
+    }
+    if d.end.is_some() || d.slots[i].request != id { return }
+    // A response that ends right here still sends `Done`, which keeps its connection usable.
+    if d.slots[i].pos >= d.slots[i].end && d.slots[i].end < d.slots[i].natural_end {
+        drop_request(mut d, i)
+        tell(mut d, now_ns, .Finished { worker: i.to_u32() })
+    }
+}
+
+priv fn on_done<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64)
+    needs { transport.Transport, disk.Disk } {
+    d.slots[i].request = 0
+    let worker = i.to_u32()
+    if d.slots[i].end == engine.UNKNOWN_END {
+        d.size = .Some(d.slots[i].pos)
+    } else if d.slots[i].pos < d.slots[i].end {
+        d.last_error = "the server closed the connection too early"
+        tell(mut d, now_ns, .Failed { worker, cause: .Reset })
+        return
+    }
+    tell(mut d, now_ns, .Finished { worker })
+}
+
+priv fn on_lost<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, error: transport.Error)
+    needs { transport.Transport, disk.Disk } {
+    d.slots[i].request = 0
+    d.last_error = if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() }
+    match error.kind {
+        // Another try cannot repair a bad address or a certificate that fails its check.
+        .BadUrl | .Tls => {
+            let reason = d.last_error.clone()
+            stop(mut d, .Failed { reason })
+        }
+        _ => tell(mut d, now_ns, .Failed { worker: i.to_u32(), cause: .Reset })
+    }
+}
+
+priv fn open_file<P>(mut d: Download<P>) -> bool needs { transport.Transport, disk.Disk } {
+    let missing = (d.size ?? 0).saturating_sub(d.done.total())
+    if disk.Disk.free_space(d.job.dir) is .Some(free) && free < missing {
+        stop(mut d, .DiskFull)
+        return false
+    }
+    try {
+        let file = disk.Disk.open(d.part_path)?
+        d.file = .Some(file)
+        if d.size is .Some(size) { disk.Disk.reserve(file, size)? }
+    } catch {
+        e => {
+            stop(mut d, disk_end(e))
+            return false
+        }
+    }
+    true
+}
+
+priv fn disk_end(e: disk.Error) -> End {
+    match e {
+        .Full => .DiskFull
+        .TooLarge => .Failed { reason: "the drive cannot hold a file this large" }
+        .NotFound { path } => .Failed { reason: "not found: $path" }
+        .Denied { path } => .Failed { reason: "access denied: $path" }
+        .Io { detail } => .Failed { reason: detail.clone() }
+    }
+}
+
+/// Buffers bytes for the disk. `false` when the disk refused, which ends the download.
+priv fn store<P>(mut d: Download<P>, i: u64, at: u64, data: [u8]) -> bool
+    needs { transport.Transport, disk.Disk } {
+    let .Some(file) = d.file else { return false }
+    let written = try d.slots[i].sink.push(at, data) { from, block => disk.Disk.write(file, from, block)? }
+    if written is .Err(e) {
+        stop(mut d, disk_end(e))
+        return false
+    }
+    true
+}
+
+/// Writes all buffers and flushes the file. `false` when the disk refused, which ends the download.
+priv fn sync<P>(mut d: Download<P>) -> bool needs { transport.Transport, disk.Disk } {
+    let .Some(file) = d.file else { return true }
+    try {
+        for i in 0..d.slots.len() {
+            d.slots[i].sink.flush() { from, block => disk.Disk.write(file, from, block)? }?
+        }
+        disk.Disk.flush(file)?
+    } catch {
+        e => {
+            stop(mut d, disk_end(e))
+            return false
+        }
+    }
+    true
+}
+
+priv fn restart<P>(mut d: Download<P>) needs { disk.Disk } {
+    d.slots.clear()
+    d.done.clear()
+    d.size = .None
+    d.validator = engine.Validator { etag: .None, last_modified: .None }
+    d.pinned = false
+    // Old bytes past the new end would stay in the file, so it goes away as a whole.
+    close_file(mut d)
+    let _ = try disk.Disk.remove(d.part_path)
+}
+
+/// Goes back to the original URL when that can lead to a fresh one, else asks the owner for it.
+priv fn refresh<P>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
+    if d.hops == 0 || !d.progress {
+        stop(mut d, .NeedsRefresh)
+        return
+    }
+    d.url = d.job.url.clone()
+    d.headers = d.job.headers.clone()
+    d.hops = 0
+    d.pinned = false
+    d.begin_due = true
+}
+
+priv fn complete<P>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
+    if !sync(mut d) { return }
+    close_file(mut d)
+    let name = d.name.clone() ?? "download"
+    try {
+        let path = disk.Disk.commit(d.part_path, d.job.dir, name)?
+        stop(mut d, .Complete { path })
+    } catch {
+        e => stop(mut d, disk_end(e))
+    }
+}
+
+priv fn close_file<P>(mut d: Download<P>) needs { disk.Disk } {
+    if d.file is .Some(file) { disk.Disk.close(file) }
+    d.file = .None
+}
+
+priv fn stop<P>(mut d: Download<P>, move end: End) needs { transport.Transport, disk.Disk } {
+    for i in 0..d.slots.len() { drop_request(mut d, i) }
+    close_file(mut d)
+    d.end = .Some(end)
+}

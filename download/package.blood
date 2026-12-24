@@ -1,0 +1,8 @@
+/// Runs one download: carries out an `engine.Policy` over the `Transport` and `Disk` services.
+Package {
+    name: "download"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "disk" }, Dep { name: "engine" }, Dep { name: "transport" }]
+    test_deps: [Dep { name: "transport.scripted" }, Dep { name: "verify", source: .Blood }]
+}

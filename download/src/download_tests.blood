@@ -1,0 +1,347 @@
+namespace download
+
+priv const MIB: u64 = 1_048_576
+priv const CDN: str = "https://cdn.example/f.bin"
+priv const DIR: str = "/dl"
+
+priv fn job(url: str) -> Job { Job { url: url.clone(), dir: DIR } }
+
+priv fn fast() -> engine.Scheduler { engine.Scheduler.new(engine.SchedulerOptions {}) }
+
+priv fn page(url: str, size: u64) -> transport.scripted.Page {
+    transport.scripted.Page { url: url.clone(), size, bps: 4 * MIB, first_byte_ms: 20 }
+}
+
+priv fn redirect(url: str, to: str) -> transport.scripted.Page {
+    transport.scripted.Page {
+        url: url.clone()
+        status: 302
+        headers: [engine.Header { name: "Location", value: to.clone() }]
+    }
+}
+
+priv fn holds(path: str, seed: u64, size: u64) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { return false }
+    if bytes.len() != size { return false }
+    for i in 0..size {
+        if bytes[i] != transport.scripted.body_byte(seed, i) { return false }
+    }
+    true
+}
+
+priv fn seen_header(s: transport.scripted.Seen, name: str) -> bool {
+    for h in s.request.headers {
+        if h.name == name { return true }
+    }
+    false
+}
+
+priv fn leaves_nothing(dir: str) -> bool needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listed else { return true }
+    for e in entries {
+        if e.name.ends_with(".bloodpart") { return false }
+    }
+    true
+}
+
+test "a large file arrives exactly, over several connections, and gets the server's name" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = page(CDN, 24 * MIB)
+        p.headers.push(engine.Header { name: "Content-Disposition", value: "attachment; filename=\"a:b.zip\"" })
+        transport.scripted.Script.page(p)
+        assert run(job(CDN), fast()) == .Complete { path: "/dl/a_b.zip" }
+        assert holds("/dl/a_b.zip", 1, 24 * MIB)
+        assert leaves_nothing(DIR)
+        let seen = transport.scripted.Script.seen()
+        assert seen.len() >= 4
+        assert seen[0].request.range == .Some(engine.Span { start: 0, end: engine.UNKNOWN_END })
+        assert seen[0].request.if_range is .None
+        for i in 1..seen.len() { assert seen[i].request.if_range == .Some("\"v1\"") }
+        // One connection alone would need six seconds.
+        assert transport.scripted.Script.now_ns() < 5_000_000_000
+    }
+}
+
+test "only worker 0 follows redirects, and secrets stay with their origin" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(redirect("https://site.example/get", "/step2"))
+        transport.scripted.Script.page(redirect("https://site.example/step2", CDN))
+        transport.scripted.Script.page(page(CDN, 16 * MIB))
+        let j = job("https://site.example/get")
+        for name in ["Cookie", "Authorization", "X-Api-Key", "Referer"] {
+            j.headers.push(engine.Header { name: name.clone(), value: "v" })
+        }
+        assert run(move j, fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 16 * MIB)
+        let seen = transport.scripted.Script.seen()
+        assert seen.len() > 4
+        for i in 0..seen.len() {
+            let own = i < 2
+            assert (seen[i].request.url == CDN) == !own
+            for name in ["Cookie", "Authorization", "X-Api-Key"] { assert seen_header(seen[i], name) == own }
+            assert seen_header(seen[i], "Referer")
+        }
+    }
+}
+
+test "endless and forbidden redirects end the download" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        transport.scripted.Script.page(redirect("https://a.example/", "https://a.example/"))
+        assert run(job("https://a.example/"), fast()) is .Failed { reason } && reason.contains("more than 10 times")
+        assert transport.scripted.Script.seen().len() == 11
+        transport.scripted.Script.page(redirect("https://b.example/", "http://b.example/"))
+        assert run(job("https://b.example/"), fast()) is .Failed { reason } && reason.contains("not allowed")
+        assert transport.scripted.Script.seen().len() == 12
+    }
+}
+
+test "a server without ranges or without a length gets one request" {
+    for hide in [false, true] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page(CDN, 5 * MIB + 7)
+            p.ranges = false
+            p.hide_length = hide
+            transport.scripted.Script.page(p)
+            assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 1, 5 * MIB + 7)
+            assert transport.scripted.Script.seen().len() == 1
+        }
+    }
+}
+
+test "an empty file is complete at once" {
+    for ranges in [false, true] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = page(CDN, 0)
+            p.ranges = ranges
+            transport.scripted.Script.page(p)
+            assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 1, 0)
+        }
+    }
+}
+
+test "a file that changes on the way starts over and is never mixed" {
+    for uses in 1u64..7 {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let old = page(CDN, 24 * MIB)
+            old.uses = uses
+            transport.scripted.Script.page(old)
+            let new = page(CDN, 9 * MIB + 5)
+            new.seed = 2
+            new.etag = .Some("\"v2\"")
+            transport.scripted.Script.page(new)
+            assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+            assert holds("/dl/f.bin", 2, 9 * MIB + 5)
+        }
+    }
+}
+
+test "an expired address is resolved again and no byte is lost" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let first = redirect("https://site.example/get", "https://cdn.example/f.bin?sig=1")
+        first.uses = 1
+        transport.scripted.Script.page(first)
+        transport.scripted.Script.page(redirect("https://site.example/get", "https://cdn.example/f.bin?sig=2"))
+        let old = page("https://cdn.example/f.bin?sig=1", 24 * MIB)
+        old.uses = 4
+        old.cut_after = 2 * MIB
+        transport.scripted.Script.page(old)
+        let gone = page("https://cdn.example/f.bin?sig=1", 0)
+        gone.status = 403
+        transport.scripted.Script.page(gone)
+        transport.scripted.Script.page(page("https://cdn.example/f.bin?sig=2", 24 * MIB))
+        let j = job("https://site.example/get")
+        j.headers.push(engine.Header { name: "Cookie", value: "v" })
+        assert run(move j, fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        let resolved: u64 = 0
+        for s in transport.scripted.Script.seen() {
+            if s.request.url == "https://site.example/get" {
+                resolved += 1
+                assert seen_header(s, "Cookie")
+            } else {
+                assert !seen_header(s, "Cookie")
+            }
+        }
+        assert resolved == 2
+    }
+}
+
+test "an address that the server refuses asks for a fresh one" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let gone = page(CDN, 0)
+        gone.status = 410
+        transport.scripted.Script.page(gone)
+        assert run(job(CDN), fast()) == .NeedsRefresh
+        assert transport.scripted.Script.seen().len() == 1
+    }
+}
+
+test "a final error names the HTTP status" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let gone = page(CDN, 0)
+        gone.status = 404
+        transport.scripted.Script.page(gone)
+        assert run(job(CDN), fast()) == .Failed { reason: "the server answered HTTP 404" }
+        assert run(job("https://nowhere.example/"), fast()) is .Failed { reason } && reason.contains("no scripted page")
+    }
+}
+
+test "cut connections and a busy answer only cost time" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let p = page(CDN, 24 * MIB)
+        p.cut_after = 3 * MIB
+        p.uses = 6
+        transport.scripted.Script.page(p)
+        let busy = page(CDN, 0)
+        busy.status = 429
+        busy.uses = 2
+        busy.headers.push(engine.Header { name: "Retry-After", value: "2" })
+        transport.scripted.Script.page(busy)
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        assert transport.scripted.Script.now_ns() > 3_000_000_000
+    }
+}
+
+/// Runs a download for about `ms` and leaves it like a crash: only what `checkpoint` returned survives.
+priv fn interrupted_run(ms: u64) -> Option<Saved>
+    needs { transport.Transport, disk.Disk } {
+    let d = Download.new(job(CDN), fast(), 0)
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    let stop_ns = batch.now_ns + ms * 1_000_000
+    d.begin(batch.now_ns)
+    while batch.now_ns < stop_ns {
+        transport.Transport.poll(50, mut batch)
+        for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        d.on_time(batch.now_ns)
+    }
+    let saved = d.checkpoint()
+    d.pause()
+    assert d.ended() == .Some(.Paused)
+    saved
+}
+
+priv fn resumed(saved: Saved) -> End needs { transport.Transport, disk.Disk } {
+    let policy = engine.Scheduler.resume(engine.SchedulerOptions {}, saved.size, saved.done.clone())
+    let j = job(CDN)
+    j.resume = .Some(saved.clone())
+    run(move j, move policy)
+}
+
+test "a checkpoint tells the truth about the part file, and a resume fetches only the rest" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        let .Some(saved) = interrupted_run(700) else { fail std.NotFound {} }
+        assert saved.part_path == "/dl/f.bin.bloodpart"
+        assert saved.size == .Some(24 * MIB)
+        assert saved.done.total() > MIB && saved.done.total() < 24 * MIB
+        let part = std.sys.Fs.read(saved.part_path)?
+        for span in saved.done.spans() {
+            for i in span.start..span.end { assert part[i] == transport.scripted.body_byte(1, i) }
+        }
+
+        let before = transport.scripted.Script.seen().len()
+        assert resumed(saved) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        let seen = transport.scripted.Script.seen()
+        for i in before..seen.len() {
+            assert seen[i].request.if_range == .Some("\"v1\"")
+            let .Some(range) = seen[i].request.range else { fail std.NotFound {} }
+            assert !saved.done.contains(engine.Span { start: range.start, end: range.start + 1 })
+        }
+    }
+}
+
+test "a resume notices that the file changed" {
+    for weak in [false, true] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let old = page(CDN, 24 * MIB)
+            old.uses = 4
+            transport.scripted.Script.page(old)
+            let new = page(CDN, 24 * MIB)
+            new.seed = 9
+            new.etag = .Some("\"v2\"")
+            transport.scripted.Script.page(new)
+            let .Some(saved) = interrupted_run(400) else { fail std.NotFound {} }
+            // Without `If-Range` the server sends the part of the new file, so the client must compare.
+            if weak { saved.validator.etag = .Some("W/\"v1\"") }
+            assert resumed(saved) == .Complete { path: "/dl/f.bin" }
+            if !weak { assert holds("/dl/f.bin", 9, 24 * MIB) }
+        }
+    }
+}
+
+priv layer Tight: disk.Disk needs { std.sys.Fs } {
+    fn open(path: str) -> u64 fails { disk.Error } { 1 }
+    fn reserve(file: u64, size: u64) -> () fails { disk.Error } {}
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { disk.Error } { fail disk.Error.Full }
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { disk.Error } { 0 }
+    fn flush(file: u64) -> () fails { disk.Error } {}
+    fn close(file: u64) -> () {}
+    fn commit(path: str, dir: str, name: str) -> str fails { disk.Error } { fail disk.Error.Full }
+    fn remove(path: str) -> () fails { disk.Error } {}
+    fn free_space(dir: str) -> Option<u64> { .Some(10 * MIB) }
+}
+
+test "a full drive stops the download before or during the transfer" {
+    provide { std.sys.MemFs, Tight, transport.scripted.Net } {
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        assert run(job(CDN), fast()) == .DiskFull
+        assert transport.scripted.Script.seen().len() == 1
+        transport.scripted.Script.page(page("https://cdn.example/small", 9 * MIB))
+        assert run(job("https://cdn.example/small"), fast()) == .DiskFull
+    }
+}
+
+/// One random story. The answer is empty when the file is right.
+priv fn story(seed: u64) -> str
+    needs { std.sys.Fs, disk.Disk, transport.Transport, transport.scripted.Script } {
+    if (try std.sys.Fs.make_dir_all(DIR)).is_err() { return "no folder" }
+    let r = std.rand.seeded(seed)
+    let size = r.range_u64(0, 12 * MIB)
+    for _ in 0..r.range_u64(0, 6) {
+        let p = page(CDN, size)
+        p.uses = r.range_u64(1, 5)
+        p.first_byte_ms = r.range_u64(0, 300)
+        p.bps = r.range_u64(200_000, 8_000_000)
+        match r.range_u64(0, 5) {
+            0 => { p.cut_after = r.range_u64(1, 3 * MIB) }
+            1 => { p.status = 429 }
+            2 => { p.status = 503 }
+            _ => ()
+        }
+        if p.status != 200 {
+            p.size = 0
+            p.uses = 1
+        }
+        transport.scripted.Script.page(p)
+    }
+    transport.scripted.Script.page(page(CDN, size))
+    let end = run(job(CDN), fast())
+    let right = end == .Complete { path: "/dl/f.bin" }
+    if !right { return "$end" }
+    if holds("/dl/f.bin", 1, size) { "" } else { "wrong bytes" }
+}
+
+test "random cuts, refusals and speeds never damage the file" {
+    verify.property(seed: 41, trials: 40) { mut t =>
+        let result = provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } { story(t.draw<u64>()) }
+        t.show("result", result)
+        result == ""
+    }
+}
