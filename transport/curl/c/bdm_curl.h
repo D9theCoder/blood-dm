@@ -57,11 +57,10 @@ void bdm_curl_cancel(uint64_t handle, uint64_t id);
 /* While `on` is not 0, poll announces no body bytes and no DONE for the request. */
 void bdm_curl_hold(uint64_t handle, uint64_t id, uint32_t on);
 
-/* Announces at most data_cap body bytes and stores their number in data_len. The caller must
- * fetch them with bdm_curl_take before it calls anything else. */
-uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms, uint64_t data_cap,
+/* Stores at most data_cap body bytes in data and their number in data_len. */
+uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms,
+                       uint8_t *data, size_t data_cap,
                        bdm_curl_event *events, size_t events_cap,
                        uint8_t *text, size_t text_cap, uint64_t *data_len);
-void bdm_curl_take(uint64_t handle, uint8_t *data, size_t len);
 
 #endif

@@ -60,6 +60,7 @@ pub struct Batch {
     /// Monotonic time of this poll. Schedulers take their clock from here.
     pub now_ns: u64 = 0
     pub events: Vec<Event> = []
+    /// Only the parts that `Body` events name are new. The rest can be older bytes.
     pub data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 

@@ -24,6 +24,14 @@ priv fn test_header(r: TestReply, name: str) -> str {
     ""
 }
 
+priv fn test_body_len(batch: transport.Batch) -> u64 {
+    let sum: u64 = 0
+    for ev in batch.events {
+        if ev is .Body { len, .. } { sum += len }
+    }
+    sum
+}
+
 /// Compares body bytes with the served file as they arrive. Request `i` starts at `starts[i]`.
 priv fn test_note(mut replies: Vec<TestReply>, starts: Vec<u64>, batch: transport.Batch) -> u64 {
     let ended: u64 = 0
@@ -340,7 +348,7 @@ test "after a cancel nothing more arrives and new requests work" {
             while got == 0 {
                 assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
                 transport.Transport.poll(100, mut batch)
-                got = batch.data.len()
+                got = test_body_len(batch)
             }
             transport.Transport.cancel(9)
             transport.Transport.poll(100, mut batch)
@@ -621,7 +629,7 @@ test "slow bodies arrive in few rounds, however many packets they take" {
             while ended < starts.len() {
                 assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
                 transport.Transport.poll(100, mut batch)
-                if !batch.data.is_empty() { rounds += 1 }
+                if test_body_len(batch) > 0 { rounds += 1 }
                 ended += test_note(mut replies, starts, batch)
             }
             let ms = (std.sys.Clock.now() - begun) / 1_000_000
@@ -646,6 +654,57 @@ test "a held request still reports its failure" {
             let r = test_collect([0])
             let _ = server.join()?
             assert r[0].status == 200 && r[0].body_len == 0 && r[0].failed == .Some(.Reset)
+        }
+    }
+}
+
+test "more bodies than a batch holds share it fairly and arrive unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = loopback.ServerOptions { size: 8_000_003 }
+        scope {
+            let server = fork { loopback.serve(listener, options, stop)? }
+            let s = CurlState {}
+            let batch = transport.Batch {}
+            let replies: Vec<TestReply> = []
+            let starts: Vec<u64> = Vec.filled(12, 0)
+            for id in 0..starts.len() {
+                replies.push(TestReply {})
+                curl_start(mut s, id, transport.Request { url: test_url(port) })
+            }
+            let begun = std.sys.Clock.now()
+            let ended: u64 = 0
+            let quiet: Vec<u64> = Vec.filled(12, 0)
+            while ended < starts.len() {
+                assert std.sys.Clock.now() - begun < TEST_LIMIT_NS
+                batch.events.clear()
+                // So small that nearly every round overflows into the rings.
+                curl_receive(mut s, 100, 300_000, mut batch)
+                let full = test_body_len(batch) == 300_000
+                let before: Vec<u64> = []
+                for r in replies { before.push(r.body_len) }
+                ended += test_note(mut replies, starts, batch)
+                for i in 0..replies.len() {
+                    quiet[i] = if full && replies[i].body_len == before[i] && !replies[i].done { quiet[i] + 1 } else { 0 }
+                    assert quiet[i] < 200
+                }
+            }
+            assert Native.buffered(s.ctx) == 0
+            // The batch grows only after a poll that filled more than half of it.
+            batch.data.clear()
+            s.filled = 0
+            assert curl_room(s, batch) == CURL_FIRST_BYTES
+            s.filled = CURL_FIRST_BYTES
+            assert curl_room(s, batch) == 2 * CURL_FIRST_BYTES
+            batch.data.resize(CURL_BATCH_BYTES, 0)
+            s.filled = CURL_BATCH_BYTES
+            assert curl_room(s, batch) == CURL_BATCH_BYTES
+            curl_close(mut s)
+            stop.store(true, .Release)
+            let _ = server.join()?
+            for r in replies { assert r.status == 200 && r.done && r.body_len == 8_000_003 && r.wrong == 0 }
         }
     }
 }

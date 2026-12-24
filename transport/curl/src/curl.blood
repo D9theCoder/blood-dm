@@ -1,6 +1,8 @@
 namespace transport.curl
 
 const CURL_BATCH_BYTES: u64 = 2_097_152
+/// The batch begins with this and doubles when a poll fills more than half of it.
+const CURL_FIRST_BYTES: u64 = 262_144
 const CURL_TEXT_BYTES: u64 = 65_536
 const CURL_EVENTS: u64 = 64
 const CURL_MAX_WAIT_MS: u64 = 3_600_000
@@ -49,12 +51,11 @@ pub shareable extern service Native {
     fn poll(
         ctx: u64,
         timeout_ms: u32,
-        data_cap: u64,
+        mut data: [u8],
         mut events: [CurlEvent],
         mut text: [u8],
         mut data_len: u64,
     ) -> u32 = "bdm_curl_poll";
-    fn take(ctx: u64, mut data: [u8]) -> () = "bdm_curl_take";
 }
 
 priv struct CurlState {
@@ -68,6 +69,8 @@ priv struct CurlState {
     priv pending: Vec<transport.Event> = []
     priv raw: Vec<CurlEvent> = []
     priv text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Body bytes that the last poll brought.
+    priv filled: u64 = 0
     /// HTTP version of the newest response: 10, 11, 20 or 30.
     priv http_version: u64 = 0
 }
@@ -219,7 +222,6 @@ priv fn curl_error_kind(code: u32) -> transport.ErrorKind {
 }
 
 priv fn curl_poll(mut s: CurlState, timeout_ms: u64, mut out: transport.Batch) needs { Native, std.sys.Clock } {
-    // The old bytes stay for now: `curl_receive` then fills only what grows, and the C side writes over it.
     out.events.clear()
     let pending = std.mem.take(mut s.pending)
     out.events.append_move(move pending)
@@ -228,29 +230,33 @@ priv fn curl_poll(mut s: CurlState, timeout_ms: u64, mut out: transport.Batch) n
         out.data.clear()
         if wait > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000_000).to_i64() }) }
     } else {
-        curl_receive(mut s, wait.to_u32(), CURL_BATCH_BYTES, mut out)
+        curl_receive(mut s, wait.to_u32(), curl_room(s, out), mut out)
     }
     out.now_ns = std.sys.Clock.now()
 }
 
-priv fn curl_receive(mut s: CurlState, wait_ms: u32, data_cap: u64, mut out: transport.Batch) needs { Native } {
+priv fn curl_room(s: CurlState, out: transport.Batch) -> u64 {
+    let now = std.num.max(out.data.len(), CURL_FIRST_BYTES)
+    if s.filled > now / 2 { std.num.min(now * 2, CURL_BATCH_BYTES) } else { now }
+}
+
+/// Lets the C side write up to `room` bytes over the old ones in `out.data`. Its length stays `room`: to cut it
+/// would mean to fill it with zeros again before the next poll.
+priv fn curl_receive(mut s: CurlState, wait_ms: u32, room: u64, mut out: transport.Batch) needs { Native } {
     if s.raw.is_empty() {
         s.raw = Vec.filled(CURL_EVENTS, CurlEvent {})
         s.text.resize(CURL_TEXT_BYTES, 0)
     }
-    let data_len: u64 = 0
+    out.data.resize(room, 0)
+    s.filled = 0
     let count = Native.poll(
         s.ctx,
         wait_ms,
-        data_cap,
+        mut out.data.slice_mut(0, room),
         mut s.raw.slice_mut(0, CURL_EVENTS),
         mut s.text.slice_mut(0, CURL_TEXT_BYTES),
-        mut data_len,
+        mut s.filled,
     )
-    out.data.resize(data_len, 0)
-    if data_len > 0 {
-        Native.take(s.ctx, mut out.data.slice_mut(0, data_len))
-    }
     for i in 0..count.to_u64() {
         let ev = s.raw[i]
         match ev.kind {

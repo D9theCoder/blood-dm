@@ -29,6 +29,21 @@
 
 typedef struct context context;
 
+/* What one poll hands out. */
+typedef struct {
+    bdm_curl_event *events;
+    size_t cap;
+    size_t count;
+    /* Transfers with a run, each of which needs one more event. */
+    size_t runs;
+    uint8_t *text;
+    size_t text_cap;
+    size_t text_len;
+    uint8_t *data;
+    size_t data_cap;
+    size_t data_len;
+} output;
+
 typedef struct transfer {
     struct transfer *next;
     context *owner;
@@ -41,8 +56,9 @@ typedef struct transfer {
     uint8_t *ring;
     size_t ring_at;
     size_t ring_len;
-    size_t announced;
-    uint64_t announced_at;
+    /* Bytes of this poll that went straight into its data buffer. */
+    size_t run_from;
+    size_t run_len;
     int paused;
     int held;
 
@@ -61,7 +77,7 @@ typedef struct transfer {
     ULONGLONG heard_at;
 
     int finished;
-    /* Its last event is out. Only announced body bytes keep it alive. */
+    /* Its last event is out. */
     int reported;
     uint32_t error;
     char peer[MAX_PEER];
@@ -75,6 +91,8 @@ struct context {
     uint32_t running[2];
     transfer *first;
     uint64_t buffered;
+    /* Set only while a poll runs. */
+    output *out;
     /* NULL: no naps. */
     HANDLE timer;
     int trickle;
@@ -166,11 +184,67 @@ static void forget_h3(transfer *t) {
     if (known) *known = 0;
 }
 
+static bdm_curl_event *emit(output *out, const transfer *t, uint32_t kind) {
+    bdm_curl_event *ev = &out->events[out->count++];
+    memset(ev, 0, sizeof(*ev));
+    ev->id = t->id;
+    ev->kind = kind;
+    return ev;
+}
+
+static void put_text(output *out, const char *text, size_t len) {
+    if (len) memcpy(out->text + out->text_len, text, len);
+    out->text_len += len;
+}
+
+static void emit_body(output *out, const transfer *t, size_t from, size_t len) {
+    bdm_curl_event *ev = emit(out, t, BDM_CURL_BODY);
+    ev->from = from;
+    ev->len = len;
+}
+
+/* 0: no room for it in this poll. */
+static int emit_head(transfer *t, output *out) {
+    size_t peer = strlen(t->peer);
+    size_t need = peer + 1 + t->head_len;
+    if (out->count + out->runs >= out->cap || out->text_cap - out->text_len < need) return 0;
+    bdm_curl_event *ev = emit(out, t, BDM_CURL_HEAD);
+    ev->code = (uint32_t)t->status;
+    ev->http_version = t->http_version;
+    ev->from = out->text_len;
+    ev->len = need;
+    put_text(out, t->peer, peer);
+    put_text(out, "\n", 1);
+    put_text(out, t->head, t->head_len);
+    t->head_sent = 1;
+    return 1;
+}
+
+/* The usual way of body bytes: one copy, and no memory of their own. Not for bytes that have to wait
+ * for earlier ones in the ring or for a release. */
+static int put_direct(transfer *t, const char *data, size_t len) {
+    output *out = t->owner->out;
+    if (!out || t->held || t->ring_len || out->data_cap - out->data_len < len) return 0;
+    if (!t->head_sent && (!t->head_ready || !emit_head(t, out))) return 0;
+    if (!t->run_len) {
+        if (out->count + out->runs >= out->cap) return 0;
+        out->runs++;
+        t->run_from = out->data_len;
+    } else if (t->run_from + t->run_len != out->data_len) {
+        return 0;
+    }
+    memcpy(out->data + out->data_len, data, len);
+    t->run_len += len;
+    out->data_len += len;
+    return 1;
+}
+
 static size_t on_body(char *data, size_t size, size_t count, void *user) {
     transfer *t = user;
     size_t len = size * count;
     if (len > RING_BYTES) return CURL_WRITEFUNC_ERROR;
     t->heard_at = GetTickCount64();
+    if (len == 0 || put_direct(t, data, len)) return len;
     size_t limit = t->held ? HELD_BYTES : RING_BYTES;
     if (t->ring_len + len > limit || t->owner->buffered + len > TOTAL_BYTES) {
         t->paused = 1;
@@ -376,6 +450,7 @@ static int set_options(transfer *t, const char *url, int allow_compression) {
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, 15000L) == CURLE_OK &&
+           curl_easy_setopt(e, CURLOPT_TCP_KEEPALIVE, 1L) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_BUFFERSIZE, RECEIVE_BYTES) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) == CURLE_OK &&
            (!allow_compression || curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "") == CURLE_OK) &&
@@ -577,58 +652,37 @@ static void nap(context *ctx) {
     }
 }
 
-typedef struct {
-    bdm_curl_event *events;
-    size_t cap;
-    size_t count;
-    uint8_t *text;
-    size_t text_cap;
-    size_t text_len;
-    uint64_t data_cap;
-    uint64_t data_len;
-} output;
-
-static bdm_curl_event *emit(output *out, const transfer *t, uint32_t kind) {
-    bdm_curl_event *ev = &out->events[out->count++];
-    memset(ev, 0, sizeof(*ev));
-    ev->id = t->id;
-    ev->kind = kind;
-    return ev;
+/* Moves as much of the ring into the data buffer as fits. */
+static void drain(transfer *t, output *out) {
+    size_t len = out->data_cap - out->data_len;
+    if (len > t->ring_len) len = t->ring_len;
+    if (t->held || !t->head_sent || !len || out->count == out->cap) return;
+    size_t part = RING_BYTES - t->ring_at < len ? RING_BYTES - t->ring_at : len;
+    memcpy(out->data + out->data_len, t->ring + t->ring_at, part);
+    memcpy(out->data + out->data_len + part, t->ring, len - part);
+    emit_body(out, t, out->data_len, len);
+    out->data_len += len;
+    t->ring_at = (t->ring_at + len) % RING_BYTES;
+    t->ring_len -= len;
+    /* From the front again, so that a ring which never fills touches only a part of its memory. */
+    if (!t->ring_len) t->ring_at = 0;
+    t->owner->buffered -= len;
 }
 
-static void put_text(output *out, const char *text, size_t len) {
-    if (len) memcpy(out->text + out->text_len, text, len);
-    out->text_len += len;
+static void emit_run(transfer *t, output *out) {
+    if (!t->run_len) return;
+    emit_body(out, t, t->run_from, t->run_len);
+    t->run_len = 0;
+    out->runs--;
 }
 
 /* Returns 1 when the transfer has nothing more to say. */
 static int collect(transfer *t, output *out) {
-    if (t->head_ready && !t->head_sent) {
-        size_t peer = strlen(t->peer);
-        size_t need = peer + 1 + t->head_len;
-        if (out->count == out->cap || out->text_cap - out->text_len < need) return 0;
-        bdm_curl_event *ev = emit(out, t, BDM_CURL_HEAD);
-        ev->code = (uint32_t)t->status;
-        ev->http_version = t->http_version;
-        ev->from = out->text_len;
-        ev->len = need;
-        put_text(out, t->peer, peer);
-        put_text(out, "\n", 1);
-        put_text(out, t->head, t->head_len);
-        t->head_sent = 1;
-    }
-    if (!t->held && t->ring_len && out->count < out->cap && out->data_len < out->data_cap) {
-        uint64_t room = out->data_cap - out->data_len;
-        t->announced = room < t->ring_len ? (size_t)room : t->ring_len;
-        t->announced_at = out->data_len;
-        out->data_len += t->announced;
-        bdm_curl_event *ev = emit(out, t, BDM_CURL_BODY);
-        ev->from = t->announced_at;
-        ev->len = t->announced;
-    }
+    if (t->head_ready && !t->head_sent && !emit_head(t, out)) return 0;
+    drain(t, out);
     if (!t->finished || out->count == out->cap) return 0;
     /* A failure does not wait for the release. The bytes still in the ring are dropped then. */
-    if (t->held ? t->error == BDM_CURL_OK : t->announced != t->ring_len) return 0;
+    if (t->held ? t->error == BDM_CURL_OK : t->ring_len != 0) return 0;
     if (t->error == BDM_CURL_OK) {
         emit(out, t, BDM_CURL_DONE);
         return 1;
@@ -643,26 +697,11 @@ static int collect(transfer *t, output *out) {
     return 1;
 }
 
-static void take_from(transfer *t, uint8_t *data, size_t len) {
-    size_t count = t->announced;
-    if (!count) return;
-    t->announced = 0;
-    if (t->announced_at + count > len) return;
-    size_t part = RING_BYTES - t->ring_at < count ? RING_BYTES - t->ring_at : count;
-    memcpy(data + t->announced_at, t->ring + t->ring_at, part);
-    memcpy(data + t->announced_at + part, t->ring, count - part);
-    t->ring_at = (t->ring_at + count) % RING_BYTES;
-    t->ring_len -= count;
-    /* From the front again, so that a ring which never fills touches only a part of its memory. */
-    if (!t->ring_len) t->ring_at = 0;
-    t->owner->buffered -= count;
-}
-
 static void sweep(context *ctx) {
     transfer **at = &ctx->first;
     while (*at) {
         transfer *t = *at;
-        if (t->reported && !t->announced) {
+        if (t->reported) {
             *at = t->next;
             release(t);
         } else {
@@ -682,30 +721,30 @@ static void rotate(context *ctx) {
     last->next = t;
 }
 
-uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms, uint64_t data_cap,
+uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms,
+                       uint8_t *data, size_t data_cap,
                        bdm_curl_event *events, size_t events_cap,
                        uint8_t *text, size_t text_cap, uint64_t *data_len) {
     context *ctx = from_handle(handle);
-    output out = {events, events_cap, 0, text, text_cap, 0, data_cap, 0};
+    output out = {events, events_cap, 0, 0, text, text_cap, 0, data, data_cap, 0};
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     if (ctx->trickle && timeout_ms > NAP_MS) nap(ctx);
+    /* What did not fit last time goes first. Then its transfer can use the direct way again. */
+    for (transfer *t = ctx->first; t; t = t->next) drain(t, &out);
+    ctx->out = &out;
     for (;;) {
         drive(ctx);
+        for (transfer *t = ctx->first; t; t = t->next) emit_run(t, &out);
         for (transfer *t = ctx->first; t; t = t->next) t->reported = collect(t, &out);
         if (out.count) break;
         ULONGLONG now = GetTickCount64();
         if (now >= deadline) break;
         wait_ready(ctx, (int)(deadline - now));
     }
+    ctx->out = NULL;
     rotate(ctx);
     sweep(ctx);
     *data_len = out.data_len;
     ctx->trickle = out.data_len > 0 && out.data_len < TRICKLE_BYTES && ctx->running[0] + ctx->running[1] > 1;
     return (uint32_t)out.count;
-}
-
-void bdm_curl_take(uint64_t handle, uint8_t *data, size_t len) {
-    context *ctx = from_handle(handle);
-    for (transfer *t = ctx->first; t; t = t->next) take_from(t, data, len);
-    sweep(ctx);
 }
