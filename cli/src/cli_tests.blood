@@ -13,7 +13,10 @@ priv fn test_options(url: str, dir: str) -> Options { Options { url: url.clone()
 /// One `fetch` with its own server run and store. The caller provides a new disk and client each
 /// time, so that nothing survives from one run to the next.
 priv fn test_fetch(listener: std.os.Fd, server: loopback.ServerOptions, o: Options, db: str) -> TestRun
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, transport.Transport, disk.Disk }
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks,
+        transport.Transport, transport.Resolver, disk.Disk
+    }
     fails { std.sys.IoError, bsqlite.Error } {
     let stop = std.sync.Atomic.new(false)
     let s = store.Store.open(db)?
@@ -100,6 +103,7 @@ priv fn test_paced() -> loopback.ServerOptions { loopback.ServerOptions { size: 
 
 test "a file arrives unchanged and the store says complete" {
     provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
         let db = dir.join("dm.db")?
@@ -107,7 +111,7 @@ test "a file arrives unchanged and the store says complete" {
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
         o.name = .Some("a.bin")
-        let run = provide { disk.win32.Live, loopback.Client } {
+        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_fetch(listener, loopback.ServerOptions { size: SIZE }, o, db)?
         }
         let path = std.path.join(dir.path(), "a.bin")
@@ -123,13 +127,14 @@ test "a file arrives unchanged and the store says complete" {
 
 test "a crashed download continues and fetches only the missing bytes" {
     provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
         let db = dir.join("dm.db")?
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
-        let saved = provide { disk.win32.Live, loopback.Client } {
+        let saved = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_crash(listener, test_paced(), o, db, SIZE / 2)?
         }
         assert saved >= SIZE / 2 && saved < SIZE
@@ -137,7 +142,7 @@ test "a crashed download continues and fetches only the missing bytes" {
         assert before.status == .Active && ranges == saved
         assert test_part_files(dir.path())? == 1
 
-        let run = provide { disk.win32.Live, loopback.Client } {
+        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_fetch(listener, test_paced(), o, db)?
         }
         let path = std.path.join(dir.path(), "file")
@@ -154,13 +159,14 @@ test "a crashed download continues and fetches only the missing bytes" {
 
 test "a file that changed after the crash arrives complete in its new version" {
     provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
         let db = dir.join("dm.db")?
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
-        let saved = provide { disk.win32.Live, loopback.Client } {
+        let saved = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_crash(listener, test_paced(), o, db, SIZE / 4)?
         }
         assert saved >= SIZE / 4
@@ -171,7 +177,7 @@ test "a file that changed after the crash arrives complete in its new version" {
         std.sys.Fs.write(before.part_path, std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(SIZE)))?
 
         let size = SIZE - 5 * MIB - 3
-        let run = provide { disk.win32.Live, loopback.Client } {
+        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_fetch(listener, loopback.ServerOptions { size, etag: "\"v2\"" }, o, db)?
         }
         let path = std.path.join(dir.path(), "file")
@@ -186,13 +192,14 @@ test "a file that changed after the crash arrives complete in its new version" {
 
 test "a missing page fails and the store keeps the reason" {
     provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+        let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
         let db = dir.join("dm.db")?
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/nothing", dir.path())
-        let run = provide { disk.win32.Live, loopback.Client } {
+        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
             test_fetch(listener, loopback.ServerOptions { size: MIB }, o, db)?
         }
         let reason = "the server answered HTTP 404"
@@ -235,5 +242,34 @@ test "a wrong command line is refused with a reason" {
         for bad in ["Cookie", ": x", ""] {
             assert test_refusal(["http://a", "--header", bad.clone()]) == "a header needs the form \"Name: value\""
         }
+    }
+}
+
+test "a changed file leaves no old ranges in the store, also when the new download fails" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts) } {
+        let url = "https://a.example/f"
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.write("/dl/f.bloodpart", std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(8 * MIB)))?
+        let s = store.Store.open("/dl/dm.db")?
+        defer store.Store.close(move s)
+        let id = s.insert(store.Record {
+            source_url: url.clone()
+            dir: "/dl"
+            name: "f"
+            part_path: "/dl/f.bloodpart"
+            size: .Some(8 * MIB)
+            etag: .Some("\"v1\"")
+        })?
+        let done = engine.SpanSet.new()
+        let _ = done.add(engine.Span { start: 0, end: 2 * MIB })
+        s.checkpoint(id, done)?
+
+        transport.scripted.Script.page(transport.scripted.Page { url: url.clone(), size: 8 * MIB, etag: .Some("\"v2\""), uses: 1 })
+        transport.scripted.Script.page(transport.scripted.Page { url: url.clone(), status: 404 })
+        assert fetch(test_options(url, "/dl"), mut s) { _ => () }? == .Failed { reason: "the server answered HTTP 404" }
+        assert s.ranges(id)?.total() == 0
+        let r = s.list()?[0].clone()
+        assert r.status == .Failed && r.etag.is_none() && r.size.is_none()
     }
 }

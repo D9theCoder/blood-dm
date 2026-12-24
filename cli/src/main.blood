@@ -17,7 +17,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
     }
     try {
-        provide { disk.win32.Native, disk.win32.Live, transport.curl.Native, transport.curl.Client } { run(mut o)? }
+        provide {
+            disk.win32.Native
+            disk.win32.Live
+            transport.curl.Native
+            transport.curl.Client
+            transport.curl.NativeDns
+            transport.curl.Dns
+        } { run(mut o)? }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("$path: ${kind.message()}")
@@ -31,7 +38,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 }
 
 priv fn run(mut o: Options) -> u8
-    needs { transport.Transport, disk.Disk, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error, std.sys.IoError } {
     // The store keeps this folder, so it must mean the same from any current folder.
     o.dir = std.sys.Fs.resolve(o.dir)?

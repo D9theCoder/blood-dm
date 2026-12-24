@@ -12,5 +12,8 @@ Package {
         Dep { name: "transport.curl", allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
-    test_deps: [Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    test_deps: [
+        Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "transport.scripted" }
+    ]
 }

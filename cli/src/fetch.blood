@@ -14,7 +14,7 @@ pub struct Progress {
 /// Downloads `o.url`, or continues it when the store has an unfinished record with the same
 /// source URL and folder.
 pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> download.End
-    needs { transport.Transport, disk.Disk, std.sys.Fs, std.sys.Clock }
+    needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error, std.sys.IoError } {
     let r = find_or_insert(o, mut s)?
     let d = prepare(o, mut s, mut r)?
@@ -41,8 +41,8 @@ pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> downlo
             let total = d.policy().done().total()
             // The driver started again from zero. The store must forget the old bytes before new
             // ones land under the same part name.
-            if total < seen_total && d.ended().is_none() {
-                save(mut d, mut s, mut r)?
+            if total < seen_total {
+                forget(mut s, mut r)?
                 saved_total = total
                 saved_ns = now
                 known = false
@@ -51,6 +51,10 @@ pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> downlo
             seen_total = total
         }
         if d.ended().is_some() { break }
+        if d.wants_addresses() is .Some(host) {
+            transport.Resolver.lookup(host)
+            if transport.Resolver.addresses(host) is .Some(list) { d.set_addresses(list) }
+        }
         let due = now - saved_ns >= CHECKPOINT_NS && seen_total != saved_total
         // After a restart the old name is there at once, but the new size and validator only come
         // with the first bytes.
@@ -134,6 +138,16 @@ priv fn save(mut d: download.Download<engine.Scheduler>, mut s: store.Store, mut
     r.last_modified = saved.validator.last_modified.clone()
     s.update(r)?
     s.checkpoint(r.id, saved.done)?
+}
+
+/// Ranges go before the validator, so an interruption leaves them only together with the old one,
+/// and the server's next answer shows the mismatch.
+priv fn forget(mut s: store.Store, mut r: store.Record) needs { std.sys.Fs } fails { bsqlite.Error } {
+    s.checkpoint(r.id, engine.SpanSet.new())?
+    r.size = .None
+    r.etag = .None
+    r.last_modified = .None
+    s.update(r)?
 }
 
 priv fn progress(d: download.Download<engine.Scheduler>, now_ns: u64) -> Progress {
