@@ -215,6 +215,41 @@ test "cut connections and a busy answer only cost time" {
     }
 }
 
+/// Runs against a host that refuses `refused` of the first requests after the first one.
+priv fn pools_after(refused: u64) -> Vec<transport.Pool>
+    needs { transport.Transport, transport.scripted.Script, disk.Disk, std.sys.Fs } {
+    let first = page(CDN, 64 * MIB)
+    first.bps = 4_000_000
+    first.uses = 1
+    transport.scripted.Script.page(first)
+    let busy = page(CDN, 0)
+    busy.status = 429
+    busy.uses = refused
+    busy.headers.push(engine.Header { name: "Retry-After", value: "1" })
+    transport.scripted.Script.page(busy)
+    let rest = page(CDN, 64 * MIB)
+    rest.bps = 4_000_000
+    transport.scripted.Script.page(rest)
+    assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+    assert holds("/dl/f.bin", 1, 64 * MIB)
+    let pools: Vec<transport.Pool> = []
+    for s in transport.scripted.Script.seen() { pools.push(s.request.pool) }
+    pools
+}
+
+test "requests share a connection only when the host refuses a second one" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let pools = pools_after(3)
+        assert pools.len() > 4
+        for i in 0..pools.len() { assert pools[i] == (if i < 4 { transport.Pool.Dedicated } else { .Multiplexed }) }
+    }
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for pool in pools_after(1) { assert pool == .Dedicated }
+    }
+}
+
 priv fn drive(mut d: Download<engine.Scheduler>) needs { transport.Transport, disk.Disk } {
     let batch = transport.Batch {}
     transport.Transport.poll(0, mut batch)
@@ -346,6 +381,63 @@ test "an error end keeps every received byte, and a full disk claims none that i
         drive(mut d)
         assert d.ended() == .Some(.DiskFull)
         assert d.checkpoint().is_none()
+    }
+}
+
+test "a cap by short holds slows the download down and nothing looks stalled" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        let d = Download.new(job(CDN), fast(), 0)
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        let begun = batch.now_ns
+        d.begin(begun)
+        // Free for 200 ms in every 8 s. The holds are longer than the stall limit of the scheduler.
+        while d.ended().is_none() {
+            let ms = (batch.now_ns - begun) / 1_000_000
+            d.hold(batch.now_ns, ms % 8000 >= 200)
+            transport.Transport.poll(50, mut batch)
+            for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+            d.on_time(batch.now_ns)
+        }
+        assert d.ended() == .Some(.Complete { path: "/dl/f.bin" })
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        assert batch.now_ns - begun > 8_000_000_000
+        // Without the frozen clock every hold would cancel and repeat all requests.
+        assert transport.scripted.Script.seen().len() < 60
+    }
+}
+
+test "workers spread over the addresses of the final host only" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(redirect("https://site.example/get", CDN))
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        let d = Download.new(job("https://site.example/get"), fast(), 0)
+        let asked: Vec<str> = []
+        let batch = transport.Batch {}
+        transport.Transport.poll(0, mut batch)
+        d.begin(batch.now_ns)
+        while d.ended().is_none() {
+            if d.wants_addresses() is .Some(host) {
+                asked.push(host)
+                d.set_addresses(["192.0.2.7", "192.0.2.8", "2001:db8::9", "192.0.2.9"])
+            }
+            transport.Transport.poll(50, mut batch)
+            for ev in batch.events { d.on_event(batch.now_ns, ev, batch.data.view_of()) }
+            d.on_time(batch.now_ns)
+        }
+        assert d.ended() == .Some(.Complete { path: "/dl/f.bin" })
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        assert asked == ["site.example", "cdn.example"]
+        let used: Vec<str> = []
+        for s in transport.scripted.Script.seen() {
+            if s.request.edge_ip is .Some(ip) && !used.contains(ip) { used.push(ip.clone()) }
+        }
+        // The first connection used IPv4.
+        used.sort()
+        assert used == ["192.0.2.7", "192.0.2.8", "192.0.2.9"]
     }
 }
 

@@ -29,6 +29,13 @@ pub struct Download<P> {
     priv url: str
     priv headers: Vec<engine.Header>
     priv hops: u32 = 0
+    /// The addresses of the host in `url`. Empty until the owner gives them.
+    priv addresses: Vec<str> = []
+    /// The address that confirmed `url`.
+    priv peer_ip: str = ""
+    priv looked_up: bool = false
+    /// The host refused a second connection, so requests share one from now on.
+    priv crowded: bool = false
     /// A response has confirmed `url`, so every worker uses it and redirects count as expiry.
     priv pinned: bool = false
     /// Bytes arrived since the last `Begin`.
@@ -43,6 +50,10 @@ pub struct Download<P> {
     priv done: engine.SpanSet
     /// What the disk held at the last successful flush.
     priv saved: Option<Saved> = .None
+    /// Since when a bandwidth cap holds the download.
+    priv held_ns: Option<u64> = .None
+    /// How long all earlier holds took together.
+    priv skipped_ns: u64 = 0
     priv last_error: str = ""
     priv end: Option<End> = .None
 }
@@ -77,16 +88,38 @@ pub fn Download.ended<P>(d: Download<P>) -> Option<End> { d.end.clone() }
 
 pub fn Download.policy<P>(d: Download<P>) -> view P { d.policy }
 
+/// The time for questions to the policy. It stands still during a hold, or a held connection would
+/// look stalled.
+pub fn Download.policy_ns<P>(d: Download<P>, now_ns: u64) -> u64 { (d.held_ns ?? now_ns) - d.skipped_ns }
+
 pub fn Download.size<P>(d: Download<P>) -> Option<u64> { d.size }
 
 /// The file name, once the server's first answer has settled it.
 pub fn Download.name<P>(d: Download<P>) -> Option<str> { d.name.clone() }
 
+/// The host whose addresses the download can use, until `set_addresses` answers.
+pub fn Download.wants_addresses<P>(d: Download<P>) -> Option<str> {
+    if d.looked_up || d.end.is_some() { return .None }
+    let origin = engine.parse_origin(d.url) ?? return .None
+    // Only an IPv6 literal has brackets, and it is its own address.
+    if origin.host.starts_with("[") { .None } else { .Some(origin.host) }
+}
+
+/// New connections spread over `list` and avoid slow or failing addresses. One address or none
+/// leaves the choice to DNS.
+pub fn Download.set_addresses<P: engine.Policy>(mut d: Download<P>, list: Vec<str>) {
+    d.looked_up = true
+    d.addresses = list.clone()
+    if d.pinned { use_addresses(mut d) }
+}
+
 /// When `on_time` is needed next, if at all.
 pub fn Download.deadline_ns<P: engine.Policy>(d: Download<P>) -> Option<u64> {
     if d.end.is_some() { return .None }
     if d.begin_due { return .Some(0) }
-    d.policy.deadline_ns()
+    if d.held_ns.is_some() { return .None }
+    let due = d.policy.deadline_ns() ?? return .None
+    .Some(due.saturating_add(d.skipped_ns))
 }
 
 pub fn Download.begin<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
@@ -100,7 +133,27 @@ pub fn Download.on_time<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
     needs { transport.Transport, disk.Disk } {
     if d.end.is_some() { return }
     if d.begin_due { d.begin(now_ns) }
-    if d.policy.deadline_ns() is .Some(due) && now_ns >= due { tell(mut d, now_ns, .Tick) }
+    if d.deadline_ns() is .Some(due) && now_ns >= due { tell(mut d, now_ns, .Tick) }
+}
+
+/// `true` stops the arrival of new bytes until `false`, for a bandwidth cap. Connections stay open.
+pub fn Download.hold<P: engine.Policy>(mut d: Download<P>, now_ns: u64, on: bool)
+    needs { transport.Transport } {
+    if on == d.held_ns.is_some() { return }
+    if d.held_ns is .Some(since) { d.skipped_ns += now_ns - since }
+    d.held_ns = if on { .Some(now_ns) } else { .None }
+    for i in 0..d.slots.len() {
+        if d.slots[i].request != 0 { transport.Transport.hold(d.slots[i].request, on) }
+    }
+}
+
+/// Changes how many connections the download may use at once, for a low bandwidth cap.
+pub fn Download.use_workers<P: engine.Policy>(mut d: Download<P>, now_ns: u64, max: u32)
+    needs { transport.Transport, disk.Disk } {
+    if d.end.is_some() { return }
+    let commands: Vec<engine.Command> = []
+    d.policy.use_workers(d.policy_ns(now_ns), max, mut commands)
+    carry_out(mut d, commands)
 }
 
 /// `data` is the batch that the event's `Body` positions refer to.
@@ -162,7 +215,12 @@ priv fn slot_of<P>(d: Download<P>, id: u64) -> Option<u64> {
 priv fn tell<P: engine.Policy>(mut d: Download<P>, now_ns: u64, ev: engine.Event)
     needs { transport.Transport, disk.Disk } {
     let commands: Vec<engine.Command> = []
-    d.policy.on(now_ns, ev, mut commands)
+    d.policy.on(d.policy_ns(now_ns), ev, mut commands)
+    carry_out(mut d, commands)
+}
+
+priv fn carry_out<P: engine.Policy>(mut d: Download<P>, commands: Vec<engine.Command>)
+    needs { transport.Transport, disk.Disk } {
     for cmd in commands {
         if d.end.is_some() { return }
         match cmd {
@@ -180,7 +238,7 @@ priv fn tell<P: engine.Policy>(mut d: Download<P>, now_ns: u64, ev: engine.Event
     }
 }
 
-priv fn start<P>(mut d: Download<P>, i: u64, span: engine.Span, open_ended: bool)
+priv fn start<P: engine.Policy>(mut d: Download<P>, i: u64, span: engine.Span, open_ended: bool)
     needs { transport.Transport } {
     while d.slots.len() <= i { d.slots.push(Slot { sink: disk.Coalescer.new(WRITE_BLOCK) }) }
     d.slots[i].pos = span.start
@@ -190,18 +248,25 @@ priv fn start<P>(mut d: Download<P>, i: u64, span: engine.Span, open_ended: bool
 }
 
 /// Sends the request of slot `i` to the current URL.
-priv fn request<P>(mut d: Download<P>, i: u64) needs { transport.Transport } {
+priv fn request<P: engine.Policy>(mut d: Download<P>, i: u64) needs { transport.Transport } {
     d.requests += 1
     let id = (d.lane << REQUEST_BITS) | d.requests
     d.slots[i].request = id
     d.slots[i].open = false
     let end = if d.slots[i].open_ended { engine.UNKNOWN_END } else { d.slots[i].end }
+    let edge_ip: Option<str> = .None
+    if !d.crowded && d.policy.edge(i.to_u32()) is .Some(edge) && edge.to_u64() < d.addresses.len() {
+        edge_ip = .Some(d.addresses[edge].clone())
+    }
     transport.Transport.start(id, transport.Request {
         url: d.url.clone()
         headers: d.headers.clone()
         range: .Some(engine.Span { start: d.slots[i].pos, end })
         if_range: d.validator.if_range()
+        pool: if d.crowded { .Multiplexed } else { .Dedicated }
+        edge_ip
     })
+    if d.held_ns.is_some() { transport.Transport.hold(id, true) }
 }
 
 /// Ends the request of slot `i` early. Bytes that arrived stay in its write buffer.
@@ -209,6 +274,15 @@ priv fn drop_request<P>(mut d: Download<P>, i: u64) needs { transport.Transport 
     if i >= d.slots.len() || d.slots[i].request == 0 { return }
     transport.Transport.cancel(d.slots[i].request)
     d.slots[i].request = 0
+}
+
+/// How many other requests are on the way.
+priv fn others<P>(d: Download<P>, i: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..d.slots.len() {
+        if k != i && d.slots[k].request != 0 { n += 1 }
+    }
+    n
 }
 
 priv fn fail_slot<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, cause: engine.Failure)
@@ -244,6 +318,8 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     }
     if !empty && engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
         d.last_error = "the server answered HTTP ${head.status}"
+        // With more requests on the way, fewer connections are enough, and those are faster.
+        if d.pinned && cause is .Busy && others(d, i) <= 1 { d.crowded = true }
         fail_slot(mut d, i, now_ns, cause)
         return
     }
@@ -283,6 +359,8 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     }
     if !d.pinned {
         d.pinned = true
+        d.peer_ip = head.peer_ip.clone()
+        use_addresses(mut d)
         if d.done.total() == 0 { d.validator = validator }
         if size.is_some() { d.size = size }
         if d.name.is_none() {
@@ -322,8 +400,26 @@ priv fn on_redirect<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, h
         return
     }
     d.headers = engine.redirect_headers(d.headers, d.url, target)
-    d.url = target
+    move_to(mut d, target)
     request(mut d, i)
+}
+
+/// Keeps the addresses of the kind that has worked, IPv4 or IPv6. The other kind may have no route
+/// from this PC, and each try would wait for a timeout.
+priv fn use_addresses<P: engine.Policy>(mut d: Download<P>) {
+    let v6 = d.peer_ip.contains(":")
+    let known = !d.peer_ip.is_empty()
+    d.addresses.retain({ ip => !known || ip.contains(":") == v6 })
+    d.policy.use_edges(d.addresses.len().to_u32())
+}
+
+/// Changes the address that requests go to. What is known about the old host does not count there.
+priv fn move_to<P: engine.Policy>(mut d: Download<P>, url: str) {
+    d.url = url.clone()
+    d.looked_up = false
+    d.crowded = false
+    d.addresses = []
+    d.policy.use_edges(1)
 }
 
 priv fn on_body<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, data: [u8])
@@ -455,12 +551,12 @@ priv fn restart<P>(mut d: Download<P>) needs { disk.Disk } {
 }
 
 /// Goes back to the original URL when that can lead to a fresh one, else asks the owner for it.
-priv fn refresh<P>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
+priv fn refresh<P: engine.Policy>(mut d: Download<P>) needs { transport.Transport, disk.Disk } {
     if d.hops == 0 || !d.progress {
         stop(mut d, .NeedsRefresh)
         return
     }
-    d.url = d.job.url.clone()
+    move_to(mut d, d.job.url.clone())
     d.headers = d.job.headers.clone()
     d.hops = 0
     d.pinned = false
