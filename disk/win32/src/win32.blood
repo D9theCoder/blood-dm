@@ -1,0 +1,223 @@
+namespace disk.win32
+
+/// Every call answers 0 or a Win32 error code.
+pub extern service Native {
+    fn open(path: [u8], mut file: u64) -> u32 = "bdm_disk_open";
+    fn reserve(file: u64, size: u64, mut sparse: u32) -> u32 = "bdm_disk_reserve";
+    fn write(file: u64, at: u64, data: [u8]) -> u32 = "bdm_disk_write";
+    fn read(file: u64, at: u64, mut data: [u8], mut got: u64) -> u32 = "bdm_disk_read";
+    fn flush(file: u64) -> u32 = "bdm_disk_flush";
+    fn close(file: u64, size: u64) -> u32 = "bdm_disk_close";
+    fn move_file(from: [u8], to: [u8]) -> u32 = "bdm_disk_move";
+    fn remove(path: [u8]) -> u32 = "bdm_disk_remove";
+    fn free_space(dir: [u8], mut free: u64) -> u32 = "bdm_disk_free_space";
+    fn allocated(path: [u8], mut bytes: u64) -> u32 = "bdm_disk_allocated";
+    fn message(code: u32, mut text: [u8]) -> u64 = "bdm_disk_message";
+}
+
+priv const W32_FILE_NOT_FOUND: u32 = 2
+priv const W32_PATH_NOT_FOUND: u32 = 3
+priv const W32_ACCESS_DENIED: u32 = 5
+priv const W32_SHARING_VIOLATION: u32 = 32
+priv const W32_HANDLE_DISK_FULL: u32 = 39
+priv const W32_FILE_EXISTS: u32 = 80
+priv const W32_DISK_FULL: u32 = 112
+priv const W32_ALREADY_EXISTS: u32 = 183
+priv const W32_FILE_TOO_LARGE: u32 = 223
+
+priv const W32_READ_CHUNK: u64 = 1048576
+
+priv struct W32File {
+    id: u64
+    path: str
+    handle: u64
+    /// Size still to be set when the file closes, on a volume without sparse files. 0 means none.
+    size: u64
+    /// Calls that use the handle right now. A close waits for them, or Windows could give the
+    /// same handle value to another file while a write is under way.
+    busy: u64
+    closing: bool
+}
+
+priv struct W32Table {
+    next: u64
+    files: Vec<W32File>
+}
+
+/// `Disk` on Windows. I/O runs without a lock, so writes to different offsets go in parallel.
+pub layer Live: disk.Disk needs { Native } {
+    let table: std.sync.Shared<std.sync.Mutex<W32Table>> = std.sync.Shared.new_mutex<W32Table>(w32_table())
+    defer w32_release(move table)
+
+    fn open(path: str) -> u64 fails { disk.Error } { w32_open(table, path)? }
+    fn reserve(file: u64, size: u64) -> () fails { disk.Error } { w32_reserve(table, file, size)? }
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { disk.Error } { w32_write(table, file, at, data)? }
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { disk.Error } {
+        w32_read(table, file, at, len, mut into)?
+    }
+    fn flush(file: u64) -> () fails { disk.Error } { w32_flush(table, file)? }
+    fn close(file: u64) -> () { w32_close(table, file) }
+    fn commit(path: str, dir: str, name: str) -> str fails { disk.Error } { w32_commit(path, dir, name)? }
+    fn remove(path: str) -> () fails { disk.Error } {
+        let code = Native.remove(path)
+        if code != 0 { fail w32_error(code, path) }
+    }
+    fn free_space(dir: str) -> Option<u64> { w32_free_space(dir) }
+}
+
+priv fn w32_table() -> W32Table { W32Table { next: 1, files: [] } }
+
+priv fn w32_release(move table: std.sync.Shared<std.sync.Mutex<W32Table>>) needs { Native } {
+    std.sync.Shared.release_mutex_with(move table) { move t =>
+        for f in t.files { let _ = Native.close(f.handle, f.size) }
+    }
+}
+
+priv fn w32_message(code: u32) -> str needs { Native } {
+    let b = std.bytes.Bytes.zeroed(1536)
+    let len = Native.message(code, mut b.slice_mut(0, 1536))
+    b.truncate(len)
+    let text = std.bytes.Bytes.into_str_lossy(move b)
+    if text.is_empty() { "Windows error $code" } else { "$text (Windows error $code)" }
+}
+
+priv fn w32_error(code: u32, path: str) -> disk.Error needs { Native } {
+    match code {
+        W32_FILE_NOT_FOUND | W32_PATH_NOT_FOUND => disk.Error.NotFound { path: path.clone() }
+        W32_ACCESS_DENIED | W32_SHARING_VIOLATION => disk.Error.Denied { path: path.clone() }
+        W32_DISK_FULL | W32_HANDLE_DISK_FULL => disk.Error.Full
+        W32_FILE_TOO_LARGE => disk.Error.TooLarge
+        _ => disk.Error.Io { detail: "$path: ${w32_message(code)}" }
+    }
+}
+
+/// The index of an open file. A file that is closing counts only for the calls that still use it.
+priv fn w32_find(t: W32Table, file: u64, with_closing: bool) -> Option<u64> {
+    for i in 0..t.files.len() {
+        if t.files[i].id == file && (with_closing || !t.files[i].closing) { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives the native handle, which stays open until the matching `w32_leave`.
+priv fn w32_enter(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64) -> u64 fails { disk.Error } {
+    table.with_mutex() { mut t =>
+        let .Some(i) = w32_find(t, file, false) else { fail disk.Error.Io { detail: "file $file is not open" } }
+        t.files[i].busy += 1
+        t.files[i].handle
+    }
+}
+
+priv fn w32_leave(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64, code: u32)
+    needs { Native } fails { disk.Error } {
+    let path = ""
+    let last: Option<W32File> = table.with_mutex() { mut t =>
+        if w32_find(t, file, true) is .Some(i) {
+            t.files[i].busy -= 1
+            if code != 0 { path = t.files[i].path.clone() }
+            w32_take_idle(mut t, i)
+        } else { .None }
+    }
+    w32_close_native(last)
+    if code != 0 { fail w32_error(code, path) }
+}
+
+priv fn w32_take_idle(mut t: W32Table, i: u64) -> Option<W32File> {
+    if !t.files[i].closing || t.files[i].busy > 0 { return .None }
+    try { .Some(t.files.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn w32_close_native(last: Option<W32File>) needs { Native } {
+    if last is .Some(f) { let _ = Native.close(f.handle, f.size) }
+}
+
+priv fn w32_open(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, path: str) -> u64
+    needs { Native } fails { disk.Error } {
+    let handle: u64 = 0
+    let code = Native.open(path, mut handle)
+    if code != 0 { fail w32_error(code, path) }
+    table.with_mutex() { mut t =>
+        let id = t.next
+        t.next += 1
+        t.files.push(W32File { id, path: path.clone(), handle, size: 0, busy: 0, closing: false })
+        id
+    }
+}
+
+priv fn w32_reserve(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64, size: u64)
+    needs { Native } fails { disk.Error } {
+    let handle = w32_enter(table, file)?
+    let sparse: u32 = 0
+    let code = Native.reserve(handle, size, mut sparse)
+    if code == 0 {
+        table.with_mutex() { mut t =>
+            if w32_find(t, file, true) is .Some(i) { t.files[i].size = if sparse == 0 { size } else { 0 } }
+        }
+    }
+    w32_leave(table, file, code)?
+}
+
+priv fn w32_write(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64, at: u64, data: [u8])
+    needs { Native } fails { disk.Error } {
+    let handle = w32_enter(table, file)?
+    let code = Native.write(handle, at, data)
+    w32_leave(table, file, code)?
+}
+
+priv fn w32_read(
+    table: view std.sync.Shared<std.sync.Mutex<W32Table>>,
+    file: u64,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { Native } fails { disk.Error } {
+    let handle = w32_enter(table, file)?
+    let done: u64 = 0
+    let code: u32 = 0
+    // `len` may be far more than the file holds, so memory grows with the bytes that arrive.
+    while done < len {
+        let want = std.num.min(len - done, W32_READ_CHUNK)
+        let from = into.len()
+        into.resize(from + want, 0)
+        let got: u64 = 0
+        code = Native.read(handle, at + done, mut into.slice_mut(from, from + want), mut got)
+        into.truncate(from + got)
+        done += got
+        if code != 0 || got < want { break }
+    }
+    w32_leave(table, file, code)?
+    done
+}
+
+priv fn w32_flush(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64)
+    needs { Native } fails { disk.Error } {
+    let handle = w32_enter(table, file)?
+    let code = Native.flush(handle)
+    w32_leave(table, file, code)?
+}
+
+priv fn w32_close(table: view std.sync.Shared<std.sync.Mutex<W32Table>>, file: u64) needs { Native } {
+    let last: Option<W32File> = table.with_mutex() { mut t =>
+        if w32_find(t, file, false) is .Some(i) {
+            t.files[i].closing = true
+            w32_take_idle(mut t, i)
+        } else { .None }
+    }
+    w32_close_native(last)
+}
+
+priv fn w32_commit(path: str, dir: str, name: str) -> str needs { Native } fails { disk.Error } {
+    loop (n: u64 = 0) {
+        let target = std.path.join(dir, engine.numbered_filename(name, n))
+        let code = Native.move_file(path, target)
+        if code == W32_ALREADY_EXISTS || code == W32_FILE_EXISTS { continue(n + 1) }
+        // Windows says "path not found" for a missing target folder and "file not found" for a missing source.
+        if code != 0 { fail w32_error(code, if code == W32_PATH_NOT_FOUND { target } else { path }) }
+        break target
+    }
+}
+
+priv fn w32_free_space(dir: str) -> Option<u64> needs { Native } {
+    let free: u64 = 0
+    if Native.free_space(if dir.is_empty() { "." } else { dir }, mut free) == 0 { .Some(free) } else { .None }
+}

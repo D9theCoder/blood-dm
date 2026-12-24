@@ -1,0 +1,13 @@
+/// The `Disk` service over Win32: sparse files, positioned overlapped I/O and renames that replace nothing.
+Package {
+    name: "disk.win32"
+    deps: [Dep { name: "disk" }, Dep { name: "engine" }]
+    ffi: Ffi {
+        symbols: ["bdm_disk_*"]
+        windows: Link {
+            c_sources: ["c/disk_win32.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["kernel32"]
+        }
+    }
+}

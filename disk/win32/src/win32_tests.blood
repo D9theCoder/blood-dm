@@ -1,0 +1,300 @@
+namespace disk.win32
+
+priv const W32_MIB: u64 = 1048576
+
+priv fn w32_pattern(from: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in from..from + len { out.push(((i * 31 + i / 251) % 256).to_u8()) }
+    out
+}
+
+priv fn w32_kind(e: disk.Error) -> str {
+    match e {
+        .Full => "full"
+        .TooLarge => "too large"
+        .NotFound { .. } => "not found"
+        .Denied { .. } => "denied"
+        .Io { .. } => "io"
+    }
+}
+
+priv fn w32_put(path: str, text: str) needs { disk.Disk } fails { disk.Error } {
+    let f = disk.Disk.open(path)?
+    disk.Disk.write(f, 0, text)?
+    disk.Disk.close(f)
+}
+
+test "4 GiB is reserved without zeros in between" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("big.part")?
+        let size = 4096 * W32_MIB
+        let src = w32_pattern(0, W32_MIB)
+        let started = std.sys.Clock.now()
+        let f = disk.Disk.open(part)?
+        disk.Disk.reserve(f, size)?
+        disk.Disk.write(f, size - W32_MIB, src)?
+        let spent = std.sys.Clock.now() - started
+        disk.Disk.flush(f)?
+        let allocated: u64 = 0
+        assert Native.allocated(part, mut allocated) == 0
+        std.sys.Stdio.eprintln("sparse: 4 GiB reserve and tail write took ${spent / 1000} us, $allocated bytes allocated")
+        assert spent < 1000000000
+        assert allocated >= W32_MIB && allocated < 8 * W32_MIB
+        let tail = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, size - W32_MIB, 2 * W32_MIB, mut tail)? == W32_MIB
+        assert tail.view_of() == src.view_of()
+        let gap = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, 2048 * W32_MIB, 16, mut gap)? == 16
+        assert gap.view_of() == std.bytes.Bytes.zeroed(16).view_of()
+        disk.Disk.close(f)
+    }
+}
+
+test "blocks written out of order read back in order" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let src = w32_pattern(0, 8 * W32_MIB)
+        let f = disk.Disk.open(part)?
+        disk.Disk.reserve(f, 8 * W32_MIB)?
+        for k in 0u64..8 {
+            let at = (k * 5 + 3) % 8 * W32_MIB
+            disk.Disk.write(f, at, src.view_of()[at..at + W32_MIB])?
+        }
+        disk.Disk.flush(f)?
+        let back = std.bytes.Bytes.new()
+        back.push_str("kept")
+        assert disk.Disk.read(f, 0, 100 * W32_MIB, mut back)? == 8 * W32_MIB
+        assert back.view_range(0, 4) == b"kept"
+        assert back.view_range(4, back.len()) == src.view_of()
+        assert disk.Disk.read(f, 9 * W32_MIB, 10, mut back)? == 0
+        disk.Disk.close(f)
+        assert std.sys.Fs.read(part)? == src
+    }
+}
+
+test "commit numbers the name when it is taken and replaces nothing" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let names: Vec<str> = ["a.zip", "a (1).zip", "a (2).zip"]
+        for i in 0u64..3 {
+            w32_put(part, "file $i")?
+            assert disk.Disk.commit(part, dir.path(), "a.zip")? == std.path.join(dir.path(), names[i])
+            assert !std.sys.Fs.exists(part)?
+            for k in 0..=i { assert std.sys.Fs.read_text(dir.join(names[k])?)? == "file $k" }
+        }
+    }
+}
+
+test "a path longer than 260 characters works in every call" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let stem = ""
+        while stem.len() < 230 { stem.push("0123456789") }
+        // One name may have 255 characters, so the total passes 260 without a deep folder.
+        let part = dir.join("$stem.bloodpart")?
+        assert part.len() > 260
+        w32_put(part, "long")?
+        let first = disk.Disk.commit(part, dir.path(), "$stem.zip")?
+        assert first.len() > 260
+        w32_put(part, "again")?
+        let second = disk.Disk.commit(part, dir.path(), "$stem.zip")?
+        assert second != first
+        let f = disk.Disk.open(first)?
+        let b = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, 0, 100, mut b)? == 4
+        assert b.view_of() == b"long"
+        disk.Disk.close(f)
+        disk.Disk.remove(first)?
+        disk.Disk.remove(second)?
+        let bytes: u64 = 0
+        assert Native.allocated(first, mut bytes) == W32_FILE_NOT_FOUND
+    }
+}
+
+test "a name outside ASCII survives" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("データ.part")?
+        w32_put(part, "text")?
+        let done = disk.Disk.commit(part, dir.path(), "Añó 日本 🎬.mp4")?
+        let entries = std.sys.Fs.list(dir.path())?
+        assert entries.len() == 1
+        assert entries[0].name == "Añó 日本 🎬.mp4"
+        assert std.sys.Fs.read_text(done)? == "text"
+    }
+}
+
+test "errors match the contract" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let nowhere = std.path.join(dir.path(), "missing")
+        let seen: Vec<str> = []
+        try { let _ = disk.Disk.open(std.path.join(nowhere, "a.part"))? } catch { e => seen.push(w32_kind(e)) }
+        try { disk.Disk.remove(part)? } catch { e => seen.push(w32_kind(e)) }
+        try { let _ = disk.Disk.commit(part, dir.path(), "b")? } catch { e => seen.push(w32_kind(e)) }
+        w32_put(part, "x")?
+        try { let _ = disk.Disk.commit(part, nowhere, "b")? } catch { e => seen.push(w32_kind(e)) }
+        assert seen == ["not found", "not found", "not found", "not found"]
+        seen.clear()
+
+        let f = disk.Disk.open(part)?
+        try { let _ = disk.Disk.open(part)? } catch { e => seen.push(w32_kind(e)) }
+        try { let _ = disk.Disk.open(dir.path())? } catch { e => seen.push(w32_kind(e)) }
+        assert seen == ["denied", "denied"]
+        seen.clear()
+
+        disk.Disk.close(f)
+        disk.Disk.close(f)
+        let b = std.bytes.Bytes.new()
+        try { disk.Disk.write(f, 0, "x")? } catch { e => seen.push(w32_kind(e)) }
+        try { let _ = disk.Disk.read(f, 0, 1, mut b)? } catch { e => seen.push(w32_kind(e)) }
+        try { disk.Disk.reserve(f, 1)? } catch { e => seen.push(w32_kind(e)) }
+        try { disk.Disk.flush(f)? } catch { e => seen.push(w32_kind(e)) }
+        try { disk.Disk.flush(999)? } catch { e => seen.push(w32_kind(e)) }
+        try { let _ = disk.Disk.open("a\0b")? } catch { e => seen.push(w32_kind(e)) }
+        assert seen == ["io", "io", "io", "io", "io", "io"]
+    }
+}
+
+test "Win32 codes map to the contract" {
+    provide { Native } {
+        assert w32_kind(w32_error(W32_DISK_FULL, "x")) == "full"
+        assert w32_kind(w32_error(W32_HANDLE_DISK_FULL, "x")) == "full"
+        assert w32_kind(w32_error(W32_FILE_TOO_LARGE, "x")) == "too large"
+        let .Io { detail } = w32_error(1117, "x") else { fail std.NotFound {} }
+        assert detail.starts_with("x: ") && detail.ends_with("(Windows error 1117)")
+        assert detail.len() > "x: (Windows error 1117)".len()
+        let .Io { detail: unknown } = w32_error(54321, "x") else { fail std.NotFound {} }
+        assert unknown == "x: Windows error 54321"
+    }
+}
+
+test "free space is known for a real folder only" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        assert (disk.Disk.free_space(dir.path()) ?? 0) > 0
+        assert (disk.Disk.free_space("") ?? 0) > 0
+        assert disk.Disk.free_space(std.path.join(dir.path(), "missing")) is .None
+    }
+}
+
+test "a file left open is closed with the layer" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        provide { Live } { let _ = disk.Disk.open(part)? }
+        provide { Live } { let _ = disk.Disk.open(part)? }
+    }
+}
+
+test "a close waits for a call that still uses the handle" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        let table = std.sync.Shared.new_mutex<W32Table>(w32_table())
+        defer w32_release(move table)
+        let f = w32_open(table, dir.join("a.part")?)?
+        let handle = w32_enter(table, f)?
+        w32_close(table, f)
+        assert Native.write(handle, 0, "late") == 0
+        let refused = false
+        try { let _ = w32_enter(table, f)? } catch { e => { refused = w32_kind(e) == "io" } }
+        assert refused
+        w32_leave(table, f, 0)?
+        assert table.with_mutex() { mut t => t.files.len() } == 0
+    }
+}
+
+/// Runs one fixed random sequence in `dir` and gives everything a caller could see.
+priv fn w32_sequence(dir: str, seed: u64) -> Vec<str> needs { disk.Disk } {
+    let log: Vec<str> = []
+    let dice = seed
+    let open: Vec<u64> = [0, 0, 0]
+    for step in 0u64..300 {
+        dice = (dice * 48271 + 11) % 2147483647
+        let k = dice % 3
+        let at = dice / 3 % 200000
+        let len = dice / 7 % 70000
+        let path = std.path.join(dir, "$k.part")
+        let f = open[k]
+        try {
+            match dice / 11 % 12 {
+                0 | 1 | 2 => {
+                    if f == 0 { open[k] = disk.Disk.open(path)? }
+                    log.push("$step open")
+                }
+                3 | 4 | 5 => {
+                    disk.Disk.write(f, at, w32_pattern(dice, len))?
+                    log.push("$step write")
+                }
+                6 | 7 => {
+                    let b = std.bytes.Bytes.new()
+                    let n = disk.Disk.read(f, at, len, mut b)?
+                    log.push("$step read $n ${std.hash.xxh64(b.view_of(), 0)}")
+                }
+                8 => {
+                    disk.Disk.reserve(f, at)?
+                    log.push("$step reserve")
+                }
+                9 => {
+                    disk.Disk.flush(f)?
+                    log.push("$step flush")
+                }
+                10 => {
+                    disk.Disk.close(f)
+                    open[k] = 0
+                    log.push("$step close")
+                }
+                _ => {
+                    disk.Disk.close(f)
+                    open[k] = 0
+                    if dice % 5 == 0 {
+                        disk.Disk.remove(path)?
+                        log.push("$step remove")
+                    } else {
+                        let done = disk.Disk.commit(path, dir, "out.bin")?
+                        log.push("$step commit ${done[dir.len()..]}")
+                    }
+                }
+            }
+        } catch { e => log.push("$step ${w32_kind(e)}") }
+    }
+    for f in open { disk.Disk.close(f) }
+    log
+}
+
+test "one random sequence gives the same results and bytes as the portable layer" {
+    provide { std.sys.Host, Native } {
+        let all = ""
+        for seed in 1u64..=6 {
+            let ours = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+            defer ours.close_quiet()
+            let theirs = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+            defer theirs.close_quiet()
+            let a = provide { Live } { w32_sequence(ours.path(), seed * 7919) }
+            let b = provide { disk.Disk.Portable } { w32_sequence(theirs.path(), seed * 7919) }
+            assert a == b
+            for line in a { all.push("$line\n") }
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(ours.path())? { names.push(e.name.clone()) }
+            assert names.len() > 0
+            assert std.sys.Fs.list(theirs.path())?.len() == names.len()
+            for n in names { assert std.sys.Fs.read(ours.join(n)?)? == std.sys.Fs.read(theirs.join(n)?)? }
+        }
+        for step in ["open", "write", "read", "reserve", "flush", "close", "remove", "out.bin", "out (1).bin", "io", "not found"] {
+            assert all.contains(step)
+        }
+    }
+}
