@@ -3,5 +3,5 @@ Package {
     name: "remux"
     caps: [.Fs]
     deps: [Dep { name: "engine" }, Dep { name: "media" }, Dep { name: "system" }]
-    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
 }

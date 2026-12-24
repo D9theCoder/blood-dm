@@ -421,14 +421,15 @@ test "a body of 1 MiB in small parts arrives whole" {
     }
 }
 
-test "32 idle connections hold up a good request for 10 s at most" {
+test "32 idle connections hold up a good request until the limit, which is 10 s" {
+    assert SRV_REQUEST_NS == 10 * TEST_SECOND_NS
     provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
         let stop = std.sync.Atomic.new(false)
         let options = test_options()
         let (listener, port) = listen()?
         defer std.sys.Net.close_quiet(move listener)
         scope {
-            let server = fork { serve(listener, port, options, stop)? }
+            let server = fork { srv_serve(listener, port, options, stop, TEST_SECOND_NS)? }
             let w = test_behind_idle(port, SRV_MAX_CONNS)
             stop.store(true, .Release)
             server.join()?
@@ -436,7 +437,7 @@ test "32 idle connections hold up a good request for 10 s at most" {
             assert w.connected == 32 && w.accepted
             assert w.still_open == 0
             // The good request waits, so there are never more than 32 connections.
-            assert w.spent_ns > 9 * TEST_SECOND_NS && w.spent_ns < 11 * TEST_SECOND_NS
+            assert w.spent_ns > TEST_SECOND_NS * 9 / 10 && w.spent_ns < 2 * TEST_SECOND_NS
         }
     }
 }

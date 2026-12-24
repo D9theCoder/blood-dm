@@ -99,7 +99,7 @@ priv fn test_record(db: str) -> (store.Record, u64) needs { std.sys.Fs } fails {
     (all[0].clone(), s.ranges(all[0].id)?.total())
 }
 
-priv fn test_paced() -> loopback.ServerOptions { loopback.ServerOptions { size: SIZE, link_bps: 20_000_000 } }
+priv fn test_paced() -> loopback.ServerOptions { loopback.ServerOptions { size: SIZE, link_bps: 40_000_000 } }
 
 test "a file arrives unchanged and the store says complete" {
     provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {

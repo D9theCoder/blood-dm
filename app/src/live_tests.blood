@@ -54,7 +54,7 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
         let places = app.core.Places { data: std.path.join(dir.path(), "data"), downloads: dir.path() }
         let (socket, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move socket)
-        let options = loopback.ServerOptions { size: SIZE, link_bps: 2_000_000 }
+        let options = loopback.ServerOptions { size: SIZE, link_bps: 4_000_000 }
         let server_stop = std.sync.Atomic.new<bool>(false)
         let first_stop = std.sync.Atomic.new<bool>(false)
         let second_stop = std.sync.Atomic.new<bool>(false)

@@ -36,7 +36,7 @@ These guidelines apply to every coding agent working in this repository.
 
 ## 3. Blood Development Workflow
 
-- **Inner loop:** Edit code, then run `blood test` (or `blood test --engine vm` when running pure tests without linking).
+- **Inner loop:** Edit code, then run `blood test --skip-tag slow` (or `blood test --engine vm` when running pure tests without linking).
 - **Finish gate (run once at the end of every task):**
   ```powershell
   blood check

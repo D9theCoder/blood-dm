@@ -37,12 +37,12 @@ priv fn test_order(dir: str, inputs: Vec<remux.Input>) -> remux.Order needs { sy
     remux.Order { ffmpeg: system.Program.find("ffmpeg") ?? "", inputs: inputs.clone(), out: "$dir\\$TEST_OUT", work: dir.clone() }
 }
 
-test "a film of a minute in three parts goes through the real program" {
+test "a film in three parts goes through the real program" {
     provide { std.sys.Host, Native, Program } {
         let temp = std.r#test.TempDir.with_prefix("blood dm-film ü")?
         defer temp.close_quiet()
         let dir = temp.path().replace("/", "\\")
-        let made = test_ffmpeg(dir, "-f lavfi -i testsrc=d=60:s=160x90:r=25 -f lavfi -i sine=d=60:r=48000 -map 0 -c:v libx264 -pix_fmt yuv420p -bf 0 -g 25 -f segment -segment_time 20 @v%d.ts -map 1 -c:a aac -f segment -segment_time 20 @a%d.ts")?
+        let made = test_ffmpeg(dir, "-f lavfi -i testsrc=d=12:s=160x90:r=25 -f lavfi -i sine=d=12:r=48000 -map 0 -c:v libx264 -pix_fmt yuv420p -bf 0 -g 25 -f segment -segment_time 4 @v%d.ts -map 1 -c:a aac -f segment -segment_time 4 @a%d.ts")?
         assert made.ran.code == 0
         let files = std.sys.Fs.list(dir)?.len()
         let stop = std.sync.Atomic.new(false)
@@ -51,41 +51,66 @@ test "a film of a minute in three parts goes through the real program" {
         assert (try remux.remux(order, stop, progress)) == .Ok(remux.Done { container: .Mp4 })
         assert progress.load(.Acquire) == 1000
         let (frames, last_frame) = test_packets(dir, TEST_OUT, "v")?
-        assert frames == 1500 && std.f64.abs(last_frame - 59_960.0) < 40.0
+        assert frames == 300 && std.f64.abs(last_frame - 11_960.0) < 40.0
         let sounds: u64 = 0
         for i in 0u64..3 { sounds += test_packets(dir, "a$i.ts", "a")?.0 }
         let (packets, last_sound) = test_packets(dir, TEST_OUT, "a")?
-        assert packets == sounds && std.f64.abs(last_sound - 59_970.0) < 60.0
+        assert packets == sounds && std.f64.abs(last_sound - 11_970.0) < 60.0
         assert std.sys.Fs.list(dir)?.len() == files + 1
     }
 }
 
+/// Makes two parts with `codec` in a folder of their own and joins them. `%` in `name` is the number of the part.
+priv fn test_join(root: str, codec: str, name: str, format: str, picture: str, sound: str)
+    needs { system.Program, std.sys.Fs } fails { std.sys.IoError, system.ProgramError, remux.Error } {
+    let dir = "$root\\${name.replace("%", "").replace(".", "-")}"
+    std.sys.Fs.make_dir_all(dir)?
+    let source = "-f lavfi -i testsrc=d=4:s=160x90:r=25 -f lavfi -i sine=d=4:r=48000 -map 0 -map 1 -g 25"
+    let made = test_ffmpeg(dir, "$source -c:v $codec -f segment -segment_time 2 -segment_format $format -reset_timestamps 1 @${name.replace("%", "%d")}")?
+    assert made.ran.code == 0
+    let stop = std.sync.Atomic.new(false)
+    let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    assert remux.remux(test_order(dir, [test_input(dir, .Video, name, 2)]), stop, progress)? == remux.Done { container: .Mp4 }
+    assert std.sys.Fs.exists("$dir\\$TEST_OUT")?
+    let (frames, last) = test_packets(dir, TEST_OUT, "v")?
+    assert frames == 100 && last > 3_900.0 && last < 4_100.0
+    let said = test_ffmpeg(dir, "-v error -xerror -i @$TEST_OUT -f null -")?
+    assert said.ran == system.Ran {}
+    let shown = test_ffmpeg(dir, "-i @$TEST_OUT")?.ran.errors
+    assert shown.contains(picture) && shown.contains(sound)
+}
+
+/// What went wrong, for a task that must not end early.
+priv fn test_join_problem(root: str, codec: str, name: str, format: str, picture: str, sound: str) -> str
+    needs { system.Program, std.sys.Fs } {
+    try {
+        test_join(root, codec, name, format, picture, sound)?
+        ""
+    } catch {
+        std.sys.IoError { path, kind: why } => "$name: $path: ${why.message()}"
+        system.ProgramError.NotStarted { detail } => "$name: $detail"
+        system.ProgramError.Stopped | system.ProgramError.TooMuchOutput => "$name: ffmpeg did not finish"
+        remux.Error.Stopped => "$name: stopped"
+        remux.Error.DiskFull => "$name: the disk is full"
+        remux.Error.Failed { detail } => "$name: $detail"
+    }
+}
+
 test "HEVC and AV1 parts are joined" {
-    provide { std.sys.Host, Native, Program } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Program } {
         let temp = std.r#test.TempDir.with_prefix("blood-dm-film")?
         defer temp.close_quiet()
         let dir = temp.path().replace("/", "\\")
-        let source = "-f lavfi -i testsrc=d=4:s=160x90:r=25 -f lavfi -i sine=d=4:r=48000 -map 0 -map 1 -g 25"
-        let cases = [
-            ("libx265 -x265-params log-level=error:keyint=25:open-gop=0 -c:a aac", "h%.ts", "mpegts", "Video: hevc", "Audio: aac"),
-            ("libx265 -x265-params log-level=error:keyint=25:open-gop=0 -c:a aac", "h%.mp4", "mp4", "Video: hevc", "Audio: aac"),
-            ("libsvtav1 -preset 12 -pix_fmt yuv420p -c:a libopus", "a%.mp4", "mp4", "Video: av1", "Audio: opus"),
-            ("libsvtav1 -preset 12 -pix_fmt yuv420p -c:a libopus", "a%.webm", "webm", "Video: av1", "Audio: opus"),
-        ]
-        for (codec, name, format, picture, sound) in cases {
-            let made = test_ffmpeg(dir, "$source -c:v $codec -f segment -segment_time 2 -segment_format $format -reset_timestamps 1 @${name.replace("%", "%d")}")?
-            assert made.ran.code == 0
-            let stop = std.sync.Atomic.new(false)
-            let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-            assert remux.remux(test_order(dir, [test_input(dir, .Video, name, 2)]), stop, progress)? == remux.Done { container: .Mp4 }
-            assert std.sys.Fs.exists("$dir\\$TEST_OUT")?
-        let (frames, last) = test_packets(dir, TEST_OUT, "v")?
-            assert frames == 100 && last > 3_900.0 && last < 4_100.0
-            let said = test_ffmpeg(dir, "-v error -xerror -i @$TEST_OUT -f null -")?
-            assert said.ran == system.Ran {}
-            let shown = test_ffmpeg(dir, "-i @$TEST_OUT")?.ran.errors
-            assert shown.contains(picture) && shown.contains(sound)
+        let hevc = "libx265 -x265-params log-level=error:keyint=25:open-gop=0 -c:a aac"
+        let av1 = "libsvtav1 -preset 12 -pix_fmt yuv420p -c:a libopus"
+        let problems: Vec<str> = scope {
+            let ts = fork { test_join_problem(dir, hevc, "h%.ts", "mpegts", "Video: hevc", "Audio: aac") }
+            let hevc_mp4 = fork { test_join_problem(dir, hevc, "h%.mp4", "mp4", "Video: hevc", "Audio: aac") }
+            let av1_mp4 = fork { test_join_problem(dir, av1, "a%.mp4", "mp4", "Video: av1", "Audio: opus") }
+            let webm = fork { test_join_problem(dir, av1, "a%.webm", "webm", "Video: av1", "Audio: opus") }
+            [ts.join_ok(), hevc_mp4.join_ok(), av1_mp4.join_ok(), webm.join_ok()]
         }
+        for problem in problems { assert problem == "" }
     }
 }
 
@@ -102,11 +127,11 @@ test "a stop while ffmpeg writes leaves no process and no file" {
         defer temp.close_quiet()
         let dir = temp.path().replace("/", "\\")
         // Millions of tiny packets keep ffmpeg busy for seconds with a file of 100 MB.
-        let made = test_ffmpeg(dir, "-f lavfi -i sine=d=600:r=8000 -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0 @one.mp3")?
+        let made = test_ffmpeg(dir, "-f lavfi -i sine=d=60:r=8000 -c:a libmp3lame -b:a 8k -write_xing 0 -id3v2_version 0 @one.mp3")?
         assert made.ran.code == 0
         let one = std.sys.Fs.read("$dir\\one.mp3")?
         let many = std.bytes.Bytes.new()
-        for _ in 0u64..170 { many.push_bytes(one) }
+        for _ in 0u64..1700 { many.push_bytes(one) }
         std.sys.Fs.write("$dir\\p0.mp3", std.bytes.Bytes.into_vec(move many))?
         let order = test_order(dir, [test_input(dir, .Audio, "p%.mp3", 1)])
         let stop = std.sync.Atomic.new(false)

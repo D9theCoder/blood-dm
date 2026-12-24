@@ -49,7 +49,8 @@ pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
 blood pkg fetch                     # once per fresh clone
 blood check
 blood lint
-blood test                          # 532 tests across all 28 Blood packages
+blood test                          # 536 tests across all 28 Blood packages
+blood test --skip-tag slow          # The same without the one test that builds and compiles for 15 s
 node --test "extension/test/*.test.mjs"  # Chromium & Firefox MV3 extension tests
 python tools/check-guardrails.py    # LF & architectural boundary checks
 

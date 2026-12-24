@@ -118,61 +118,105 @@ priv fn bench_segments(b: Bench) needs { system.Program } fails { Error } {
     bench_make(b, "$BENCH_FILM -f dash -seg_duration 1 -use_template 1 -init_seg_name i$$RepresentationID$$.mp4 -media_seg_name s$$RepresentationID$$-$$Number$$.mp4 @x.mpd")?
 }
 
-test "a segment that is a playlist never opens another file" {
-    provide { std.sys.Host, BenchProgram } {
-        let dir = std.r#test.TempDir.with_prefix("blood-dm-remux")?
-        defer dir.close_quiet()
-        let b = bench_new(dir.path())?
-        bench_make(b, "$BENCH_FILM -metadata service_name=TOPSECRET -f mpegts @secret.ts")?
-        bench_make(b, "$BENCH_FILM -metadata service_name=harmless -f mpegts @good.ts")?
-        let secret = "file:${bench_path(b, "secret.ts").replace("\\", "/")}"
-        std.sys.write_text(bench_path(b, "hls.ts"), "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n$secret\n#EXT-X-ENDLIST\n")?
-        std.sys.write_text(bench_path(b, "script.ts"), "ffconcat version 1.0\nfile '$secret'\n")?
-        // The bait works: without our options ffmpeg opens the other file.
-        bench_make(b, "-allowed_extensions ALL -f hls -i @hls.ts -c copy -f mpegts @bait1.ts")?
-        bench_make(b, "-safe 0 -i @script.ts -c copy -f mpegts @bait2.ts")?
-        let secret_size = std.sys.Fs.stat(bench_path(b, "secret.ts"))?.len
-        for bait in ["bait1.ts", "bait2.ts"] { assert std.sys.Fs.stat(bench_path(b, bait))?.len > secret_size / 2 }
+/// A folder with `good.ts`, and `evil.ts`, which is really a list that names a file with a secret.
+priv fn bench_bait(dir: str, list: (str) -> str, bait: str) -> Bench
+    needs { system.Program, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let b = bench_new(dir)?
+    bench_make(b, "$BENCH_FILM -metadata service_name=TOPSECRET -f mpegts @secret.ts")?
+    bench_make(b, "$BENCH_FILM -metadata service_name=harmless -f mpegts @good.ts")?
+    std.sys.write_text(bench_path(b, "evil.ts"), list("file:${bench_path(b, "secret.ts").replace("\\", "/")}"))?
+    // The bait works: without our options ffmpeg opens the other file.
+    bench_make(b, "$bait -i @evil.ts -c copy -f mpegts @bait.ts")?
+    assert std.sys.Fs.stat(bench_path(b, "bait.ts"))?.len > std.sys.Fs.stat(bench_path(b, "secret.ts"))?.len / 2
+    b
+}
 
-        let frames = bench_times(b, "good.ts", "v")?.len()
-        let out = bench_path(b, BENCH_OUT)
-        for evil in ["hls.ts", "script.ts"] {
-            for kind in [media.Kind.Video, media.Kind.Audio] {
-                assert (try bench_remux(b, [bench_input(b, kind, [evil.clone()])])) is .Err(.Failed { .. })
-                assert (try bench_remux(b, [bench_input(b, kind, ["good.ts", evil.clone()])])) is .Err(.Failed { .. })
-                assert !std.sys.Fs.exists(out)?
-            }
-            let subtitle = bench_input(b, .Subtitle, [evil.clone()])
-            assert bench_remux(b, [bench_input(b, .Video, ["good.ts"]), subtitle])?.left_out == [1]
-            assert bench_times(b, BENCH_OUT, "v")?.len() == frames
-            std.sys.Fs.remove(out)?
+/// Our look at the first bytes finds the list.
+priv fn bench_look_refuses(b: Bench, frames: u64) needs { system.Program, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out = bench_path(b, BENCH_OUT)
+    for kind in [media.Kind.Video, media.Kind.Audio] {
+        assert (try bench_remux(b, [bench_input(b, kind, ["evil.ts"])])) is .Err(.Failed { .. })
+        assert (try bench_remux(b, [bench_input(b, kind, ["good.ts", "evil.ts"])])) is .Err(.Failed { .. })
+        assert !std.sys.Fs.exists(out)?
+    }
+    assert bench_remux(b, [bench_input(b, .Video, ["good.ts"]), bench_input(b, .Subtitle, ["evil.ts"])])?.left_out == [1]
+    assert bench_times(b, BENCH_OUT, "v")?.len() == frames
+    std.sys.Fs.remove(out)?
+}
 
-            // Even if our look at the first bytes were wrong, ffmpeg itself refuses.
-            let stop = std.sync.Atomic.new(false)
-            let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-            let order = bench_order(b, [])
-            let evil_path = bench_path(b, evil)
-            for kind in [FmtKind.MpegTs, .Mov, .Matroska, .Aac, .Mp3, .Ac3, .Eac3, .WebVtt] {
-                let list = bench_path(b, "list.txt")
-                std.sys.write_text(list, arg_list([bench_path(b, "good.ts"), evil_path.clone()], kind, [4_000_000, 4_000_000]))?
-                let sources: Vec<ArgSource> = [ArgSource { path: evil_path.clone(), kind }, ArgSource { path: list, kind, is_list: true }]
-                for source in sources {
-                    for container in [Container.Mp4, Container.Mkv] {
-                        let plan = RmxPlan { sources: [source.clone()], streams: [ArgStream { source: 0, stream: 0, kind: .Video }] }
-                        let r = try rmx_run(order, plan, container, 1000, 0, stop, progress)
-                        // Read as subtitles, a playlist is a text without a cue.
-                        let is_empty_text = kind == .WebVtt && !source.is_list && container == .Mkv
-                        assert r is .Err(.Failed { .. }) || (is_empty_text && std.sys.Fs.stat(out)?.len < 1000)
-                        if std.sys.Fs.exists(out)? {
-                            // Only the good part before the evil one may be there, and nothing without one.
-                            assert !bench_holds(b, BENCH_OUT, "TOPSECRET")?
-                            if (try bench_times(b, BENCH_OUT, "v")).ok() is .Some(times) { assert times.len() <= (if source.is_list { frames } else { 0 }) }
-                            std.sys.Fs.remove(out)?
-                        }
-                    }
-                }
+/// Even if that look were wrong, ffmpeg itself refuses. Works in a folder of its own, beside others for other kinds.
+priv fn bench_ffmpeg_refuses(b: Bench, kind: FmtKind, frames: u64) needs { system.Program, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let own = Bench { ffmpeg: b.ffmpeg.clone(), dir: bench_path(b, "$kind") }
+    std.sys.Fs.make_dir_all(own.dir)?
+    let stop = std.sync.Atomic.new(false)
+    let progress: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let order = bench_order(own, [])
+    let out = bench_path(own, BENCH_OUT)
+    let evil = bench_path(b, "evil.ts")
+    let list = bench_path(own, "list.txt")
+    std.sys.write_text(list, arg_list([bench_path(b, "good.ts"), evil.clone()], kind, [4_000_000, 4_000_000]))?
+    let sources: Vec<ArgSource> = [ArgSource { path: evil, kind }, ArgSource { path: list, kind, is_list: true }]
+    for source in sources {
+        for container in [Container.Mp4, Container.Mkv] {
+            let plan = RmxPlan { sources: [source.clone()], streams: [ArgStream { source: 0, stream: 0, kind: .Video }] }
+            let r = try rmx_run(order, plan, container, 1000, 0, stop, progress)
+            // Read as subtitles, a playlist is a text without a cue.
+            let is_empty_text = kind == .WebVtt && !source.is_list && container == .Mkv
+            assert r is .Err(.Failed { .. }) || (is_empty_text && std.sys.Fs.stat(out)?.len < 1000)
+            if std.sys.Fs.exists(out)? {
+                // Only the good part before the evil one may be there, and nothing without one.
+                assert !bench_holds(own, BENCH_OUT, "TOPSECRET")?
+                if (try bench_times(own, BENCH_OUT, "v")).ok() is .Some(times) { assert times.len() <= (if source.is_list { frames } else { 0 }) }
+                std.sys.Fs.remove(out)?
             }
         }
+    }
+}
+
+/// What went wrong, for a task that must not end early. Empty when ffmpeg refused everything.
+priv fn bench_problem(b: Bench, kind: FmtKind, frames: u64) -> str needs { system.Program, std.sys.Fs } {
+    try {
+        bench_ffmpeg_refuses(b, kind, frames)?
+        ""
+    } catch {
+        std.sys.IoError { path, kind: why } => "$kind: $path: ${why.message()}"
+        Error.Stopped => "$kind: stopped"
+        Error.DiskFull => "$kind: the disk is full"
+        Error.Failed { detail } => "$kind: $detail"
+    }
+}
+
+priv fn bench_never_opens(list: (str) -> str, bait: str)
+    needs { system.Program, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("blood-dm-remux")?
+    defer dir.close_quiet()
+    let b = bench_bait(dir.path(), list, bait)?
+    let frames = bench_times(b, "good.ts", "v")?.len()
+    bench_look_refuses(b, frames)?
+    // Side by side, because nearly all of the time is the start of 32 programs.
+    let problems: Vec<str> = scope {
+        let mpeg_ts = fork { bench_problem(b, .MpegTs, frames) }
+        let mov = fork { bench_problem(b, .Mov, frames) }
+        let matroska = fork { bench_problem(b, .Matroska, frames) }
+        let aac = fork { bench_problem(b, .Aac, frames) }
+        let mp3 = fork { bench_problem(b, .Mp3, frames) }
+        let ac3 = fork { bench_problem(b, .Ac3, frames) }
+        let eac3 = fork { bench_problem(b, .Eac3, frames) }
+        let web_vtt = fork { bench_problem(b, .WebVtt, frames) }
+        [mpeg_ts.join_ok(), mov.join_ok(), matroska.join_ok(), aac.join_ok(), mp3.join_ok(), ac3.join_ok(), eac3.join_ok(), web_vtt.join_ok()]
+    }
+    for problem in problems { assert problem == "" }
+}
+
+test "a segment that is a playlist never opens another file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchProgram } {
+        bench_never_opens({ secret => "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n$secret\n#EXT-X-ENDLIST\n" }, "-allowed_extensions ALL -f hls")?
+    }
+}
+
+test "a segment that is a concat script never opens another file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchProgram } {
+        bench_never_opens({ secret => "ffconcat version 1.0\nfile '$secret'\n" }, "-safe 0")?
     }
 }
 
