@@ -1,6 +1,6 @@
 namespace cli
 
-pub const USAGE: str = "usage: cli URL [--dir DIR] [--name NAME] [--header \"Name: value\"]... [--db FILE]"
+pub const USAGE: str = "usage: cli URL [--dir DIR] [--name NAME] [--header \"Name: value\"]... [--db FILE] | --version"
 
 @derive(Eq, Show)
 pub struct Options {

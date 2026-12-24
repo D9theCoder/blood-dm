@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "app.core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "disk.win32", allow_ffi: true }
+        Dep { name: "engine" }
         Dep { name: "ipc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ipc.win32", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "power", allow_ffi: true }

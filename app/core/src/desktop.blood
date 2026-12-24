@@ -13,6 +13,12 @@ priv struct Desktop {
     /// Quit after this many ticks. 0 keeps the window open.
     auto_close: u64 = 0
     wants_clipboard: bool = false
+    wants_startup: Option<bool> = .None
+    /// Only the icon near the clock is there.
+    hidden: bool = false
+    closing: bool = false
+    /// The user quits, whatever the settings say about closing.
+    quits: bool = false
     /// Only `update` can move the focus. The window needs a first one, and a dialog can open outside of `update`.
     refocus: bool = true
 }
@@ -24,12 +30,18 @@ pub struct Flags {
     /// The first web link among the arguments.
     pub link: str = ""
     pub auto_close: u64 = 0
+    /// Start without a window, as an icon near the clock.
+    pub tray: bool = false
+    /// Only print the version.
+    pub version: bool = false
 }
 
 pub fn parse_flags(args: Vec<str>) -> Flags {
     let f = Flags {}
     for i in 0..args.len() {
         if f.link.is_empty() && is_web_link(args[i]) { f.link = args[i].clone() }
+        if args[i] == "--tray" { f.tray = true }
+        if args[i] == "--version" { f.version = true }
         if args[i] == "--data" && i + 1 < args.len() { f.data = args[i + 1].clone() }
         if args[i] == "--auto-close" && i + 1 < args.len() { f.auto_close = std.num.parse_u64(args[i + 1]) ?? 0 }
     }
@@ -41,6 +53,7 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mu
     let was = d.model.dialog
     // A click on the logo takes the focus, and nothing there needs it.
     let clicked = msg is .LetGo
+    if msg is .CloseWindow { d.closing = true }
     on(mut d.model, move msg, mut d.orders)
     if d.model.dialog != was || d.refocus || clicked {
         d.refocus = false
@@ -67,10 +80,66 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
             d.wants_clipboard = true
             true
         }
+        .StartWithWindows { on } => {
+            d.wants_startup = .Some(on)
+            true
+        }
     }
     if taken { return }
     if ask is .ChooseFolder { .. } { d.model.picking = .None }
     tell_user(mut d.model, "Windows is still busy. Try again in a moment.")
+}
+
+/// Brings the window back, from the icon near the clock or from the taskbar, and in front of the others.
+priv fn reveal(mut d: Desktop) needs { system.Instance } {
+    d.hidden = false
+    d.model.away = false
+    d.refocus = true
+    let _ = system.Instance.show_window(TITLE)
+}
+
+pub fn tray_tip(s: queue.Snapshot) -> str {
+    let active = s.items.count({ it => it.status == .Active })
+    let name = "blood-dm ${engine.VERSION}"
+    if active == 0 { name } else if whole_bps(s.bps) == 0 { "$name — $active active" } else { "$name — $active active, ${speed_text(s.bps)}" }
+}
+
+/// Keeps the icon near the clock up to date and does what the user chose there.
+priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Instance } {
+    let items = d.model.snapshot.items
+    if fresh {
+        system.Tray.show(tray_tip(d.model.snapshot), items.any({ it => actions(it.status).pause }), items.any({ it => it.status == .Paused }))
+    }
+    while system.Tray.event() is .Some(event) {
+        match event {
+            .Open => reveal(mut d)
+            .PauseAll => on(mut d.model, .PauseAll, mut d.orders)
+            .ResumeAll => on(mut d.model, .ResumeAll, mut d.orders)
+            .Quit => { d.quits = true }
+        }
+    }
+    if !d.closing { return }
+    d.closing = false
+    // Without the icon nobody could bring the window back.
+    if switch_on(d.model, TRAY_ROW) && system.Tray.is_there() {
+        d.hidden = true
+        d.model.away = true
+    } else {
+        d.quits = true
+    }
+}
+
+/// Task Manager and the uninstaller can change this too, so the settings page asks again. Returns whether it is new.
+priv fn startup_turn(mut d: Desktop, fresh: bool) -> bool needs { system.Startup } {
+    if d.wants_startup is .Some(on) {
+        d.wants_startup = .None
+        if !system.Startup.turn(on) { tell_user(mut d.model, "Windows did not allow this change.") }
+    } else if !fresh || d.model.page != .Settings {
+        return false
+    }
+    let old = d.model.startup
+    d.model.startup = system.Startup.is_on()
+    old != d.model.startup || !d.model.notice.is_empty()
 }
 
 /// Takes what is new from the worker, from Windows and from other program starts. Returns whether the window has
@@ -96,14 +165,14 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     if d.guarded {
         for link in system.Instance.received() {
-            let _ = system.Instance.show_window(TITLE)
+            reveal(mut d)
             // Another program of this user can write to the pipe too.
             if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
         }
     }
     let News { snapshot, running, settings, trouble, pages } = mail.with({ mut m => m.take_news() })
     for page in pages {
-        let _ = system.Instance.show_window(TITLE)
+        reveal(mut d)
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
     }
     if settings is .Some(values) {
@@ -134,12 +203,15 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
 pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags) -> u8
-    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, std.sys.Clock, std.sys.Fs } {
-    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty() }
+    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
+    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray && flags.link.is_empty() }
+    desktop.model.startup = system.Startup.is_on()
     desktop.model.still = system.Look.reduced_motion()
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
+    // `tray_turn` decides what a closed window means.
+    r.set_quit_policy(.Explicit)
     let fonts = font_folder()
     for (slot, file, family, weight) in FACES { r.font(slot, font_spec(fonts, file, family), weight) }
     let opened = false
@@ -148,9 +220,10 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
+            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)), visible: !d.hidden }
             motion: if d.model.still { .Instant } else { .Full }
         })
+        sh.on_close(.CloseWindow)
         sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale } })
         if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
     }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
@@ -184,13 +257,20 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             let was_away = desktop.model.away
             let corner: Option<(f32, f32)> = .None
             let _ = r.with_window(ui.app.MAIN, { mut w => corner = w.panel_origin() })
-            desktop.model.away = is_minimized(corner)
+            desktop.model.away = desktop.hidden || is_minimized(corner)
+            let fresh = desktop.ticks % 4 == 0
             // Drawing is most of what the window costs, and the model stays new without it.
             let new = tick(mut desktop, mail) && (!desktop.model.away || desktop.refocus)
-            if new || (was_away && !desktop.model.away) { r.invalidate(ui.app.MAIN) }
+            tray_turn(mut desktop, fresh)
+            let turned_on = startup_turn(mut desktop, fresh)
+            if new || turned_on || (was_away && !desktop.model.away) { r.invalidate(ui.app.MAIN) }
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
+        let was_hidden = desktop.hidden
+        tray_turn(mut desktop, false)
+        if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(ui.app.MAIN) }
         send_orders(mut desktop, mail, bells)
+        if desktop.quits { break }
         r.set_idle_wait_ms(turn_wait_ms(desktop.model, now - turned, due - now))
         turned = now
     }

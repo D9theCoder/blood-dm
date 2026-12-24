@@ -1,0 +1,74 @@
+namespace app.core
+
+priv fn busy(status: store.Status, bps: f64) -> queue.Snapshot {
+    let s = queue.Snapshot { bps }
+    for (id, one) in [(1i64, status), (2, .Paused), (3, .Complete), (4, .Failed)] {
+        s.items.push(queue.Item { id, name: "$id.bin", url: "https://h/$id", dir: "D:\\d", status: one })
+    }
+    s
+}
+
+/// One `tray_turn` with an icon that gives `events`.
+priv fn turn_with(mut d: Desktop, there: bool, move events: Vec<system.TrayEvent>, fresh: bool) -> system.TrayFace {
+    let face = std.sync.Mutex.new(system.TrayFace {})
+    let waiting: std.sync.Mutex<Vec<system.TrayEvent>> = std.sync.Mutex.new(move events)
+    let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { system.Tray.Memory(there, face, waiting), system.Instance.Memory(true, sent) } { tray_turn(mut d, fresh) }
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    let _ = std.sync.Mutex.into_inner(move sent)
+    std.sync.Mutex.into_inner(move face)
+}
+
+test "closing hides the window when the setting is on and the icon is there, and else quits" {
+    for (setting, there, hides) in [("on", true, true), ("off", true, false), ("on", false, false)] {
+        let d = Desktop { closing: true }
+        d.model.saved[TRAY_ROW] = setting.clone()
+        let _ = turn_with(mut d, there, [], false)
+        assert d.hidden == hides && d.model.away == hides && d.quits == !hides && !d.closing
+    }
+}
+
+test "the icon says what runs and brings the window back" {
+    let d = Desktop { hidden: true, refocus: false }
+    d.model.away = true
+    d.model.snapshot = busy(.Active, 2_097_152.0)
+    let face = turn_with(mut d, true, [.Open], true)
+    assert face == system.TrayFace { tip: "blood-dm ${engine.VERSION} — 1 active, 2.0 MB/s", can_pause: true, can_resume: true }
+    assert !d.hidden && !d.model.away && d.refocus && !d.quits
+    assert tray_tip(busy(.Active, 0.0)) == "blood-dm ${engine.VERSION} — 1 active"
+    assert tray_tip(busy(.Queued, 0.0)) == "blood-dm ${engine.VERSION}"
+}
+
+test "the menu pauses and resumes everything that can, and quits for real" {
+    let d = Desktop { hidden: true }
+    d.model.snapshot = busy(.Queued, 0.0)
+    let _ = turn_with(mut d, true, [.PauseAll, .ResumeAll], false)
+    assert d.orders == [.Pause { id: 1 }, .Resume { id: 2 }] && d.hidden && !d.quits
+    let _ = turn_with(mut d, true, [.Quit], false)
+    assert d.quits
+}
+
+test "the switch for the start with Windows shows what Windows says" {
+    for works in [true, false] {
+        let state = std.sync.Mutex.new(false)
+        provide { system.Startup.Memory(state, works) } {
+            let d = Desktop { wants_startup: .Some(true) }
+            assert startup_turn(mut d, false) && d.model.startup == works && d.model.notice.is_empty() == works
+            state.with { mut s => s = !works }
+            d.model.notice = ""
+            assert !startup_turn(mut d, true) && d.model.startup == works
+            d.model.page = .Settings
+            assert !startup_turn(mut d, false) && startup_turn(mut d, true) && d.model.startup == !works
+        }
+        let _ = std.sync.Mutex.into_inner(move state)
+    }
+    let m = Model { startup: true }
+    on(mut m, .FlipStartup, mut [])
+    assert m.asks == [.StartWithWindows { on: false }]
+}
+
+test "a hidden window sleeps between two ticks" {
+    let m = Model { away: true }
+    m.snapshot = busy(.Active, 1.0)
+    assert turn_wait_ms(m, 6_000_000, 249_000_000) == 250 && !m.moon_beats()
+}

@@ -30,8 +30,13 @@ pub fn main() -> u8
         power.Win32
         ipc.win32.Native
         ipc.win32.Win32
+        system.win32.Terminal
+        system.win32.Tray
+        system.win32.Startup
     } {
-        if !flags.data.is_empty() || system.Instance.claim() {
+        if flags.version {
+            let _ = system.Terminal.say("blood-dm ${engine.VERSION}")
+        } else if !flags.data.is_empty() || system.Instance.claim() {
             let places = app.core.places_of(flags.data)
             scope {
                 let worker = fork { app.core.work(mail, bells, stop, places) }
@@ -43,7 +48,7 @@ pub fn main() -> u8
                 std.tasks.Task.cancel(move listener)
                 std.tasks.Task.join_ok(move worker)
             }
-        } else {
+        } else if !flags.tray || !flags.link.is_empty() {
             let _ = system.Instance.forward(flags.link)
         }
     }

@@ -10,6 +10,9 @@ priv fn print_progress(p: Progress) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if std.os.args().contains("--version") {
+        return if (try std.sys.Stdio.write_out("blood-dm ${engine.VERSION}\n")).is_ok() { 0 } else { 1 }
+    }
     let o = try { Options.parse(std.os.args())? } catch {
         UsageError { reason } => {
             std.sys.Stdio.eprintln("$reason\n$USAGE")

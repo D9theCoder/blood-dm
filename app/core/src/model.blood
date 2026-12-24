@@ -42,6 +42,8 @@ pub enum Ask {
     OpenPage { url: str }
     ChooseFolder { start: str }
     ReadClipboard
+    /// Turns the start with Windows on or off.
+    StartWithWindows { on: bool }
 }
 
 /// A link for the add dialog, with what the browser knows about it.
@@ -99,11 +101,12 @@ pub struct History {
 }
 
 /// The settings page has one text per row, in this order. The last row is the total speed limit.
-pub const SETTINGS: u64 = 11
-pub const LIMIT_ROW: u64 = 10
-/// These two rows are switches, and a click saves them.
+pub const SETTINGS: u64 = 12
+pub const LIMIT_ROW: u64 = 11
+/// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
 pub const BATTERY_ROW: u64 = 9
+pub const TRAY_ROW: u64 = 10
 
 pub fn setting_key(row: u64) -> str {
     match row {
@@ -117,6 +120,7 @@ pub fn setting_key(row: u64) -> str {
         7 => "ytdlp"
         8 => "mark"
         9 => "battery"
+        10 => "tray"
         _ => ""
     }
 }
@@ -127,7 +131,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", ""]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", ""]
 }
 
 pub struct Model {
@@ -178,6 +182,8 @@ pub struct Model {
     pub pixels: f32 = 1100.0
     /// The window is minimized, so nobody sees what moves.
     pub away: bool = false
+    /// Windows starts the app when the user signs in. Windows keeps this, not the store.
+    pub startup: bool = false
     /// Windows runs without animations.
     pub still: bool = false
     pub eclipse: Eclipse = Eclipse {}
@@ -260,6 +266,12 @@ pub enum Msg {
     ApplySetting(u64)
     /// A click on a switch.
     Flip(u64)
+    FlipStartup
+    /// From the menu of the icon near the clock.
+    PauseAll
+    ResumeAll
+    /// The user closes the window.
+    CloseWindow
 }
 
 /// What the user can do with a download now.
@@ -744,7 +756,11 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .SettingText { row, text } => if row < SETTINGS { m.drafts[row] = text }
         .ApplySetting(row) => save(mut m, row, mut orders)
-        .Flip(row) => if row == MARK_ROW || row == BATTERY_ROW {
+        .FlipStartup => m.asks.push(.StartWithWindows { on: !m.startup })
+        .PauseAll => for item in m.snapshot.items { if actions(item.status).pause { orders.push(.Pause { id: item.id }) } }
+        .ResumeAll => for item in m.snapshot.items { if item.status == .Paused { orders.push(.Resume { id: item.id }) } }
+        .CloseWindow => {}
+        .Flip(row) => if row == MARK_ROW || row == BATTERY_ROW || row == TRAY_ROW {
             m.drafts[row] = switch_value(row, !switch_on(m, row))
             save(mut m, row, mut orders)
         }

@@ -238,11 +238,17 @@ priv fn settings_list(m: Model, w: f32, mut v: ui.View<Msg>) {
     v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
         v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
             line(mut v, "text", "Settings", 200.0, font(p, STRONG, 28.0), p.text)
+            line(mut v, "version", "blood-dm v${engine.VERSION}", 160.0, font(p, WORDS, 13.0), p.quiet)
             v.space()
             button(p, mut v, "back", "Back to downloads", .Plain, true, .Open(.Downloads))
         }
         group(p, mut v, "folder", "Folder", "", w)
         setting(m, p, 0, w, mut v)
+        group(p, mut v, "windows", "Windows", "", w)
+        switch(p, mut v, "tray", "Hide to system tray when closing",
+            "Downloads go on. To quit, right-click the icon near the clock.", switch_on(m, TRAY_ROW), w, .Flip(TRAY_ROW))
+        switch(p, mut v, "startup", "Start blood-dm when Windows starts",
+            "It starts without a window, as an icon near the clock.", m.startup, w, .FlipStartup)
         group(p, mut v, "safety", "Safety", "", w)
         switch(p, mut v, "mark", "Warn before opening files from the internet",
             "Windows asks you first when you open a downloaded file that could harm your PC.", switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
