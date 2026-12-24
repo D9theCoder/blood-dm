@@ -32,7 +32,7 @@ browser.alarms.onAlarm.addListener((alarm) => {
 
 browser.runtime.onMessage.addListener((message, sender, answer) => {
   if (sender.id !== browser.runtime.id) return false;
-  requests.answer(message).then(answer, () => answer(null));
+  requests.answer(message, sender).then(answer, () => answer(null));
   return true;
 });
 

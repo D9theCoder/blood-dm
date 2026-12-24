@@ -30,6 +30,9 @@
       <label for="take-over">Let blood-dm take over downloads</label>
       <input id="take-over" type="checkbox" role="switch" aria-describedby="take-over-help">
       <p id="take-over-help">blood-dm gets the files that you download here.</p>
+      <label for="floating-button">Show the download button on videos</label>
+      <input id="floating-button" type="checkbox" role="switch">
+      <button id="show-again" type="button" hidden>Show the button on this site again</button>
       <details>
         <summary>More options</summary>
         <div class="option">
@@ -40,6 +43,9 @@
         <label for="not-from">Never take downloads from these sites</label>
         <textarea id="not-from" rows="3" spellcheck="false" placeholder="example.com" aria-describedby="not-from-help"></textarea>
         <p id="not-from-help">Write one site on each line.</p>
+        <label for="hidden-on">Sites without the button</label>
+        <textarea id="hidden-on" rows="3" spellcheck="false" placeholder="example.com" aria-describedby="hidden-on-help"></textarea>
+        <p id="hidden-on-help">Write one site on each line.</p>
       </details>
     </footer>
   </body>

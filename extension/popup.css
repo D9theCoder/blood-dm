@@ -104,8 +104,11 @@ footer {
   background: var(--panel);
   border-top: 1px solid var(--line);
 }
-footer > p { grid-column: 1; }
+footer > p, footer > label { grid-column: 1; }
 footer p { color: var(--quiet); font-size: 12px; line-height: 16px; }
+
+label[for="floating-button"], #floating-button { margin-top: 8px; }
+#show-again { grid-column: 1 / -1; width: fit-content; margin-top: 8px; padding: 4px 12px; }
 
 details { grid-column: 1 / -1; margin-top: 8px; }
 summary { width: fit-content; border-radius: 4px; color: var(--quiet); font-size: 12px; cursor: pointer; }
@@ -123,6 +126,7 @@ input[type="number"], textarea {
 }
 input[type="number"] { width: 60px; padding: 3px 6px; }
 textarea { display: block; width: 100%; margin: 4px 0; padding: 5px 8px; resize: vertical; }
+#not-from-help { margin-bottom: 8px; }
 ::placeholder { color: var(--quiet); opacity: 1; }
 
 input[role="switch"] {

@@ -1,0 +1,289 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { classify, classifySource, videoPage } from "../src/rules.js";
+import { nameForApp, nameWords, reasonWords, kindWords } from "../src/words.js";
+import { connected, fakeApp, fakeBrowser, load, wake } from "./fake.mjs";
+
+const ID = "dQw4w9WgXcQ";
+const NEXT = "aaaaaaaaaaa";
+const WATCH = `https://www.youtube.com/watch?v=${ID}`;
+const HTML = { "Content-Type": "text/html" };
+const MP4 = { "Content-Type": "video/mp4", "Content-Length": 9e6 };
+const UMP = { "Content-Type": "application/vnd.yt-ump" };
+const SABR = "https://rr1---sn.googlevideo.com/videoplayback?expire=1&sabr=1";
+const file = (itag, more = "") => `https://rr1---sn.googlevideo.com/videoplayback?itag=${itag}&clen=9000000&mime=video%2Fmp4${more}`;
+const open = (sniffer, url, more) => load(sniffer, url, { type: "main_frame", headers: HTML, ...more });
+const list = async (sniffer, tab = 1) => (await sniffer.entries(tab)).map(({ url, kind, extra }) => [url, kind, extra]);
+const response = (url, headers) => ({
+  url,
+  method: "GET",
+  statusCode: 200,
+  responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value: String(value) })),
+});
+
+test("the pages of videos have one clean address", () => {
+  const same = [
+    [`${WATCH}&list=PL1&index=3&t=5s&pp=x`, WATCH],
+    [`https://m.youtube.com/watch?app=desktop&v=${ID}`, WATCH],
+    [`https://music.youtube.com/watch?v=${ID}&list=x`, WATCH],
+    [`https://youtu.be/${ID}?si=x`, WATCH],
+    [`https://www.youtube.com/embed/${ID}?autoplay=1`, WATCH],
+    [`https://www.youtube-nocookie.com/embed/${ID}`, WATCH],
+    [`https://www.youtube.com/live/${ID}?feature=share`, WATCH],
+    [`https://www.youtube.com/shorts/${ID}?x=1`, `https://www.youtube.com/shorts/${ID}`],
+    ["https://vimeo.com/123456?share=copy", "https://vimeo.com/123456"],
+    ["https://vimeo.com/123456/abcdef1234", "https://vimeo.com/123456/abcdef1234"],
+    ["https://player.vimeo.com/video/123456?h=abc&autoplay=1", "https://player.vimeo.com/video/123456?h=abc"],
+    ["https://www.twitch.tv/videos/123?t=1h", "https://www.twitch.tv/videos/123"],
+    ["https://www.twitch.tv/some_one/clip/Funny-Clip_1?x=1", "https://www.twitch.tv/some_one/clip/Funny-Clip_1"],
+    ["https://clips.twitch.tv/FunnyClip", "https://clips.twitch.tv/FunnyClip"],
+    ["https://www.tiktok.com/@some.one/video/123?lang=en", "https://www.tiktok.com/@some.one/video/123"],
+    ["https://x.com/one/status/123/photo/1", "https://x.com/one/status/123"],
+    ["https://mobile.twitter.com/one/status/123?s=20", "https://mobile.twitter.com/one/status/123"],
+    ["https://www.bilibili.com/video/BV1xx/?p=2&spm=x", "https://www.bilibili.com/video/BV1xx?p=2"],
+    ["https://www.dailymotion.com/video/x8abc", "https://www.dailymotion.com/video/x8abc"],
+    ["https://www.facebook.com/watch/?v=123&ref=x", "https://www.facebook.com/watch?v=123"],
+    ["https://www.facebook.com/reel/123", "https://www.facebook.com/reel/123"],
+    ["https://www.facebook.com/one/videos/123/", "https://www.facebook.com/one/videos/123"],
+    ["https://www.instagram.com/reel/Cabc_1/?x=1", "https://www.instagram.com/reel/Cabc_1"],
+    ["https://www.instagram.com/p/Cabc/", "https://www.instagram.com/p/Cabc"],
+    ["https://www.reddit.com/r/videos/comments/1abc/some_title/", "https://www.reddit.com/r/videos/comments/1abc"],
+  ];
+  for (const [address, url] of same) assert.equal(videoPage(address)?.url, url, address);
+  for (const site of ["youtube", "vimeo", "twitch", "tiktok", "bilibili", "dailymotion"]) {
+    assert.ok(same.filter(([a]) => a.includes(site)).every(([a]) => videoPage(a).sure), site);
+  }
+  for (const site of ["x.com", "twitter", "facebook", "instagram", "reddit"]) {
+    assert.ok(same.filter(([a]) => a.includes(site)).every(([a]) => !videoPage(a).sure), site);
+  }
+});
+
+test("other pages and hosts that only look alike are no video pages", () => {
+  for (const address of [
+    `https://youtube.com.evil.test/watch?v=${ID}`,
+    `https://notyoutube.com/watch?v=${ID}`,
+    `https://evil.test/youtube.com/watch?v=${ID}`,
+    `https://youtube.com@evil.test/watch?v=${ID}`,
+    `ftp://youtube.com/watch?v=${ID}`,
+    "https://www.youtube.com/",
+    "https://www.youtube.com/watch?v=bad%22id",
+    "https://www.youtube.com/embed/videoseries?list=x",
+    "https://netflix.com/one/status/123",
+    "https://vimeo.com/features",
+    "https://vimeo.com.evil.test/123",
+    "https://www.twitch.tv/some_one",
+    "https://www.facebook.com/watch",
+    "https://www.instagram.com/one/",
+    "https://www.reddit.com/r/videos/",
+    "javascript:alert(1)",
+    "",
+  ]) assert.equal(videoPage(address), null, address);
+});
+
+test("files with a plain type are known by their ending", () => {
+  const kinds = { mp4: "video", webm: "video", mkv: "video", mov: "video", m4a: "audio", mp3: "audio", ogg: "audio", flac: "audio" };
+  for (const [ending, kind] of Object.entries(kinds)) {
+    for (const type of ["application/octet-stream", "binary/octet-stream", ""]) {
+      const found = classify(response(`https://a.test/a.${ending.toUpperCase()}?x=1`, { "Content-Type": type }));
+      assert.equal(found?.kind, kind, `${ending} ${type}`);
+      assert.ok(found.type.startsWith(`${kind}/`) && found.size === null);
+    }
+  }
+  const plain = { "Content-Type": "application/octet-stream" };
+  assert.equal(classify(response("https://a.test/a.mp4", { ...plain, "Content-Length": 1000 })), null);
+  assert.equal(classify(response("https://a.test/a.exe", plain)), null);
+  assert.equal(classify(response("https://a.test/a.m4s", plain)), null);
+  assert.equal(classify(response("https://a.test/a.mp4", { "Content-Type": "text/html" })), null);
+});
+
+test("the address of a player gives its kind", () => {
+  assert.deepEqual(classifySource("https://a.test/a.mp4#t=1", false), { url: "https://a.test/a.mp4", kind: "video", type: "video/mp4", size: null });
+  assert.equal(classifySource("https://a.test/stream", true).kind, "audio");
+  assert.equal(classifySource("https://a.test/a.m3u8", false).kind, "playlist");
+  for (const address of ["blob:https://a.test/1", "data:video/mp4,x", "https://a.test/1.ts"]) assert.equal(classifySource(address, false), null);
+});
+
+test("a YouTube page is one entry, however its player asks", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  await open(sniffer, `${WATCH}&list=PL1`);
+  await load(sniffer, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", { method: "POST", headers: { "Content-Type": "application/json" } });
+  await load(sniffer, SABR, { method: "POST", headers: UMP });
+  assert.deepEqual(await list(sniffer), [[WATCH, "page", false]]);
+  assert.equal(browser.badges.get(1), "1");
+});
+
+test("a tab that was open before gets its page from the first request of the player, or from the list", async () => {
+  const posts = [SABR, "https://www.youtube.com/youtubei/v1/player"];
+  for (const url of [...posts, null]) {
+    const browser = fakeBrowser();
+    browser.openTabs.set(1, { url: WATCH });
+    const { sniffer } = wake(browser);
+    if (url) {
+      await load(sniffer, url, { method: "POST", headers: UMP });
+      assert.equal(browser.badges.get(1), "1");
+    }
+    assert.deepEqual(await list(sniffer), [[WATCH, "page", false]]);
+  }
+});
+
+test("a video that is embedded in another site counts, and only once", async () => {
+  const { sniffer } = wake(fakeBrowser());
+  await open(sniffer, "https://a.test/post");
+  await load(sniffer, `https://www.youtube-nocookie.com/embed/${ID}`, { type: "sub_frame", frame: 4, headers: HTML });
+  await load(sniffer, `https://www.youtube.com/embed/${ID}?x=1`, { type: "sub_frame", frame: 5, headers: HTML });
+  await load(sniffer, "https://a.test/a.mp4", { headers: MP4 });
+  assert.deepEqual(await list(sniffer), [[WATCH, "page", false], ["https://a.test/a.mp4", "video", false]]);
+});
+
+test("separate picture and sound wait behind the page, one for each format", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  await load(sniffer, file(137));
+  await load(sniffer, file(140, "&sig=1"));
+  assert.deepEqual((await list(sniffer)).map(([, , extra]) => extra), [false, false]);
+  browser.openTabs.set(1, { url: WATCH });
+  await sniffer.tabUpdated(1, { url: WATCH });
+  await load(sniffer, file(140, "&sig=2"));
+  await load(sniffer, file(18));
+  assert.deepEqual(await list(sniffer), [
+    [WATCH, "page", false],
+    [file(18), "video", false],
+    [file(140, "&sig=2"), "video", true],
+    [file(137), "video", true],
+  ]);
+  assert.equal(browser.badges.get(1), "2");
+});
+
+test("the next video keeps its files when they came just before the address, the old one loses its own", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  await open(sniffer, WATCH);
+  await load(sniffer, file(137, "&id=old"));
+  browser.time += 60_000;
+  await load(sniffer, file(140, "&id=next"));
+  browser.time += 1000;
+  await sniffer.tabUpdated(1, { url: `https://www.youtube.com/watch?v=${NEXT}` });
+  const now = [`https://www.youtube.com/watch?v=${NEXT}`, "page", false];
+  assert.deepEqual(await list(sniffer), [now, [file(140, "&id=next"), "video", true]]);
+
+  browser.time += 60_000;
+  await sniffer.tabUpdated(1, { url: `https://www.youtube.com/watch?v=${NEXT}&t=9` });
+  assert.equal((await list(sniffer)).length, 2);
+  await sniffer.tabUpdated(1, { url: `https://www.youtube.com/shorts/${NEXT}` });
+  assert.deepEqual((await list(sniffer)).map(([url]) => url), [`https://www.youtube.com/shorts/${NEXT}`, file(140, "&id=next")]);
+  await sniffer.tabUpdated(1, { url: "https://www.youtube.com/" });
+  assert.deepEqual(await list(sniffer), []);
+  await sniffer.tabUpdated(1, { url: WATCH });
+  await load(sniffer, file(140));
+  await open(sniffer, "https://www.youtube.com/watch?v=" + NEXT);
+  assert.deepEqual(await list(sniffer), [now]);
+});
+
+test("a page that gets a video by a new parameter follows it", async () => {
+  const { sniffer } = wake(fakeBrowser());
+  await open(sniffer, "https://www.youtube.com/watch");
+  await sniffer.tabUpdated(1, { url: WATCH });
+  assert.deepEqual(await list(sniffer), [[WATCH, "page", false]]);
+});
+
+test("the main playlist that came before the address still has its parts behind it", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  const headers = { "Content-Type": "application/x-mpegurl" };
+  await open(sniffer, "https://a.test/1");
+  browser.time += 9000;
+  await load(sniffer, "https://a.test/main.m3u8", { headers });
+  await sniffer.tabUpdated(1, { url: "https://a.test/2" });
+  await load(sniffer, "https://a.test/720.m3u8", { headers });
+  assert.deepEqual((await list(sniffer)).map(([, , extra]) => extra), [true, false]);
+});
+
+test("a page that can be without a video needs a sign of one", async () => {
+  for (const url of [
+    "https://x.com/one/status/1",
+    "https://www.instagram.com/p/Cabc",
+    "https://www.reddit.com/r/a/comments/1abc",
+    "https://www.facebook.com/reel/1",
+  ]) {
+    const { sniffer } = wake(fakeBrowser());
+    await open(sniffer, url);
+    await load(sniffer, "https://a.test/a.jpg", { headers: { "Content-Type": "image/jpeg" } });
+    assert.deepEqual(await list(sniffer), [], url);
+    await load(sniffer, "https://a.test/1.m4s", { headers: { "Content-Type": "video/mp4" } });
+    assert.deepEqual(await list(sniffer), [[url, "page", false]]);
+
+    const quiet = wake(fakeBrowser()).sniffer;
+    await open(quiet, url);
+    await quiet.reported({ tab: { id: 1, url }, frameId: 0, url }, []);
+    assert.deepEqual(await list(quiet), [[url, "page", false]]);
+  }
+});
+
+test("a page goes to its own place in the app, with the live headers of its tab", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  browser.openTabs.set(1, { url: `${WATCH}&list=PL1`, title: "(3) A film - YouTube" });
+  browser.stores = [{ id: "0", tabIds: [2] }, { id: "1", tabIds: [1] }];
+  const cookie = (value, store) => ({ name: "SID", value, path: "/", httpOnly: true, secure: true, domain: "www.youtube.com", store });
+  browser.jar = [cookie("normal", "0"), cookie("private", "1")];
+  const { requests } = wake(browser);
+  assert.deepEqual(await requests.answer({ type: "list", tabId: 1 }), [{ url: WATCH, kind: "page", size: null, extra: false, name: "A film" }]);
+  const send = () => requests.answer({ type: "download", tabId: 1, url: WATCH });
+  assert.deepEqual(await send(), {});
+  assert.deepEqual(app.pages, [
+    {
+      url: WATCH,
+      page_url: WATCH,
+      file_name: "A film",
+      headers: [
+        { name: "User-Agent", value: "Fake/1.0" },
+        { name: "Referer", value: WATCH },
+        { name: "Cookie", value: "SID=private" },
+      ],
+      stream: false,
+    },
+  ]);
+  assert.equal(app.added.size, 0);
+  assert.ok(app.calls.includes("POST /v1/pages"));
+  for (const [status, error] of [[404, "too_old"], [400, "bad_address"], [503, "busy"]]) {
+    app.pageStatus = status;
+    assert.deepEqual(await send(), { error });
+  }
+  browser.stores = [];
+  assert.deepEqual(await send(), { error: "failed" });
+  assert.equal(app.pages.length, 1);
+});
+
+test("an embedded page has its own cookies and the site around it as Referer", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  browser.openTabs.set(1, { url: "https://a.test/post", title: "Post" });
+  browser.jar = [{ name: "a", value: "1", path: "/" }, { name: "y", value: "2", path: "/", domain: "www.youtube.com" }];
+  const { sniffer, requests } = wake(browser);
+  await open(sniffer, "https://a.test/post");
+  await load(sniffer, `https://www.youtube.com/embed/${ID}`, { type: "sub_frame", frame: 4, headers: HTML });
+  await requests.answer({ type: "download", tabId: 1, url: WATCH });
+  const [{ url, page_url, headers }] = app.pages;
+  assert.deepEqual([url, page_url], [WATCH, WATCH]);
+  assert.deepEqual(headers.slice(1), [{ name: "Referer", value: "https://a.test/post" }, { name: "Cookie", value: "y=2" }]);
+});
+
+test("a closed app is started for a page", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  browser.native = () => ({ port: app.port, token: app.token });
+  await wake(browser).app.openPage({ url: WATCH });
+  assert.deepEqual(browser.nativeCalls.map(({ start }) => start), [true]);
+});
+
+test("words for a page", () => {
+  const page = { kind: "page", url: WATCH, size: null };
+  assert.equal(kindWords(page), "Video page");
+  assert.equal(nameWords(page, ""), "www.youtube.com");
+  assert.equal(nameForApp(page, undefined), null);
+  assert.equal(nameForApp(page, "Film.2024"), "Film.2024");
+  assert.equal(reasonWords("too_old"), "Update blood-dm, then try again.");
+});

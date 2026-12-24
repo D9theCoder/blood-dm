@@ -40,14 +40,16 @@ test("only complete GET answers count", () => {
   }
 });
 
-test("media files need a known total size of 500 KB", () => {
+test("media files need 500 KB when their total size is known", () => {
   const video = (headers, more) => classify(response("https://a.test/a.mp4", { "Content-Type": "video/mp4", ...headers }, more));
   assert.equal(video({ "Content-Length": 500 * 1024 }).size, 500 * 1024);
   assert.equal(video({ "Content-Length": 500 * 1024 - 1 }), null);
-  assert.equal(video({}), null);
-  assert.equal(video({ "Content-Length": 1e6 }, { statusCode: 206 }), null);
+  assert.equal(video({ "Content-Length": 0 }), null);
+  assert.equal(video({}).size, null);
+  assert.equal(video({ "Content-Length": 1e6 }, { statusCode: 206 }).size, null);
   assert.equal(video({ "Content-Range": "bytes 0-1/9000000", "Content-Length": 2 }, { statusCode: 206 }).size, 9e6);
-  assert.equal(video({ "Content-Range": "bytes 0-1/*" }, { statusCode: 206 }), null);
+  assert.equal(video({ "Content-Range": "bytes 0-1/*" }, { statusCode: 206 }).size, null);
+  assert.equal(video({ "Content-Range": "bytes 0-1/9000" }, { statusCode: 206 }), null);
   assert.equal(classify(response("https://a.test/a", { "Content-Type": "audio/mpeg", "Content-Length": 9e6 })).kind, "audio");
   assert.equal(classify(response("https://a.test/a.zip", { "Content-Type": "application/zip", "Content-Length": 9e6 })), null);
 });
@@ -156,6 +158,7 @@ test("a new page clears only its own tab, a file link clears nothing", async () 
   await load(sniffer, "https://a.test/file.zip", { type: "main_frame", headers: { "Content-Type": "application/zip" } });
   await sniffer.tabUpdated(1, { url: "https://a.test/page#part", status: "loading" });
   assert.equal((await sniffer.entries(1)).length, 1);
+  browser.time += 5000;
   await sniffer.tabUpdated(1, { url: "https://a.test/other" });
   assert.equal((await sniffer.entries(1)).length, 0);
   assert.equal(browser.badges.get(1), "");

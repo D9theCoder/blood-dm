@@ -13,6 +13,17 @@ const GENERIC_TYPES = new Set([
   "application/xml",
   "text/xml",
 ]);
+const FILE_TYPES = new Set(["", "application/octet-stream", "binary/octet-stream"]);
+const TYPES_BY_ENDING = {
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  mov: "video/quicktime",
+  m4a: "audio/mp4",
+  mp3: "audio/mpeg",
+  ogg: "audio/ogg",
+  flac: "audio/flac",
+};
 const SEGMENT_TYPES = new Set(["video/mp2t", "video/iso.segment"]);
 const SEGMENT_PATH = /\.(ts|m4s|cmfv|cmfa)$/i;
 const PLAYLIST_PATH = /\.(m3u8|mpd)$/i;
@@ -89,10 +100,24 @@ function positive(text) {
   return /^\d+$/.test(text) && Number(text) > 0 ? Number(text) : null;
 }
 
+/** Null when the answer does not say it. */
 function totalSize(status, headers) {
   const total = /\/(\d+)\s*$/.exec(headerValue(headers, "content-range"));
-  if (total) return positive(total[1]);
-  return status === 200 ? positive(headerValue(headers, "content-length").trim()) : null;
+  if (total) return Number(total[1]);
+  const length = headerValue(headers, "content-length").trim();
+  return status === 200 && /^\d+$/.test(length) ? Number(length) : null;
+}
+
+function typeByEnding({ pathname }) {
+  return TYPES_BY_ENDING[/\.(\w+)$/.exec(pathname)?.[1].toLowerCase()] ?? "";
+}
+
+function kindOf(type) {
+  return type.startsWith("video/") ? "video" : type.startsWith("audio/") ? "audio" : null;
+}
+
+function isSegment(url, type) {
+  return SEGMENT_TYPES.has(type) || SEGMENT_PATH.test(url.pathname);
 }
 
 /** What a response offers: `{url, kind, type, size}` with kind "playlist", "video" or "audio", or null. */
@@ -113,12 +138,116 @@ export function classify({ url: address, method, statusCode, responseHeaders }) 
     if (PLAYLIST_TYPES.has(type) || (GENERIC_TYPES.has(type) && PLAYLIST_PATH.test(url.pathname))) {
       return { url: wholeAddress(address), kind: "playlist", type, size: null };
     }
-    if (SEGMENT_TYPES.has(type) || SEGMENT_PATH.test(url.pathname)) return null;
+    if (isSegment(url, type)) return null;
+    if (FILE_TYPES.has(type)) type = typeByEnding(url);
   }
 
-  const kind = type.startsWith("video/") ? "video" : type.startsWith("audio/") ? "audio" : null;
-  if (!kind || size === null || size < SMALLEST_MEDIA) return null;
+  const kind = kindOf(type);
+  if (!kind || (size !== null && size < SMALLEST_MEDIA)) return null;
   return { url: wholeAddress(address), kind, type, size };
+}
+
+/** What the address of a player in a page offers, in the form of `classify`, or null. */
+export function classifySource(address, isAudio) {
+  const url = parse(address);
+  if (!url || !isWeb(address) || isSegment(url, "")) return null;
+  if (PLAYLIST_PATH.test(url.pathname)) return { url: wholeAddress(address), kind: "playlist", type: "", size: null };
+  const type = isPlayback(url) ? (url.searchParams.get("mime") ?? "") : typeByEnding(url);
+  return { url: wholeAddress(address), kind: kindOf(type) ?? (isAudio ? "audio" : "video"), type, size: null };
+}
+
+/** Whether an answer shows that a video plays, also when it gives no file: YouTube asks with POST for mixed pieces. */
+export function showsMedia({ url: address, method, statusCode, responseHeaders }) {
+  if ((method !== "GET" && method !== "POST") || (statusCode !== 200 && statusCode !== 206)) return false;
+  const url = parse(address);
+  if (!url) return false;
+  if (isPlayback(url)) return true;
+  if (method === "POST") return isOnSite(url.hostname, YOUTUBE) && url.pathname === "/youtubei/v1/player";
+  const type = contentType(responseHeaders);
+  return type.startsWith("video/") || isSegment(url, type);
+}
+
+const YOUTUBE = ["youtube.com", "youtube-nocookie.com", "youtu.be"];
+const YOUTUBE_ID = /^[\w-]{11}$/;
+// These have the length of an id.
+const NO_YOUTUBE_ID = new Set(["videoseries", "live_stream"]);
+
+function isOnSite(host, sites) {
+  return sites.some((site) => host === site || host.endsWith(`.${site}`));
+}
+
+function youTubePage({ hostname, pathname, searchParams }) {
+  const [, first, second] = pathname.split("/");
+  const id = isOnSite(hostname, ["youtu.be"])
+    ? first
+    : first === "watch"
+      ? searchParams.get("v")
+      : ["shorts", "embed", "live", "v"].includes(first)
+        ? second
+        : null;
+  if (!id || !YOUTUBE_ID.test(id) || NO_YOUTUBE_ID.has(id)) return null;
+  return { id, url: `https://www.youtube.com/${first === "shorts" ? "shorts/" : "watch?v="}${id}` };
+}
+
+/** A rule for sites that have the video in the path. The first group that matches is its id. */
+function byPath(pattern, parameter) {
+  return ({ hostname, pathname, searchParams }) => {
+    const match = pattern.exec(pathname);
+    if (!match) return null;
+    const value = parameter && searchParams.get(parameter);
+    const query = value && /^\w+$/.test(value) ? `?${parameter}=${value}` : "";
+    return { id: match.slice(1).find(Boolean) + query, url: `https://${hostname}${match[0]}${query}` };
+  };
+}
+
+function facebookPage(url) {
+  const id = url.searchParams.get("v") ?? "";
+  if (/^\/watch(\/live)?\/?$/.test(url.pathname)) return /^\d+$/.test(id) ? { id, url: `https://${url.hostname}/watch?v=${id}` } : null;
+  return byPath(/^\/(?:reel\/(\d+)|[^/]+\/videos\/(?:[^/]+\/)?(\d+))(?=\/|$)/)(url);
+}
+
+/** `sure` is false where many pages have no video. The first rule for a host counts. */
+const VIDEO_SITES = [
+  { hosts: YOUTUBE, sure: true, find: youTubePage },
+  { hosts: ["player.vimeo.com"], sure: true, find: byPath(/^\/video\/(\d+)(?=\/|$)/, "h") },
+  {
+    hosts: ["vimeo.com"],
+    sure: true,
+    find: byPath(/^\/(?:channels\/[\w-]+\/|groups\/[\w-]+\/videos\/)?(\d+)(?:\/[0-9a-f]{6,})?(?=\/|$)/),
+  },
+  { hosts: ["clips.twitch.tv"], sure: true, find: byPath(/^\/(?!embed(?:\/|$))([\w-]+)(?=\/|$)/) },
+  { hosts: ["twitch.tv"], sure: true, find: byPath(/^\/(?:videos\/(\d+)|\w+\/clip\/([\w-]+))(?=\/|$)/) },
+  { hosts: ["tiktok.com"], sure: true, find: byPath(/^\/@[\w.-]*\/video\/(\d+)(?=\/|$)/) },
+  { hosts: ["bilibili.com"], sure: true, find: byPath(/^\/video\/(\w+)(?=\/|$)/, "p") },
+  { hosts: ["dailymotion.com"], sure: true, find: byPath(/^\/(?:embed\/)?video\/(\w+)(?=\/|$)/) },
+  { hosts: ["x.com", "twitter.com"], sure: false, find: byPath(/^\/\w+(?:\/web)?\/status\/(\d+)(?=\/|$)/) },
+  { hosts: ["facebook.com"], sure: false, find: facebookPage },
+  { hosts: ["instagram.com"], sure: false, find: byPath(/^\/(?:[\w.]+\/)?(?:reels?|p)\/(?!audio\/)([\w-]+)(?=\/|$)/) },
+  { hosts: ["reddit.com"], sure: false, find: byPath(/^\/(?:(?:r|user)\/[\w-]+\/)?comments\/(\w+)(?=\/|$)/) },
+];
+
+/** The clean address of a page that is about one video: `{id, url, sure}`, or null. */
+export function videoPage(address) {
+  const url = parse(address);
+  if (!url || !isWeb(address)) return null;
+  const site = VIDEO_SITES.find(({ hosts }) => isOnSite(url.hostname, hosts));
+  const page = site?.find(url);
+  return page ? { id: `${site.hosts[0]} ${page.id}`, url: page.url, sure: site.sure } : null;
+}
+
+// Files of googlevideo with picture and sound together. All others have only one of them.
+const COMPLETE_FORMATS = new Set(["17", "18", "22", "36", "37", "38", "43", "44", "45", "46", "59", "78"]);
+
+/** The format of a googlevideo file with only the picture or only the sound, or null. */
+export function partFormat(address) {
+  const url = parse(address);
+  if (!url || !isPlayback(url)) return null;
+  const format = url.searchParams.get("itag") ?? "";
+  return COMPLETE_FORMATS.has(format) ? null : format;
+}
+
+export function isYouTube(address) {
+  return isOnSite(parse(address)?.hostname ?? "", YOUTUBE);
 }
 
 /** A click on a file link is also a page request, but the page in the tab stays. */

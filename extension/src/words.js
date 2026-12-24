@@ -12,6 +12,7 @@ const REASON_WORDS = {
   not_started: "blood-dm did not open. Try again.",
   busy: "blood-dm is busy. Try again soon.",
   bad_address: "blood-dm cannot use this link.",
+  too_old: "Update blood-dm, then try again.",
   gone: "The page changed. Play the video again.",
 };
 
@@ -40,6 +41,7 @@ export function sizeWords(bytes) {
 }
 
 export function kindWords({ kind, size }) {
+  if (kind === "page") return "Video page";
   const word = kind === "audio" ? "Sound" : "Video";
   return size ? `${word}, ${sizeWords(size)}` : word;
 }
@@ -47,14 +49,21 @@ export function kindWords({ kind, size }) {
 /** The last part of an address without an ending, such as "videoplayback", is no name of a file. */
 function ownName({ kind, url }) {
   const name = fileName(url);
-  return kind !== "playlist" && /.\.\w{1,5}$/.test(name) ? name : null;
+  return kind !== "playlist" && kind !== "page" && /.\.\w{1,5}$/.test(name) ? name : null;
+}
+
+/** Sites put a number of messages and their own name around the title of the video. */
+function videoTitle(title) {
+  return title?.replace(/^\(\d+\+?\)\s+/, "").replace(/ - YouTube( Music)?$/, "").trim();
 }
 
 export function nameWords(entry, title) {
+  if (entry.kind === "page") return videoTitle(title) || new URL(entry.url).hostname;
   return ownName(entry) ?? (title || new URL(entry.url).hostname);
 }
 
 export function nameForApp(entry, title) {
+  if (entry.kind === "page") return videoTitle(title) || null;
   const own = ownName(entry);
   if (own || !title) return own;
   if (entry.kind === "playlist") return title;

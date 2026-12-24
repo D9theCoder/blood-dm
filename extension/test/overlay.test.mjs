@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+import { DEFAULTS, isHidden, readSettings, withoutSite, withSite } from "../src/settings.js";
+import { connected, fakeApp, fakeBrowser, load, wake } from "./fake.mjs";
+
+const CODE = readFileSync(new URL("../src/overlay.js", import.meta.url), "utf8");
+const PAGE = "https://a.test/film";
+const sender = (more = {}) => ({ id: "own", frameId: 0, url: PAGE, tab: { id: 1, url: PAGE }, ...more });
+
+class Node {
+  constructor(name) {
+    Object.assign(this, { localName: name, children: [], attributes: {}, listeners: {}, hidden: false, styles: {}, parentNode: null });
+    this.style = { setProperty: (key, value) => (this.styles[key] = value) };
+    this.box = { left: 0, top: 0, width: 0, height: 0 };
+  }
+  set innerHTML(_) {
+    throw new Error("innerHTML is forbidden");
+  }
+  get isConnected() {
+    return this.parentNode !== null;
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = value;
+  }
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+  hasAttribute(name) {
+    return name in this.attributes;
+  }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+  append(...children) {
+    for (const child of children) {
+      child.remove();
+      child.parentNode = this;
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children) {
+    for (const child of [...this.children]) child.remove();
+    this.append(...children);
+  }
+  replaceWith(...children) {
+    const { parentNode: parent } = this;
+    const at = parent.children.indexOf(this);
+    this.remove();
+    for (const child of children) child.parentNode = parent;
+    parent.children.splice(at, 0, ...children);
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+    this.parentNode = null;
+  }
+  attachShadow({ mode }) {
+    this.mode = mode;
+    this.closedRoot = new Node("root");
+    return this.closedRoot;
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] ??= []).push(listener);
+  }
+  fire(type, more = {}) {
+    for (const listener of this.listeners[type] ?? []) listener({ type, isTrusted: true, target: this, stopPropagation() {}, ...more });
+  }
+  focus() {
+    this.focused = true;
+  }
+  getBoundingClientRect() {
+    const { width, height } = this.box;
+    const { left, top } = this.styles.left ? { left: parseFloat(this.styles.left), top: parseFloat(this.styles.top) } : this.box;
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  }
+  querySelectorAll(selector) {
+    const names = selector.split(", ");
+    return this.all().filter(({ localName }) => selector === "*" || names.includes(localName));
+  }
+  all() {
+    return this.children.flatMap((child) => [child, ...child.all()]);
+  }
+  find(className) {
+    return this.all().filter((node) => node.className?.split(" ").includes(className));
+  }
+}
+
+function player(more = {}) {
+  const video = new Node("video");
+  return Object.assign(video, { currentSrc: "", readyState: 4, paused: false, box: { left: 100, top: 50, width: 640, height: 360 } }, more);
+}
+
+const tick = async () => {
+  for (let i = 0; i < 20; i++) await null;
+};
+
+/** A page with the content script. Its time runs only with `pass`. */
+async function run(media, { answers = {}, hidden = false, isTop = true } = {}) {
+  const html = new Node("html");
+  html.append(...media);
+  const document = new Node("document");
+  document.append(html);
+  Object.assign(document, { documentElement: html, hidden, fullscreenElement: null, createElement: (name) => new Node(name) });
+  const timers = [];
+  const page = { document, html, messages: [], now: 1000, storageListeners: [], timers };
+  page.answers = { "overlay-state": { show: true }, "overlay-list": [], "overlay-seen": {}, "overlay-download": {}, "overlay-hide": {}, ...answers };
+  const window = Object.assign(new Node("window"), { innerWidth: 1280, innerHeight: 720 });
+  window.top = isTop ? window : {};
+  const timer = (listener, time, every) => (timers.push({ listener, at: page.now + time, every }), timers.at(-1));
+  const sandbox = {
+    window,
+    document,
+    location: { href: PAGE },
+    performance: { now: () => page.now },
+    setTimeout: (listener, time) => timer(listener, time),
+    setInterval: (listener, time) => timer(listener, time, time),
+    clearInterval: (one) => void timers.splice(timers.indexOf(one), 1),
+    requestAnimationFrame: (listener) => timer(listener, 16),
+    MutationObserver: class {
+      constructor(listener) {
+        page.mutate = listener;
+      }
+      observe() {}
+      disconnect() {}
+    },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    CSSStyleSheet: class {
+      replaceSync() {}
+    },
+    chrome: {
+      runtime: {
+        id: "own",
+        async sendMessage(message) {
+          page.messages.push(JSON.parse(JSON.stringify(message)));
+          const answer = page.answers[message.type];
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+      },
+      storage: { onChanged: { addListener: (listener) => page.storageListeners.push(listener) } },
+    },
+  };
+  Object.assign(page, { window, sandbox });
+  page.pass = async (time) => {
+    const end = page.now + time;
+    for (;;) {
+      const next = timers.filter(({ at }) => at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      page.now = Math.max(page.now, next.at);
+      if (next.every) next.at += next.every;
+      else timers.splice(timers.indexOf(next), 1);
+      next.listener();
+      await tick();
+    }
+    page.now = end;
+    await tick();
+  };
+  page.of = (type) => page.messages.filter((message) => message.type === type);
+  const given = Object.keys(sandbox);
+  vm.runInNewContext(CODE, sandbox);
+  page.leaked = Object.keys(sandbox).filter((name) => !given.includes(name));
+  await tick();
+  await page.pass(10);
+  page.host = () => html.children.find((node) => node.mode) ?? document.fullscreenElement?.children.find((node) => node.mode);
+  page.shown = () => page.host()?.styles.display === "block";
+  page.part = (className) => page.host().closedRoot.find(className)[0];
+  page.click = async (node, isTrusted = true) => (node.fire("click", { isTrusted }), tick());
+  return page;
+}
+
+test("a playing video gets one button at its top right, in a closed root", async () => {
+  const page = await run([player()]);
+  assert.ok(page.shown());
+  const host = page.host();
+  assert.equal(host.mode, "closed");
+  assert.deepEqual([host.styles.position, host.styles["z-index"], host.styles.left, host.styles.top], ["fixed", "2147483647", "728px", "62px"]);
+  assert.equal(page.part("pill").textContent, "Download this video");
+  assert.deepEqual(page.leaked, []);
+  page.mutate();
+  await page.pass(3000);
+  assert.equal(page.html.children.filter((node) => node.mode).length, 1);
+});
+
+test("small, empty, hidden, protected and live camera players get no button", async () => {
+  for (const more of [
+    { box: { left: 0, top: 0, width: 199, height: 300 } },
+    { box: { left: 0, top: 900, width: 640, height: 360 } },
+    { readyState: 0 },
+    { checkVisibility: () => false },
+    { mediaKeys: {} },
+    { srcObject: { getTracks() {} } },
+  ]) assert.ok(!(await run([player(more)])).shown(), JSON.stringify(more));
+  assert.ok(!(await run([])).shown());
+});
+
+test("the playing video wins, and the button follows it", async () => {
+  const playing = player({ box: { left: 0, top: 0, width: 600, height: 340 } });
+  const page = await run([player({ paused: true }), playing]);
+  assert.equal(page.host().styles.top, "12px");
+  playing.box.top = 100;
+  page.window.fire("scroll");
+  await page.pass(20);
+  assert.equal(page.host().styles.top, "112px");
+  playing.box.top = -2000;
+  page.window.fire("scroll");
+  await page.pass(20);
+  assert.ok(!page.shown());
+});
+
+test("in fullscreen the button goes along", async () => {
+  const video = player();
+  const page = await run([video]);
+  const full = new Node("div");
+  page.html.append(full);
+  page.document.fullscreenElement = full;
+  page.document.fire("fullscreenchange");
+  await page.pass(20);
+  assert.ok(full.children.some((node) => node.mode));
+  page.document.fullscreenElement = video;
+  page.document.fire("fullscreenchange");
+  await page.pass(20);
+  assert.equal(page.host().getAttribute("popover"), "manual");
+});
+
+test("direct addresses are reported at once and only when they change", async () => {
+  const source = Object.assign(new Node("source"), { src: "https://a.test/b.webm" });
+  const video = player({ currentSrc: "https://a.test/a.mp4" });
+  video.append(source);
+  const page = await run([video]);
+  await page.pass(5000);
+  assert.deepEqual(page.of("overlay-seen"), [
+    { type: "overlay-seen", sources: [{ url: "https://a.test/a.mp4", isAudio: false }, { url: "https://a.test/b.webm", isAudio: false }] },
+  ]);
+  page.sandbox.location.href = "https://a.test/other";
+  await page.pass(2000);
+  assert.equal(page.of("overlay-seen").length, 2);
+
+  for (const address of ["blob:https://a.test/1", "data:video/mp4,x", "mediasource:x", ""]) {
+    const other = await run([player({ currentSrc: address })]);
+    assert.deepEqual(other.of("overlay-seen"), [{ type: "overlay-seen", sources: [] }], address);
+  }
+});
+
+test("a player in an open shadow root is found", async () => {
+  const wrapper = new Node("shreddit-player");
+  wrapper.shadowRoot = new Node("root");
+  wrapper.shadowRoot.append(player({ currentSrc: "https://a.test/a.mp4" }));
+  const page = await run([wrapper]);
+  assert.ok(page.shown());
+  assert.equal(page.of("overlay-seen")[0].sources.length, 1);
+});
+
+test("a hidden document does nothing, a busy page is looked at twice a second at most", async () => {
+  const page = await run([player()], { hidden: true });
+  page.mutate();
+  await page.pass(5000);
+  assert.equal(page.of("overlay-seen").length, 0);
+
+  const busy = await run([player()]);
+  let looks = 0;
+  const { querySelectorAll } = busy.document;
+  busy.document.querySelectorAll = (selector) => (looks++, querySelectorAll.call(busy.document, selector));
+  for (let i = 0; i < 100; i++) {
+    busy.mutate();
+    await busy.pass(20);
+  }
+  assert.ok(looks > 0 && looks <= 5, String(looks));
+
+  const empty = await run([], { isTop: false });
+  empty.document.querySelectorAll = () => assert.fail("a frame without a player looks only after a change");
+  await empty.pass(5000);
+});
+
+test("only a person can press the button", async () => {
+  const page = await run([player()], { answers: { "overlay-list": [{ url: "u", isPage: false, extra: false, name: "n", words: "Video" }] } });
+  await page.click(page.part("pill"), false);
+  assert.ok(page.part("menu").hidden);
+  await page.click(page.part("pill"));
+  assert.ok(!page.part("menu").hidden);
+  await page.click(page.part("row"), false);
+  await page.click(page.part("hide"), false);
+  await page.click(page.part("close"), false);
+  assert.deepEqual([page.of("overlay-download").length, page.of("overlay-hide").length, page.shown()], [0, 0, true]);
+});
+
+test("the list names the page and the files, sends once and says how it went", async () => {
+  const name = "<img src=x onerror=alert(1)>";
+  const page = await run([player()], {
+    answers: {
+      "overlay-list": [
+        { url: "page", isPage: true, extra: false, name, words: "Video page" },
+        { url: "file", isPage: false, extra: false, name: "a.mp4", words: "Video, 9 MB" },
+        { url: "part", isPage: false, extra: true, name: "b.mp4", words: "Video" },
+      ],
+      "overlay-download": { error: "Update blood-dm, then try again." },
+    },
+  });
+  await page.click(page.part("pill"));
+  assert.equal(page.part("pill").getAttribute("aria-expanded"), "true");
+  const rows = () => page.host().closedRoot.find("row");
+  assert.deepEqual(rows().map((row) => row.children.map(({ textContent }) => textContent)), [
+    [name, "Choose quality in blood-dm"],
+    ["a.mp4", "Video, 9 MB"],
+  ]);
+  await page.click(page.part("more"));
+  assert.ok(rows().length === 3 && rows()[2].focused);
+
+  await page.click(rows()[0]);
+  assert.equal(page.part("status").textContent, "Update blood-dm, then try again.");
+  assert.ok(page.part("error"));
+  page.answers["overlay-download"] = {};
+  await page.click(rows()[0]);
+  await page.click(rows()[0]);
+  assert.equal(page.part("status").textContent, "Sent to blood-dm");
+  assert.deepEqual(page.of("overlay-download"), Array(2).fill({ type: "overlay-download", url: "page" }));
+
+  page.part("box").fire("keydown", { key: "Escape" });
+  assert.ok(page.part("menu").hidden && page.part("pill").focused);
+});
+
+test("the x hides the button for this page view, and the settings for all", async () => {
+  const page = await run([player()]);
+  await page.click(page.part("close"));
+  assert.ok(!page.shown());
+  await page.pass(3000);
+  assert.ok(!page.shown());
+  page.sandbox.location.href = "https://a.test/other";
+  await page.pass(3000);
+  assert.ok(page.shown());
+
+  const change = async (show, key) => {
+    page.answers["overlay-state"] = { show };
+    for (const listener of page.storageListeners) listener({ [key]: {} }, "local");
+    await tick();
+  };
+  await change(false, "takeOver");
+  assert.ok(page.shown());
+  await change(false, "floatingButton");
+  assert.ok(!page.shown());
+  await change(true, "hiddenOn");
+  assert.ok(page.shown());
+  await page.click(page.part("pill"));
+  await page.click(page.part("hide"));
+  assert.ok(!page.shown() && page.of("overlay-hide").length === 1);
+});
+
+test("an old script goes away after an update of the extension", async () => {
+  const page = await run([player()]);
+  page.sandbox.chrome.runtime.id = undefined;
+  await page.pass(2000);
+  assert.equal(page.host(), undefined);
+  assert.equal(page.timers.length, 0);
+});
+
+test("the button is on by default, and sites can be hidden and shown again", async () => {
+  assert.deepEqual([DEFAULTS.floatingButton, DEFAULTS.hiddenOn], [true, ""]);
+  const browser = fakeBrowser();
+  const { requests } = wake(browser);
+  const shows = async (from) => (await requests.answer({ type: "overlay-state" }, from)).show;
+  const embed = sender({ frameId: 3, url: "https://www.youtube.com/embed/x" });
+  assert.ok((await shows(sender())) && (await shows(embed)));
+  await requests.answer({ type: "overlay-hide" }, embed);
+  await requests.answer({ type: "overlay-hide" }, sender());
+  assert.equal((await readSettings(browser)).hiddenOn, "a.test");
+  assert.ok(!(await shows(sender())) && !(await shows(embed)));
+  assert.ok(await shows(sender({ url: "https://b.test/", tab: { id: 2, url: "https://b.test/" } })));
+  await browser.storage.local.set({ hiddenOn: "", floatingButton: false });
+  assert.equal(await shows(sender()), false);
+
+  assert.equal(withSite("b.test\n", "https://a.test/x"), "b.test\na.test");
+  assert.equal(withSite("a.test", "https://www.a.test/x"), "a.test");
+  assert.equal(withSite("", "about:blank"), "");
+  assert.ok(isHidden({ hiddenOn: "https://a.test/page" }, "https://m.a.test/"));
+  assert.ok(!isHidden({ hiddenOn: "a.test" }, "https://nota.test/"));
+  assert.equal(withoutSite("b.test\na.test\nm.a.test", "https://m.a.test/"), "b.test");
+});
+
+test("a page can only speak for its own tab, and gets no headers", async (t) => {
+  const browser = fakeBrowser();
+  const app = await fakeApp(t);
+  await connected(browser, app);
+  browser.openTabs.set(1, { url: PAGE, title: "Film" });
+  browser.openTabs.set(2, { url: "https://bank.test/", title: "Bank" });
+  browser.jar = [{ name: "a", value: "very-secret", path: "/" }];
+  const { sniffer, requests } = wake(browser);
+  await load(sniffer, "https://bank.test/a.mp4", { tab: 2, headers: { "Content-Type": "video/mp4", "Content-Length": 9e6 } });
+  const url = "https://a.test/a.mp4";
+  await load(sniffer, url, { sent: { Cookie: "very-secret" }, headers: { "Content-Type": "video/mp4", "Content-Length": 9e6 } });
+  const answer = await requests.answer({ type: "overlay-list", tabId: 2 }, sender());
+  assert.deepEqual(answer, [{ url, isPage: false, extra: false, name: "a.mp4", words: "Video, 8.5 MB" }]);
+  assert.deepEqual(await requests.answer({ type: "overlay-download", tabId: 2, url: "https://bank.test/a.mp4" }, sender()), {
+    error: "The page changed. Play the video again.",
+  });
+  for (const type of ["list", "download", "state", "other", undefined]) {
+    assert.equal(await requests.answer({ type, tabId: 2, url }, sender()), null);
+  }
+  assert.equal(await requests.answer(null, sender()), null);
+  assert.equal(app.added.size, 0);
+  assert.deepEqual(await requests.answer({ type: "overlay-download", url }, sender()), {});
+  assert.equal(app.added.get(1).url, url);
+  const popup = { id: "own", url: `${browser.own}popup.html`, tab: { id: 9, url: `${browser.own}popup.html` } };
+  assert.equal((await requests.answer({ type: "list", tabId: 1 }, popup)).length, 1);
+});
+
+test("addresses from a page are checked, counted and never listed twice", async () => {
+  const browser = fakeBrowser();
+  await browser.storage.session.set({ connection: { port: 4567, token: "t" } });
+  const { sniffer, requests } = wake(browser);
+  const seen = (sources) => requests.answer({ type: "overlay-seen", sources, tabId: 7 }, sender());
+  const bad = ["javascript:alert(1)", "file:///C:/a.mp4", "blob:https://a.test/1", 5, null, {}, `https://a.test/${"a".repeat(9000)}.mp4`];
+  await seen([null, "x", ...bad.map((url) => ({ url }))]);
+  await seen([{ url: "http://127.0.0.1:4567/a.mp4" }]);
+  for (const sources of [undefined, "x", { length: 5 }]) await seen(sources);
+  assert.deepEqual(await sniffer.entries(1), []);
+
+  await seen([{ url: "https://a.test/a.mp4#t=1", isAudio: "yes", headers: [{ name: "Cookie", value: "x" }] }]);
+  await seen([{ url: "https://a.test/a.mp4" }]);
+  await load(sniffer, "https://a.test/a.mp4", { headers: { "Content-Type": "video/mp4", "Content-Length": 9e6 }, sent: { Cookie: "live=1" } });
+  const [entry, ...others] = await sniffer.entries(1);
+  assert.equal(others.length, 0);
+  assert.deepEqual([entry.kind, entry.size, entry.headers], ["video", 9e6, [{ name: "Cookie", value: "live=1" }]]);
+
+  await seen(Array.from({ length: 200 }, (_, i) => ({ url: `https://a.test/many/${i}.mp4` })));
+  assert.equal((await sniffer.entries(1)).length, 21);
+  assert.deepEqual(await sniffer.entries(7), []);
+});
+
+test("a cached embed is known by its player alone", async () => {
+  const { sniffer, requests } = wake(fakeBrowser());
+  const url = "https://www.youtube.com/embed/dQw4w9WgXcQ";
+  await requests.answer({ type: "overlay-seen", sources: [] }, sender({ frameId: 3, url }));
+  assert.deepEqual((await sniffer.entries(1)).map(({ url: found, kind }) => [found, kind]), [["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "page"]]);
+});

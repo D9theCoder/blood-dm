@@ -138,7 +138,7 @@ export async function load(sniffer, url, { headers = {}, sent = { "User-Agent": 
 
 /** The app behind a real local server. `states(id)` says how a download goes on. */
 export async function fakeApp(test, { token = "secret", states = () => "running", status = 201 } = {}) {
-  const app = { token, states, status, added: new Map(), removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0 };
+  const app = { token, states, status, added: new Map(), pages: [], pageStatus: 204, removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0 };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -162,6 +162,10 @@ export async function fakeApp(test, { token = "secret", states = () => "running"
     if (request.url.startsWith("/v1/refreshes/")) {
       app.refreshed.push({ id, ...JSON.parse(body) });
       return answer(204);
+    }
+    if (request.method === "POST" && request.url === "/v1/pages") {
+      if (app.pageStatus === 204) app.pages.push(JSON.parse(body));
+      return answer(app.pageStatus);
     }
     if (request.method === "POST") {
       if (app.status !== 201) return answer(app.status);

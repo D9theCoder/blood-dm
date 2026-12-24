@@ -1,9 +1,26 @@
-import { classify, headersToPass, isWeb, opensPage, parse, samePage, samePath, withoutFragment, wholeAddress } from "./rules.js";
+import {
+  classify,
+  classifySource,
+  headersToPass,
+  isWeb,
+  isYouTube,
+  opensPage,
+  parse,
+  partFormat,
+  samePage,
+  samePath,
+  showsMedia,
+  videoPage,
+  withoutFragment,
+  wholeAddress,
+} from "./rules.js";
 
 const MOST_ENTRIES = 50;
 const MOST_FINISHED = 200;
 const MOST_REQUESTS = 400;
 const SAVE_AFTER = 500;
+// Players ask for the next video before the page changes its address.
+const BEFORE_MOVE = 3000;
 const TAB_KEY = "tab-";
 
 /** Who asked for something: Chromium says `initiator`, Firefox `originUrl`. */
@@ -84,34 +101,40 @@ export class Sniffer {
     if (tabId < 0 || details.documentLifecycle === "prerender") return;
     if (isExtension(details) || this.#isToApp(details.url)) return;
     if (type === "main_frame" && opensPage(details)) this.#newPage(tabId, details.url);
-    const tab = this.#tab(tabId);
-    if (type === "sub_frame" && opensPage(details)) delete tab.frames[frameId];
+    if (type === "sub_frame" && opensPage(details)) {
+      const tab = this.#tab(tabId);
+      delete tab.frames[frameId];
+      tab.framePages[frameId] = withoutFragment(details.url);
+      if (this.#addPage(tab, frameId, false)) this.#changed(tabId);
+    }
 
     const found = classify(details);
-    if (!found) return;
-    const inPlaylistFrame = tab.frames[frameId] === true;
-    if (found.kind !== "playlist" && inPlaylistFrame) return;
-    const now = this.#browser.now();
+    if (!found && !showsMedia(details)) return;
     const headers = this.#requests.get(withoutFragment(details.url))?.headers ?? null;
-    const known = tab.entries.find((entry) => entry.url === found.url);
-    if (known) {
-      Object.assign(known, { headers: headers ?? known.headers, time: now });
-    } else {
-      tab.entries.unshift({ ...found, headers, first: now, time: now, extra: inPlaylistFrame });
-      if (tab.entries.length > MOST_ENTRIES) {
-        const oldestExtra = tab.entries.findLastIndex((entry) => entry.extra);
-        tab.entries.splice(oldestExtra > 0 ? oldestExtra : -1, 1);
-      }
+    await this.#learnPage(tabId);
+    const tab = this.#tab(tabId);
+    const isNewPage = this.#addPage(tab, frameId, true);
+    if (found) this.#add(tab, frameId, found, headers);
+    if (found || isNewPage) this.#changed(tabId);
+  }
+
+  /** What the player in a page says of itself. The page can say anything, only `sender` is from the browser. */
+  async reported({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, sources) {
+    await this.ready;
+    if (isWeb(tabUrl)) this.#follow(tabId, tabUrl);
+    const tab = this.#tab(tabId);
+    if (frameId !== 0) tab.framePages[frameId] = withoutFragment(frameUrl);
+    this.#addPage(tab, frameId, true);
+    for (const { url, isAudio } of sources) {
+      const found = this.#isToApp(url) ? null : classifySource(url, isAudio);
+      if (found) this.#add(tab, frameId, found, null);
     }
-    if (found.kind === "playlist") tab.frames[frameId] = true;
-    this.#save(TAB_KEY + tabId);
-    this.#badge(tabId);
+    this.#changed(tabId);
   }
 
   async tabUpdated(tabId, change) {
     await this.ready;
-    const tab = this.#tabs.get(tabId);
-    if (change.url && tab && !samePage(change.url, tab.page)) this.#newPage(tabId, change.url);
+    if (change.url) this.#follow(tabId, change.url);
     // The browser empties the badge of a tab when it opens a page.
     if (change.status) this.#badge(tabId);
   }
@@ -124,6 +147,7 @@ export class Sniffer {
 
   async entries(tabId) {
     await this.ready;
+    await this.#learnPage(tabId);
     return this.#tabs.get(tabId)?.entries ?? [];
   }
 
@@ -139,7 +163,7 @@ export class Sniffer {
     await this.ready;
     const old = wholeAddress(expired);
     const seen = [
-      ...(this.#tabs.get(tabId)?.entries ?? []),
+      ...(this.#tabs.get(tabId)?.entries ?? []).filter(({ kind }) => kind !== "page"),
       ...[...this.#requests.values()].filter((request) => request.plain && request.tabId === tabId),
     ].map(({ url, headers, first, time }) => ({ url: wholeAddress(url), headers, first, time }));
     const since = Math.min(...seen.filter(({ url }) => url === old).map(({ first }) => first));
@@ -169,12 +193,107 @@ export class Sniffer {
   }
 
   #tab(tabId) {
-    if (!this.#tabs.has(tabId)) this.#tabs.set(tabId, { page: "", frames: {}, entries: [] });
+    if (!this.#tabs.has(tabId)) this.#tabs.set(tabId, { page: "", frames: {}, framePages: {}, entries: [] });
     return this.#tabs.get(tabId);
   }
 
-  #newPage(tabId, address) {
-    this.#tabs.set(tabId, { page: withoutFragment(address), frames: {}, entries: [] });
+  #newPage(tabId, address, entries = []) {
+    // The first playlist of a frame is the main one, also when it came before the address changed.
+    const frames = Object.fromEntries(entries.filter(({ kind }) => kind === "playlist").map(({ frame }) => [frame, true]));
+    const tab = { page: withoutFragment(address), frames, framePages: {}, entries };
+    this.#tabs.set(tabId, tab);
+    this.#addPage(tab, 0, entries.length > 0);
+    this.#group(tab);
+    this.#changed(tabId);
+  }
+
+  /** The address of the tab changed, mostly without a new document. */
+  #follow(tabId, address) {
+    const tab = this.#tab(tabId);
+    if (!tab.page) {
+      tab.page = withoutFragment(address);
+      if (this.#addPage(tab, 0, tab.entries.some(({ frame }) => frame === 0))) this.#changed(tabId);
+      return;
+    }
+    const before = videoPage(tab.page);
+    const now = videoPage(address);
+    if (before && before.id === now?.id) {
+      if (before.url === now.url) return;
+      tab.page = withoutFragment(address);
+      const main = tab.entries.find(({ kind, frame }) => kind === "page" && frame === 0);
+      if (main) main.url = now.url;
+      this.#changed(tabId);
+      return;
+    }
+    if (samePage(address, tab.page) && !before && !now) return;
+    const since = this.#browser.now() - BEFORE_MOVE;
+    const isNext = ({ kind, first }) => kind !== "page" && first >= since;
+    this.#newPage(tabId, address, isWeb(address) ? tab.entries.filter(isNext) : []);
+  }
+
+  /** A tab that was open before this extension, or whose page came from a worker of the site, had no request. */
+  async #learnPage(tabId) {
+    if (this.#tabs.get(tabId)?.page) return;
+    const { url = "" } = await this.#browser.tabs.get(tabId).catch(() => ({}));
+    if (isWeb(url) && !this.#tabs.get(tabId)?.page) this.#follow(tabId, url);
+  }
+
+  /** Lists the page of a frame when it is about one video. Says whether that is new. */
+  #addPage(tab, frameId, hasMedia) {
+    const page = videoPage(frameId === 0 ? tab.page : tab.framePages[frameId]);
+    if (!page || !(page.sure || hasMedia) || tab.entries.some(({ url }) => url === page.url)) return false;
+    const now = this.#browser.now();
+    const entry = { url: page.url, kind: "page", type: "", size: null, headers: null, first: now, time: now, extra: false, frame: frameId };
+    tab.entries.splice(frameId === 0 ? 0 : this.#pages(tab), 0, entry);
+    this.#group(tab);
+    this.#limit(tab);
+    return true;
+  }
+
+  #add(tab, frameId, found, headers) {
+    const inPlaylistFrame = tab.frames[frameId] === true;
+    if (found.kind !== "playlist" && inPlaylistFrame) return;
+    const now = this.#browser.now();
+    const known = tab.entries.find((entry) => entry.url === found.url);
+    if (known) {
+      const { size, type } = found;
+      Object.assign(known, { headers: headers ?? known.headers, size: size ?? known.size, type: type || known.type, time: now });
+    } else {
+      const entry = { ...found, headers, first: now, time: now, extra: inPlaylistFrame, frame: frameId };
+      tab.entries.splice(this.#pages(tab), 0, entry);
+      this.#group(tab);
+      this.#limit(tab);
+    }
+    if (found.kind === "playlist") tab.frames[frameId] = true;
+  }
+
+  /** Pages stay in front of the files. */
+  #pages({ entries }) {
+    return entries.filter(({ kind }) => kind === "page").length;
+  }
+
+  #limit({ entries }) {
+    if (entries.length <= MOST_ENTRIES) return;
+    const oldestExtra = entries.findLastIndex((entry) => entry.extra);
+    entries.splice(oldestExtra > 0 ? oldestExtra : -1, 1);
+  }
+
+  /** YouTube gives picture and sound as separate files. Next to the page of the video they only stand in the way. */
+  #group(tab) {
+    const hasPage = tab.entries.some(({ kind, url }) => kind === "page" && isYouTube(url));
+    const formats = new Set();
+    tab.entries = tab.entries.filter((entry) => {
+      const format = partFormat(entry.url);
+      if (format === null) return true;
+      entry.extra = hasPage;
+      if (!hasPage || format === "") return true;
+      const isFirst = !formats.has(format);
+      formats.add(format);
+      return isFirst;
+    });
+  }
+
+  #changed(tabId) {
     this.#save(TAB_KEY + tabId);
     this.#badge(tabId);
   }

@@ -4,7 +4,7 @@ const HOST = "com.blood_dm.host";
 const ANSWER_WITHIN = 5000;
 const LARGEST_BODY = 1024 * 1024;
 
-/** Why the app did not take something: "not_installed", "not_running", "not_started", "busy", "bad_address", "unknown" or "failed". */
+/** Why the app did not take something: "not_installed", "not_running", "not_started", "busy", "bad_address", "unknown", "too_old" or "failed". */
 export class AppError extends Error {
   constructor(reason) {
     super(reason);
@@ -46,6 +46,15 @@ export class App {
     const { id } = await this.#call("POST", "/v1/downloads", { body: download, start: true });
     if (!Number.isInteger(id)) throw new AppError("failed");
     return id;
+  }
+
+  /** Lets the app show the qualities of the video that a page is about. */
+  async openPage(page) {
+    try {
+      await this.#call("POST", "/v1/pages", { body: page, start: true });
+    } catch (error) {
+      throw error.reason === "unknown" ? new AppError("too_old") : error;
+    }
   }
 
   async downloadState(id) {

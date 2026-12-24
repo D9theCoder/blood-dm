@@ -1,8 +1,22 @@
 import { headersFor } from "./headers.js";
 import { OFTEN } from "./refresh.js";
-import { nameForApp, nameWords } from "./words.js";
+import { isWeb } from "./rules.js";
+import { isHidden, readSettings, withSite } from "./settings.js";
+import { kindWords, nameForApp, nameWords, reasonWords } from "./words.js";
 
-/** Answers the messages of the popup. */
+const MOST_SOURCES = 20;
+const LONGEST_ADDRESS = 8192;
+
+/** The addresses in a message from a page. Nothing in it can be trusted. */
+function sourcesIn(message) {
+  if (!Array.isArray(message.sources)) return [];
+  return message.sources
+    .slice(0, MOST_SOURCES)
+    .filter((one) => typeof one?.url === "string" && one.url.length <= LONGEST_ADDRESS && isWeb(one.url))
+    .map(({ url, isAudio }) => ({ url, isAudio: isAudio === true }));
+}
+
+/** Answers the messages of the popup and of the button on videos. */
 export class Requests {
   #browser;
   #app;
@@ -16,11 +30,58 @@ export class Requests {
     this.#refresh = refresh;
   }
 
-  answer({ type, tabId, url }) {
+  answer(message, sender) {
+    const { type, tabId, url } = message ?? {};
+    if (this.#isFromPage(sender)) return this.#answerPage(message ?? {}, sender);
     if (type === "state") return this.#state();
     if (type === "list") return this.#list(tabId);
     if (type === "download") return this.#download(tabId, url);
     return Promise.resolve(null);
+  }
+
+  #isFromPage(sender) {
+    return Boolean(sender?.tab) && !sender.url?.startsWith(this.#browser.runtime.getURL(""));
+  }
+
+  /** A page gets neither headers nor cookies, and only its own tab. */
+  async #answerPage(message, sender) {
+    const { type, url } = message;
+    const tabId = sender.tab.id;
+    if (type === "overlay-state") return { show: await this.#showsButton(sender) };
+    if (type === "overlay-seen") {
+      await this.#sniffer.reported(sender, sourcesIn(message));
+      return {};
+    }
+    if (type === "overlay-list") {
+      const { title } = await this.#tab(tabId);
+      return (await this.#sniffer.entries(tabId)).map((entry) => ({
+        url: entry.url,
+        isPage: entry.kind === "page",
+        extra: entry.extra,
+        name: nameWords(entry, title),
+        words: kindWords(entry),
+      }));
+    }
+    if (type === "overlay-download") {
+      const { error } = await this.#download(tabId, url);
+      return error ? { error: reasonWords(error) } : {};
+    }
+    if (type === "overlay-hide") {
+      const { hiddenOn } = await readSettings(this.#browser);
+      await this.#browser.storage.local.set({ hiddenOn: withSite(hiddenOn, this.#siteOf(sender)) });
+      return {};
+    }
+    return null;
+  }
+
+  /** People know the site in the address bar, not the one that a frame comes from. */
+  #siteOf({ tab, url }) {
+    return isWeb(tab.url) ? tab.url : url;
+  }
+
+  async #showsButton(sender) {
+    const settings = await readSettings(this.#browser);
+    return settings.floatingButton && ![this.#siteOf(sender), sender.url].some((address) => isHidden(settings, address));
   }
 
   async #state() {
@@ -45,6 +106,7 @@ export class Requests {
     const entry = (await this.#sniffer.entries(tabId)).find((one) => one.url === url);
     if (!entry) return { error: "gone" };
     const tab = await this.#tab(tabId);
+    if (entry.kind === "page") return this.#openPage(entry, tabId, tab);
     const headers = entry.headers ?? (await headersFor(this.#browser, url, tabId, tab.url));
     if (!headers) return { error: "failed" };
     try {
@@ -59,6 +121,19 @@ export class Requests {
       return { error: error.reason ?? "failed" };
     }
     await this.#refresh.handedOver(tab.url ?? "");
+    return {};
+  }
+
+  async #openPage(entry, tabId, tab) {
+    const { url, frame } = entry;
+    const headers = await headersFor(this.#browser, url, tabId, frame === 0 ? url : tab.url);
+    if (!headers) return { error: "failed" };
+    try {
+      await this.#app.openPage({ url, page_url: url, file_name: nameForApp(entry, tab.title), headers, stream: false });
+    } catch (error) {
+      return { error: error.reason ?? "failed" };
+    }
+    await this.#refresh.handedOver(url);
     return {};
   }
 
