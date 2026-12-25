@@ -34,7 +34,7 @@ const port = pages.address().port;
 const appPort = app.address().port;
 
 fs.cpSync(extension, copy, { recursive: true });
-if (kind === "firefox") fs.copyFileSync(path.join(copy, "manifest.firefox.json"), path.join(copy, "manifest.json"));
+if (kind === "firefox" && fs.existsSync(path.join(copy, "manifest.firefox.json"))) fs.copyFileSync(path.join(copy, "manifest.firefox.json"), path.join(copy, "manifest.json"));
 fs.rmSync(path.join(copy, "test"), { recursive: true, force: true });
 fs.writeFileSync(path.join(copy, "lablog.js"), fs.readFileSync(path.join(here, "lablog.js"), "utf8").replace("LABPORT", appPort));
 fs.appendFileSync(path.join(copy, "background.js"), '\nimport "./lablog.js";\n');

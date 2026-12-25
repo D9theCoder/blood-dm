@@ -42,6 +42,8 @@ pub struct Download<P> {
     priv plain: bool = false
     /// That was tried once.
     priv asked_plain: bool = false
+    /// The server packs the file for the way, although nobody wants that. The transport unpacks it, but only from the start.
+    priv packed: bool = false
     /// The server calls this text a web page. Its first bytes tell the truth.
     priv suspect: bool = false
     /// Bytes arrived since the last `Begin`.
@@ -276,6 +278,7 @@ priv fn request<P: engine.Policy>(mut d: Download<P>, i: u64) needs { transport.
         if_range: if range.is_some() { d.validator.if_range() } else { .None }
         pool: if d.crowded { .Multiplexed } else { .Dedicated }
         edge_ip
+        allow_compression: d.packed && range.is_none()
     })
     if d.held_ns.is_some() { transport.Transport.hold(id, true) }
 }
@@ -337,6 +340,18 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
         fail_slot(mut d, i, now_ns, cause)
         return
     }
+    if !empty && is_packed(d, head) && !(d.packed && d.plain && at == 0) {
+        if at > 0 {
+            // A part of the packed bytes fits to nothing that is here.
+            fail_slot(mut d, i, now_ns, .Changed)
+        } else {
+            d.packed = true
+            d.plain = true
+            drop_request(mut d, i)
+            request(mut d, i)
+        }
+        return
+    }
 
     let is_page = !empty && engine.is_web_page(header(head, "content-type") ?? "", header(head, "content-disposition") ?? "") && !wants_page(d)
     if is_page && head.status != 206 && !wants_text(d) && (d.pinned || d.done.total() > 0) {
@@ -370,7 +385,8 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
             fail_slot(mut d, i, now_ns, .Changed)
             return
         }
-        size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok()
+        // The length of a packed answer is not the one of the file.
+        if !is_packed(d, head) { size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok() }
         d.slots[i].natural_end = size ?? engine.UNKNOWN_END
     }
 
@@ -418,6 +434,15 @@ priv const NOT_THE_FILE: str = "the server sent a web page instead of the file"
 /// What the job calls the file, or else its address.
 priv fn wanted_name<P>(d: Download<P>) -> str {
     if d.job.name is .Some(name) && !engine.file_ending(name).is_empty() { name.clone() } else { d.job.url.clone() }
+}
+
+/// Whether an answer is packed for the way. An archive is not: some servers say so of its own bytes.
+priv fn is_packed<P>(d: Download<P>, head: transport.Head) -> bool {
+    let coding = std.text.ascii_lower_str(header(head, "content-encoding") ?? "").trim()
+    if coding.is_empty() || coding == "identity" { return false }
+    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
+    let ending = engine.file_ending(wanted_name(d))
+    !(kind.contains("gzip") || kind.contains("zstd") || ending.ends_with("gz") || ending == "br" || ending.ends_with("zst"))
 }
 
 priv fn wants_page<P>(d: Download<P>) -> bool { engine.is_page_name(wanted_name(d)) }

@@ -40,7 +40,13 @@ pub struct Takeover {
     /// Empty when the browser does not know it.
     pub mime: str = ""
     pub size_bytes: Option<u64> = .None
+    /// A page made this file itself, so `url` is only a name inside of the browser (`blob:` or `data:`). So many bytes
+    /// follow with `Inbox.content`. `.None`: the app loads the file from its address.
+    pub content_bytes: Option<u64> = .None
 }
+
+/// The most bytes that the browser can give the app itself.
+pub const LARGEST_CONTENT: u64 = 1_073_741_824
 
 /// Who has a download that the browser has begun.
 @derive(Copy, Eq, Show)
@@ -158,6 +164,9 @@ pub service Inbox {
     /// Looks at a download of the browser, and asks the user about it when its link works. Returns the number of the
     /// handoff, which is not the id of a download. 0: the app cannot take it now.
     fn take_over(t: Takeover) -> u64;
+    /// The next bytes of a handoff with `content_bytes`; `at` counts those before them. `false`: unknown id, other bytes
+    /// than expected, or the disk refuses them. Then the browser keeps the file.
+    fn content(id: u64, at: u64, data: Vec<u8>) -> bool;
     fn handoff(id: u64) -> Option<HandoffState>;
     /// The browser keeps the download after all. `false`: unknown id, or complete.
     fn drop_handoff(id: u64) -> bool;

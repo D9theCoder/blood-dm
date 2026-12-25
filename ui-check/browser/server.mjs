@@ -64,8 +64,9 @@ script("blob-worker", "worker.ini", "const w=new Worker('/worker.js');w.onmessag
 script("data", "data.ini", "const a=document.createElement('a');a.href='data:text/plain;base64,'+this.dataset.text;a.download='data.ini';a.click();");
 script("data-text", "datat.ini", "const a=document.createElement('a');a.href='data:text/plain;charset=utf-8,'+encodeURIComponent(atob(this.dataset.text));a.download='datat.ini';a.click();");
 script("data-big", "datab.ini", "const a=document.createElement('a');a.href='data:application/octet-stream;base64,'+btoa('abcdefghij'.repeat(60000));a.download='datab.ini';a.click();", { body: "abcdefghij".repeat(60000) });
-script("sw", "sw.ini", "const a=document.createElement('a');a.href='/sw/sw.ini';a.download='sw.ini';a.click();", { want: "any", chromium: "browser" });
-script("sw-pass", "swp.ini", `const a=document.createElement('a');a.href='/sw-pass/f/swp.ini?${PLAIN}&att=1';a.click();`);
+script("sw", "sw.ini", "const a=document.createElement('a');a.href='/sw/sw.ini';a.download='sw.ini';a.click();", { want: "any", chromium: "nothing" });
+script("sw-pass", "swp.ini", `const a=document.createElement('a');a.href='/sw-pass/f/swp.ini?${PLAIN}&att=1';a.click();`, { want: "browser" });
+script("sw-same", "swsame.ini", `location.href='/f/swsame.ini?${PLAIN}&att=1&through=1'`);
 script("sw-stream", "sws.ini", "navigator.serviceWorker.controller.postMessage(atob(this.dataset.text));setTimeout(()=>{const f=document.createElement('iframe');f.hidden=true;f.src='/sw-stream/sws.ini';document.body.append(f)},300)", { want: "any" });
 script("location", "loc.ini", `location.href='/f/loc.ini?${PLAIN}&att=1'`);
 script("open", "op.ini", `window.open('/f/op.ini?${PLAIN}&att=1')`);
@@ -92,7 +93,7 @@ export function site(log) {
       return send(200, { "Content-Type": "text/html" }, `<!doctype html><body style="margin:0"><button id="in-frame" data-text="${Buffer.from(text(name)).toString("base64")}" style="width:200px;height:30px" onclick="${BLOB}a.download='${name}';a.click();window.URL.revokeObjectURL(u);">in-frame</button>`);
     }
     if (url.pathname === "/worker.js") return send(200, { "Content-Type": "text/javascript" }, "onmessage=(e)=>postMessage(URL.createObjectURL(new Blob([e.data],{type:'text/plain'})))");
-    if (url.pathname === "/sw.js") return send(200, { "Content-Type": "text/javascript" }, `let text='';oninstall=()=>skipWaiting();onactivate=(e)=>e.waitUntil(clients.claim());onmessage=(e)=>{text=e.data};onfetch=(e)=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/sw-pass/'))return e.respondWith(fetch(e.request.url.replace('/sw-pass','')));if(u.pathname==='/sw/sw.ini')return e.respondWith(new Response(atob('${Buffer.from(text("sw.ini")).toString("base64")}'),{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sw.ini'}}));if(u.pathname==='/sw-stream/sws.ini')return e.respondWith(new Response(text,{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sws.ini'}}));}`);
+    if (url.pathname === "/sw.js") return send(200, { "Content-Type": "text/javascript" }, `let text='';oninstall=()=>skipWaiting();onactivate=(e)=>e.waitUntil(clients.claim());onmessage=(e)=>{text=e.data};onfetch=(e)=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/sw-pass/'))return e.respondWith(fetch(e.request.url.replace('/sw-pass','')));if(u.search.includes('through=1'))return e.respondWith(fetch(e.request));if(u.pathname==='/sw/sw.ini')return e.respondWith(new Response(atob('${Buffer.from(text("sw.ini")).toString("base64")}'),{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sw.ini'}}));if(u.pathname==='/sw-stream/sws.ini')return e.respondWith(new Response(text,{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sws.ini'}}));}`);
     if (url.pathname === "/to") return send(303, { Location: q.get("u") });
     if (!url.pathname.startsWith("/f/")) return send(404, { "Content-Type": "text/html" }, "<html>nothing here</html>");
     const name = decodeURIComponent(url.pathname.slice(3));
