@@ -1,12 +1,23 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#else
+#define _GNU_SOURCE
+#include <sys/select.h>
+#endif
 #include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bdm_curl.h"
+#include "bdm_os.h"
+
+/* CURLOPT_PROTOCOLS_STR is the newest part that has no other way. */
+#if !CURL_AT_LEAST_VERSION(7, 85, 0)
+#error "transport.curl needs libcurl 7.85.0 or newer"
+#endif
 
 #define RING_BYTES ((size_t)1024 * 1024)
 /* Also the most that a paused transfer keeps outside its ring. */
@@ -81,7 +92,7 @@ typedef struct transfer {
     /* The server can choose HTTP/2. */
     int can_h2;
     int downgraded;
-    ULONGLONG heard_at;
+    uint64_t heard_at;
 
     int finished;
     /* Its last event is out. */
@@ -100,8 +111,7 @@ struct context {
     uint64_t buffered;
     /* Set only while a poll runs. */
     output *out;
-    /* NULL: no naps. */
-    HANDLE timer;
+    os_timer timer;
     int trickle;
     /* Hosts that offered HTTP/3. To try it anywhere else delays each new connection, because curl
      * gives QUIC a head start over TCP. */
@@ -111,17 +121,11 @@ struct context {
     char h1_places[H1_HOSTS][MAX_PLACE];
     size_t h1_next;
     int test_http2;
+    /* What this build of libcurl speaks. */
+    int has_h2;
+    int has_h3;
     struct curl_waitfd fds[MAX_WAITFDS];
 };
-
-static INIT_ONCE global_once = INIT_ONCE_STATIC_INIT;
-
-static BOOL CALLBACK global_start(PINIT_ONCE once, PVOID arg, PVOID *out) {
-    (void)once;
-    (void)arg;
-    (void)out;
-    return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
-}
 
 static context *from_handle(uint64_t handle) { return (context *)(uintptr_t)handle; }
 
@@ -180,7 +184,7 @@ static char *find_h3(context *ctx, const char *host) {
 static void note_offer(transfer *t, const char *line, size_t len) {
     static const char name[] = "alt-svc:";
     static const char offer[] = "h3=\":443\"";
-    if (!*t->host || len < sizeof(name) - 1 || _strnicmp(line, name, sizeof(name) - 1) != 0) return;
+    if (!t->owner->has_h3 || !*t->host || len < sizeof(name) - 1 || !os_same_text(line, name, sizeof(name) - 1)) return;
     for (size_t i = sizeof(name) - 1; i + sizeof(offer) - 1 <= len; i++) {
         if (memcmp(line + i, offer, sizeof(offer) - 1) != 0) continue;
         if (!find_h3(t->owner, t->host)) {
@@ -270,7 +274,7 @@ static size_t on_body(char *data, size_t size, size_t count, void *user) {
     transfer *t = user;
     size_t len = size * count;
     if (len > RING_BYTES) return CURL_WRITEFUNC_ERROR;
-    t->heard_at = GetTickCount64();
+    t->heard_at = os_now_ms();
     if (len == 0 || put_direct(t, data, len)) return len;
     size_t limit = t->held ? HELD_BYTES : RING_BYTES;
     if (t->ring_len + len > limit || t->owner->buffered + len > TOTAL_BYTES) {
@@ -387,7 +391,7 @@ static int downgrade(transfer *t, CURLcode code) {
     t->asked_h3 = 0;
     t->head_len = 0;
     t->detail[0] = 0;
-    t->heard_at = GetTickCount64();
+    t->heard_at = os_now_ms();
     curl_multi_remove_handle(ctx->multi[t->pool], t->easy);
     return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1) == CURLE_OK &&
            curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK &&
@@ -441,7 +445,11 @@ static int set_address(transfer *t, const char *url, const char *ip) {
         char *line = malloc(cap);
         ok = line != NULL;
         if (ok) {
-            snprintf(line, cap, "%s:%s:%s%s%s:%s", host, port, v6 ? "[" : "", ip, v6 ? "]" : "", port);
+            /* Some versions of curl compare the ASCII form of a name such as `bücher.example`, and others do not. An
+             * empty name means every host, and this request has only one. */
+            const char *any = host;
+            while (*any > 0) any++;
+            snprintf(line, cap, "%s:%s:%s%s%s:%s", *any ? "" : host, port, v6 ? "[" : "", ip, v6 ? "]" : "", port);
             ok = append(&t->connect_to, line) &&
                  curl_easy_setopt(t->easy, CURLOPT_CONNECT_TO, t->connect_to) == CURLE_OK;
             free(line);
@@ -474,9 +482,9 @@ static int set_version(transfer *t, const char *url) {
     curl_url_cleanup(parts);
     int plain = is_h1(t->owner, t->place);
     t->asked_h3 = !plain && t->pool == BDM_CURL_DEDICATED && find_h3(t->owner, t->host) != NULL;
-    long version = plain ? CURL_HTTP_VERSION_1_1 : t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
+    long version = plain || !t->owner->has_h2 ? CURL_HTTP_VERSION_1_1 : t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
     if (!plain && t->owner->test_http2) version = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
-    t->can_h2 = !plain && (secure || t->owner->test_http2);
+    t->can_h2 = !plain && t->owner->has_h2 && (secure || t->owner->test_http2);
     return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, version) == CURLE_OK;
 }
 
@@ -504,7 +512,8 @@ static int set_headers(transfer *t, char *lines, const char *if_range, int allow
 
 static int set_options(transfer *t, const char *url, int allow_compression) {
     CURL *e = t->easy;
-    /* Backends that always use the Windows certificate store ignore this one. */
+    /* Backends that always use the Windows certificate store ignore this one, and so does OpenSSL on Linux: the libcurl
+     * of a distribution knows where the certificates of the system are. */
     curl_easy_setopt(e, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
     return curl_easy_setopt(e, CURLOPT_URL, url) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "http,https") == CURLE_OK &&
@@ -528,11 +537,13 @@ static int set_options(transfer *t, const char *url, int allow_compression) {
 }
 
 uint64_t bdm_curl_open(void) {
-    if (!InitOnceExecuteOnce(&global_once, global_start, NULL, NULL)) return 0;
+    if (!os_start()) return 0;
     context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return 0;
-    /* Sleep would round NAP_MS up to a system tick of about 16 ms. */
-    ctx->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    ctx->timer = os_timer_open();
+    int features = curl_version_info(CURLVERSION_NOW)->features;
+    ctx->has_h2 = (features & CURL_VERSION_HTTP2) != 0;
+    ctx->has_h3 = (features & CURL_VERSION_HTTP3) != 0;
     ctx->multi[0] = curl_multi_init();
     ctx->multi[1] = curl_multi_init();
     if (!ctx->multi[0] || !ctx->multi[1] ||
@@ -555,7 +566,7 @@ void bdm_curl_close(uint64_t handle) {
     for (int i = 0; i < 2; i++) {
         if (ctx->multi[i]) curl_multi_cleanup(ctx->multi[i]);
     }
-    if (ctx->timer) CloseHandle(ctx->timer);
+    os_timer_close(ctx->timer);
     free(ctx->proxy);
     free(ctx);
 }
@@ -582,12 +593,13 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
     t->id = id;
     t->pool = pool;
     t->easy = curl_easy_init();
-    t->heard_at = GetTickCount64();
+    t->heard_at = os_now_ms();
 
     char *url_text = copy_text(url, url_len);
     char *header_text = copy_text(headers, headers_len);
     char *if_range_text = copy_text(if_range, if_range_len);
     char *ip_text = copy_text(edge_ip, edge_ip_len);
+    os_text old = os_text_begin();
     int ok = t->easy && url_text && header_text && if_range_text && ip_text &&
              set_options(t, url_text, (int)allow_compression) &&
              set_headers(t, header_text, if_range_text, (int)allow_compression);
@@ -605,6 +617,7 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
         ok = curl_easy_setopt(t->easy, CURLOPT_RANGE, range) == CURLE_OK;
     }
     ok = ok && curl_multi_add_handle(ctx->multi[pool], t->easy) == CURLM_OK;
+    os_text_end(old);
     free(url_text);
     free(header_text);
     free(if_range_text);
@@ -641,7 +654,7 @@ void bdm_curl_cancel(uint64_t handle, uint64_t id) {
         transfer *t = *at;
         if (t->id == id) {
             *at = t->next;
-            if (!t->finished && !t->held && !t->paused && GetTickCount64() - t->heard_at > H3_SILENCE_MS) forget_h3(t);
+            if (!t->finished && !t->held && !t->paused && os_now_ms() - t->heard_at > H3_SILENCE_MS) forget_h3(t);
             release(t);
             return;
         }
@@ -688,13 +701,36 @@ static void drive(context *ctx) {
     }
 }
 
+/* The sockets that `multi` waits for. Returns 0 when it cannot say. */
+static int wait_fds(CURLM *multi, struct curl_waitfd *fds, unsigned int *count) {
+#if CURL_AT_LEAST_VERSION(8, 8, 0)
+    return curl_multi_waitfds(multi, fds, MAX_WAITFDS, count) == CURLM_OK;
+#else
+    /* The older way knows only sockets below FD_SETSIZE. Linux gives a program no higher ones by default. */
+    fd_set in, out, bad;
+    int last = -1;
+    FD_ZERO(&in);
+    FD_ZERO(&out);
+    FD_ZERO(&bad);
+    if (curl_multi_fdset(multi, &in, &out, &bad, &last) != CURLM_OK || last < 0) return 0;
+    *count = 0;
+    for (int fd = 0; fd <= last; fd++) {
+        int events = (FD_ISSET(fd, &in) ? CURL_WAIT_POLLIN : 0) | (FD_ISSET(fd, &out) ? CURL_WAIT_POLLOUT : 0);
+        if (!events) continue;
+        if (*count == MAX_WAITFDS) return 0;
+        fds[(*count)++] = (struct curl_waitfd){.fd = fd, .events = (short)events};
+    }
+    return 1;
+#endif
+}
+
 static void wait_ready(context *ctx, int timeout_ms) {
     CURLM *first = ctx->multi[ctx->running[0] ? 0 : 1];
     unsigned int count = 0;
     if (ctx->running[0] && ctx->running[1]) {
         CURLM *second = ctx->multi[1];
         long due = -1;
-        if (curl_multi_waitfds(second, ctx->fds, MAX_WAITFDS, &count) != CURLM_OK) {
+        if (!wait_fds(second, ctx->fds, &count)) {
             count = 0;
             if (timeout_ms > SECOND_POOL_WAIT_MS) timeout_ms = SECOND_POOL_WAIT_MS;
         }
@@ -707,15 +743,7 @@ static void wait_ready(context *ctx, int timeout_ms) {
             }
         }
     }
-    if (curl_multi_poll(first, ctx->fds, count, timeout_ms, NULL) != CURLM_OK) Sleep(1);
-}
-
-static void nap(context *ctx) {
-    LARGE_INTEGER due;
-    due.QuadPart = -10000LL * NAP_MS;
-    if (ctx->timer && SetWaitableTimer(ctx->timer, &due, 0, NULL, NULL, FALSE)) {
-        WaitForSingleObject(ctx->timer, NAP_MS * 10);
-    }
+    if (curl_multi_poll(first, ctx->fds, count, timeout_ms, NULL) != CURLM_OK) os_sleep_ms(1);
 }
 
 /* Moves as much of the ring into the data buffer as fits. */
@@ -793,20 +821,22 @@ uint32_t bdm_curl_poll(uint64_t handle, uint32_t timeout_ms,
                        uint8_t *text, size_t text_cap, uint64_t *data_len) {
     context *ctx = from_handle(handle);
     output out = {events, events_cap, 0, 0, text, text_cap, 0, data, data_cap, 0};
-    ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    if (ctx->trickle && timeout_ms > NAP_MS) nap(ctx);
+    uint64_t deadline = os_now_ms() + timeout_ms;
+    if (ctx->trickle && timeout_ms > NAP_MS) os_nap(ctx->timer, NAP_MS);
     /* What did not fit last time goes first. Then its transfer can use the direct way again. */
     for (transfer *t = ctx->first; t; t = t->next) drain(t, &out);
     ctx->out = &out;
+    os_text old = os_text_begin();
     for (;;) {
         drive(ctx);
         for (transfer *t = ctx->first; t; t = t->next) emit_run(t, &out);
         for (transfer *t = ctx->first; t; t = t->next) t->reported = collect(t, &out);
         if (out.count) break;
-        ULONGLONG now = GetTickCount64();
+        uint64_t now = os_now_ms();
         if (now >= deadline) break;
         wait_ready(ctx, (int)(deadline - now));
     }
+    os_text_end(old);
     ctx->out = NULL;
     rotate(ctx);
     sweep(ctx);
