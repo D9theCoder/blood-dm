@@ -1,0 +1,420 @@
+namespace system.linux
+
+priv const TEST_MIB: u64 = 1_048_576
+priv const TEST_MS: u64 = 1_000_000
+
+/// `Instance` under another name, so that a test does not meet a running app or another test.
+priv layer TestInstance(move name: str): system.Instance needs { Native } {
+    let instance: u64 = lnx_open(name)
+    defer lnx_close(instance)
+
+    fn claim() -> bool { Native.claim(instance) != 0 }
+    fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
+    fn received() -> Vec<str> { lnx_received(instance) }
+    fn show_window(_title: str) -> bool { false }
+    fn front(_title: str) -> u64 { 0 }
+    fn give_front(_title: str, _window: u64) -> bool { false }
+}
+
+priv fn test_name(label: str) -> str needs { std.sys.Process } { "blood-dm-test-${std.sys.Process.pid()}-$label" }
+
+/// Runs a script and gives its trimmed output.
+priv fn test_run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    std.sys.Process.run(command)?.stdout.trim()
+}
+
+/// The path of the lock file or the socket for `name`, without its ending.
+priv fn test_place(name: str) -> str needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp/blood-dm-${test_run("id", ["-u"])?}"
+    "$folder/$name"
+}
+
+priv fn test_forget(place: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("$place.lock") }
+
+/// A pause outside of a test, for a process that needs a moment.
+priv fn test_rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+@target(os: "linux")
+test "only the first claim gets the name, until it closes" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("claim")
+        let place = test_place(name)?
+        defer test_forget(place)
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            assert system.Instance.claim()
+            provide { TestInstance(name.clone()) } {
+                assert !system.Instance.claim()
+                assert !system.Instance.claim()
+            }
+            assert system.Instance.claim()
+            assert test_run("stat", ["-c", "%a", "$place.lock"])? == "600" && test_run("stat", ["-c", "%a", "$place.sock"])? == "600"
+        }
+        assert !std.sys.Fs.exists("$place.sock")?
+        provide { TestInstance(name.clone()) } { assert system.Instance.claim() }
+    }
+}
+
+@target(os: "linux")
+test "a first process that crashed leaves the name free" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("crash")
+        let place = test_place(name)?
+        defer test_forget(place)
+        provide { TestInstance("unused") } {}
+        // What a crash leaves: both files, and nobody behind them.
+        let _ = test_run("python3", ["-c", "import socket, sys; open(sys.argv[1] + '.lock', 'w'); socket.socket(socket.AF_UNIX).bind(sys.argv[1] + '.sock')", place.clone()])?
+        assert std.sys.Fs.exists("$place.sock")?
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            provide { TestInstance(name.clone()) } { assert !system.Instance.claim() && system.Instance.forward("hello") }
+            assert system.Instance.received() == ["hello"]
+        }
+    }
+}
+
+@target(os: "linux")
+test "messages arrive once, in order and unchanged" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("forward")
+        defer test_forget(test_place(name) ?? "")
+        let longest = "ü".repeat(system.MAX_MESSAGE / 2)
+        assert longest.len() == system.MAX_MESSAGE
+        let texts: Vec<str> = ["https://a/f?q=1", "", "Grüße, 日本 🎬\r\n\0end", longest]
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            assert system.Instance.received().is_empty()
+            provide { TestInstance(name.clone()) } {
+                for text in texts { assert system.Instance.forward(text) }
+                assert !system.Instance.forward("x".repeat(system.MAX_MESSAGE + 1))
+                assert system.Instance.received().is_empty()
+            }
+            assert system.Instance.received() == texts
+            assert system.Instance.received().is_empty()
+        }
+    }
+}
+
+@target(os: "linux")
+test "the first process keeps 64 messages and refuses more" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("bound")
+        defer test_forget(test_place(name) ?? "")
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            for i in 0..system.MAX_WAITING { assert system.Instance.forward("message $i") }
+            assert !system.Instance.forward("too many")
+            let got = system.Instance.received()
+            assert got.len() == system.MAX_WAITING
+            for i in 0..got.len() { assert got[i] == "message $i" }
+            assert system.Instance.forward("again")
+            assert system.Instance.received() == ["again"]
+            // The layer frees what nobody read.
+            assert system.Instance.forward("unread")
+        }
+    }
+}
+
+@target(os: "linux")
+test "without a first process a forward gives up after two seconds" {
+    provide { std.sys.Host, Native } {
+        provide { TestInstance(test_name("nobody")) } {
+            let started = std.sys.Clock.now()
+            assert !system.Instance.forward("x")
+            let spent = std.sys.Clock.now() - started
+            assert spent >= 1900 * TEST_MS
+            assert spent < 2500 * TEST_MS
+        }
+    }
+}
+
+priv const TEST_CLIENT: str = r#"
+import socket, struct, sys
+for part in sys.argv[2:]:
+    client = socket.socket(socket.AF_UNIX)
+    client.connect(sys.argv[1] + ".sock")
+    client.settimeout(3)
+    client.sendall(bytes.fromhex(part))
+    print(client.recv(1).hex() or "closed")
+"#
+
+@target(os: "linux")
+test "a client that breaks the protocol leaves nothing behind" {
+    provide { std.sys.Host, Native } {
+        let name = test_name("broken")
+        let place = test_place(name)?
+        defer test_forget(place)
+        provide { TestInstance(name.clone()) } {
+            assert system.Instance.claim()
+            // Another process with a good message. Then a length over the limit, bytes that are not UTF-8, half a
+            // message, and silence.
+            let answers = test_run("python3", ["-c", TEST_CLIENT.clone(), place.clone(), "03000000c3bc21", "01800000", "02000000fffe", "0900000041", ""])?
+            assert answers.lines() == ["01", "closed", "closed", "closed", "closed"]
+            assert system.Instance.received() == ["ü!"]
+            assert system.Instance.forward("still here")
+            assert system.Instance.received() == ["still here"]
+        }
+    }
+}
+
+@target(os: "linux")
+test "the folders come from the environment, and a relative one does not count" {
+    provide { std.sys.Host, Native, Folders } {
+        let own = system.Folders.program() ?? ""
+        assert own.starts_with("/") && std.sys.Fs.exists(own)?
+        for dir in [system.Folders.downloads() ?? "", system.Folders.local_app_data() ?? ""] { assert dir.starts_with("/") }
+    }
+}
+
+@target(os: "linux")
+test "the Downloads folder is the one of user-dirs.dirs" {
+    provide { std.sys.MemFs, Native, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/eva"), ("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "/conf")])?), Folders } {
+        assert system.Folders.local_app_data() == .Some("/home/eva/.local/share")
+        // Without a list, and made at once for the first download.
+        assert system.Folders.downloads() == .Some("/home/eva/Downloads") && std.sys.Fs.exists("/home/eva/Downloads")?
+        std.sys.Fs.make_dir_all("/conf")?
+        std.sys.write_text("/conf/user-dirs.dirs", "# comment\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Téléchargements\"\n")?
+        assert system.Folders.downloads() == .Some("/home/eva/Téléchargements")
+    }
+    provide { std.sys.MemFs, Native, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/eva"), ("XDG_DATA_HOME", "/data")])?), Folders } {
+        assert system.Folders.local_app_data() == .Some("/data")
+    }
+}
+
+test "a line of user-dirs.dirs reads as xdg-user-dir reads it" {
+    let good: Vec<(str, str)> = [
+        ("\"/mnt/big disk/dl\"", "/mnt/big disk/dl")
+        ("\"$$HOME/a \\\"b\\\" \\$$c\"", "/h/a \"b\" $$c")
+        ("\"$$HOME/\"", "/h")
+        ("\"$$HOME\"", "/h")
+        ("\"/x/\" # note", "/x")
+    ]
+    for (value, path) in good { assert lnx_user_dir("  XDG_DOWNLOAD_DIR = $value\r\n", "XDG_DOWNLOAD_DIR", "/h") == .Some(path.clone()) }
+    for bad in ["", "/x", "\"x\"", "\"/x", "\"$$HOMER/x\"", "\"\"", "\""] {
+        assert lnx_user_dir("XDG_DOWNLOAD_DIR=$bad", "XDG_DOWNLOAD_DIR", "/h") is .None
+    }
+    assert lnx_user_dir("XDG_DOWNLOAD_DIR=\"/a\"\nXDG_DOWNLOAD_DIR=\"/b\"\n#XDG_DOWNLOAD_DIR=\"/c\"", "XDG_DOWNLOAD_DIR", "/h") == .Some("/b")
+}
+
+@target(os: "linux")
+test "SHA-256 matches known values" {
+    provide { std.sys.Host, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let stop = std.sync.Atomic.new(false)
+        let path = dir.join("Añó 🎬.bin")?
+        std.sys.write_text(path, "")?
+        assert system.Digest.sha256(path, stop)? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        std.sys.write_text(path, "abc")?
+        assert system.Digest.sha256(path, stop)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        // Byte i is i % 251, as in the test for Windows.
+        let bytes = Vec.with_capacity<u8>(3 * TEST_MIB + 1)
+        for i in 0..3 * TEST_MIB + 1 { bytes.push((i % 251).to_u8()) }
+        std.sys.Fs.write(path, bytes)?
+        assert system.Digest.sha256(path, stop)? == "fc66cb381d8de4396b685896bfef3b1811ca920b052873bea5227a354fd64f37"
+    }
+}
+
+@target(os: "linux")
+test "a hash fails for a missing file, a folder, a pipe and a stop" {
+    provide { std.sys.Host, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let stop = std.sync.Atomic.new(false)
+        let path = dir.join("a.bin")?
+        assert (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.NotFound { path: path.clone() })
+        assert (try system.Digest.sha256(dir.path(), stop)) == .Err(system.DigestError.Denied { path: dir.path().clone() })
+        assert (try system.Digest.sha256("a\0b", stop)).is_err()
+        let pipe = dir.join("pipe")?
+        let _ = test_run("mkfifo", [pipe.clone()])?
+        assert (try system.Digest.sha256(pipe, stop)) == .Err(system.DigestError.Io { detail: "$pipe: Invalid argument (system error 22)" })
+        std.sys.write_text(path, "abc")?
+        stop.store(true, .Release)
+        assert (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.Stopped)
+    }
+}
+
+priv fn test_hash_until_stopped(path: str, stop: std.sync.Atomic<bool>, started: std.sync.Atomic<bool>) -> bool
+    needs { system.Digest } {
+    started.store(true, .Release)
+    (try system.Digest.sha256(path, stop)) == .Err(system.DigestError.Stopped)
+}
+
+@target(os: "linux")
+test "a stop ends a hash that runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Digest } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("big.bin")?
+        // 32 GiB without data on the disk: far more than a hash gets through before the stop.
+        let _ = test_run("truncate", ["-s", "32G", path.clone()])?
+        let stop = std.sync.Atomic.new(false)
+        let started = std.sync.Atomic.new(false)
+        scope {
+            let hash = fork { test_hash_until_stopped(path, stop, started) }
+            while !started.load(.Acquire) {}
+            test_rest(50)
+            let from = std.sys.Clock.now()
+            stop.store(true, .Release)
+            let stopped = std.tasks.Task.join_ok(move hash)
+            let spent = std.sys.Clock.now() - from
+            assert stopped
+            assert spent < 500 * TEST_MS
+        }
+    }
+}
+
+/// An attribute of a file, or an empty text.
+priv fn test_attribute(path: str, name: str) -> str needs { Native } {
+    let text = std.bytes.Bytes.zeroed(4096)
+    let len: u64 = 0
+    if Native.test_attribute(path, name, mut text.slice_mut(0, 4096), mut len) != 0 { return "" }
+    text.truncate(len)
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+@target(os: "linux")
+test "the mark is two attributes and leaves the content alone" {
+    provide { std.sys.Host, Native, WebMark } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let path = dir.join("Añó.zip")?
+        let (origin, referrer) = ("user.xdg.origin.url", "user.xdg.referrer.url")
+        std.sys.write_text(path, "content")?
+        assert system.WebMark.mark(path, "https://user:pass@a.example:8443/f?mail=x@y#z", "http://user@b.example")
+        assert test_attribute(path, origin) == "https://a.example:8443/f?mail=x@y#z"
+        assert test_attribute(path, referrer) == "http://b.example"
+        assert system.WebMark.mark(path, "https://a/f", "")
+        assert test_attribute(path, origin) == "https://a/f" && test_attribute(path, referrer) == ""
+        assert system.WebMark.mark(path, "https://a/\r\nb", "https://a/\nb") && test_attribute(path, origin) == ""
+        assert std.sys.Fs.read_text(path)? == "content"
+        assert !system.WebMark.mark(dir.join("none.zip")?, "https://a/f", "") && !system.WebMark.mark("", "https://a/f", "")
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+// The key and IV of NIST SP 800-38A. The messages below are from OpenSSL.
+priv const TEST_KEY: str = "2b7e151628aed2a6abf7158809cf4f3c"
+priv const TEST_IV: str = "000102030405060708090a0b0c0d0e0f"
+priv const TEST_EMPTY: str = "c84af0b613435d5d9182801a9bd9320b"
+
+priv fn test_block(hex: str) -> [u8; 16] fails { std.Malformed } {
+    let out: [u8; 16] = [0; 16]
+    let bytes = std.enc.hex_decode_vec(hex)?
+    for i in 0u64..16 { out[i] = bytes[i] }
+    out
+}
+
+@target(os: "linux")
+test "AES-128-CBC opens what OpenSSL made" {
+    provide { Native, Cipher } {
+        let key = test_block(TEST_KEY)?
+        let iv = test_block(TEST_IV)?
+        let text = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec("d34fd3d41fb30d31fe0599b234fc5ffd1263f0bffd7f92b47af6d83819a7085b")?)
+        assert system.Cipher.decrypt_cbc(key, iv, mut text)
+        assert text.to_str()? == "the open stream 🎬"
+        let empty = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(TEST_EMPTY)?)
+        assert system.Cipher.decrypt_cbc(key, iv, mut empty)
+        assert empty.is_empty()
+        // The caller's key and IV stay as they were.
+        assert key == test_block(TEST_KEY)? && iv == test_block(TEST_IV)?
+    }
+}
+
+@target(os: "linux")
+test "a wrong length or a wrong padding is refused" {
+    provide { Native, Cipher } {
+        let key = test_block(TEST_KEY)?
+        for len in [0u64, 1, 15, 17, 31] {
+            let data = std.bytes.Bytes.zeroed(len)
+            assert !system.Cipher.decrypt_cbc(key, test_block(TEST_IV)?, mut data)
+        }
+        // A change in the IV changes the same bits of the first block, which here is padding only: 16 times 16.
+        let cases = [(15u64, 0x10u8, false), (15, 0x01, false), (15, 0x30, false), (0, 0x01, false), (15, 0x11, true)]
+        for (at, bits, good) in cases {
+            let iv = test_block(TEST_IV)?
+            iv[at] = iv[at] ^ bits
+            let data = std.bytes.Bytes.from_vec(std.enc.hex_decode_vec(TEST_EMPTY)?)
+            assert system.Cipher.decrypt_cbc(key, iv, mut data) == good
+            if good { assert data.len() == 15 }
+        }
+    }
+}
+
+@target(os: "linux")
+test "10 MiB from the program openssl come back unchanged" {
+    provide { std.sys.Host, Native, Cipher } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
+        defer dir.close_quiet()
+        let plain = dir.join("plain")?
+        let sealed = dir.join("sealed")?
+        let script = "head -c 10485760 /dev/urandom > \"$$1\" && openssl enc -aes-128-cbc -K $TEST_KEY -iv $TEST_IV -in \"$$1\" -out \"$$2\""
+        let _ = test_run("sh", ["-c", script, "sh", plain.clone(), sealed.clone()])?
+        let data = std.bytes.Bytes.from_vec(std.sys.Fs.read(sealed)?)
+        assert data.len() == 10 * TEST_MIB + 16
+        assert system.Cipher.decrypt_cbc(test_block(TEST_KEY)?, test_block(TEST_IV)?, mut data)
+        assert data.view_of() == std.sys.Fs.read(plain)?.view_of()
+    }
+}
+
+@target(os: "linux")
+test "the launcher starts a program that has nothing from us and no parent" {
+    provide { std.sys.Host, Native, Launcher } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-launch")?
+        defer dir.close_quiet()
+        let tool = dir.join("tool ü")?
+        let out = dir.join("out")?
+        std.sys.write_text(tool, "#!/bin/sh\necho \"$$(pwd)|$$1|$$2|$$(ls /proc/self/fd | wc -l)|$$(ps -o ppid= -p $$$$)|$$(ps -o sid= -p $$$$)|$$(readlink /proc/$$$$/fd/1)\" > \"$$3.part\"\nmv \"$$3.part\" \"$$3\"\n")?
+        assert !system.Launcher.start(tool, [])
+        let _ = test_run("chmod", ["+x", tool.clone()])?
+        assert system.Launcher.start(tool, ["a b", "", out.clone()])
+        let ours = test_run("ps", ["-o", "sid=", "-p", "${std.sys.Process.pid()}"])?
+        let said = test_wait_text(out).trim().split("|")
+        assert said.len() == 7 && said[0] == dir.path() && said[1] == "a b" && said[2] == ""
+        // The three standard ones, and the one with which `ls` reads the folder.
+        assert said[3] == "4"
+        assert said[4].trim() != "${std.sys.Process.pid()}" && said[5].trim() != ours && said[6] == "/dev/null"
+        for path in ["", "sh", "./sh", "/bin", "/etc/passwd", "/no/such/program", "/bin/\0sh"] { assert !system.Launcher.start(path, []) }
+        assert !system.Launcher.start("/bin/true", ["a\0b"])
+    }
+}
+
+/// Waits up to 10 s until the file has text.
+priv fn test_wait_text(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !text.is_empty() { return text }
+        test_rest(10)
+    }
+    ""
+}
+
+@target(os: "linux")
+test "the start with the desktop is an entry that a desktop can turn off" {
+    provide { std.sys.MemFs, Native, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h")])?), Startup } {
+        let file = "/h/.config/autostart/blood-dm.desktop"
+        assert !system.Startup.is_on() && system.Startup.turn(false)
+        assert system.Startup.turn(true) && system.Startup.is_on()
+        let entry = std.sys.Fs.read_text(file)?
+        assert entry.contains("\nExec=\"${lnx_own() ?? ""}\" --tray\n")
+        for off in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+            std.sys.write_text(file, "$entry$off\n")?
+            assert !system.Startup.is_on()
+            assert system.Startup.turn(true) && system.Startup.is_on()
+        }
+        std.sys.write_text(file, "$entry[Other]\nHidden=true\n")?
+        assert system.Startup.is_on()
+        std.sys.write_text(file, "[Desktop Entry]\nExec=\"/opt/other/blood-dm\" --tray\n")?
+        assert !system.Startup.is_on()
+        assert system.Startup.turn(false) && !std.sys.Fs.exists(file)?
+    }
+}
+
+test "the command line of an entry has its own rules for quotes" {
+    assert lnx_exec("/a b/blood-dm") == .Some("\"/a b/blood-dm\" --tray")
+    assert lnx_exec("/ü/$$x`\"") == .Some("\"/ü/\\\\$$x\\\\`\\\\\"\" --tray")
+    assert lnx_exec("/100%/a\\b") == .Some("\"/100%%/a\\\\\\\\b\" --tray")
+    assert lnx_exec("/a\nb") is .None
+}

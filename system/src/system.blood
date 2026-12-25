@@ -55,6 +55,19 @@ pub service WebMark {
     fn mark(path: str, url: str, referrer: str) -> bool;
 }
 
+/// Cuts `user:password@` out of a URL.
+pub fn without_login(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let host = from
+    for at in from..url.len() {
+        let b = url.byte(at)
+        // Browsers take a backslash for a slash.
+        if b == '/' || b == '\\' || b == '?' || b == '#' { break }
+        if b == '@' { host = at + 1 }
+    }
+    "${url[..from]}${url[host..]}"
+}
+
 /// For open HLS `AES-128` only, where the server gives the key to everybody.
 pub shareable service Cipher {
     /// Decrypts a whole AES-128-CBC message in place and cuts its PKCS#7 padding off. `false`: the length is not a

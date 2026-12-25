@@ -1,0 +1,77 @@
+namespace system.linux
+
+priv const LNX_AUTOSTART: str = "autostart/blood-dm.desktop"
+
+/// `Startup` over an entry in the autostart folder of the user, which every desktop reads.
+pub layer Startup: system.Startup needs { Native, std.sys.Env, std.sys.Fs } {
+    fn is_on() -> bool { lnx_startup_is_on() }
+    fn turn(on: bool) -> bool { lnx_startup_turn(on) }
+}
+
+priv fn lnx_startup_file() -> Option<str> needs { Native, std.sys.Env } {
+    .Some(std.path.join(lnx_base("XDG_CONFIG_HOME", ".config")?, LNX_AUTOSTART))
+}
+
+/// The command line of an entry. Inside the quotes `"`, `` ` ``, `$` and `\` need a backslash, and then each
+/// backslash is doubled once more, as in all texts of such a file. A percent sign would name a file or a link.
+/// `.None` when the path cannot stand in one line.
+priv fn lnx_exec(path: str) -> Option<str> {
+    let line = std.bytes.Bytes.new()
+    line.push_byte('"')
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < ' ' || b == 127 { return .None }
+        match b {
+            '"' | '`' | '$' => line.push_str("\\\\")
+            '\\' => line.push_str("\\\\\\")
+            '%' => line.push_byte('%')
+            _ => {}
+        }
+        line.push_byte(b)
+    }
+    line.push_str("\" --tray")
+    .Some(std.bytes.Bytes.into_str_lossy(move line))
+}
+
+/// The value of `key` in the group `[Desktop Entry]`. The first one counts.
+priv fn lnx_entry_value(text: str, key: str) -> Option<str> {
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("[") {
+            inside = line.trim() == "[Desktop Entry]"
+            continue
+        }
+        if !inside { continue }
+        let at = line.find("=") ?? continue
+        if line[..at].trim() == key { return .Some(line[at + 1..].trim()) }
+    }
+    .None
+}
+
+/// The entry is there, starts this copy of the program, and no desktop has turned it off. GNOME and KDE write their
+/// own switches into it.
+priv fn lnx_startup_is_on() -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(file) = lnx_startup_file() else { return false }
+    let .Some(own) = lnx_own() else { return false }
+    let text = std.sys.Fs.read_text(file) ?? return false
+    let ours = lnx_exec(own)
+    ours.is_some() && lnx_entry_value(text, "Exec") == ours && lnx_entry_value(text, "Hidden") != .Some("true") &&
+        lnx_entry_value(text, "X-GNOME-Autostart-enabled") != .Some("false")
+}
+
+priv fn lnx_startup_turn(on: bool) -> bool needs { Native, std.sys.Env, std.sys.Fs } {
+    let .Some(file) = lnx_startup_file() else { return false }
+    if !on {
+        // An entry that is not there counts as removed.
+        if !(std.sys.Fs.exists(file) ?? true) { return true }
+        return (try std.sys.Fs.remove(file)).is_ok()
+    }
+    let .Some(own) = lnx_own() else { return false }
+    let .Some(line) = lnx_exec(own) else { return false }
+    let entry = "[Desktop Entry]\nType=Application\nName=blood-dm\nComment=Download manager\nExec=$line\nIcon=blood-dm\nTerminal=false\n"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+        std.sys.write_text(file, entry)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
