@@ -1,0 +1,206 @@
+namespace power
+
+priv const HAS_ALL: u32 = 7
+
+/// Sends one line to `tools/linux/fake_desktop.py` and gives the answer.
+priv fn test_ask(mut desk: std.sys.IoChild, line: str) -> str {
+    let text = std.bytes.Bytes.new()
+    try {
+        if !line.is_empty() { desk.write_all("$line\n")? }
+        while !text.view_of().ends_with("\n") {
+            if desk.read_stdout_within(mut text, 10_000 * TEST_MS)? == 0 { break }
+        }
+    } catch { std.sys.IoError { kind, .. } => return "the desktop is gone: ${kind.message()}" }
+    std.bytes.Bytes.into_str_lossy(move text).trim()
+}
+
+/// Starts a private bus with the parts of a desktop in `roles`. Both buses of the next `open` are this one.
+priv fn test_desk(roles: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process, LinuxNative } fails { std.sys.IoError } {
+    let command = std.sys.command("python3")
+    command.args = ["tools/linux/fake_desktop.py"]
+    for role in roles { command.args.push(role.clone()) }
+    let desk = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let address = test_ask(mut desk, "")
+    LinuxNative.test_buses(address, address)
+    desk
+}
+
+/// Waits up to three seconds until the desktop answers `line` with `wanted`.
+priv fn test_until(mut desk: std.sys.IoChild, line: str, wanted: str) -> bool needs { std.sys.Clock } {
+    for _ in 0..300 {
+        if test_ask(mut desk, line) == wanted { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Waits up to three seconds until the locks are as wanted.
+priv fn test_state(power: u64, wanted: u32) -> bool needs { LinuxNative, std.sys.Clock } {
+    for _ in 0..300 {
+        if LinuxNative.state(power) == wanted { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Time for something that must not happen.
+priv fn test_wait_for_nothing() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(100)) }
+
+priv fn test_suspending(wanted: bool) -> bool needs { Power, std.sys.Clock } {
+    for _ in 0..300 {
+        if Power.suspending() == wanted { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@target(os: "linux")
+test "a hold takes the locks once and the last release gives them back" {
+    provide { std.sys.Host, LinuxNative } {
+        let desk = test_desk(["login", "power"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Linux } {
+            let power = LinuxNative.latest()
+            assert power != 0 && LinuxNative.state(power) == 0
+            Power.hold()
+            assert test_state(power, HAS_ALL)
+            Power.hold()
+            Power.release()
+            assert test_ask(mut desk, "locks") == "idle:block sleep:delay"
+            assert test_ask(mut desk, "log") == "login sleep blood-dm Downloading files delay | login idle blood-dm Downloading files block | power + blood-dm Downloading files"
+            Power.release()
+            assert test_state(power, 0) && test_until(mut desk, "locks", "none")
+            assert test_ask(mut desk, "log") == "power - 7"
+            // The extra release must not eat the next hold.
+            Power.release()
+            Power.hold()
+            assert test_state(power, HAS_ALL)
+        }
+        // The locks go with the layer.
+        assert test_until(mut desk, "locks", "none")
+    }
+}
+
+@target(os: "linux")
+test "GNOME gets its own request, which leaves the suspend by hand alone" {
+    provide { std.sys.Host, LinuxNative } {
+        let desk = test_desk(["login", "session"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Linux } {
+            Power.hold()
+            assert test_state(LinuxNative.latest(), HAS_ALL)
+            assert test_ask(mut desk, "log").ends_with("session + blood-dm 0 Downloading files 8")
+            Power.release()
+            assert test_state(LinuxNative.latest(), 0)
+            assert test_until(mut desk, "log", "session - 9")
+        }
+    }
+}
+
+@target(os: "linux")
+test "a suspend of Linux waits for the answer, and the lock comes back after it" {
+    provide { std.sys.Host, LinuxNative } {
+        let desk = test_desk(["login"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Linux } {
+            Power.hold()
+            assert test_until(mut desk, "locks", "idle:block sleep:delay")
+            // An answer from before the suspend must not count.
+            Power.suspend_done()
+            for _ in 0..2 {
+                assert test_ask(mut desk, "sleep 1") == "ok" && test_suspending(true)
+                test_wait_for_nothing()
+                assert test_ask(mut desk, "locks") == "idle:block sleep:delay"
+                Power.suspend_done()
+                assert !Power.suspending() && test_until(mut desk, "locks", "idle:block")
+                assert test_ask(mut desk, "sleep 0") == "ok"
+                assert test_until(mut desk, "locks", "idle:block sleep:delay")
+            }
+            // A resume without an answer clears the flag.
+            assert test_ask(mut desk, "sleep 1") == "ok" && test_suspending(true)
+            assert test_ask(mut desk, "sleep 0") == "ok" && test_suspending(false)
+            Power.release()
+            assert test_until(mut desk, "locks", "none")
+            assert test_ask(mut desk, "sleep 1") == "ok"
+            test_wait_for_nothing()
+            assert !Power.suspending()
+        }
+    }
+}
+
+@target(os: "linux")
+test "without a bus everything goes on, and a bus that ends does no harm" {
+    provide { std.sys.Host, LinuxNative } {
+        LinuxNative.test_buses("", "unix:path=/nowhere/bus")
+        provide { Linux } {
+            let from = std.sys.Clock.now()
+            Power.hold()
+            assert !Power.suspending()
+            Power.suspend_done()
+            Power.release()
+            assert std.sys.Clock.now() - from < 50 * TEST_MS
+        }
+        let desk = test_desk(["login", "power"])?
+        provide { Linux } {
+            Power.hold()
+            let held = test_state(LinuxNative.latest(), HAS_ALL)
+            let asleep = test_ask(mut desk, "sleep 1") == "ok" && test_suspending(true)
+            std.sys.IoChild.abort(move desk)
+            assert held && asleep
+            // Nobody would say that the PC is awake again.
+            assert test_suspending(false)
+            Power.release()
+        }
+        for _ in 0..3 { provide { Linux } { Power.hold() } }
+        let before = LinuxNative.fd_count()
+        for _ in 0..50 { provide { Linux } { Power.hold() } }
+        // Other tests of this process may run at the same time.
+        assert LinuxNative.fd_count() < before + 50
+    }
+}
+
+@target(os: "linux")
+test "without a context every call on Linux does nothing" {
+    provide { LinuxNative } {
+        LinuxNative.hold(0)
+        LinuxNative.release(0)
+        LinuxNative.suspend_done(0)
+        assert LinuxNative.suspending(0) == 0 && LinuxNative.state(0) == 0
+        LinuxNative.close(0)
+    }
+}
+
+/// Writes the files of one power supply, each as "name=value".
+priv fn test_supply(root: str, name: str, files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/$name")?
+    for file in files {
+        let at = file.find("=") ?? 0
+        std.sys.write_text("$root/$name/${file[..at]}", "${file[at + 1..]}\n")?
+    }
+}
+
+@target(os: "linux")
+test "only the battery of the PC counts" {
+    provide { std.sys.Host, LinuxNative } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-power")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        assert LinuxNative.battery_in("$root/none") == 0 && LinuxNative.battery_in(root) == 0
+        test_supply(root, "hidpp_battery_0", ["type=Battery", "scope=Device", "status=Discharging"])?
+        assert LinuxNative.battery_in(root) == 0
+        test_supply(root, "BAT0", ["type=Battery", "status=Full"])?
+        assert LinuxNative.battery_in(root) == 0
+        test_supply(root, "BAT0", ["type=Battery", "scope=System", "status=Discharging"])?
+        assert LinuxNative.battery_in(root) == 1
+        test_supply(root, "AC", ["type=Mains", "online=1"])?
+        assert LinuxNative.battery_in(root) == 0
+        // A battery that is held at a level says "Not charging" without the plug too.
+        test_supply(root, "AC", ["type=Mains", "online=0"])?
+        test_supply(root, "BAT0", ["type=Battery", "status=Not charging"])?
+        assert LinuxNative.battery_in(root) == 1
+        test_supply(root, "ucsi-source-psy-1", ["type=USB", "online=1"])?
+        assert LinuxNative.battery_in(root) == 0
+        assert LinuxNative.on_battery() == LinuxNative.battery_in("/sys/class/power_supply")
+    }
+}
