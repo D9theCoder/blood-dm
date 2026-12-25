@@ -153,14 +153,14 @@ test "the picker gets every format with its container, codecs, size and sound" {
     let p = probe_answer(.Some(offer), queue.Tools {}, "")
     assert p.can_merge && p.status == "ready"
     assert p.videos == [
-        ipc.Format { id: "v-2160-9000--v0", height: 2160, frame_rate: 60.0, ext: "mp4", codecs: "av01.0.12M.10", size_bytes: .Some(1_200_000_000) }
-        ipc.Format { id: "v-720-1500--v1", height: 720, frame_rate: 30.0, ext: "webm", codecs: "vp9", size_bytes: .Some(48_000_000) }
-        ipc.Format { id: "v-360-500--v2", height: 360, ext: "mp4", codecs: "avc1.42001E,mp4a.40.2", size_bytes: .Some(15_000_000), sound: true }
+        ipc.Format { id: "v-2160-9000--v0", height: 2160, frame_rate: 60.0, ext: "mp4", codecs: "av01.0.12M.10", bandwidth: 9000, size_bytes: .Some(1_200_000_000) }
+        ipc.Format { id: "v-720-1500--v1", height: 720, frame_rate: 30.0, ext: "webm", codecs: "vp9", bandwidth: 1500, size_bytes: .Some(48_000_000) }
+        ipc.Format { id: "v-360-500--v2", height: 360, ext: "mp4", codecs: "avc1.42001E,mp4a.40.2", bandwidth: 500, size_bytes: .Some(15_000_000), sound: true }
     ]
     assert p.sounds == [
-        ipc.Format { id: "a-0-130-en-a0", ext: "webm", codecs: "opus", size_bytes: .Some(5_000_000), language: "English" }
-        ipc.Format { id: "a-0-128-de-a1", ext: "m4a", codecs: "mp4a.40.2", size_bytes: .Some(5_100_000), language: "German" }
-        ipc.Format { id: "a-0-64--a2", ext: "webm", codecs: "opus", language: "Commentary" }
+        ipc.Format { id: "a-0-130-en-a0", ext: "webm", codecs: "opus", bandwidth: 130, size_bytes: .Some(5_000_000), language: "English" }
+        ipc.Format { id: "a-0-128-de-a1", ext: "m4a", codecs: "mp4a.40.2", bandwidth: 128, size_bytes: .Some(5_100_000), language: "German" }
+        ipc.Format { id: "a-0-64--a2", ext: "webm", codecs: "opus", bandwidth: 64, language: "Commentary" }
     ]
     // The older list keeps one row for each picture and one for each language that the add dialog knows.
     assert shown(p) == ["0 2160p60 mp4 1200000000", "1 720p mp4 53000000", "2 360p mp4 15000000", "3 Audio, English m4a 5000000", "4 Audio, German m4a 5100000", "5 Audio, Commentary m4a 0"]

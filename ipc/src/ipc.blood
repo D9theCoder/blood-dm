@@ -92,6 +92,8 @@ pub struct Format {
     pub ext: str = ""
     /// Codec names as yt-dlp writes them; the picture codec first when both are in the stream.
     pub codecs: str = ""
+    /// Bits per second. 0 when nobody knows.
+    pub bandwidth: u64 = 0
     /// Mostly a guess.
     pub size_bytes: Option<u64> = .None
     /// A picture whose sound is inside the same stream.

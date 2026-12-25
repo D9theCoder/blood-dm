@@ -54,13 +54,13 @@ priv fn film_answer(url: str, title: str, source: film.Source, videos: [film.Ver
     for v in videos {
         out.videos.push(ipc.Format {
             id: format_name("v", v), height: v.pick.height, frame_rate: v.frame_rate, ext: v.ext.clone(), codecs: v.codecs.clone()
-            size_bytes: v.size, sound: v.has_sound, language: ""
+            bandwidth: v.pick.bandwidth, size_bytes: v.size, sound: v.has_sound, language: ""
         })
     }
     for s in sounds {
         out.sounds.push(ipc.Format {
             id: format_name("a", s), height: 0, frame_rate: 0.0, ext: s.ext.clone(), codecs: s.codecs.clone()
-            size_bytes: s.size, sound: false, language: sound_language(s)
+            bandwidth: s.pick.bandwidth, size_bytes: s.size, sound: false, language: sound_language(s)
         })
     }
     // The older list: one row for each picture and one for each sound that an extension without the picker can show.
