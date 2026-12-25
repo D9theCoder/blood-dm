@@ -33,7 +33,7 @@ test "typing gives a preview at once, and Enter takes the line before it adds al
     assert send(mut m, .TakeBatchLine).len() == 14 && m.dialog == .None
     let _ = send(mut m, .AskBatch)
     let _ = send(mut m, .Pasted("https://h.example/a"))
-    assert batch_line_text(m.batch.found) == ("1 of them may be a web page. A page is saved as it is.", false)
+    assert batch_line_text(m.batch.found) == ("1 of them may be a web page. A page is not a file, so it is not downloaded.", false)
     let _ = send(mut m, .EmptyBatch)
     assert m.batch == BatchForm {} && send(mut m, .ConfirmBatch).is_empty()
 }

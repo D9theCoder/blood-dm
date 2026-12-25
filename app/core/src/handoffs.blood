@@ -1,0 +1,176 @@
+namespace app.core
+
+/// How long the browser waits for the look at a link. After that, what it knows itself is enough.
+const LOOK_NS: u64 = 4_000_000_000
+/// How long the browser can still ask about a handoff that is decided.
+const KEEP_NS: u64 = 600_000_000_000
+
+/// A download of the browser on its way into the queue. The worker has it, because its headers can hold cookies.
+priv struct Handed {
+    no: u64
+    what: ipc.Takeover
+    begun_ns: u64
+    /// The address that is looked at now, which is the last one of the browser in the second try.
+    url: str
+    headers: Vec<engine.Header>
+    second: bool = false
+    /// Its link works, and the user decides.
+    open: bool = false
+    /// The app looks at its link.
+    looking: bool = true
+    film: bool = false
+    id: Option<i64> = .None
+    over_ns: u64 = 0
+}
+
+priv fn begin_handoff(mut w: Worker, no: u64, what: ipc.Takeover) needs { queue.Services } {
+    w.handed.push(Handed { no, url: what.url.clone(), headers: what.headers.clone(), what: what.clone(), begun_ns: w.now })
+    let _ = w.q.verify(w.now, what.url, what.headers, what.page_url)
+}
+
+/// Goes on with every handoff whose link has an answer. Returns whether the list of downloads changed.
+priv fn handoffs_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let added = false
+    for i in 0..w.handed.len() {
+        if !w.handed[i].looking { continue }
+        let offer = w.q.verify(w.now, w.handed[i].url, w.handed[i].headers, w.handed[i].what.page_url)
+        if offer is .None {
+            if w.now.saturating_sub(w.handed[i].begun_ns) < LOOK_NS { continue }
+            w.q.forget_verify(w.handed[i].url)
+        } else if !gives_file(offer, w.handed[i].what.size_bytes) {
+            if !w.handed[i].second && !w.handed[i].what.final_url.is_empty() {
+                w.handed[i].second = true
+                w.handed[i].url = w.handed[i].what.final_url.clone()
+                w.handed[i].headers = w.handed[i].what.final_headers.clone()
+                let _ = w.q.verify(w.now, w.handed[i].url, w.handed[i].headers, w.handed[i].what.page_url)
+                continue
+            }
+            end_handoff(mut w, i)
+            let no = w.handed[i].no
+            mail.with({ mut m => m.refuse_handoff(no) })
+            continue
+        }
+        w.handed[i].looking = false
+        if accept_handoff(mut w, mut s, mail, i, offer)? { added = true }
+    }
+    let now = w.now
+    for h in w.handed {
+        if h.over_ns > 0 && now.saturating_sub(h.over_ns) >= KEEP_NS { mail.with({ mut m => m.forget_handoff(h.no) }) }
+    }
+    w.handed.retain({ h => h.over_ns == 0 || now.saturating_sub(h.over_ns) < KEEP_NS })
+    added
+}
+
+/// Nothing of it but its number and its download is needed any more.
+priv fn end_handoff(mut w: Worker, i: u64) {
+    w.handed[i].looking = false
+    w.handed[i].open = false
+    w.handed[i].headers = []
+    w.handed[i].what = ipc.Takeover { url: "" }
+    w.handed[i].over_ns = std.num.max(w.now, 1)
+}
+
+/// `size`: what the browser gets. Another size is another file, such as an error in the place of the real one.
+priv fn gives_file(offer: Option<film.Offer>, size: Option<u64>) -> bool {
+    match offer {
+        .Some(.File { size: ours, .. }) => if ours is .Some(a) && size is .Some(b) { a == b } else { true }
+        .Some(.Film { .. }) => true
+        _ => false
+    }
+}
+
+/// The link gives the file here, or nobody knows it in time.
+priv fn accept_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64, offer: Option<film.Offer>) -> bool
+    needs { queue.Services } fails { bsqlite.Error } {
+    let h = w.handed[i]
+    let no = h.no
+    let arrival = arrival_of(h, offer)
+    w.handed[i].film = arrival.film
+    let what = handed_addition(w.handed[i], arrival.name, "")
+    // A fresh link for a download that waits for one needs no question.
+    let same = what.clone()
+    same.url = w.handed[i].what.url.clone()
+    let waiting = w.q.expired_for(what)
+    if waiting.is_none() { waiting = w.q.expired_for(same) }
+    if waiting is .Some(id) && continued(mut w, mut s, id, what)? {
+        w.handed[i].id = .Some(id)
+        end_handoff(mut w, i)
+        mail.with({ mut m => m.settle_handoff(no) })
+        return true
+    }
+    if w.confirm {
+        w.handed[i].open = true
+        mail.with({ mut m => m.show_arrival(arrival) })
+        return false
+    }
+    let added = try add_placed(mut w, mut s, what)
+    if added is .Ok(id) { w.handed[i].id = .Some(id) }
+    end_handoff(mut w, i)
+    if added.is_ok() { mail.with({ mut m => m.settle_handoff(no) }) } else { mail.with({ mut m => m.refuse_handoff(no) }) }
+    let _ = added?
+    true
+}
+
+/// What the window shows. The browser knows the name best, because it has the whole answer of the server.
+priv fn arrival_of(h: Handed, offer: Option<film.Offer>) -> Arrival {
+    let found = ""
+    let size = h.what.size_bytes
+    if offer is .Some(.File { name, size: ours, .. }) {
+        found = name.clone()
+        if ours.is_some() { size = ours }
+    }
+    if offer is .Some(.Film { name, .. }) {
+        let title = if name.is_empty() { h.what.file_name.clone() ?? "video" } else { name.clone() }
+        return Arrival { no: h.no, url: h.url.clone(), name: title, film: true }
+    }
+    if found.is_empty() { found = engine.answer_filename(.None, h.what.url, h.url, h.what.mime) }
+    let name = h.what.file_name.clone() ?? found.clone()
+    let ending = if engine.file_ending(found).is_empty() { engine.type_ending(h.what.mime) } else { engine.file_ending(found) }
+    if engine.file_ending(name).is_empty() && !ending.is_empty() { name = engine.sanitize_filename("$name.$ending") }
+    Arrival { no: h.no, url: h.url.clone(), name, size }
+}
+
+priv fn handed_addition(h: Handed, name: str, dir: str) -> queue.Addition {
+    queue.Addition {
+        url: h.url.clone()
+        dir: dir.clone()
+        name: if name.is_empty() { .None } else { .Some(name.clone()) }
+        headers: h.headers.clone()
+        page_url: h.what.page_url.clone()
+        film: if h.film { .Some(film.Plan {}) } else { .None }
+    }
+}
+
+priv fn carry_decision(mut w: Worker, mut s: store.Store, d: Decision) needs { queue.Services } fails { bsqlite.Error } {
+    let i = w.handed.find_index({ h => h.no == d.no && h.open }) ?? return
+    let what = handed_addition(w.handed[i], if d.name.is_empty() { "" } else { engine.sanitize_filename(d.name) }, d.dir)
+    end_handoff(mut w, i)
+    if d.choice == .Cancel { return }
+    what.paused = d.choice == .Later
+    w.handed[i].id = .Some(add_placed(mut w, mut s, what)?)
+}
+
+/// The browser keeps the download. `false`: nobody knows the number, or the file is complete.
+priv fn drop_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    if !mail.with({ mut m => m.handoff(no).is_some() }) { return false }
+    if w.handed.find_index({ h => h.no == no }) is .Some(i) {
+        if w.handed[i].looking { w.q.forget_verify(w.handed[i].url) }
+        if w.handed[i].id is .Some(id) && w.q.state(id).is_some() && !give_back(mut w, mut s, id)? { return false }
+        let _ = (try w.handed.remove(i)).is_ok()
+    }
+    mail.with({ mut m => m.drop_arrival(no) })
+    true
+}
+
+/// The app ends while the user has not decided yet. The browser has let these go, so they wait in the list for the next
+/// start and nothing is lost. The browser still has the others.
+priv fn keep_undecided(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) needs { queue.Services } fails { bsqlite.Error } {
+    for i in 0..w.handed.len() {
+        let no = w.handed[i].no
+        if !w.handed[i].open || !mail.with({ mut m => m.browser_let_go(no) }) { continue }
+        let what = handed_addition(w.handed[i], arrival_of(w.handed[i], .None).name, "")
+        what.paused = true
+        end_handoff(mut w, i)
+        w.handed[i].id = .Some(add_placed(mut w, mut s, what)?)
+    }
+}

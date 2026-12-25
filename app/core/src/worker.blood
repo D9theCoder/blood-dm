@@ -2,6 +2,10 @@ namespace app.core
 
 const PUBLISH_NS: u64 = 250_000_000
 const STEP_MS: u64 = 100
+/// While somebody waits for an answer, because a call does not wake the transport.
+const QUICK_STEP_MS: u64 = 10
+/// The browser mostly asks again within this time.
+const QUICK_NS: u64 = 1_000_000_000
 /// The longest sleep while there is nothing to do. The battery has no bell.
 const REST_NS: u64 = 1_000_000_000
 
@@ -32,6 +36,12 @@ priv struct Worker {
     /// Expired downloads that the browser started again, and what they had by then.
     again: Vec<(i64, u64)> = []
     browser: ipc.BrowserSettings = ipc.BrowserSettings {}
+    /// Downloads that the browser has begun, the oldest first.
+    handed: Vec<Handed> = []
+    /// Ask the user before a download of the browser starts.
+    confirm: bool = true
+    /// Of the last call.
+    called_ns: Option<u64> = .None
 }
 
 /// Lets the other tasks start. Calls into C keep their place in the task pool, so on a PC with one or two CPUs
@@ -113,17 +123,24 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
         m.show_settings(settings.clone())
         m.show_browser(browser.clone())
     })
-    Worker { q: move q, places: places.clone(), folder, battery, browser }
+    Worker { q: move q, places: places.clone(), folder, battery, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
 }
 
 priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
     needs { queue.Services, power.Power } {
     let work = mail.with({ mut m => m.take_work() })
-    let changed = !work.orders.is_empty() || !work.calls.is_empty()
+    let changed = !work.orders.is_empty() || !work.calls.is_empty() || !work.decisions.is_empty()
+    // After a rest the time is old, and everything that begins now would look late at once. An error comes again below.
+    if w.rested && changed && (try w.q.step(mut s, 0)) is .Ok(at) { w.now = at }
+    if !work.calls.is_empty() { w.called_ns = .Some(w.now) }
     let failure = carry_out(mut w, mut s, mail, bells, work)
-    let stepped = try w.q.step(mut s, if w.rested { 0 } else { STEP_MS })
+    let stepped = try w.q.step(mut s, if w.rested { 0 } else { step_ms(w) })
     match stepped {
         .Ok(at) => w.now = at
+        .Err(e) => failure = .Some("$e")
+    }
+    match try handoffs_turn(mut w, mut s, mail) {
+        .Ok(added) => if added { changed = true }
         .Err(e) => failure = .Some("$e")
     }
     if w.q.busy() != w.awake {
@@ -148,15 +165,23 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
     if changed || (still && !w.settled) || (!still && due) { publish(mut w, mail) }
 }
 
+/// How long the transport may sleep. The CPU has rest while nobody asks.
+priv fn step_ms(w: Worker) -> u64 {
+    let quick = w.q.asking() || w.handed.any({ h => h.looking }) || (w.called_ns is .Some(at) && w.now.saturating_sub(at) < QUICK_NS)
+    if quick { QUICK_STEP_MS } else { STEP_MS }
+}
+
 /// What the user asked for just before the window closed still counts.
 priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
     needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let last = mail.with({ mut m => m.close() })
     let _ = carry_out(mut w, mut s, mail, bells, last)
+    let kept = try keep_undecided(mut w, mut s, mail)
     let ended = try w.q.shutdown(mut s)
     if w.awake { power.Power.release() }
     w.awake = false
     publish(mut w, mail)
+    kept?
     ended?
 }
 
@@ -187,6 +212,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
             }
             continue
         }
+        if o is .Setting { key, value } && key == setting_key(CONFIRM_ROW) { w.confirm = value.trim() != "off" }
         if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
         let trouble = if o is .Add { url, dir, name, film, sha256 } {
             (try add_placed(mut w, mut s, queue.Addition { url: url.clone(), dir: dir.clone(), name: name.clone(), film: film.clone(), sha256: sha256.clone() })).err()
@@ -195,6 +221,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
         }
         if trouble is .Some(e) { failure = .Some("$e") }
     }
+    for d in work.decisions { if (try carry_decision(mut w, mut s, d)) is .Err(e) { failure = .Some("$e") } }
     for c in work.calls {
         let done = try grant(mut w, mut s, mail, c.wish)
         if done is .Err(e) { failure = .Some("$e") }
@@ -224,8 +251,13 @@ priv fn without_stroke(dir: str) -> str {
 
 priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
-        .Probe { what, title } => {
-            let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, false)
+        .TakeOver { no, what } => {
+            begin_handoff(mut w, no, what)
+            .Done { id: 0 }
+        }
+        .DropHandoff { no } => if drop_handoff(mut w, mut s, mail, no)? { .Done { id: 0 } } else { .Refused }
+        .Probe { what, title, background } => {
+            let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, background)
             .Probe { found: probe_answer(offer, w.q.tools(), title) }
         }
         .Add { what, format } if !format.is_empty() => {
@@ -246,18 +278,21 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             }
             .Done { id: 0 }
         }
-        .GiveBack { id } => {
-            let state = w.q.state(id) ?? return .Refused
-            if state.status == .Complete { return .Refused }
-            if had_before(w, id).is_some() {
-                // The browser takes only its own start back. What the user had before stays.
-                if state.status == .Queued || state.status == .Active { w.q.order(mut s, w.now, .Pause { id })? }
-                return .Done { id }
-            }
-            w.q.order(mut s, w.now, .Remove { id, delete_file: false })?
-            .Done { id }
-        }
+        .GiveBack { id } => if give_back(mut w, mut s, id)? { .Done { id } } else { .Refused }
     }
+}
+
+/// The browser keeps an unfinished download itself. `false`: unknown id, or complete.
+priv fn give_back(mut w: Worker, mut s: store.Store, id: i64) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let state = w.q.state(id) ?? return false
+    if state.status == .Complete { return false }
+    if had_before(w, id).is_some() {
+        // The browser takes only its own start back. What the user had before stays.
+        if state.status == .Queued || state.status == .Active { w.q.order(mut s, w.now, .Pause { id })? }
+        return true
+    }
+    w.q.order(mut s, w.now, .Remove { id, delete_file: false })?
+    true
 }
 
 priv fn continued(mut w: Worker, mut s: store.Store, id: i64, what: queue.Addition) -> bool

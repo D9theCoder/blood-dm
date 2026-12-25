@@ -5,7 +5,11 @@ pub enum Wish {
     /// `format`: one of the qualities in the answer to a `Probe`. Empty: whatever is best.
     Add { what: queue.Addition, format: str }
     /// What can be downloaded from this address? The window does not hear about it.
-    Probe { what: queue.Addition, title: str }
+    Probe { what: queue.Addition, title: str, background: bool }
+    /// A download that the browser has begun. Nobody waits for the answer, see `Mailbox.handoff`.
+    TakeOver { no: u64, what: ipc.Takeover }
+    /// The browser keeps the download of this handoff.
+    DropHandoff { no: u64 }
     /// A fresh link for a download that waits for one.
     Refresh { id: i64, what: queue.Addition }
     State { id: i64 }
@@ -32,6 +36,27 @@ pub enum Reply {
 pub struct Work {
     pub orders: Vec<queue.Order>
     pub calls: Vec<Call>
+    pub decisions: Vec<Decision> = []
+}
+
+/// How far a download of the browser is on its way to the user.
+@derive(Copy, Eq, Show)
+priv enum Way {
+    Looking
+    /// The window has not taken it yet.
+    Sent
+    /// The window has it, and the user decides.
+    Open
+    Decided
+    Refused
+}
+
+@derive(Copy)
+priv struct Passage {
+    no: u64
+    way: Way = .Looking
+    /// The browser knows that the app has it, so it has ended its own transfer.
+    told: bool = false
 }
 
 /// What the window takes on a tick.
@@ -45,10 +70,15 @@ pub struct News {
     pub trouble: str = ""
     /// Web pages from the browser, for the add dialog.
     pub pages: Vec<Offered> = []
+    /// Downloads of the browser that the user decides about.
+    pub arrivals: Vec<Arrival> = []
+    /// The numbers of those that the browser keeps after all.
+    pub gone: Vec<u64> = []
 }
 
 /// Pages that may wait for the window.
-const MOST_PAGES: u64 = 8
+const MOST_PAGES: u64 = 64
+const MOST_HANDOFFS: u64 = 64
 
 /// Everything the window, the worker and the listener tell each other. It stands behind one
 /// `Mutex`, and nobody does slow work while holding that.
@@ -60,6 +90,12 @@ pub struct Mailbox {
     priv waiting: Vec<u64> = []
     priv replies: Vec<(u64, Reply)> = []
     priv pages: Vec<Offered> = []
+    /// The oldest first.
+    priv passages: Vec<Passage> = []
+    priv next_handoff: u64 = 1
+    priv arrivals: Vec<Arrival> = []
+    priv gone: Vec<u64> = []
+    priv decisions: Vec<Decision> = []
     priv newest: Option<queue.Snapshot> = .None
     priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
@@ -106,10 +142,79 @@ pub fn Mailbox.call(mut m: Mailbox, move wish: Wish) -> Option<u64> {
 
 /// From the listener. `false` when the window takes no more pages.
 pub fn Mailbox.open_page(mut m: Mailbox, move page: Offered) -> bool {
-    if m.closed || m.pages.len() >= MOST_PAGES { return false }
+    if m.closed { return false }
+    // A second click on the same page needs no second place.
+    m.pages.retain({ p => p.url != page.url })
+    if m.pages.len() >= MOST_PAGES { return false }
     m.pages.push(move page)
     true
 }
+
+/// From the listener, which never waits here. Returns the number of the handoff. 0: the app takes no more now.
+pub fn Mailbox.take_over(mut m: Mailbox, move what: ipc.Takeover) -> u64 {
+    if m.closed { return 0 }
+    if m.passages.len() >= MOST_HANDOFFS {
+        let at = m.passages.find_index({ p => p.way == .Decided || p.way == .Refused }) ?? return 0
+        let _ = (try m.passages.remove(at)).is_ok()
+    }
+    let no = m.next_handoff
+    m.next_handoff += 1
+    m.passages.push(Passage { no })
+    m.calls.push(Call { no: m.next_call, wish: .TakeOver { no, what: move what } })
+    m.next_call += 1
+    no
+}
+
+/// From the listener: who has the download. A cancelled one stays with the app, so that the browser does not load it
+/// behind the back of the user.
+pub fn Mailbox.handoff(mut m: Mailbox, no: u64) -> Option<ipc.HandoffState> {
+    let at = m.passages.find_index({ p => p.no == no })?
+    .Some(match m.passages[at].way {
+        .Looking | .Sent => .Waiting
+        .Open | .Decided => {
+            m.passages[at].told = true
+            ipc.HandoffState.Taken
+        }
+        .Refused => .Refused
+    })
+}
+
+priv fn set_way(mut m: Mailbox, no: u64, way: Way) {
+    for p in mut m.passages { if p.no == no { p.way = way } }
+}
+
+/// From the worker: the user has to decide about this one.
+pub fn Mailbox.show_arrival(mut m: Mailbox, what: Arrival) {
+    set_way(mut m, what.no, .Sent)
+    m.arrivals.push(what.clone())
+}
+
+/// From the worker: the queue has the download, without a question.
+pub fn Mailbox.settle_handoff(mut m: Mailbox, no: u64) { set_way(mut m, no, .Decided) }
+
+pub fn Mailbox.refuse_handoff(mut m: Mailbox, no: u64) { set_way(mut m, no, .Refused) }
+
+pub fn Mailbox.forget_handoff(mut m: Mailbox, no: u64) { m.passages.retain({ p => p.no != no }) }
+
+/// From the worker: the browser keeps this one, so the window closes its question.
+pub fn Mailbox.drop_arrival(mut m: Mailbox, no: u64) {
+    let shown = m.passages.any({ p => p.no == no && p.way == .Open })
+    m.forget_handoff(no)
+    m.arrivals.retain({ a => a.no != no })
+    if shown { m.gone.push(no) }
+}
+
+/// Whether the browser has ended its own transfer of this one, because the app has it.
+pub fn Mailbox.browser_let_go(m: Mailbox, no: u64) -> bool { m.passages.any({ p => p.no == no && p.told }) }
+
+/// From the window.
+pub fn Mailbox.decide(mut m: Mailbox, move d: Decision) {
+    if m.closed { return }
+    set_way(mut m, d.no, .Decided)
+    m.decisions.push(move d)
+}
+
+pub fn Mailbox.is_closed(m: Mailbox) -> bool { m.closed }
 
 /// The answer to call `no`, once.
 pub fn Mailbox.collect(mut m: Mailbox, no: u64) -> Option<Reply> {
@@ -126,7 +231,7 @@ pub fn Mailbox.abandon(mut m: Mailbox, no: u64) {
 }
 
 pub fn Mailbox.take_work(mut m: Mailbox) -> Work {
-    Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []) }
+    Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []), decisions: std.mem.replace(mut m.decisions, []) }
 }
 
 pub fn Mailbox.answer(mut m: Mailbox, no: u64, move reply: Reply) {
@@ -168,7 +273,10 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         settings: std.mem.replace(mut m.settings, .None)
         trouble: if m.store_trouble.is_empty() { m.listener_trouble.clone() } else { m.store_trouble.clone() }
         pages: std.mem.replace(mut m.pages, [])
+        arrivals: std.mem.replace(mut m.arrivals, [])
+        gone: std.mem.replace(mut m.gone, [])
     }
+    for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }
     m.browser_new = false
     let finished: Vec<ui.inbox.Completed> = []

@@ -83,7 +83,7 @@ priv fn add_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
         if m.look.offer is .Some(.Film { .. }) && ffmpeg {
             words(mut v, "join-note", "This video needs the free program ffmpeg, which joins picture and sound.", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
         }
-        if yt_dlp || ffmpeg { tools_part(m, p, "Install ${tool_names(yt_dlp, ffmpeg)}", DIALOG_IN, mut v) }
+        if yt_dlp || ffmpeg { tools_part(m, p, "Install ${tool_names(yt_dlp, ffmpeg)}${if m.look.offer is .Some(.Page { .. }) { " for videos on this page" } else { "" }}", DIALOG_IN, mut v) }
         page_links(m, p, mut v)
         quality_choice(m, p, mut v)
         label(p, mut v, "dir-label", "Save to")
@@ -107,6 +107,7 @@ priv fn folder_field(p: Palette, mut v: ui.View<Msg>, key: str, text: str, place
             match place {
                 .Add => .AddDir(typed)
                 .Batch => .BatchDir(typed)
+                .Hand => .HandDir(typed)
                 .Settings => .SettingText { row: 0, text: typed }
             }
         }

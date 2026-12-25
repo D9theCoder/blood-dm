@@ -8,6 +8,8 @@ pub struct Look {
     /// The queue was asked about this link. Empty: no question is open.
     pub asked: str = ""
     pub rested: u64 = 0
+    /// The user pressed Add before the answer was there.
+    pub wants: bool = false
     pub offer: Option<film.Offer> = .None
     /// Places in the lists of the offer. `.None`: the best picture, the usual sound, no subtitles.
     pub quality: Option<u64> = .None
@@ -57,9 +59,21 @@ priv fn follow_link(mut m: Model, at: u64) {
     m.add_headers = headers
     if m.add_page_url.is_empty() { m.add_page_url = page }
     // The title of the page does not say which file this is.
-    if m.add_title { m.add_name = "" }
+    if m.add_title || !links[at].name.is_empty() { m.add_name = links[at].name.clone() }
     m.add_title = false
     m.look = Look { asked: m.look.asked.clone(), rested: REST_TICKS }
+}
+
+/// Adds the link of the dialog, at once when it is known or says itself that it is a file. The server can still send a web
+/// page there, and then the download says so.
+priv fn confirm_add(mut m: Model, mut orders: Vec<queue.Order>) {
+    if m.dialog != .Add || !can_add(m) || m.look.wants { return }
+    if m.look.offer.is_some() || film.is_file_link(webpage.direct_link(m.add_url.trim()) ?? m.add_url.trim()) {
+        add_link(mut m, mut orders)
+        return
+    }
+    m.look.wants = true
+    if m.look.asked != m.add_url.trim() { ask_queue(mut m, mut orders) }
 }
 
 /// Orders the download that the dialog shows, and closes it.
@@ -82,6 +96,7 @@ priv fn add_link(mut m: Model, mut orders: Vec<queue.Order>) {
 priv fn chosen_name(m: Model) -> Option<str> {
     let name = m.add_name.trim()
     let typed = m.add_url.trim()
+    if m.look.offer is .Some(.Page { title, .. }) { return .Some(page_name(if name.is_empty() { title } else { name }, typed)) }
     let known = match m.look.offer {
         .Some(.File { url, name, .. }) => if url == typed { "" } else { name.clone() }
         .Some(.Film { url, name, .. }) => if url == typed { "" } else { name.clone() }
@@ -89,9 +104,15 @@ priv fn chosen_name(m: Model) -> Option<str> {
     }
     if name.is_empty() { return if known.is_empty() { .None } else { .Some(known) } }
     if !m.add_title || film_of(m).is_some() { return .Some(name) }
-    let file = if m.look.offer is .Some(.File { name, .. }) { name.clone() } else if can_add_anyway(m) { "page.html" } else { engine.filename_from_url(typed) ?? "" }
+    let file = if m.look.offer is .Some(.File { name, .. }) { name.clone() } else { engine.filename_from_url(typed) ?? "" }
     let ending = ending_of(file)
     if ending.is_empty() || std.text.ascii_lower_str(name).ends_with(std.text.ascii_lower_str(ending)) { .Some(name) } else { .Some("$name$ending") }
+}
+
+/// The name for a web page. Its ending says that the user wants the page itself, also after a restart.
+priv fn page_name(title: str, url: str) -> str {
+    let name = engine.sanitize_filename(if title.trim().is_empty() { engine.filename_from_url(url) ?? "page" } else { title.trim() })
+    if engine.is_page_name(name) { name } else { engine.sanitize_filename("$name.html") }
 }
 
 /// `.mp4` for `a.mp4`. Empty when there is no short one.
@@ -220,6 +241,7 @@ pub fn offer_line(m: Model) -> (str, bool) {
     if !wrong.is_empty() { return (wrong, true) }
     if !is_web_link(m.add_url) { return ("", false) }
     let .Some(offer) = m.look.offer else {
+        if m.look.wants { return ("Checking the link…", false) }
         return (if m.look.asked == m.add_url.trim() { "Looking at this link" } else { "" }, false)
     }
     match offer {
@@ -230,10 +252,9 @@ pub fn offer_line(m: Model) -> (str, bool) {
             let kind = if videos.is_empty() { "Sound" } else { "Video" }
             (if size is .Some(n) { "$kind, about ${size_text(n)}: $name" } else { "$kind: $name" }, false)
         }
-        .Page { links, no_yt_dlp, note, .. } => {
-            if !note.is_empty() { return (without_retry(friendly(note)), true) }
-            if no_yt_dlp { return ("There is no video on this page that blood-dm can see. yt-dlp finds more.", true) }
-            (if links.is_empty() { "There is no video or file on this page." } else { "There is no video on this page, but there are files." }, true)
+        .Page { links, note, .. } => {
+            if !links.is_empty() { return (found_text(links.len()), false) }
+            if says_more(note) { (without_retry(friendly(note)), true) } else { ("No downloadable files or media found on this page.", false) }
         }
         .NeedsTools { yt_dlp, ffmpeg } => {
             let what = if yt_dlp && ffmpeg { "two free programs: yt-dlp and ffmpeg" } else { "the free program ${tool_names(yt_dlp, ffmpeg)}" }
@@ -242,6 +263,15 @@ pub fn offer_line(m: Model) -> (str, bool) {
         .Refused => ("The server refuses this link. Open it in your browser and start the download there.", true)
         .Failed { reason } => (without_retry(friendly(reason)), true)
     }
+}
+
+priv fn found_text(files: u64) -> str { if files == 1 { "Found 1 file on this page." } else { "Found $files files on this page." } }
+
+/// Whether the reason of yt-dlp helps the user. Most pages have no video, and that is no problem.
+priv fn says_more(note: str) -> bool {
+    if is_refusal(note) { return true }
+    for part in ["copy-protected", "live stream", "whole playlist", "more than one film", "found no version"] { if contains_folded(note, part) { return true } }
+    false
 }
 
 /// The add dialog has no button "Try again" for a link.
@@ -339,7 +369,7 @@ priv fn page_links(m: Model, p: Palette, mut v: ui.View<Msg>) {
 
 /// What the page calls the file, and the name of the file when that says more.
 priv fn link_text(link: webpage.Link) -> str {
-    let file = engine.sanitize_filename(engine.filename_from_url(link.url) ?? link.url)
+    let file = engine.sanitize_filename(if link.name.is_empty() { engine.filename_from_url(link.url) ?? link.url } else { link.name.clone() })
     let name = link.label.trim()
     if name.is_empty() || contains_folded(file, name) { file } else if contains_folded(name, file) { name } else { "$name ($file)" }
 }

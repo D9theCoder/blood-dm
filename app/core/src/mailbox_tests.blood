@@ -203,9 +203,11 @@ test "a page from the browser reaches the window once, and not after the end" {
     let pages = m.take_news().pages
     assert pages == [Offered { url: "https://h/watch", name: "Title", headers: h.headers.clone(), page_url: "https://page.example/" }]
     assert m.take_news().pages.is_empty()
-    for _ in 0..MOST_PAGES { assert m.open_page(offered_page(h)) }
-    assert !m.open_page(offered_page(h))
-    let _ = m.take_news()
+    // Clicks on the same page need one place, and many different pages all arrive.
+    for _ in 0..100 { assert m.open_page(offered_page(h)) }
+    for i in 1..MOST_PAGES { assert m.open_page(offered_page(handoff("https://h/$i"))) }
+    assert !m.open_page(offered_page(handoff("https://h/more")))
+    assert m.take_news().pages.len() == MOST_PAGES
     let _ = m.close()
     assert !m.open_page(offered_page(h))
 }

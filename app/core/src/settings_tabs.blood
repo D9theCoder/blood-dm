@@ -140,6 +140,8 @@ priv fn network_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     group(p, mut v, "extension", "Browser integration", "The browser extension has these settings too. A change here or there counts in both.", w)
     switch(p, mut v, "take-over", "Use blood-dm as default browser downloader",
         "blood-dm gets the files that you download in your browser.", switch_on(m, TAKE_OVER_ROW), w, .Flip(TAKE_OVER_ROW))
+    switch(p, mut v, "confirm", "Ask before downloading files from the browser",
+        "Shows the file name, the size and the folder first. Off: downloads start at once.", switch_on(m, CONFIRM_ROW), w, .Flip(CONFIRM_ROW))
     switch(p, mut v, "button", "Show download button on videos",
         "The button lies on the video in your browser.", switch_on(m, BUTTON_ROW), w, .Flip(BUTTON_ROW))
     for i in SMALLEST_ROW..=HIDDEN_ROW { setting(m, p, i, w, mut v) }

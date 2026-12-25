@@ -79,7 +79,7 @@ pub fn batch_line_text(b: engine.Batch) -> (str, bool) {
     if b.skipped == 1 { return ("1 line is not a web link and is left out.", true) }
     if b.skipped > 1 { return ("${b.skipped} lines are not web links and are left out.", true) }
     let pages = b.urls.count({ url => batch_film(url).is_none() && !film.is_file_link(webpage.direct_link(url) ?? url.clone()) })
-    if pages > 0 { return ("$pages of them may be a web page. A page is saved as it is.", false) }
+    if pages > 0 { return ("$pages of them may be a web page. A page is not a file, so it is not downloaded.", false) }
     ("One link can have a range of numbers, such as [01..12].", false)
 }
 

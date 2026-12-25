@@ -26,6 +26,7 @@ pub fn focus_id(m: Model) -> ui.Id {
         .Batch => dialog_id().child("line").child("url")
         .Relink { .. } => dialog_id().child("fresh")
         .Remove { .. } => dialog_id().child("buttons").child("cancel")
+        .Intercept { .. } => dialog_id().child("form").child("name")
     }
 }
 
@@ -56,6 +57,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             .Batch => batch_dialog(m, p, mut v)
             .Remove { id } => remove_dialog(m, p, id, mut v)
             .Relink { id } => relink_dialog(m, p, id, mut v)
+            .Intercept { .. } => intercept_dialog(m, p, mut v)
         }
     }
 }

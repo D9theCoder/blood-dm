@@ -1,0 +1,129 @@
+namespace app.core
+
+/// A download that the browser has begun and that the user decides about. Its headers stay with the worker.
+@derive(Eq, Show)
+pub struct Arrival {
+    /// The number of the handoff. 0: none.
+    pub no: u64 = 0
+    pub url: str = ""
+    pub name: str = ""
+    pub size: Option<u64> = .None
+    /// It comes in parts, so its name has no ending yet.
+    pub film: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    Start
+    /// The download waits in the list until the user starts it.
+    Later
+    Cancel
+}
+
+/// What the user wants to do with an `Arrival`.
+@derive(Eq, Show)
+pub struct Decision {
+    pub no: u64
+    pub choice: Choice
+    /// Empty: the folder in the settings.
+    pub dir: str = ""
+    pub name: str = ""
+}
+
+/// The open confirmation, with what the user typed.
+@derive(Eq, Show)
+pub struct Hand {
+    pub what: Arrival = Arrival {}
+    pub name: str = ""
+    pub dir: str = ""
+}
+
+priv fn take_arrival(mut m: Model, move what: Arrival) {
+    if m.hand.what.no == what.no || m.arrivals.any({ a => a.no == what.no }) { return }
+    m.arrivals.push(move what)
+}
+
+/// The browser keeps this download after all.
+priv fn lose_arrival(mut m: Model, no: u64) {
+    m.arrivals.retain({ a => a.no != no })
+    if m.hand.what.no != no { return }
+    m.hand = Hand {}
+    if m.dialog is .Intercept { .. } { m.dialog = .None }
+}
+
+/// Opens the next confirmation when no other dialog is open. One that another dialog has replaced comes back first.
+priv fn next_arrival(mut m: Model) {
+    if m.hand.what.no != 0 {
+        let no = m.hand.what.no
+        if m.dialog == .None { m.dialog = .Intercept { no } }
+        return
+    }
+    if m.dialog != .None || m.arrivals.is_empty() { return }
+    let what = m.arrivals.remove(0) ?? return
+    m.dialog = .Intercept { no: what.no }
+    m.hand = Hand { name: what.name.clone(), dir: m.saved[0].clone(), what }
+}
+
+priv fn decide(mut m: Model, choice: Choice) {
+    if !(m.dialog is .Intercept { .. }) || m.hand.what.no == 0 { return }
+    let hand = std.mem.replace(mut m.hand, Hand {})
+    m.decisions.push(Decision { no: hand.what.no, choice, dir: hand.dir.trim(), name: finished_name(hand) })
+    m.dialog = .None
+}
+
+/// The name for the file. One without an ending that Windows needs gets the old one back.
+pub fn finished_name(h: Hand) -> str {
+    if h.name.trim().is_empty() { return h.what.name.clone() }
+    let name = engine.sanitize_filename(h.name.trim())
+    if h.what.film { return name }
+    let ending = engine.file_ending(h.what.name)
+    if ending.is_empty() || engine.file_kind(name).is_some() || engine.file_ending(name) == ending { return name }
+    engine.sanitize_filename("$name.$ending")
+}
+
+/// `ZIP` or `TAR.GZ`, and `FILE` when the name does not say it.
+pub fn badge_text(name: str) -> str {
+    let ending = engine.file_ending(name)
+    if ending.is_empty() || ending.len() > 7 { "FILE" } else { std.text.ascii_upper_str(ending) }
+}
+
+priv fn kind_line(what: Arrival) -> str {
+    let kind = if what.film { engine.FileKind.Video } else { engine.file_kind(what.name) ?? .File }
+    "${kind.label()}, ${if what.size is .Some(n) { size_text(n) } else { "Size unknown" }}"
+}
+
+priv fn intercept_dialog(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    dialog(p, mut v, "Download file") { mut v => intercept_form(m, p, mut v) }
+}
+
+priv fn intercept_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let what = m.hand.what
+    let most = std.num.max(v.height() - 190.0, 200.0)
+    v.scroll("form", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: most, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed { pt: DIALOG_IN }, gap: 12.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            let ground = v.style(ui.Style { bg: .Some(p.blood), radius: p.round(6.0), pad: ui.Insets.xy(10.0, 6.0) })
+            v.row("badge", ui.Box { w: .Hug, style: ground }) { mut v =>
+                v.text("text", if what.film { "VIDEO" } else { badge_text(what.name) }, v.style(ui.Style { font: font(p, STRONG, 14.0), color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) }))
+            }
+            v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                line(mut v, "kind", kind_line(what), DIALOG_IN - 110.0, font(p, WORDS, 14.0), p.text)
+                let host = if engine.parse_origin(what.url) is .Some(o) { o.host } else { "" }
+                line(mut v, "host", "From $host", DIALOG_IN - 110.0, font(p, STRONG, 14.0), p.text)
+            }
+        }
+        copy_row(m, p, mut v, "address", what.url, DIALOG_IN, 1, p.quiet)
+        label(p, mut v, "name-label", "File name")
+        let spec = field_spec(p, mut v, .Fill, m.hand.name, false)
+        v.field("name", what.name, m.hand.name, spec) { move text => .HandName(text) }
+        v.on_key(.Enter, ui.Mods {}, .Decide(.Start))
+        label(p, mut v, "dir-label", "Save to")
+        folder_field(p, mut v, "dir", m.hand.dir, .Hand, .Decide(.Start))
+        switch(p, mut v, "ask", "Show this window for browser downloads", "Off: downloads start at once.", switch_on(m, CONFIRM_ROW), DIALOG_IN, .Flip(CONFIRM_ROW))
+        if !m.arrivals.is_empty() { line(mut v, "waiting", "${m.arrivals.len()} more waiting", DIALOG_IN, font(p, WORDS, 13.0), p.quiet) }
+    }
+    v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        button(p, mut v, "cancel", "Cancel", .Plain, true, .Decide(.Cancel))
+        button(p, mut v, "later", "Download Later", .Plain, true, .Decide(.Later))
+        button(p, mut v, "confirm", "Start Download", .Primary, true, .Decide(.Start))
+    }
+}

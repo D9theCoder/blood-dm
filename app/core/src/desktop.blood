@@ -66,7 +66,8 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mu
 }
 
 priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>) {
-    if d.orders.is_empty() { return }
+    if d.orders.is_empty() && d.model.decisions.is_empty() { return }
+    for choice in std.mem.replace(mut d.model.decisions, []) { mail.with({ mut m => m.decide(choice.clone()) }) }
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
     d.orders.clear()
     ring(bells, .Worker)
@@ -182,10 +183,19 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
         }
     }
-    let News { snapshot, running, settings, browser, trouble, pages } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone } = mail.with({ mut m => m.take_news() })
     for page in pages {
         reveal(mut d)
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
+    }
+    for what in arrivals {
+        reveal(mut d)
+        on(mut d.model, .Intercept(what.clone()), mut d.orders)
+        changed = true
+    }
+    for no in gone {
+        on(mut d.model, .InterceptGone(no), mut d.orders)
+        changed = true
     }
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)

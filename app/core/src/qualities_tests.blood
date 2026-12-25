@@ -46,8 +46,8 @@ test "every other answer has a state that the menu can show" {
     let failed: Vec<film.Offer> = [
         .Refused
         .Failed { reason: "this is a live stream, which cannot be downloaded before it ends" }
-        .Page { title: "", links: [], no_yt_dlp: false, note: "" }
-        .Page { title: "", links: [], no_yt_dlp: false, note: "yt-dlp could not read this page: x" }
+        .Page { title: "", links: [], no_yt_dlp: false, note: "yt-dlp: this page needs the login of the browser" }
+        .Page { title: "", links: [], no_yt_dlp: false, note: "the video is copy-protected" }
     ]
     for offer in failed {
         let p = probe_answer(.Some(offer.clone()), queue.Tools {}, "")
@@ -55,6 +55,36 @@ test "every other answer has a state that the menu can show" {
     }
     let sound = probe_answer(.Some(.File { url: "https://h/a.MP3", name: "a.MP3", size: .None }), queue.Tools {}, "")
     assert sound.qualities[0].is_audio && shown(sound) == ["0 Audio MP3 0"] && sound.title == "a.MP3"
+    assert sound.kind == "audio" && probe_answer(.Some(show_offer(1)), queue.Tools {}, "").kind == "video"
+}
+
+test "a page with files is good news, and one without them is no error" {
+    let links: Vec<webpage.Link> = [
+        webpage.Link { url: "https://h/f/setup.zip", kind: .File, label: "Get it" }
+        webpage.Link { url: "https://h/get?id=5", kind: .File, label: "Data", name: "data.tar.gz" }
+        webpage.Link { url: "https://h/get?id=6", kind: .File, label: "Something" }
+    ]
+    for (no_yt_dlp, needs) in [(false, ""), (true, "yt-dlp")] {
+        let p = probe_answer(.Some(.Page { title: "Tool", links: links.clone(), no_yt_dlp, note: "yt-dlp could not read this page: x" }), queue.Tools {}, "")
+        assert p.status == "ready" && p.kind == "page" && p.title == "Tool" && p.qualities.is_empty() && p.error == "" && p.needs_tool == needs
+        assert p.files == [
+            ipc.File { url: "https://h/f/setup.zip", name: "setup.zip", ext: "zip", kind: "archive", size_bytes: .None }
+            ipc.File { url: "https://h/get?id=5", name: "data.tar.gz", ext: "tar.gz", kind: "archive", size_bytes: .None }
+            ipc.File { url: "https://h/get?id=6", name: "Something", ext: "", kind: "file", size_bytes: .None }
+        ]
+    }
+    for note in ["", "there is no video on this page", "yt-dlp could not read this page: x"] {
+        let p = probe_answer(.Some(.Page { title: "", links: [], no_yt_dlp: false, note: note.clone() }), queue.Tools {}, "T")
+        assert p == ipc.Probe { status: "empty", kind: "page", title: "T" }
+    }
+}
+
+test "a file is called what it is, and never a video when it is none" {
+    for (name, kind, label) in [("a.zip", "archive", "Archive"), ("a.exe", "program", "Program"), ("a.pdf", "document", "Document"), ("a.png", "image", "Image"), ("a.mkv", "video", "Video"), ("a", "file", "File")] {
+        let p = probe_answer(.Some(.File { url: "https://h/get?id=1", name: name.clone(), size: .Some(5) }), queue.Tools {}, "")
+        assert p.status == "ready" && p.kind == kind && p.files.is_empty() && p.qualities.len() == 1
+        assert p.qualities[0].label == label && p.qualities[0].format_id == WHOLE_FILE && p.qualities[0].is_audio == false
+    }
 }
 
 test "a chosen quality becomes a download with only those tracks" {

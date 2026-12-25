@@ -22,6 +22,7 @@ test "every error text of the engine becomes a sentence" {
         ("D:\\a.part: the volume took no bytes", SAYS_DRIVE)
         ("file 3 is not open", SAYS_DRIVE)
         ("the server refuses the URL", SAYS_EXPIRED)
+        ("the server sent a web page instead of the file", "The server sent a web page instead of the file. Open the link in your browser and start the download there.")
         ("the server answered HTTP 400", "The server did not send the file. Check the link, then press Try again.")
         ("the server answered HTTP 401", "The server asks for a login. Sign in with your browser and copy a new link.")
         ("the server answered HTTP 403", "The server refused this link. Open the page again and copy a new link.")

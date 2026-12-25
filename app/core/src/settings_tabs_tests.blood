@@ -1,8 +1,8 @@
 namespace app.core
 
-priv const EVERY_KEY: [(SettingsTab, str); 9] = [
+priv const EVERY_KEY: [(SettingsTab, str); 10] = [
     (.General, "tray"), (.General, "startup"), (.General, "notify"), (.General, "mark"), (.Files, "auto-sort")
-    (.Queue, "limiter"), (.Queue, "power"), (.Network, "take-over"), (.Network, "button")
+    (.Queue, "limiter"), (.Queue, "power"), (.Network, "take-over"), (.Network, "button"), (.Network, "confirm")
 ]
 
 priv fn rail_id(t: SettingsTab) -> ui.Id { ui.key("root").child("rail").child(t.label()) }
@@ -51,6 +51,7 @@ test "the new settings are saved with their keys" {
     let m = Model {}
     assert !switch_on(m, AUTO_SORT_ROW) && switch_on(m, NOTIFY_ROW) && m.saved[CONCURRENT_ROW] == "3"
     assert send(mut m, .Flip(AUTO_SORT_ROW)) == [.Setting { key: "auto_sort_folders", value: "on" }]
+    assert switch_on(m, CONFIRM_ROW) && send(mut m, .Flip(CONFIRM_ROW)) == [.Setting { key: "confirm_browser", value: "off" }]
     for bad in ["0", "17", "x", ""] {
         let _ = send(mut m, .SettingText { row: CONCURRENT_ROW, text: bad.clone() })
         assert send(mut m, .ApplySetting(CONCURRENT_ROW)).is_empty() && setting_problem(m, CONCURRENT_ROW) == "Use a number from 1 to 16."
@@ -58,10 +59,10 @@ test "the new settings are saved with their keys" {
     let _ = send(mut m, .SettingText { row: CONCURRENT_ROW, text: " 16 " })
     assert send(mut m, .ApplySetting(CONCURRENT_ROW)) == [.Setting { key: "max_concurrent", value: "16" }]
     let values = stored("", "")
-    for text in ["on", "7", "off"] { values.push(text.clone()) }
+    for text in ["on", "7", "off", "off"] { values.push(text.clone()) }
     let next = Model {}
     let _ = send(mut next, .Stored(values))
-    assert switch_on(next, AUTO_SORT_ROW) && next.saved[CONCURRENT_ROW] == "7" && next.drafts[CONCURRENT_ROW] == "7" && !switch_on(next, NOTIFY_ROW)
+    assert switch_on(next, AUTO_SORT_ROW) && next.saved[CONCURRENT_ROW] == "7" && next.drafts[CONCURRENT_ROW] == "7" && !switch_on(next, NOTIFY_ROW) && !switch_on(next, CONFIRM_ROW)
 }
 
 test "new downloads for the usual folder are sorted, and the settings come back after a restart" {
@@ -75,7 +76,7 @@ test "new downloads for the usual folder are sorted, and the settings come back 
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
-        for (key, value) in [("auto_sort_folders", "on"), ("max_concurrent", "2"), ("notify_on_complete", "off")] { put(mail, .Setting { key: key.clone(), value: value.clone() }) }
+        for (key, value) in [("auto_sort_folders", "on"), ("max_concurrent", "2"), ("notify_on_complete", "off"), ("confirm_browser", "off")] { put(mail, .Setting { key: key.clone(), value: value.clone() }) }
         for dir in ["", "/dl/", "/other"] { put(mail, .Add { url: "https://cdn.example/a.zip", dir: dir.clone(), name: .None, film: .None, sha256: "" }) }
         let _ = mail.with({ mut m => m.call(add("https://cdn.example/b.mp4")) })
         worker_turn(mut w, mut s, mail, bells)
@@ -89,7 +90,7 @@ test "new downloads for the usual folder are sorted, and the settings come back 
         let again = worker_open(next, mut s, test_places())?
         let m = Model {}
         m.use_settings(news(next).settings ?? [])
-        assert switch_on(m, AUTO_SORT_ROW) && m.saved[CONCURRENT_ROW] == "2" && !switch_on(m, NOTIFY_ROW)
+        assert switch_on(m, AUTO_SORT_ROW) && m.saved[CONCURRENT_ROW] == "2" && !switch_on(m, NOTIFY_ROW) && !switch_on(m, CONFIRM_ROW) && !again.confirm
         worker_end(mut again, mut s, next, bells)?
     }
 }

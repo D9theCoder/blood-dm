@@ -1,0 +1,155 @@
+namespace app.core
+
+priv fn arrival(no: u64, name: str) -> Arrival { Arrival { no, url: "https://files.example/get?id=$no", name: name.clone(), size: .Some(3 * MB) } }
+
+priv fn field(name: str) -> ui.Id { dialog_id().child("form").child(name) }
+
+priv fn choice_id(name: str) -> ui.Id { dialog_id().child("buttons").child(name) }
+
+test "downloads of the browser are asked about one after the other, and none is lost" {
+    let m = Model {}
+    m.saved[0] = "D:\\Files"
+    for no in 1u64..4 { let _ = send(mut m, .Intercept(arrival(no, "a$no.zip"))) }
+    // The same one again counts once.
+    let _ = send(mut m, .Intercept(arrival(2, "a2.zip")))
+    let _ = send(mut m, .Intercept(arrival(1, "a1.zip")))
+    assert m.dialog == .Intercept { no: 1 } && m.arrivals.len() == 2 && m.hand.dir == "D:\\Files"
+    let _ = send(mut m, .Decide(.Start))
+    assert m.dialog == .Intercept { no: 2 } && m.arrivals.len() == 1
+    let _ = send(mut m, .HandDir(" E:\\x "))
+    let _ = send(mut m, .HandName("own"))
+    let _ = send(mut m, .Decide(.Later))
+    assert m.dialog == .Intercept { no: 3 } && m.hand.name == "a3.zip" && m.hand.dir == "D:\\Files"
+    // Escape and the cross.
+    let _ = send(mut m, .CloseDialog)
+    assert m.dialog == .None && m.decisions == [
+        Decision { no: 1, choice: .Start, dir: "D:\\Files", name: "a1.zip" }
+        Decision { no: 2, choice: .Later, dir: "E:\\x", name: "own.zip" }
+        Decision { no: 3, choice: .Cancel, dir: "D:\\Files", name: "a3.zip" }
+    ]
+    // A second click on a button that fades out decides nothing.
+    let _ = send(mut m, .Decide(.Start))
+    assert m.decisions.len() == 3
+}
+
+test "an open dialog keeps what the user typed, and an unfinished question comes back" {
+    let m = Model {}
+    let _ = send(mut m, .AskAdd)
+    let _ = send(mut m, .AddUrl("https://h/typed.zip"))
+    let _ = send(mut m, .Intercept(arrival(1, "a.zip")))
+    assert m.dialog == .Add && m.add_url == "https://h/typed.zip"
+    let _ = send(mut m, .CloseDialog)
+    assert m.dialog == .Intercept { no: 1 }
+    let _ = send(mut m, .HandName("typed.zip"))
+    let _ = send(mut m, .AskAdd)
+    let _ = send(mut m, .CloseDialog)
+    assert m.dialog == .Intercept { no: 1 } && m.hand.name == "typed.zip" && m.decisions.is_empty()
+}
+
+test "a download that the browser keeps leaves the window" {
+    let m = Model {}
+    for no in 1u64..4 { let _ = send(mut m, .Intercept(arrival(no, "a.zip"))) }
+    let _ = send(mut m, .InterceptGone(2))
+    let _ = send(mut m, .InterceptGone(9))
+    assert m.dialog == .Intercept { no: 1 } && m.arrivals.len() == 1
+    let _ = send(mut m, .InterceptGone(1))
+    assert m.dialog == .Intercept { no: 3 }
+    let _ = send(mut m, .InterceptGone(3))
+    assert m.dialog == .None && m.decisions.is_empty()
+}
+
+test "a name is safe for Windows and keeps its ending" {
+    for (old, typed, want) in [
+        ("a.zip", "b", "b.zip"), ("a.zip", "b.zip", "b.zip"), ("a.zip", "b.ZIP", "b.ZIP"), ("a.zip", "  ", "a.zip"), ("a.tar.gz", "b", "b.tar.gz")
+        ("a.zip", "b.7z", "b.7z"), ("setup.exe", "v1.2", "v1.2.exe"), ("a", "b", "b"), ("a.zip", "..\\x/y", "")
+    ] {
+        let name = finished_name(Hand { what: arrival(1, old), name: typed.clone() })
+        if want == "" { assert !name.contains("\\") && !name.contains("/") && name.ends_with(".zip") } else { std.test.assert_eq(typed, name, want) }
+    }
+    let film_hand = Hand { what: Arrival { no: 1, name: "Show", film: true }, name: "Own" }
+    assert finished_name(film_hand) == "Own"
+    assert badge_text("a.zip") == "ZIP" && badge_text("a.tar.gz") == "TAR.GZ" && badge_text("a") == "FILE"
+    assert kind_line(arrival(1, "a.exe")) == "Program, 3.0 MB" && kind_line(Arrival { name: "a" }) == "File, Size unknown"
+}
+
+test "the confirmation shows what comes and from where, fits into the smallest window, and each button works" {
+    for (button, choice) in [("confirm", Choice.Start), ("later", .Later), ("cancel", .Cancel)] {
+        let b = open_bench(820.0, 480.0, queue.Snapshot {})
+        for no in 1u64..3 { on(mut b.rig.model, .Intercept(arrival(no, "setup.zip")), mut b.rig.orders) }
+        settle(mut b)
+        for text in ["Download file", "ZIP", "Archive, 3.0 MB", "From files.example", "https://files.example/get?id=1", "Save to", "Show this window for browser downloads", "1 more waiting", "Start Download", "Download Later"] {
+            assert shows(b, text)
+        }
+        let all = rect(b, dialog_id())
+        assert all.y >= 0.0 && all.bottom() <= 480.0
+        for name in ["confirm", "later", "cancel"] {
+            let r = rect(b, choice_id(name))
+            assert r.x >= all.x && r.right() <= all.right() && r.bottom() <= all.bottom()
+        }
+        assert rect(b, field("name")).w > 100.0 && rect(b, field("dir")).w > 100.0
+        click(mut b, choice_id(button))
+        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.dialog == .Intercept { no: 2 }
+    }
+}
+
+test "a confirmation with a very long address and name still fits" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    let what = Arrival { no: 1, url: "https://h.example/${"long".repeat(500)}", name: "${"name ".repeat(40)}.zip" }
+    on(mut b.rig.model, .Intercept(what), mut b.rig.orders)
+    settle(mut b)
+    let all = rect(b, dialog_id())
+    assert all.x >= 0.0 && all.right() <= 820.0 && all.y >= 0.0 && all.bottom() <= 480.0 && shows(b, "Size unknown")
+}
+
+test "Enter starts, Escape cancels, and the switch turns the question off" {
+    for (starts, choice) in [(true, Choice.Start), (false, .Cancel)] {
+        let b = open_bench(820.0, 480.0, queue.Snapshot {})
+        on(mut b.rig.model, .Intercept(arrival(1, "a.zip")), mut b.rig.orders)
+        settle(mut b)
+        click(mut b, field("name"))
+        if starts { input(mut b, .Key { key: .Enter }) } else { input(mut b, .Key { key: .Escape }) }
+        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.dialog == .None
+    }
+    let b = open_bench(1100.0, 900.0, queue.Snapshot {})
+    on(mut b.rig.model, .Intercept(arrival(1, "a.zip")), mut b.rig.orders)
+    settle(mut b)
+    click(mut b, field("ask"))
+    assert b.rig.orders == [.Setting { key: "confirm_browser", value: "off" }] && b.rig.model.dialog == .Intercept { no: 1 }
+    assert focus_id(b.rig.model) == field("name")
+}
+
+test "a chosen folder goes to the confirmation" {
+    let m = Model {}
+    let _ = send(mut m, .Intercept(arrival(1, "a.zip")))
+    let _ = send(mut m, .PickFolder(.Hand))
+    let _ = send(mut m, .Happened(.FolderChosen { path: "E:\\b" }))
+    assert m.hand.dir == "E:\\b" && m.add_dir != "E:\\b"
+}
+
+test "a browser download brings a hidden window back with the question, and the answer reaches the worker" {
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+    let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+    provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let cmds = ui.Cmds.new<Msg>()
+        let d = Desktop { guarded: true, hidden: true, refocus: false }
+        d.model.away = true
+        let no = mail.with({ mut m => m.take_over(ipc.Takeover { url: "https://h/a.zip" }) })
+        mail.with({ mut m => m.show_arrival(arrival(no, "a.zip")) })
+        assert mail.with({ mut m => m.handoff(no) }) == .Some(.Waiting)
+        assert tick(mut d, mail) && !d.hidden && !d.model.away && d.refocus && d.model.dialog == .Intercept { no }
+        // The window has it, so the browser can let go before the user decides.
+        assert mail.with({ mut m => m.handoff(no) }) == .Some(.Taken)
+        let _ = mail.with({ mut m => m.take_work() })
+        update(mut d, mail, bells, .Decide(.Cancel), mut cmds)
+        assert mail.with({ mut m => m.take_work() }).decisions.len() == 1 && d.model.decisions.is_empty()
+        assert mail.with({ mut m => m.handoff(no) }) == .Some(.Taken)
+        let _ = std.sync.Mutex.into_inner(move mail)
+    }
+    let _ = std.sync.Mutex.into_inner(move messages)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move events)
+}

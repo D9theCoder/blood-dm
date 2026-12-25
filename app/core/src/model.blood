@@ -31,6 +31,8 @@ pub enum Dialog {
     Remove { id: i64 }
     /// A new link for a download whose link expired.
     Relink { id: i64 }
+    /// A download that the browser has begun, by the number of its handoff.
+    Intercept { no: u64 }
 }
 
 /// What the buttons of one download do.
@@ -39,7 +41,7 @@ pub enum Deed { Pause, Resume, Relink, OpenPage, OpenFile, OpenFolder, Remove }
 
 /// The field that a chosen folder goes to.
 @derive(Copy, Eq, Show)
-pub enum Place { Add, Batch, Settings }
+pub enum Place { Add, Batch, Hand, Settings }
 
 /// What the window needs from Windows. `update` carries these out.
 @derive(Eq, Show)
@@ -110,7 +112,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 21
+pub const SETTINGS: u64 = 22
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -127,8 +129,12 @@ pub const CONCURRENT_ROW: u64 = 18
 pub const NOTIFY_ROW: u64 = 19
 /// Comes with each snapshot, like the limit itself.
 pub const LIMITER_ROW: u64 = 20
+/// Whether the user is asked before a download of the browser starts. The extension does not know this one.
+pub const CONFIRM_ROW: u64 = 21
 /// These rows came after the theme, so their texts are behind its two.
-pub const LATE_ROWS: [u64; 3] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW]
+pub const LATE_ROWS: [u64; 4] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW]
+/// Links that may wait for the add dialog.
+const MOST_OFFERED: u64 = 64
 
 pub fn setting_key(row: u64) -> str {
     match row {
@@ -152,6 +158,7 @@ pub fn setting_key(row: u64) -> str {
         18 => "max_concurrent"
         19 => "notify_on_complete"
         20 => "speed_limiter_on"
+        21 => "confirm_browser"
         _ => ""
     }
 }
@@ -162,7 +169,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off"]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on"]
 }
 
 pub struct Model {
@@ -203,6 +210,10 @@ pub struct Model {
     pub drafts: Vec<str> = default_settings()
     /// Links from other program starts that wait for the add dialog.
     pub offered: Vec<Offered> = []
+    /// The open confirmation of a browser download, those that wait behind it, and what the user decided.
+    pub hand: Hand = Hand {}
+    pub arrivals: Vec<Arrival> = []
+    pub decisions: Vec<Decision> = []
     /// Why something in the background does not work. Empty when all is well.
     pub trouble: str = ""
     /// What came of a click, for a few seconds.
@@ -260,6 +271,13 @@ pub enum Msg {
     Offer(str)
     /// A web page from the browser.
     OfferPage(Offered)
+    /// A download that the browser has begun.
+    Intercept(Arrival)
+    /// The browser keeps the download with this number.
+    InterceptGone(u64)
+    HandName(str)
+    HandDir(str)
+    Decide(Choice)
     Open(Page)
     OpenTab(SettingsTab)
     Show(Filter)
@@ -416,8 +434,8 @@ pub fn can_add(m: Model) -> bool {
         .Some(.File { .. }) => true
         .Some(.Film { .. }) => !lacks_ffmpeg(m)
         .Some(_) => false
-        // Nobody has to wait for the answer when the link says what it is.
-        .None => film.is_file_link(m.add_url)
+        // Nobody has to wait for the answer. A link that does not say what it is goes on by itself when the answer is there.
+        .None => true
     }
 }
 
@@ -486,7 +504,7 @@ priv fn whole(text: str) -> Option<u64> {
 pub const HEADERS_ROW: u64 = 5
 
 priv fn is_switch(row: u64) -> bool {
-    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW
+    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW
 }
 
 /// Whether a switch is on, as the queue reads the stored text.
@@ -679,6 +697,7 @@ priv fn happened(mut m: Model, event: system.ShellEvent, mut orders: Vec<queue.O
         .FolderChosen { path } => {
             if m.picking == .Some(.Add) { m.add_dir = path.clone() }
             if m.picking == .Some(.Batch) { m.batch.dir = path.clone() }
+            if m.picking == .Some(.Hand) { m.hand.dir = path.clone() }
             if m.picking == .Some(.Settings) {
                 m.drafts[0] = path.clone()
                 save(mut m, 0, mut orders)
@@ -722,7 +741,13 @@ priv fn ask_add(mut m: Model, what: Offered) {
 /// Applies one message. What the queue has to do goes into `orders`; nothing else happens here.
 pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
     apply(mut m, move msg, mut orders)
+    if m.look.wants && m.look.offer.is_some() {
+        // The user wanted this link before anybody knew what it is.
+        m.look.wants = false
+        if m.dialog == .Add && can_add(m) { add_link(mut m, mut orders) }
+    }
     if m.dialog != .Add { stop_looking(mut m, mut orders) }
+    next_arrival(mut m)
     // One link after the other: a second link must not replace what the user is typing.
     if m.dialog == .None && !m.offered.is_empty() {
         let next = m.offered.remove(0) ?? Offered { url: "" }
@@ -791,10 +816,15 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .Browser(shared) => show_browser_rows(mut m, shared)
         .Trouble(text) => m.trouble = text
-        .Offer(url) => m.offered.push(Offered { url })
+        .Offer(url) => if m.offered.len() < MOST_OFFERED { m.offered.push(Offered { url }) }
+        .Intercept(what) => take_arrival(mut m, what)
+        .InterceptGone(no) => lose_arrival(mut m, no)
+        .HandName(text) => m.hand.name = text
+        .HandDir(text) => m.hand.dir = text
+        .Decide(choice) => decide(mut m, choice)
         .OfferPage(page) => {
             let shown = m.dialog == .Add && m.add_url.trim() == page.url
-            if !shown && !m.offered.any({ o => o.url == page.url }) { m.offered.push(page) }
+            if !shown && m.offered.len() < MOST_OFFERED && !m.offered.any({ o => o.url == page.url }) { m.offered.push(page) }
         }
         .Open(page) => m.page = page
         .OpenTab(tab) => {
@@ -879,18 +909,19 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             let typed = match place {
                 .Add => m.add_dir.trim()
                 .Batch => m.batch.dir.trim()
+                .Hand => m.hand.dir.trim()
                 .Settings => m.saved[0].clone()
             }
             m.asks.push(.ChooseFolder { start: typed })
         }
         .Happened(event) => happened(mut m, event, mut orders)
         .CloseNotice => m.notice = ""
-        .ConfirmAdd => if m.dialog == .Add && can_add(m) { add_link(mut m, mut orders) }
+        .ConfirmAdd => confirm_add(mut m, mut orders)
         .AddAnyway => if m.dialog == .Add && can_add_anyway(m) { add_link(mut m, mut orders) }
         .OpenOffer => if m.dialog == .Add && can_open_offer(m) { m.asks.push(.OpenPage { url: m.add_url.trim() }) }
         .FollowLink(at) => follow_link(mut m, at)
         .InstallTools => if !m.snapshot.tools.work.running { orders.push(.InstallTools) }
-        .CloseDialog => m.dialog = .None
+        .CloseDialog => if m.dialog is .Intercept { .. } { decide(mut m, .Cancel) } else { m.dialog = .None }
         .Prioritize(step) => if m.selected_at() is .Some(at) && m.actions().tune {
             let item = m.snapshot.items[at]
             if step != priority_step(item.priority) {

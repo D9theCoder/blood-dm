@@ -2,6 +2,8 @@ namespace app.core
 
 /// How long the browser waits for the worker.
 const ANSWER_NS: u64 = 2_000_000_000
+/// A question comes again by itself, and all other requests wait behind it.
+const PROBE_ANSWER_NS: u64 = 500_000_000
 
 /// Hands what the browser sends to the worker.
 priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<Bells>): ipc.Inbox {
@@ -9,11 +11,18 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
         if ask(mail, bells, .Add { what: addition(h), format: h.format_id.clone() }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
     }
     fn probe(h: ipc.Handoff) -> Option<ipc.Probe> {
-        if ask(mail, bells, .Probe { what: addition(h), title: h.title.clone() }, ANSWER_NS) is .Probe { found } { .Some(found) } else { .None }
+        let reply = ask(mail, bells, .Probe { what: addition(h), title: h.title.clone(), background: h.background }, PROBE_ANSWER_NS)
+        if reply is .Probe { found } { return .Some(found) }
+        // A worker that is busy for a moment is no reason to give up.
+        if mail.with({ mut m => m.is_closed() }) { .None } else { .Some(ipc.Probe { status: "working", title: h.title.clone() }) }
     }
-    fn take_over(_t: ipc.Takeover) -> u64 { 0 }
-    fn handoff(_id: u64) -> Option<ipc.HandoffState> { .None }
-    fn drop_handoff(_id: u64) -> bool { false }
+    fn take_over(t: ipc.Takeover) -> u64 {
+        let no = mail.with({ mut m => m.take_over(t.clone()) })
+        if no != 0 { ring(bells, .Worker) }
+        no
+    }
+    fn handoff(id: u64) -> Option<ipc.HandoffState> { mail.with({ mut m => m.handoff(id) }) }
+    fn drop_handoff(id: u64) -> bool { ask(mail, bells, .DropHandoff { no: id }, ANSWER_NS) is .Done { .. } }
     fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }
     fn state(id: u64) -> Option<ipc.State> {
         let known = known_id(id)?

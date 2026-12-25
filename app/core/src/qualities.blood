@@ -9,12 +9,13 @@ priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) 
     match known {
         .File { url, name, size } => {
             let ext = ending_of(name)
-            let is_audio = is_sound_ending(ext)
+            let kind = engine.file_kind(name) ?? engine.file_kind(url) ?? .File
+            let is_audio = kind == .Audio
             let only = ipc.Quality {
-                id: "0", label: if is_audio { "Audio" } else { "Video" }, height: 0, ext: ext[std.num.min(ext.len(), 1)..].clone(), size_bytes: size
+                id: "0", label: kind.label(), height: 0, ext: ext[std.num.min(ext.len(), 1)..].clone(), size_bytes: size
                 format_id: WHOLE_FILE.clone(), url: url.clone(), is_audio, title: if title.is_empty() { name.clone() } else { title.clone() }
             }
-            ipc.Probe { status: "ready", title: only.title.clone(), qualities: [only.clone()] }
+            ipc.Probe { status: "ready", title: only.title.clone(), kind: kind.word(), qualities: [only.clone()] }
         }
         .Film { url, name, source, videos, sounds, .. } => {
             // The address of a playlist mostly says less about the film than the browser does.
@@ -22,17 +23,31 @@ priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) 
             film_answer(url, shown, source, videos, sounds, tools)
         }
         .NeedsTools { yt_dlp, ffmpeg } => ipc.Probe { status: "needs_tool", title: title.clone(), needs_tool: tool_names(yt_dlp, ffmpeg) }
-        .Page { no_yt_dlp, note, .. } => {
-            if no_yt_dlp { return ipc.Probe { status: "needs_tool", title: title.clone(), needs_tool: tool_names(true, !tools.ffmpeg) } }
-            ipc.Probe { status: "error", title: title.clone(), error: if note.is_empty() { "There is no video on this page." } else { without_retry(friendly(note)) } }
+        .Page { title: own, links, no_yt_dlp, note } => {
+            let out = ipc.Probe { status: "empty", kind: "page", title: if title.is_empty() { own.clone() } else { title.clone() } }
+            for link in links { out.files.push(file_of(link)) }
+            if no_yt_dlp { out.needs_tool = tool_names(true, !tools.ffmpeg) }
+            if !out.files.is_empty() { out.status = "ready" } else if no_yt_dlp { out.status = "needs_tool" } else if says_more(note) {
+                out.status = "error"
+                out.error = without_retry(friendly(note))
+            }
+            out
         }
-        .Refused => ipc.Probe { status: "error", title: title.clone(), error: "The website refuses this video. Load the page again, then try again." }
+        .Refused => ipc.Probe { status: "error", title: title.clone(), error: "The website refuses this link. Load the page again, then try again." }
         .Failed { reason } => ipc.Probe { status: "error", title: title.clone(), error: without_retry(friendly(reason)) }
     }
 }
 
+/// A file that a page links to, for the list in the browser.
+priv fn file_of(link: webpage.Link) -> ipc.File {
+    let own = engine.filename_from_url(link.url) ?? ""
+    let name = engine.sanitize_filename(if !link.name.is_empty() { link.name.clone() } else if engine.file_kind(link.url).is_some() || link.label.is_empty() { own } else { link.label.clone() })
+    let kind = engine.file_kind(name) ?? engine.file_kind(link.url) ?? .File
+    ipc.File { url: link.url.clone(), ext: if engine.file_kind(name).is_some() { engine.file_ending(name) } else { "" }, name, kind: kind.word(), size_bytes: .None }
+}
+
 priv fn film_answer(url: str, title: str, source: film.Source, videos: [film.Version], sounds: [film.Version], tools: queue.Tools) -> ipc.Probe {
-    let out = ipc.Probe { status: "ready", title: title.clone() }
+    let out = ipc.Probe { status: "ready", title: title.clone(), kind: if videos.is_empty() { "audio" } else { "video" } }
     let sound_size: Option<u64> = if default_at(sounds) is .Some(at) { sounds[at].size } else { .None }
     for i in 0..videos.len() {
         let v = videos[i]
@@ -74,11 +89,6 @@ priv fn picture_label(v: film.Version, at: u64) -> str {
 /// Without ffmpeg a film keeps the format of its parts.
 priv fn raw_ending(url: str, source: film.Source, v: film.Version) -> str {
     if source == .Manifest && std.text.ascii_lower_str(url).contains(".m3u8") { "ts" } else if v.codecs.starts_with("vp") { "webm" } else { "mp4" }
-}
-
-priv fn is_sound_ending(ending: str) -> bool {
-    for known in [".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus"] { if std.text.ascii_lower_str(ending) == known { return true } }
-    false
 }
 
 /// The place in the list can change when the site is asked again, so this says what the track is.

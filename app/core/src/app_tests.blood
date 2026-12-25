@@ -318,7 +318,7 @@ test "stored settings fill the page, and an empty text keeps the default" {
     let m = Model {}
     m.use_settings(["E:\\Files", "", "6", "", "http://p:1", "A: b", "", "C:\\y.exe"])
     let top = "${engine.ConcurrencyOptions {}.max}"
-    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", "on", "on", "on", "", "on", "on", "", "", "", "off", "3", "on", "off"]
+    let want: Vec<str> = ["E:\\Files", "1", "6", top.clone(), "http://p:1", "A: b", "", "C:\\y.exe", "on", "on", "on", "", "on", "on", "", "", "", "off", "3", "on", "off", "on"]
     assert m.saved == want && m.drafts == want
     for row in 0..SETTINGS { assert !can_save(m, row) }
     let _ = send(mut m, .AskAdd)

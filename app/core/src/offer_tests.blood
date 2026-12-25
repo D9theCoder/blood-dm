@@ -119,6 +119,7 @@ test "a refused link or a web page can be opened in the browser" {
         (page_offer(false), true)
         (.Failed { reason: "the server answered HTTP 403" }, true)
         (.Failed { reason: "yt-dlp: this page needs the login of the browser" }, true)
+        (.Failed { reason: "the server sent a web page instead of the file" }, true)
         (.Failed { reason: "the server answered HTTP 503" }, false)
         (.File { url: "https://h/a", name: "a", size: .None }, false)
     ] {
@@ -191,18 +192,64 @@ priv fn answered_with(mut m: Model, offer: Option<film.Offer>, tools: queue.Tool
 test "Enter never adds a web page, and only a button does" {
     let m = Model {}
     let _ = send(mut m, .Offer(PAGE.clone()))
-    // Nobody knows yet what this is.
-    assert !can_add(m) && send(mut m, .ConfirmAdd).is_empty() && m.dialog == .Add
-    let _ = send(mut m, .Tick)
+    // Nobody knows yet what this is, so the wish waits, and a second Enter changes nothing.
+    assert can_add(m) && send(mut m, .ConfirmAdd) == [.Ask { url: PAGE, headers: [], page_url: "" }] && m.dialog == .Add
+    assert send(mut m, .ConfirmAdd).is_empty() && offer_line(m) == ("Checking the link…", false)
     for offer in [page_offer(true), film.Offer.NeedsTools { yt_dlp: true, ffmpeg: true }, .Refused, .Failed { reason: "x" }] {
         answered_with(mut m, .Some(offer.clone()), queue.Tools {})
         assert !can_add(m) && send(mut m, .ConfirmAdd).is_empty() && m.dialog == .Add
-        assert can_add_anyway(m) == (offer is .Page { .. } || offer is .Failed { .. })
+        assert !m.look.wants && can_add_anyway(m) == (offer is .Page { .. } || offer is .Failed { .. })
     }
     answered_with(mut m, .Some(.Refused), queue.Tools {})
     assert send(mut m, .AddAnyway).is_empty() && m.dialog == .Add
     answered_with(mut m, .Some(page_offer(false)), queue.Tools {})
-    assert send(mut m, .AddAnyway) == [.Add { url: PAGE, dir: "", name: .None, film: .None, sha256: "" }, .ForgetQuestion]
+    assert send(mut m, .AddAnyway) == [.Add { url: PAGE, dir: "", name: .Some("A page.html"), film: .None, sha256: "" }, .ForgetQuestion]
+}
+
+priv const GET: str = "https://site.example/get?id=5"
+
+test "a link that does not say what it is goes on by itself when the answer is a file" {
+    let file = film.Offer.File { url: GET, name: "setup.exe", size: .Some(5) }
+    let m = Model { dialog: .Add, add_url: GET.clone() }
+    assert send(mut m, .ConfirmAdd) == [.Ask { url: GET, headers: [], page_url: "" }] && m.dialog == .Add
+    let answer = queue.Answer { no: 1, url: GET.clone(), offer: .Some(file.clone()) }
+    assert send(mut m, .Arrived(queue.Snapshot { answer: .Some(answer.clone()) })) == [.Add { url: GET, dir: "", name: .None, film: .None, sha256: "" }, .ForgetQuestion]
+    assert m.dialog == .None
+
+    // Another link forgets the wish, and the late answer adds nothing.
+    let other = Model { dialog: .Add, add_url: GET.clone() }
+    let _ = send(mut other, .ConfirmAdd)
+    let _ = send(mut other, .AddUrl("https://site.example/get?id=6"))
+    assert !other.look.wants && send(mut other, .Arrived(queue.Snapshot { answer: .Some(answer.clone()) })).is_empty() && other.dialog == .Add
+
+    // So does the end of the dialog.
+    let gone = Model { dialog: .Add, add_url: GET.clone() }
+    let _ = send(mut gone, .ConfirmAdd)
+    let _ = send(mut gone, .CloseDialog)
+    assert send(mut gone, .Arrived(queue.Snapshot { answer: .Some(answer) })).is_empty() && gone.dialog == .None
+    let film_wish = Model { dialog: .Add, add_url: PAGE.clone() }
+    let _ = send(mut film_wish, .ConfirmAdd)
+    let found = queue.Answer { no: 1, url: PAGE.clone(), offer: .Some(show_offer(1)) }
+    assert send(mut film_wish, .Arrived(queue.Snapshot { answer: .Some(found) }))[0] is .Add { film: .Some(_), .. }
+}
+
+test "a page with files is good news, and only a useful reason is a problem" {
+    let link = webpage.Link { url: "https://h/a.zip", kind: .File, label: "" }
+    for (count, no_yt_dlp, note, want, wrong) in [
+        (2u64, false, "yt-dlp could not read this page: x", "Found 2 files on this page.", false)
+        (1, true, "", "Found 1 file on this page.", false)
+        (0, false, "", "No downloadable files or media found on this page.", false)
+        (0, false, "there is no video on this page", "No downloadable files or media found on this page.", false)
+        (0, true, "", "No downloadable files or media found on this page.", false)
+        (0, false, "the video is copy-protected", "This video is copy-protected and cannot be downloaded.", true)
+    ] {
+        let links: Vec<webpage.Link> = []
+        for _ in 0..count { links.push(link.clone()) }
+        assert offer_line(offered(PAGE, .Page { title: "", links, no_yt_dlp, note: note.clone() })) == (want.clone(), wrong)
+    }
+    let m = offered(PAGE, .Page { title: "Tool", links: [webpage.Link { url: "https://h/get?id=5", kind: .File, label: "Data", name: "data.csv" }], no_yt_dlp: false, note: "" })
+    let _ = send(mut m, .FollowLink(0))
+    assert m.add_url == "https://h/get?id=5" && m.add_name == "data.csv"
 }
 
 test "a file found in a page is added with its own address and name" {
@@ -314,7 +361,7 @@ test "the dialog of a page shows its files and fits into the smallest window" {
     let _ = send(mut b.rig.model, .Tick)
     answered_with(mut b.rig.model, .Some(page_offer(true)), missing(true, false, kit.Status {}))
     settle(mut b)
-    assert shows(b, "Install yt-dlp") && shows(b, "The archive (a.zip)") && shows(b, "Download HTML page anyway")
+    assert shows(b, "Install yt-dlp for videos on this page") && shows(b, "Found 2 files on this page.") && shows(b, "The archive (a.zip)") && shows(b, "Download HTML page anyway")
     let all = rect(b, dialog_id())
     assert all.y >= 0.0 && all.bottom() <= 480.0
     click(mut b, dialog_id().child("form").child("links").index(0).child("link"))

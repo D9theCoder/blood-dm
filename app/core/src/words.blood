@@ -37,6 +37,7 @@ pub fn friendly(error: str) -> str {
         ("no list of video parts", WRONG_DATA)
         ("the list of video parts", WRONG_DATA)
         // Servers and links.
+        ("a web page instead of the file", "The server sent a web page instead of the file. Open the link in your browser and start the download there.")
         ("the server refuses the url", EXPIRED)
         ("without saying which one", WRONG_DATA)
         ("another part than requested", WRONG_DATA)
@@ -74,7 +75,7 @@ pub fn friendly(error: str) -> str {
 
 /// Whether the server wants a login, a page before the file or a new link: things that a browser has.
 pub fn is_refusal(error: str) -> bool {
-    for part in ["http 401", "http 403", "needs the login of the browser", "the server refuses the url", "expired"] { if contains_folded(error, part) { return true } }
+    for part in ["http 401", "http 403", "needs the login of the browser", "the server refuses the url", "a web page instead of the file", "expired"] { if contains_folded(error, part) { return true } }
     false
 }
 

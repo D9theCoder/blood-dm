@@ -1,0 +1,246 @@
+namespace app.core
+
+priv fn takeover(name: str, size: Option<u64>) -> ipc.Takeover {
+    ipc.Takeover { url: "https://cdn.example/$name", page_url: "https://page.example/", file_name: .Some(name.clone()), size_bytes: size }
+}
+
+priv fn hand_over(mail: std.sync.Mutex<Mailbox>, what: ipc.Takeover) -> u64 { mail.with({ mut m => m.take_over(what.clone()) }) }
+
+priv fn way_of(mail: std.sync.Mutex<Mailbox>, no: u64) -> Option<ipc.HandoffState> { mail.with({ mut m => m.handoff(no) }) }
+
+priv fn turns(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, count: u64) needs { queue.Services, power.Power } {
+    for _ in 0..count { worker_turn(mut w, mut s, mail, bells) }
+}
+
+priv fn decide_as(mail: std.sync.Mutex<Mailbox>, no: u64, choice: Choice, dir: str, name: str) {
+    mail.with({ mut m => m.decide(Decision { no, choice, dir: dir.clone(), name: name.clone() }) })
+}
+
+priv fn items(w: Worker) -> Vec<queue.Item> { w.q.snapshot(w.now).items }
+
+test "a browser download is checked, asked about, and does what the user decides" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/own", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        for (i, name) in [(1u64, "a.zip"), (2, "b.zip"), (3, "c.zip")] { transport.scripted.Script.page(page(name, i, MIB)) }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let what = takeover("a.zip", .Some(MIB))
+        what.headers = [engine.Header { name: "Cookie", value: "secret" }]
+        let a = hand_over(mail, what)
+        assert way_of(mail, a) == .Some(.Waiting)
+        turns(mut w, mut s, mail, bells, 30)
+        // The link works, but the window does not have it yet.
+        assert way_of(mail, a) == .Some(.Waiting) && items(w).is_empty()
+        let heard = news(mail).arrivals
+        assert heard == [Arrival { no: a, url: "https://cdn.example/a.zip", name: "a.zip", size: .Some(MIB) }]
+        assert way_of(mail, a) == .Some(.Taken)
+
+        // Cancel: the app still has it, so the browser does not load it behind the back of the user.
+        decide_as(mail, a, .Cancel, "", "a.zip")
+        turns(mut w, mut s, mail, bells, 30)
+        assert way_of(mail, a) == .Some(.Taken) && items(w).is_empty() && w.handed.all({ h => h.headers.is_empty() })
+
+        // Later: in the list, and not one byte of it.
+        let b = hand_over(mail, takeover("b.zip", .None))
+        turns(mut w, mut s, mail, bells, 30)
+        assert news(mail).arrivals.len() == 1
+        decide_as(mail, b, .Later, "/own", "mine.zip")
+        turns(mut w, mut s, mail, bells, 100)
+        assert items(w).len() == 1 && items(w)[0].status == .Paused && items(w)[0].dir == "/own" && w.q.state(items(w)[0].id) is .Some(state) && state.received == 0
+        assert std.sys.Fs.list("/own")?.is_empty()
+
+        let c = hand_over(mail, takeover("c.zip", .None))
+        turns(mut w, mut s, mail, bells, 30)
+        assert news(mail).arrivals.len() == 1
+        decide_as(mail, c, .Start, "/own", "mine2.zip")
+        turns(mut w, mut s, mail, bells, 200)
+        assert holds("/own/mine2.zip", 3, MIB) && items(w).len() == 2
+
+        // The browser cannot take a complete one back, but an unfinished one.
+        assert grant(mut w, mut s, mail, .DropHandoff { no: c })? == .Refused
+        assert grant(mut w, mut s, mail, .DropHandoff { no: b })? is .Done { .. } && way_of(mail, b).is_none() && items(w).len() == 1
+        assert grant(mut w, mut s, mail, .DropHandoff { no: 99 })? == .Refused
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a link that gives no file here stays with the browser, and the window hears nothing" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let html: Vec<engine.Header> = [engine.Header { name: "Content-Type", value: "text/html" }]
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://cdn.example/login.zip", body: std.bytes.of_str("<html>Log in</html>"), headers: html })
+        let gone = page("gone.zip", 1, 0)
+        gone.status = 403
+        transport.scripted.Script.page(gone)
+        transport.scripted.Script.page(page("small.zip", 1, 100))
+        transport.scripted.Script.page(page("real.zip?sig=1", 5, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for name in ["login.zip", "gone.zip", "small.zip"] {
+            let no = hand_over(mail, takeover(name, .Some(MIB)))
+            turns(mut w, mut s, mail, bells, 60)
+            assert way_of(mail, no) == .Some(.Refused) && news(mail).arrivals.is_empty() && items(w).is_empty()
+
+            // The address where the browser ended works.
+            let again = takeover(name, .Some(MIB))
+            again.final_url = "https://cdn.example/real.zip?sig=1"
+            let second = hand_over(mail, again)
+            turns(mut w, mut s, mail, bells, 90)
+            let heard = news(mail).arrivals
+            assert heard.len() == 1 && heard[0].url == "https://cdn.example/real.zip?sig=1" && heard[0].size == .Some(MIB) && heard[0].name == name
+            assert grant(mut w, mut s, mail, .DropHandoff { no: second })? is .Done { .. }
+            assert news(mail).gone == [second] && way_of(mail, second).is_none()
+        }
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "without the question a browser download starts at once, and a silent server costs four seconds" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        transport.scripted.Script.page(page("a.zip", 1, MIB))
+        let slow = page("slow.zip", 2, MIB)
+        slow.first_byte_ms = 12_000
+        transport.scripted.Script.page(slow)
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Setting { key: "confirm_browser", value: "off" })
+        let a = hand_over(mail, takeover("a.zip", .None))
+        turns(mut w, mut s, mail, bells, 200)
+        assert way_of(mail, a) == .Some(.Taken) && news(mail).arrivals.is_empty() && holds("/dl/a.zip", 1, MIB)
+
+        put(mail, .Setting { key: "confirm_browser", value: "on" })
+        let from = w.now
+        let b = hand_over(mail, takeover("slow.zip", .Some(MIB)))
+        let asked = false
+        for _ in 0..2000 {
+            worker_turn(mut w, mut s, mail, bells)
+            if news(mail).arrivals.any({ a => a.no == b && a.name == "slow.zip" }) { asked = true }
+            if asked { break }
+        }
+        assert asked && w.now - from >= LOOK_NS && w.now - from < LOOK_NS + 1_000_000_000
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "the end of the app keeps what the browser has let go, and nothing else" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        for name in ["a.zip", "b.zip", "c.zip"] { transport.scripted.Script.page(page(name, 1, MIB)) }
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let w = worker_open(mail, mut s, test_places())?
+        let let_go = hand_over(mail, takeover("a.zip", .None))
+        let never_told = hand_over(mail, takeover("b.zip", .None))
+        turns(mut w, mut s, mail, bells, 60)
+        assert news(mail).arrivals.len() == 2 && way_of(mail, let_go) == .Some(.Taken) && never_told != let_go
+        // The window never took this one.
+        let _ = hand_over(mail, takeover("c.zip", .None))
+        turns(mut w, mut s, mail, bells, 60)
+        worker_end(mut w, mut s, mail, bells)?
+        assert hand_over(mail, takeover("c.zip", .None)) == 0
+
+        let next = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move next)
+        let again = worker_open(next, mut s, test_places())?
+        turns(mut again, mut s, next, bells, 60)
+        assert items(again).len() == 1 && items(again)[0].name == "a.zip" && items(again)[0].status == .Paused && again.q.state(items(again)[0].id) is .Some(state) && state.received == 0
+        worker_end(mut again, mut s, next, bells)?
+    }
+}
+
+test "a fresh link for a waiting download goes there without a question" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let old = page("a.bin?sig=1", 1, 24 * MIB)
+        old.uses = 8
+        old.cut_after = 2 * MIB
+        transport.scripted.Script.page(old)
+        let gone = page("a.bin?sig=1", 1, 0)
+        gone.status = 403
+        transport.scripted.Script.page(gone)
+        transport.scripted.Script.page(page("a.bin?sig=3", 1, 24 * MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert grant(mut w, mut s, mail, from_page("https://cdn.example/a.bin?sig=1"))? == .Done { id: 1 }
+        turns(mut w, mut s, mail, bells, 400)
+        assert w.q.waiting_for_refresh().len() == 1
+        let what = takeover("a.bin?sig=3", .Some(24 * MIB))
+        what.file_name = .Some("a.bin")
+        let no = hand_over(mail, what)
+        turns(mut w, mut s, mail, bells, 600)
+        assert news(mail).arrivals.is_empty() && way_of(mail, no) == .Some(.Taken)
+        assert items(w).len() == 1 && holds("/dl/a.bin", 1, 24 * MIB)
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "only so many handoffs are open, and decided ones make room" {
+    let m = Mailbox.new()
+    for i in 1..=MOST_HANDOFFS { assert m.take_over(takeover("a$i", .None)) == i }
+    assert m.take_over(takeover("more", .None)) == 0
+    m.refuse_handoff(5)
+    assert m.take_over(takeover("more", .None)) == MOST_HANDOFFS + 1 && m.handoff(5).is_none() && m.handoff(1) == .Some(.Waiting)
+    let _ = m.close()
+    assert m.take_over(takeover("late", .None)) == 0
+}
+
+test "the worker looks often only while somebody waits" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        transport.scripted.Script.page(page("a.zip", 1, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        assert step_ms(w) == STEP_MS
+        turns(mut w, mut s, mail, bells, 100)
+        let late = w.now
+        assert late > LOOK_NS
+        // As after a long rest: the time of the worker is an old one.
+        w.now = 0
+        w.rested = true
+        let _ = hand_over(mail, takeover("a.zip", .None))
+        worker_turn(mut w, mut s, mail, bells)
+        assert w.handed[0].begun_ns >= late && w.called_ns is .Some(at) && at >= late
+        w.rested = false
+        assert step_ms(w) == QUICK_STEP_MS
+        turns(mut w, mut s, mail, bells, 300)
+        // The question is open, but it is the turn of the user, so the CPU rests.
+        assert news(mail).arrivals.len() == 1 && step_ms(w) == STEP_MS && w.q.idle()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
