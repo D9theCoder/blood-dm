@@ -91,6 +91,7 @@ if (-not $SkipBuild) {
 
 Copy-Item -Force -LiteralPath $curlDll -Destination (Join-Path $bundleDir "libcurl-x64.dll")
 Copy-Item -Recurse -Force -LiteralPath (Join-Path $repoRoot "assets\fonts") -Destination (Join-Path $bundleDir "fonts")
+Remove-Item -Recurse -Force -LiteralPath (Join-Path $bundleDir "fonts\linux")
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $bundleDir "LICENSE")
 
 $extOut = Join-Path $bundleDir "extension"

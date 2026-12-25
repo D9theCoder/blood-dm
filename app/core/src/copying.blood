@@ -24,7 +24,7 @@ pub struct Marked {
 /// Text that the user can mark with the mouse and copy, in at most `most` lines of `w` points. A field of `ui` that
 /// is read-only takes no pointer, and one that takes it has a single line.
 priv fn copyable(m: Model, p: Palette, mut v: ui.View<Msg>, of: str, text: str, w: f32, most: u64, color: ui.Color) {
-    let f = font(p, WORDS, 13.0)
+    let f = spelled(font(p, WORDS, 13.0), text)
     let lines = copy_lines(mut v, text, std.num.max(w, 20.0), most, f)
     let h = COPY_LINE * lines.len().to_f64().to_f32()
     let (from, to) = marked_part(m, mut v, of, text, lines, f)
