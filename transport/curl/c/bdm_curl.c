@@ -78,6 +78,8 @@ typedef struct transfer {
     int asked_h3;
     /* host:port, or empty for a URL that curl refuses anyway. */
     char place[MAX_PLACE];
+    /* The server can choose HTTP/2. */
+    int can_h2;
     int downgraded;
     ULONGLONG heard_at;
 
@@ -202,6 +204,13 @@ static int is_h1(const context *ctx, const char *place) {
     return 0;
 }
 
+static void remember_h1(const transfer *t) {
+    context *ctx = t->owner;
+    if (!*t->place || is_h1(ctx, t->place)) return;
+    snprintf(ctx->h1_places[ctx->h1_next], MAX_PLACE, "%s", t->place);
+    ctx->h1_next = (ctx->h1_next + 1) % H1_HOSTS;
+}
+
 static bdm_curl_event *emit(output *out, const transfer *t, uint32_t kind) {
     bdm_curl_event *ev = &out->events[out->count++];
     memset(ev, 0, sizeof(*ev));
@@ -315,6 +324,8 @@ static size_t on_header(char *data, size_t size, size_t count, void *user) {
             t->http_version = version_number(version);
             if (peer) snprintf(t->peer, sizeof(t->peer), "%s", peer);
             t->head_ready = 1;
+            /* Only an answer over HTTP/1.1 shows that the newer version was the reason. */
+            if (t->downgraded) remember_h1(t);
         }
         return len;
     }
@@ -359,13 +370,17 @@ static void release(transfer *t) {
  * request runs again. */
 static int downgrade(transfer *t, CURLcode code) {
     context *ctx = t->owner;
-    if (code != CURLE_HTTP2 && code != CURLE_HTTP2_STREAM && code != CURLE_HTTP3 && code != CURLE_QUIC_CONNECT_ERROR) {
-        return 0;
+    int broken = code == CURLE_HTTP2 || code == CURLE_HTTP2_STREAM || code == CURLE_HTTP3 || code == CURLE_QUIC_CONNECT_ERROR;
+    int cut = 0;
+    if (t->can_h2 && (code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR || code == CURLE_GOT_NOTHING)) {
+        /* A server that does not know HTTP/2 can close at once, and then the reset comes before its answer. An old
+         * connection can end at any time, so that says nothing. */
+        long connects = 0;
+        curl_easy_getinfo(t->easy, CURLINFO_NUM_CONNECTS, &connects);
+        cut = connects > 0;
     }
-    if (*t->place && !is_h1(ctx, t->place)) {
-        snprintf(ctx->h1_places[ctx->h1_next], MAX_PLACE, "%s", t->place);
-        ctx->h1_next = (ctx->h1_next + 1) % H1_HOSTS;
-    }
+    if (!broken && !cut) return 0;
+    if (broken && t->head_ready) remember_h1(t);
     if (t->downgraded || t->head_ready || t->head_too_large) return 0;
     t->downgraded = 1;
     forget_h3(t);
@@ -444,12 +459,14 @@ static int set_version(transfer *t, const char *url) {
     char *scheme = NULL;
     char *host = NULL;
     char *port = NULL;
+    int secure = 0;
     if (parts && curl_url_set(parts, CURLUPART_URL, url, 0) == CURLUE_OK &&
         curl_url_get(parts, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
         curl_url_get(parts, CURLUPART_HOST, &host, 0) == CURLUE_OK && strlen(host) < MAX_HOST &&
         curl_url_get(parts, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK) {
         snprintf(t->place, sizeof(t->place), "%s:%s", host, port);
-        if (strcmp(scheme, "https") == 0 && strcmp(port, "443") == 0) snprintf(t->host, sizeof(t->host), "%s", host);
+        secure = strcmp(scheme, "https") == 0;
+        if (secure && strcmp(port, "443") == 0) snprintf(t->host, sizeof(t->host), "%s", host);
     }
     curl_free(scheme);
     curl_free(host);
@@ -459,6 +476,7 @@ static int set_version(transfer *t, const char *url) {
     t->asked_h3 = !plain && t->pool == BDM_CURL_DEDICATED && find_h3(t->owner, t->host) != NULL;
     long version = plain ? CURL_HTTP_VERSION_1_1 : t->asked_h3 ? CURL_HTTP_VERSION_3 : CURL_HTTP_VERSION_2TLS;
     if (!plain && t->owner->test_http2) version = CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
+    t->can_h2 = !plain && (secure || t->owner->test_http2);
     return curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, version) == CURLE_OK;
 }
 
