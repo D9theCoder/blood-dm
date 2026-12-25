@@ -16,7 +16,7 @@ A native, D3D12-rendered download manager for Windows 10/11 (x64), written in [B
 
 ## Install
 
-1. [Download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it. It installs for your user account, so no admin rights are needed.
+1. [Download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it.
 2. Add the browser extension once: [Chrome / Edge / Brave](docs/install.md#chrome-edge-and-brave) · [Firefox](docs/install.md#firefox)
 
 Runs on 64-bit Windows 10/11 with an AVX2-capable CPU. Portable build, SmartScreen info, updates and uninstalling are covered in the [install guide](docs/install.md).
