@@ -3,7 +3,7 @@
 .SYNOPSIS
     Downloads a pinned Windows SDK into third_party/build/winsdk (no admin rights).
 .DESCRIPTION
-    Blood 0.0.21's pkg/ui needs the C signature of ID3D12DescriptorHeap::Get*HandleForHeapStart
+    Blood 0.0.23's pkg/ui needs the C signature of ID3D12DescriptorHeap::Get*HandleForHeapStart
     that takes an out-parameter. Windows SDK 10.0.19041 has the old one, so pkg/ui does not
     compile against it. tools/env.ps1 selects this copy when it is present.
 .PARAMETER ArchiveDir

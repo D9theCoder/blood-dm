@@ -32,7 +32,7 @@ See [PRODUCT.md](PRODUCT.md) for the full specification, architecture tradeoffs,
 ## Build from Source (Windows Prerequisites)
 
 - **OS:** 64-bit Windows 10 or 11 (x86-64 with AVX2)
-- **Blood Compiler:** `0.0.21` (`blood.exe` installed via `anomalyco/blood` `install.ps1`)
+- **Blood Compiler:** `0.0.23` (`blood.exe` installed via `anomalyco/blood` `install.ps1`)
 - **LLVM:** Clang 16+ with `lld-link.exe` and `llvm-dlltool.exe` (`winget install LLVM.LLVM`)
 - **Visual Studio Build Tools:** C++ x64 desktop workload
 - **Node.js:** 20+ (for browser extension tests)
@@ -44,7 +44,7 @@ pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
 pwsh -File tools/setup-inno.ps1     # once, only to package a release (pinned Inno Setup 6.7.4)
 . .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl on PATH/INCLUDE/LIB
 
-blood pkg fetch                     # once per fresh clone
+blood pkg fetch                     # once, and when package.lock changes
 blood check
 blood lint
 blood test                          # 707 tests across all Blood packages
