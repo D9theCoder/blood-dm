@@ -1,0 +1,333 @@
+namespace system.linux.desktop
+
+priv const TEST_MS: u64 = 1_000_000
+
+/// Sends one line to `tools/linux/fake_desktop.py` and gives the answer.
+priv fn test_ask(mut desk: std.sys.IoChild, line: str) -> str {
+    let text = std.bytes.Bytes.new()
+    try {
+        if !line.is_empty() { desk.write_all("$line\n")? }
+        while !text.view_of().ends_with("\n") {
+            if desk.read_stdout_within(mut text, 10_000 * TEST_MS)? == 0 { break }
+        }
+    } catch { std.sys.IoError { kind, .. } => return "the desktop is gone: ${kind.message()}" }
+    std.bytes.Bytes.into_str_lossy(move text).trim()
+}
+
+/// Starts a private bus with the parts of a desktop in `roles`, for the layers that this thread opens next.
+priv fn test_desk(roles: Vec<str>) -> std.sys.IoChild
+    needs { std.sys.Process, Native } fails { std.sys.IoError } {
+    let command = std.sys.command("python3")
+    command.args = ["tools/linux/fake_desktop.py"]
+    for role in roles { command.args.push(role.clone()) }
+    let desk = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    Native.test_bus(test_ask(mut desk, ""))
+    desk
+}
+
+/// Waits up to three seconds until the desktop answers `line` with `wanted`.
+priv fn test_until(mut desk: std.sys.IoChild, line: str, wanted: str) -> bool needs { std.sys.Clock } {
+    let last = ""
+    for _ in 0..300 {
+        last = test_ask(mut desk, line)
+        if last == wanted { return true }
+        test_rest(10)
+    }
+    dbg(last) == wanted
+}
+
+/// A pause outside of a test, for a thread that needs a moment.
+priv fn test_rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn test_there(wanted: bool) -> bool needs { system.Tray, std.sys.Clock } {
+    for _ in 0..300 {
+        if system.Tray.is_there() == wanted { return true }
+        test_rest(10)
+    }
+    false
+}
+
+/// Waits up to three seconds for the next choice.
+priv fn test_choice() -> Option<system.TrayEvent> needs { system.Tray, std.sys.Clock } {
+    for _ in 0..300 {
+        let event = system.Tray.event()
+        if event.is_some() { return event }
+        test_rest(10)
+    }
+    .None
+}
+
+@target(os: "linux")
+test "the icon has pictures, a text and a menu that follows the downloads" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["watcher"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            assert !system.Tray.is_there() && system.Tray.event() == .None
+            system.Tray.show("blood-dm – ü", false, false)
+            assert test_there(true)
+            assert test_ask(mut desk, "log") == "item org.kde.StatusNotifierItem"
+            assert test_ask(mut desk, "item") == "blood-dm Active /MenuBar False 16:1024/22:1936/24:2304/32:4096/48:9216/64:16384 blood-dm – ü"
+            // Outside of the round corner, and the drop in the middle: alpha, red, green, blue.
+            assert test_ask(mut desk, "pixel 32 0 0") == "00000000"
+            let red = test_ask(mut desk, "pixel 32 9 18")
+            assert red.starts_with("ff") && red[2..4] > "80" && red[4..6] < "50"
+            assert test_ask(mut desk, "menu") == "1:_Open blood-dm, 5:---, 4:_Quit"
+            system.Tray.show("one active", true, true)
+            assert test_until(mut desk, "menu", "1:_Open blood-dm, 5:---, 2:_Pause all, 3:_Resume all, 6:---, 4:_Quit")
+            assert test_ask(mut desk, "item").ends_with(" one active")
+            system.Tray.show("one active", false, true)
+            assert test_until(mut desk, "menu", "1:_Open blood-dm, 5:---, 3:_Resume all, 6:---, 4:_Quit")
+        }
+    }
+}
+
+@target(os: "linux")
+test "the tray of Linux gives each choice once and in order" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["watcher"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            system.Tray.show("x", true, true)
+            assert test_there(true)
+            for line in ["click", "choose 1", "choose 2", "choose 3", "choose 4", "choose 5", "choose 99"] { assert test_ask(mut desk, line) == "ok" }
+            let seen: Vec<system.TrayEvent> = []
+            while system.Tray.event() is .Some(event) { seen.push(event) }
+            assert seen == [.Open, .Open, .PauseAll, .ResumeAll, .Quit]
+            for _ in 0..40 { let _ = test_ask(mut desk, "click") }
+            let most: u64 = 0
+            while system.Tray.event().is_some() { most += 1 }
+            assert most == 16
+        }
+    }
+}
+
+@target(os: "linux")
+test "the icon comes back with a new panel, and is not there without one" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["watcher"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            system.Tray.show("x", false, false)
+            assert test_there(true)
+            assert test_ask(mut desk, "host 0") == "ok" && test_there(false)
+            assert test_ask(mut desk, "host 1") == "ok" && test_there(true)
+            let _ = test_ask(mut desk, "log")
+            assert test_ask(mut desk, "drop watcher") == "ok" && test_there(false)
+            assert test_ask(mut desk, "own watcher") == "ok" && test_there(true)
+            assert test_ask(mut desk, "log") == "item org.kde.StatusNotifierItem"
+        }
+        // GNOME without an extension has no watcher at all.
+        let plain = test_desk([])?
+        defer std.sys.IoChild.abort(move plain)
+        provide { Tray } {
+            system.Tray.show("x", false, false)
+            test_rest(200)
+            assert !system.Tray.is_there()
+        }
+        Native.test_bus("")
+        provide { Tray } {
+            system.Tray.show("x", false, false)
+            system.Tray.say("a", "b")
+            assert !system.Tray.is_there()
+        }
+    }
+}
+
+@target(os: "linux")
+test "a click on a notification opens the window, also without a tray" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["notes"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            system.Tray.show("x", false, false)
+            system.Tray.say("Download complete", "a <b> & c.zip")
+            assert test_until(mut desk, "log", "note blood-dm Download complete a &lt;b&gt; &amp; c.zip default/Open complete-download blood-dm 64x64")
+            // The answer with the number of the notification is on its way.
+            test_rest(100)
+            // That of another program, and ours, twice.
+            for line in ["action 77", "action 1", "action 1"] { assert test_ask(mut desk, line) == "ok" }
+            assert test_choice() == .Some(system.TrayEvent.Open)
+            test_rest(100)
+            assert system.Tray.event() == .None
+        }
+    }
+}
+
+@target(os: "linux")
+test "a tray of Linux that never showed anything closes" {
+    provide { std.sys.Host, Native, Tray } {
+        system.Tray.say("a", "b")
+        assert !system.Tray.is_there() && system.Tray.event() == .None
+    }
+}
+
+/// Waits up to 10 s for an event.
+priv fn test_shell_event() -> Option<system.ShellEvent> needs { system.Shell, std.sys.Clock } {
+    for _ in 0..1000 {
+        let event = system.Shell.event()
+        if event.is_some() { return event }
+        test_rest(10)
+    }
+    .None
+}
+
+/// A stand-in for `xdg-open` that writes its argument to `opened` and ends with `code`.
+priv fn test_opener(dir: str, code: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let tool = "$dir/opener-$code"
+    std.sys.write_text(tool, "#!/bin/sh\nprintf '%s\\n' \"$$1\" >> '$dir/opened'\nexit $code\n")?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["+x", tool.clone()]
+    let _ = std.sys.Process.run(chmod)?
+    tool
+}
+
+/// Waits up to three seconds until the stand-in has opened `count` things.
+priv fn test_opened(dir: str, count: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let lines: Vec<str> = []
+    for _ in 0..300 {
+        lines = (std.sys.Fs.read_text("$dir/opened") ?? "").lines()
+        if lines.len() >= count { break }
+        test_rest(10)
+    }
+    lines
+}
+
+@target(os: "linux")
+test "files and pages go to xdg-open, and what could run goes to the file manager" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-shell")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let desk = test_desk(["files"])?
+        defer std.sys.IoChild.abort(move desk)
+        Native.test_opener(test_opener(root, "0")?)
+        provide { Shell } {
+            let film = dir.join("ein Film 日本.mp4")?
+            std.sys.write_text(film, "not really")?
+            assert system.Shell.open_file(film)
+            assert test_opened(root, 1) == [film.clone()]
+            assert system.Shell.open_page("https://a.example/?q=1&b='c'")
+            assert test_opened(root, 2)[1] == "https://a.example/?q=1&b='c'"
+            // A name or the first bytes give a program away.
+            let programs: Vec<(str, str)> = [("a.desktop", "x"), ("b.JAR", "x"), ("setup.exe", "x"), ("plain", "#!/bin/sh\n"), ("tool", "\u{7f}ELF"), ("note.txt", "\n[Desktop Entry]\n")]
+            for (name, text) in programs {
+                let path = dir.join(name)?
+                std.sys.write_text(path, text)?
+                assert system.Shell.open_file(path)
+                assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/$name")
+            }
+            assert system.Shell.show_in_folder(film)
+            assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/ein%20Film%20%E6%97%A5%E6%9C%AC.mp4")
+            // Without a file manager on the bus the folder opens.
+            assert test_ask(mut desk, "drop files") == "ok" && system.Shell.show_in_folder(film)
+            assert test_opened(root, 3)[2] == root
+            assert system.Shell.event() == .None
+        }
+    }
+}
+
+@target(os: "linux")
+test "a file that is gone and a program that fails give an event" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-shell")?
+        defer dir.close_quiet()
+        let path = dir.join("gone.bin")?
+        Native.test_bus("")
+        Native.test_opener(test_opener(dir.path(), "4")?)
+        provide { Shell } {
+            assert system.Shell.event() == .None
+            assert system.Shell.open_file(path)
+            assert test_shell_event() == .Some(system.ShellEvent.Missing { path: path.clone() })
+            assert system.Shell.show_in_folder(path)
+            assert test_shell_event() == .Some(system.ShellEvent.Missing { path: path.clone() })
+            std.sys.write_text(path, "x")?
+            assert system.Shell.open_file(path)
+            assert test_shell_event() == .Some(system.ShellEvent.Failed { path: path.clone() })
+            assert !system.Shell.open_file("bad\0name") && !system.Shell.open_file("")
+            assert !system.Shell.open_page("file:///etc/passwd") && !system.Shell.open_page("https://a\0b")
+        }
+    }
+}
+
+@target(os: "linux")
+test "without xdg-open the portal opens files and pages" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-shell")?
+        defer dir.close_quiet()
+        let path = dir.join("a.pdf")?
+        std.sys.write_text(path, "x")?
+        let desk = test_desk(["portal"])?
+        defer std.sys.IoChild.abort(move desk)
+        Native.test_opener("")
+        provide { Shell } {
+            assert system.Shell.open_file(path) && test_until(mut desk, "log", "portal file a.pdf")
+            assert system.Shell.open_page("https://a.example/") && test_until(mut desk, "log", "portal page https://a.example/")
+        }
+    }
+}
+
+@target(os: "linux")
+test "the folder dialog is the one of the desktop" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["portal"])?
+        defer std.sys.IoChild.abort(move desk)
+        Native.test_opener("")
+        provide { Shell } {
+            assert test_ask(mut desk, "folder file:///mnt/big%20disk/%C3%BC") == "ok"
+            assert system.Shell.choose_folder("Choose a folder", "/home/eva/Büro")
+            assert test_shell_event() == .Some(system.ShellEvent.FolderChosen { path: "/mnt/big disk/ü" })
+            assert test_ask(mut desk, "log") == "dialog Choose a folder directory /home/eva/Büro"
+            assert test_ask(mut desk, "folder 1") == "ok" && system.Shell.choose_folder("x", "")
+            assert !system.Shell.choose_folder("a second one", "")
+            assert test_shell_event() == .Some(system.ShellEvent.FolderNotChosen)
+            assert test_ask(mut desk, "folder 2") == "ok" && system.Shell.choose_folder("x", "/")
+            assert test_shell_event() == .Some(system.ShellEvent.NoFolderDialog)
+            // A desktop without a portal.
+            assert test_ask(mut desk, "drop portal") == "ok" && system.Shell.choose_folder("x", "/")
+            assert test_shell_event() == .Some(system.ShellEvent.NoFolderDialog)
+        }
+    }
+}
+
+priv fn test_reduced(wanted: bool) -> bool needs { system.Look, std.sys.Clock } {
+    for _ in 0..300 {
+        if system.Look.reduced_motion() == wanted { return true }
+        test_rest(10)
+    }
+    false
+}
+
+@target(os: "linux")
+test "reduced motion is what one of the desktops says" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["portal"])?
+        defer std.sys.IoChild.abort(move desk)
+        assert test_ask(mut desk, "setting org.gnome.desktop.interface enable-animations false") == "ok"
+        provide { Look } {
+            assert test_reduced(true)
+            for (line, reduced) in [
+                ("org.gnome.desktop.interface enable-animations true", false)
+                ("org.freedesktop.appearance reduced-motion 1", true)
+                ("org.freedesktop.appearance reduced-motion 0", false)
+                ("org.kde.kdeglobals.KDE AnimationDurationFactor 0", true)
+                ("org.kde.kdeglobals.KDE AnimationDurationFactor 0.5", false)
+                ("org.gnome.desktop.interface cursor-size 24", false)
+            ] {
+                assert test_ask(mut desk, "setting $line") == "ok" && test_reduced(reduced)
+            }
+        }
+        Native.test_bus("")
+        provide { Look } { assert !system.Look.reduced_motion() }
+    }
+}
+
+@target(os: "linux")
+test "a program without a window cannot show one" {
+    provide { std.sys.Host, Native } {
+        Native.test_bus("")
+        provide { Look, system.linux.Native, system.linux.Instance, Raise } {
+            assert !system.Instance.show_window("blood-dm-no-such-window") && !system.Look.show_icon("blood-dm-no-such-window")
+        }
+    }
+}

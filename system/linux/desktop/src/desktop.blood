@@ -1,0 +1,121 @@
+namespace system.linux.desktop
+
+/// Nothing here waits for the desktop: the C code talks to it on threads of its own. The calls may come from any
+/// thread; only the `close` ones must come last.
+pub shareable extern service Native {
+    /// Answers 0 when Linux is out of resources.
+    fn shell_open() -> u64 = "bdm_linux_desktop_shell_open";
+    fn shell_close(shell: u64) -> () = "bdm_linux_desktop_shell_close";
+    /// Starts to open a file (0), to select it in its folder (1) or to open a page (2). Answers 1 when it started.
+    fn shell_file(shell: u64, what: u32, path: [u8]) -> u32 = "bdm_linux_desktop_shell_file";
+    fn shell_choose(shell: u64, title: [u8], start: [u8]) -> u32 = "bdm_linux_desktop_shell_choose";
+    /// Takes the oldest event. Answers its kind, or 0.
+    fn shell_event(shell: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_linux_desktop_shell_event";
+
+    fn look_open() -> u64 = "bdm_linux_desktop_look_open";
+    fn look_reduced(look: u64) -> u32 = "bdm_linux_desktop_look_reduced";
+    fn look_close(look: u64) -> () = "bdm_linux_desktop_look_close";
+    /// These two answer 0 when there is no window with this title, and on Wayland.
+    fn show_window(title: [u8]) -> u32 = "bdm_linux_desktop_show_window";
+    fn show_icon(title: [u8]) -> u32 = "bdm_linux_desktop_show_icon";
+
+    fn tray_open() -> u64 = "bdm_linux_desktop_tray_open";
+    /// `offers` is 1 for "Pause all" plus 2 for "Resume all".
+    fn tray_show(tray: u64, tip: [u8], offers: u32) -> () = "bdm_linux_desktop_tray_show";
+    fn tray_say(tray: u64, title: [u8], text: [u8]) -> () = "bdm_linux_desktop_tray_say";
+    fn tray_there(tray: u64) -> u32 = "bdm_linux_desktop_tray_there";
+    /// Takes the oldest event: 1 open, 2 pause all, 3 resume all, 4 quit, 0 none.
+    fn tray_event(tray: u64) -> u32 = "bdm_linux_desktop_tray_event";
+    fn tray_close(tray: u64) -> () = "bdm_linux_desktop_tray_close";
+
+    /// For tests: the bus of the layers that this thread opens next. An empty address stands for no bus.
+    fn test_bus(address: [u8]) -> () = "bdm_linux_desktop_test_bus";
+    /// For tests: the program that the next shell of this thread takes for `xdg-open`. An empty path stands for a PC
+    /// that has neither that nor a program with a folder dialog.
+    fn test_opener(path: [u8]) -> () = "bdm_linux_desktop_test_opener";
+}
+
+/// The longest path that Linux takes, and a web address can be longer.
+priv const DSK_MAX_TEXT: u64 = 65_536
+
+/// Lets `Instance` bring the window to the front, which `system.linux.Instance` cannot. On Wayland only the user can
+/// do that, so there `show_window` always answers `false`.
+pub layer Raise: system.Instance needs { system.Instance, Native } {
+    fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+    ..
+}
+
+/// `Shell` over `xdg-open`, the file manager and the desktop portal. What opening could run, such as a program or a
+/// script, is shown in its folder instead.
+pub layer Shell: system.Shell needs { Native } {
+    let shell: u64 = dsk_shell()
+    defer dsk_shell_close(shell)
+
+    fn open_file(path: str) -> bool { Native.shell_file(shell, 0, path) != 0 }
+    fn show_in_folder(path: str) -> bool { Native.shell_file(shell, 1, path) != 0 }
+    fn open_page(url: str) -> bool { system.is_page(url) && Native.shell_file(shell, 2, url) != 0 }
+    fn choose_folder(title: str, start: str) -> bool { Native.shell_choose(shell, title, start) != 0 }
+    fn event() -> Option<system.ShellEvent> { dsk_shell_event(shell) }
+}
+
+/// `Look` over the settings portal and X11. Provide it before a window opens: on a desktop that draws no title bars
+/// on Wayland, such as GNOME, it makes this program use X11, or the window would have none.
+pub layer Look: system.Look needs { Native } {
+    let look: u64 = dsk_look()
+    defer dsk_look_close(look)
+
+    fn reduced_motion() -> bool { Native.look_reduced(look) != 0 }
+    fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
+}
+
+/// `Tray` as a status notifier item, and the notifications of freedesktop.org. Some desktops, such as GNOME without
+/// an extension, show no such icons. Notifications come there too.
+pub layer Tray: system.Tray needs { Native } {
+    let tray: u64 = dsk_tray()
+    defer dsk_tray_close(tray)
+
+    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
+        Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
+    }
+    fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
+    fn is_there() -> bool { Native.tray_there(tray) != 0 }
+    fn event() -> Option<system.TrayEvent> { dsk_tray_event(tray) }
+}
+
+priv fn dsk_shell() -> u64 needs { Native } { Native.shell_open() }
+
+priv fn dsk_shell_close(shell: u64) needs { Native } { Native.shell_close(shell) }
+
+priv fn dsk_look() -> u64 needs { Native } { Native.look_open() }
+
+priv fn dsk_look_close(look: u64) needs { Native } { Native.look_close(look) }
+
+priv fn dsk_tray() -> u64 needs { Native } { Native.tray_open() }
+
+priv fn dsk_tray_close(tray: u64) needs { Native } { Native.tray_close(tray) }
+
+priv fn dsk_tray_event(tray: u64) -> Option<system.TrayEvent> needs { Native } {
+    match Native.tray_event(tray) {
+        1 => .Some(system.TrayEvent.Open)
+        2 => .Some(system.TrayEvent.PauseAll)
+        3 => .Some(system.TrayEvent.ResumeAll)
+        4 => .Some(system.TrayEvent.Quit)
+        _ => .None
+    }
+}
+
+priv fn dsk_shell_event(shell: u64) -> Option<system.ShellEvent> needs { Native } {
+    let text = std.bytes.Bytes.zeroed(DSK_MAX_TEXT)
+    let len: u64 = 0
+    let kind = Native.shell_event(shell, mut text.slice_mut(0, DSK_MAX_TEXT), mut len)
+    text.truncate(len)
+    let path = std.bytes.Bytes.into_str_lossy(move text)
+    match kind {
+        1 => .Some(system.ShellEvent.FolderChosen { path: move path })
+        2 => .Some(system.ShellEvent.FolderNotChosen)
+        3 => .Some(system.ShellEvent.Missing { path: move path })
+        4 => .Some(system.ShellEvent.Failed { path: move path })
+        5 => .Some(system.ShellEvent.NoFolderDialog)
+        _ => .None
+    }
+}
