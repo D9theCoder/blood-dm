@@ -39,6 +39,17 @@ function filesIn(files) {
     }));
 }
 
+/** A pick from a message of the popup or of the button, or null. Only strings of a sane length count. */
+function pickOf(message) {
+  const text = (value) => (typeof value === "string" && value !== "" && value.length <= LONGEST_FORMAT ? value : "");
+  const format = text(message?.format);
+  if (format) return { format };
+  const video = text(message?.video);
+  const sound = text(message?.sound);
+  if (!video && !sound) return null;
+  return { video, sound, merge: message?.merge === true };
+}
+
 /** The entries with those of the video under the button first, and only behind the page that is about that video. */
 function focusOn(entries, { focus, post }, { frameId, tab }) {
   const urls = new Set(sourcesIn(focus).map(({ url }) => wholeAddress(url)));
@@ -77,12 +88,12 @@ export class Requests {
   }
 
   answer(message, sender) {
-    const { type, tabId, url, format, start } = message ?? {};
+    const { type, tabId, url, start } = message ?? {};
     if (this.#isFromPage(sender)) return this.#answerPage(message ?? {}, sender);
     if (type === "state") return this.#state();
     if (type === "list") return this.#list(tabId);
     if (type === "qualities") return this.#find(tabId, url, start === true);
-    if (type === "download") return this.#download(tabId, url, format);
+    if (type === "download") return this.#download(tabId, url, message);
     if (type === "choose") return this.#choose(tabId, url);
     return Promise.resolve(null);
   }
@@ -116,7 +127,7 @@ export class Requests {
     if (type === "overlay-open") return this.#open(message, sender);
     if (type === "overlay-qualities") return this.#find(tabId, url, true);
     if (type === "overlay-download" || type === "overlay-choose") {
-      const { error } = await (type === "overlay-choose" ? this.#choose(tabId, url) : this.#download(tabId, url, message.format));
+      const { error } = await (type === "overlay-choose" ? this.#choose(tabId, url) : this.#download(tabId, url, message));
       return error ? { error: reasonWords(error) } : {};
     }
     if (type === "overlay-hide") {
@@ -286,17 +297,21 @@ export class Requests {
     return { ...(await this.#handoff(entry, tabId, tab)), title: nameWords(entry, tab.title) };
   }
 
-  /** `format` is one of the found qualities. Without it, the app takes a file or a playlist as it is and shows a page to the user. */
-  async #download(tabId, url, format) {
+  /**
+   * A pick is either `format`, one row of the older list, or `video`, `sound` and `merge` from the two dropdowns.
+   * Without a pick, the app takes a file or a playlist as it is and shows a page to the user.
+   */
+  async #download(tabId, url, message) {
     const tab = await this.#tab(tabId);
     const entry = await this.#entry(tabId, tab, url);
     if (!entry) return { error: "gone" };
-    const hasFormat = typeof format === "string" && format !== "" && format.length <= LONGEST_FORMAT;
-    if (entry.kind === "page" && !hasFormat) return this.#openPage(entry, tabId, tab);
+    const pick = pickOf(message);
+    if (entry.kind === "page" && !pick) return this.#openPage(entry, tabId, tab);
     return this.#hand(async () => {
       const video = await this.#handoff(entry, tabId, tab);
-      if (!hasFormat) return this.#app.add(video);
-      const chosen = { ...video, format_id: format, start_now: true, show_dialog: false };
+      if (!pick) return this.#app.add(video);
+      const fields = pick.format ? { format_id: pick.format } : { video_id: pick.video, sound_id: pick.sound, merge: pick.merge };
+      const chosen = { ...video, ...fields, start_now: true, show_dialog: false };
       try {
         return await this.#app.add(chosen);
       } catch (error) {

@@ -196,6 +196,9 @@ priv struct WireHandoff {
     start_now: bool = true
     show_dialog: bool = false
     background: bool = false
+    video_id: str = ""
+    sound_id: str = ""
+    merge: bool = true
 }
 
 @derive(std.Json)
@@ -246,13 +249,16 @@ priv fn gate_takeover(body: [u8]) -> Option<Takeover> {
 priv fn gate_handoff(body: [u8]) -> Option<(Handoff, bool)> {
     let decoded = try std.json.decode_bytes<WireHandoff>(body)
     let .Ok(wire) = decoded else { return .None }
-    if wire.format_id.len() > GATE_MAX_NAME { return .None }
+    if wire.format_id.len() > GATE_MAX_NAME || wire.video_id.len() > GATE_MAX_NAME || wire.sound_id.len() > GATE_MAX_NAME { return .None }
     if engine.parse_origin(wire.url).is_none() { return .None }
     let headers = gate_headers(wire.headers)?
     let file_name = gate_name(wire.file_name)
     let page_url = gate_page(wire.page_url)
     let title = wire.title[..std.text.floor_char_boundary(wire.title, std.num.min(wire.title.len(), GATE_MAX_NAME))].trim()
-    let handoff = Handoff { url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream, format_id: wire.format_id.clone(), title, background: wire.background }
+    let handoff = Handoff {
+        url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream, format_id: wire.format_id.clone(), title, background: wire.background
+        video_id: wire.video_id.clone(), sound_id: wire.sound_id.clone(), merge: wire.merge
+    }
     .Some((handoff, wire.show_dialog || !wire.start_now))
 }
 

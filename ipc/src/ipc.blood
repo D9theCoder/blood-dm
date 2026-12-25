@@ -23,6 +23,12 @@ pub struct Handoff {
     pub title: str = ""
     /// Nobody clicked for this question, so it never delays one of a click.
     pub background: bool = false
+    /// The picture stream of the format picker. Empty: none. `format_id` still wins when it is not empty.
+    pub video_id: str = ""
+    /// The sound stream of the format picker. Empty: none.
+    pub sound_id: str = ""
+    /// The format picker: picture and sound into one file. `false`: two files.
+    pub merge: bool = true
 }
 
 /// A download that the browser has begun, and that the app takes over when its link gives the file here too.
@@ -73,6 +79,29 @@ pub struct Quality {
     pub title: str
 }
 
+/// One picture or sound stream that the browser offers as a choice of the format picker.
+@derive(Eq, Show, std.Json)
+pub struct Format {
+    /// What a Handoff sends back for this stream.
+    pub id: str
+    /// 0 for sound, or when nobody knows it.
+    pub height: u32 = 0
+    /// 0 when nobody knows it.
+    pub frame_rate: f64 = 0.0
+    /// The container from yt-dlp: mp4, webm, m4a, and so on. Empty when unknown.
+    pub ext: str = ""
+    /// Codec names as yt-dlp writes them; the picture codec first when both are in the stream.
+    pub codecs: str = ""
+    /// Bits per second. 0 when nobody knows.
+    pub bandwidth: u64 = 0
+    /// Mostly a guess.
+    pub size_bytes: Option<u64> = .None
+    /// A picture whose sound is inside the same stream.
+    pub sound: bool = false
+    /// Sound only: the plain language name ("English"). Empty when unknown.
+    pub language: str = ""
+}
+
 /// A file that a page links to.
 @derive(Eq, Show, std.Json)
 pub struct File {
@@ -100,6 +129,12 @@ pub struct Probe {
     pub needs_tool: str = ""
     /// Why there is nothing, in words for the user.
     pub error: str = ""
+    /// Every picture stream of a film, best first. Empty for a page without one.
+    pub videos: Vec<Format> = []
+    /// Every sound stream of a film, best first.
+    pub sounds: Vec<Format> = []
+    /// Whether the app can join picture and sound (ffmpeg is there). Always sent by a new app.
+    pub can_merge: bool = true
 }
 
 /// A download that needs a fresh URL from the page it came from.

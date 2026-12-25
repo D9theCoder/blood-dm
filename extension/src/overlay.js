@@ -18,7 +18,7 @@
   const SHORTEST_SOUND = 30;
   const GAP = 12;
   const MOST_WAITING = 5;
-  const MENU = { width: 256, height: 240, most: 420 };
+  const MENU = { width: 256, height: 280, most: 420 };
   // Players that load late keep the address here until somebody presses Play.
   const LATE = ["data-src", "data-hls", "data-video-src", "data-file"];
   const FILM_TAGS = new Set(["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]);
@@ -71,6 +71,42 @@
     .row[aria-disabled="true"] { cursor: default; }
     .words, .status, .choose, .more, .hide, .dismiss { color: #B3A6A9; font-size: 12px; line-height: 16px; }
     .install { color: #F6F0F0; font-weight: 600; }
+    .pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; padding: 4px 12px; color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .pick-trigger { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; padding: 6px 28px 6px 10px; border: 1px solid #3A2E32; border-radius: 6px; background: #221C1E; color: #F6F0F0; font: inherit; font-size: 14px; line-height: 20px; text-align: left; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    .pick-trigger:hover { background: #2A2225; }
+    .pick-trigger[aria-expanded="true"] { border-color: #6A555B; background: #2A2225; }
+    .pick-trigger[aria-disabled="true"] { border-color: #3A2E32; background: #221C1E; color: #B3A6A9; cursor: default; }
+    .pick-trigger[aria-disabled="true"]:hover { border-color: #3A2E32; background: #221C1E; }
+    .pick-trigger::after { content: ""; position: absolute; top: 50%; right: 12px; width: 5px; height: 5px; margin-top: -4px; border: solid #B3A6A9; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); transition: transform 120ms ease-out; }
+    .pick-trigger[aria-expanded="true"]::after { transform: translateY(3px) rotate(-135deg); }
+    .pick-trigger[aria-disabled="true"]::after { display: none; }
+    .pick-value { display: flex; gap: 6px; align-items: baseline; width: 100%; min-width: 0; }
+    .pick-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pick-tag { flex: none; color: #A19497; font-size: 13px; }
+    .pick-tag::before { content: "·"; margin-right: 5px; color: #B3A6A9; }
+    .pick-list { max-height: 240px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 4px; border: 1px solid #6A555B; border-radius: 6px; background: #1C1719; box-shadow: 0 14px 32px rgb(0 0 0 / 70%); scrollbar-color: #6A555B transparent; scrollbar-width: thin; }
+    .pick-option { display: block; padding: 6px; border-radius: 4px; color: #F6F0F0; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; cursor: pointer; }
+    .pick-option:hover, .pick-option[data-active="true"] { background: #2E2528; }
+    .pick-option[aria-selected="true"] { background: #281F22; }
+    .pick-option[aria-selected="true"]:hover, .pick-option[aria-selected="true"][data-active="true"] { background: #33292C; }
+    .pick-option .pick-text { display: inline; overflow: visible; white-space: normal; }
+    .pick-option .pick-tag { display: inline-block; margin-left: 6px; }
+    .pick-group + .pick-group, .pick-list > .pick-option + .pick-group { margin-top: 4px; padding-top: 5px; border-top: 1px solid #3A2E32; }
+    .merge { display: flex; align-items: center; gap: 8px; padding: 4px 12px; font-size: 14px; line-height: 20px; cursor: pointer; }
+    input[role="switch"] { position: relative; width: 40px; height: 24px; margin: 0; appearance: none; border: 1px solid #B3A6A9; border-radius: 12px; background: #221C1E; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    input[role="switch"]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #B3A6A9; transition: transform 120ms ease-out, background-color 120ms ease-out; }
+    input[role="switch"]:checked { border-color: #C81E3A; background: #C81E3A; }
+    input[role="switch"]:checked::before { background: #F6F0F0; transform: translateX(16px); }
+    input[role="switch"]:disabled { cursor: default; opacity: 0.7; }
+    .merge input:disabled + .merge-text { color: #B3A6A9; }
+    .notice { padding: 4px 12px 0; color: #E8A93E; font-size: 12px; line-height: 16px; }
+    .picker-install { display: block; width: 100%; padding: 8px 14px; font-size: 14px; line-height: 20px; }
+    .picker-install:hover { background: #221C1E; }
+    .picker-download { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 8px 14px; font-size: 14px; line-height: 20px; font-weight: 600; }
+    .picker-download:hover { background: #221C1E; }
+    .picker-download .state { margin-left: auto; color: #4DBD83; font-size: 12px; font-weight: 400; }
+    .picker-download[aria-disabled="true"] { cursor: default; }
+    .picker-download[aria-disabled="true"]:hover { background: transparent; }
     .status { padding: 0 12px; }
     .status.error { color: #E8A93E; }
     .status:not(:empty) { padding: 6px 12px 8px; }
@@ -286,6 +322,11 @@
     return made;
   }
 
+  function within(root, node) {
+    for (let at = node; at; at = at.parentNode) if (at === root) return true;
+    return false;
+  }
+
   const DROP = "M14 4.2C13 6.4 7.6 12.3 7.6 16.6a6.4 6.4 0 0 0 12.8 0C20.4 12.3 15 6.4 14 4.2Z";
   const ARROW = "M14 11.6V17.2M11.6 15 14 17.4 16.4 15M11.4 19.9H16.6";
 
@@ -320,6 +361,8 @@
     #menu = element("div", "menu");
     #opening = 0;
     #onDismiss;
+    /** The dropdown of the picker that is open now. */
+    #openPick = null;
 
     constructor(onDismiss) {
       this.#onDismiss = onDismiss;
@@ -348,6 +391,10 @@
         if (event.key !== "Escape" || this.#menu.hidden) return;
         this.close();
         this.#button.focus();
+      });
+      on(this.#menu, "pointerdown", (event) => {
+        const pick = this.#openPick;
+        if (pick && !within(pick.field, event.target)) pick.close();
       });
       // A click or a key on the button must not also pause the video.
       for (const type of ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup", "keydown", "keyup", "keypress"]) {
@@ -391,6 +438,8 @@
 
     close() {
       this.#opening++;
+      this.#openPick?.close();
+      this.#openPick = null;
       this.#menu.hidden = true;
       this.#button.setAttribute("aria-expanded", "false");
     }
@@ -438,6 +487,7 @@
 
     /** What is known already can be downloaded while the rest still loads. */
     #wait(entry, entries = []) {
+      this.#openPick?.close();
       const status = element("div", "status", "Finding qualities…");
       status.setAttribute("role", "status");
       const others = entries.filter((one) => one !== entry && !one.extra).slice(0, MOST_WAITING);
@@ -456,7 +506,8 @@
       const opening = known ? ++this.#opening : this.#wait(entry, entries);
       const found = known ?? (await ask({ type: "overlay-qualities", url: entry?.url }));
       if (opening !== this.#opening) return;
-      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error } = found ?? { error: "This did not work. Try again." };
+      this.#openPick?.close();
+      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error, picker = null } = found ?? { error: "This did not work. Try again." };
       const title = element("div", "name title", name);
       title.title = name;
       const status = element("div", "status");
@@ -465,16 +516,289 @@
         status.className = isError ? "status error" : "status";
         status.textContent = text;
       };
+      const options = picker ? picker.videos.length + picker.sounds.length : qualities.length;
       if (error) say(error, true);
-      else if (qualities.length + files.length === 0) say(needsTool ? `This video needs ${needsTool}, free software.` : "No downloadable files or media found here.");
+      else if (options + files.length === 0) say(needsTool ? `This video needs ${needsTool}, free software.` : "No downloadable files or media found here.");
 
-      const parts = [title, ...qualities.map((quality) => this.#row(entry, quality, say)), ...files.map((file) => this.#direct(file, say)), status];
+      const listed = picker && options > 0 ? this.#picker(entry, picker, say) : qualities.map((quality) => this.#row(entry, quality, say));
+      const parts = [title, ...listed, ...files.map((file) => this.#direct(file, say)), status];
       const choose = (className, text) => this.#send(element("button", className, text), { type: "overlay-choose", url: entry?.url }, say);
-      if (needsTool) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
-      if (qualities.length > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
+      const picked = Boolean(picker && options > 0);
+      if (needsTool && !picked) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
+      if (options > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", options > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
       const others = entries.filter((one) => one !== entry);
       if (others.length > 0) parts.push(this.#more(others, entries));
       this.#menu.replaceChildren(...parts, this.#foot());
+    }
+
+    /** The picker of one film: Video and Sound dropdowns, the merge switch, the ffmpeg banner and Download. */
+    #picker(entry, picker, say) {
+      const { videos, sounds, canMerge } = picker;
+      const hasVideos = videos.length > 0;
+      const hasSounds = sounds.length > 0;
+      const included = "Included in video";
+      let pickCount = 0;
+
+      /**
+       * A custom dropdown: None first, then the items in groups with a divider between groups.
+       * Mirror of `makePick` in `src/pick.js`; the overlay is a classic script and cannot import it.
+       */
+      const makePick = (label, items, onPick) => {
+        const base = `pick-${++pickCount}`;
+        let value = "";
+        let blocked = false;
+        let blockedWords = "";
+        let opened = false;
+        let active = -1;
+
+        const field = element("div", "pick");
+        field.append(element("span", "pick-name", label));
+        const trigger = element("button", "pick-trigger");
+        trigger.setAttribute("role", "combobox");
+        trigger.setAttribute("aria-haspopup", "listbox");
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.setAttribute("aria-controls", `${base}-list`);
+        const valueText = element("span", "pick-text", "None");
+        const valueTag = element("span", "pick-tag");
+        const valueBox = element("span", "pick-value");
+        valueBox.append(valueText, valueTag);
+        trigger.append(valueBox);
+
+        const listEl = element("div", "pick-list");
+        listEl.id = `${base}-list`;
+        listEl.setAttribute("role", "listbox");
+        listEl.setAttribute("aria-label", `${label} choices`);
+        listEl.hidden = true;
+
+        const entries = [];
+        const makeOption = (item) => {
+          const id = typeof item.id === "string" ? item.id : "";
+          const text = typeof item.text === "string" ? item.text : typeof item.label === "string" ? item.label : "";
+          const tag = typeof item.tag === "string" ? item.tag : "";
+          const el = element("div", "pick-option");
+          el.id = `${base}-option-${entries.length}`;
+          el.setAttribute("role", "option");
+          el.setAttribute("aria-selected", "false");
+          el.setAttribute("data-active", "false");
+          el.append(element("span", "pick-text", text));
+          if (tag) el.append(element("span", "pick-tag", tag));
+          const entry = { id, text, tag, el };
+          entries.push(entry);
+          on(el, "click", () => {
+            if (!blocked) pickOption(entry.id);
+          });
+          return el;
+        };
+
+        listEl.append(makeOption({ id: "", text: "None", tag: "" }));
+        const groups = [];
+        for (const item of items) {
+          const name = typeof item.group === "string" ? item.group : "";
+          let last = groups.at(-1);
+          if (!last || last.name !== name) {
+            last = { name, items: [] };
+            groups.push(last);
+          }
+          last.items.push(item);
+        }
+        for (const group of groups) {
+          const box = element("div", "pick-group");
+          box.setAttribute("role", "group");
+          box.setAttribute("aria-label", group.name || label);
+          box.append(...group.items.map(makeOption));
+          listEl.append(box);
+        }
+
+        const selected = () => entries.find((one) => one.id === value) ?? entries[0];
+        const render = () => {
+          const current = selected();
+          const text = blocked ? blockedWords : current.text;
+          const tag = blocked ? "" : current.tag;
+          valueText.textContent = text;
+          valueTag.textContent = tag;
+          valueTag.hidden = !tag;
+          const whole = tag ? `${text} · ${tag}` : text;
+          trigger.title = whole;
+          trigger.setAttribute("aria-label", `${label}: ${whole}`);
+          // Only `aria-disabled` is set: the field stays in the tab order so "Included in video" can be heard.
+          trigger.setAttribute("aria-disabled", blocked ? "true" : "false");
+          trigger.setAttribute("aria-expanded", opened ? "true" : "false");
+        };
+        const setValue = (next) => {
+          const text = typeof next === "string" ? next : "";
+          value = entries.some((one) => one.id === text) ? text : "";
+          for (const one of entries) one.el.setAttribute("aria-selected", one.id === value ? "true" : "false");
+          render();
+        };
+        const moveTo = (index) => {
+          const count = entries.length;
+          active = ((index % count) + count) % count;
+          for (let i = 0; i < count; i++) entries[i].el.setAttribute("data-active", i === active ? "true" : "false");
+          trigger.setAttribute("aria-activedescendant", entries[active].el.id);
+          entries[active].el.scrollIntoView?.({ block: "nearest" });
+        };
+        const close = () => {
+          if (!opened) return;
+          opened = false;
+          active = -1;
+          listEl.hidden = true;
+          trigger.setAttribute("aria-expanded", "false");
+          trigger.removeAttribute("aria-activedescendant");
+          for (const one of entries) one.el.setAttribute("data-active", "false");
+          if (this.#openPick === api) this.#openPick = null;
+        };
+        const pickOption = (id) => {
+          close();
+          trigger.focus();
+          if (id === value) return;
+          setValue(id);
+          onPick(value);
+        };
+        const open = () => {
+          if (blocked || opened) return;
+          this.#openPick?.close();
+          opened = true;
+          listEl.hidden = false;
+          trigger.setAttribute("aria-expanded", "true");
+          this.#openPick = api;
+          const at = entries.findIndex((one) => one.id === value);
+          moveTo(at < 0 ? 0 : at);
+        };
+        const setDisabled = (off, words = "") => {
+          blocked = off === true;
+          blockedWords = blocked ? words : "";
+          if (blocked) close();
+          render();
+        };
+
+        on(trigger, "click", () => {
+          if (blocked) return;
+          if (opened) close();
+          else open();
+        });
+        on(trigger, "keydown", (event) => {
+          if (blocked) return;
+          const key = event.key;
+          if (key === "ArrowDown" || key === "ArrowUp") {
+            event.preventDefault?.();
+            if (!opened) open();
+            else moveTo(active + (key === "ArrowDown" ? 1 : -1));
+          } else if (key === "Enter" || key === " ") {
+            event.preventDefault?.();
+            if (opened) pickOption(entries[active < 0 ? 0 : active].id);
+            else open();
+          } else if (key === "Home" || key === "End") {
+            if (!opened) return;
+            event.preventDefault?.();
+            moveTo(key === "Home" ? 0 : entries.length - 1);
+          } else if (key === "Escape") {
+            if (!opened) return;
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            close();
+          } else if (key === "Tab") {
+            close();
+          }
+        });
+        on(listEl, "mousedown", (event) => event.preventDefault?.());
+
+        field.append(trigger, listEl);
+        const api = { field, open, close, setValue, setDisabled };
+        setValue("");
+        return api;
+      };
+
+      let videoId = hasVideos ? videos[0].id : "";
+      let remembered = hasSounds ? sounds[0].id : "";
+      const mergeLabel = element("label", "merge");
+      const mergeBox = element("input", "");
+      mergeBox.type = "checkbox";
+      mergeBox.setAttribute("role", "switch");
+      mergeBox.checked = false;
+      mergeLabel.append(mergeBox, element("span", "merge-text", "Merge into one file"));
+      let mergeShown = false;
+
+      const isMuxed = () => {
+        const chosen = videos.find((one) => one.id === videoId);
+        return hasSounds && Boolean(chosen) && chosen.sound === true;
+      };
+      const shownMerge = () => {
+        const chosen = videos.find((one) => one.id === videoId);
+        return hasVideos && hasSounds && Boolean(chosen) && chosen.sound !== true && remembered !== "";
+      };
+      const pickNow = () => {
+        const picture = hasVideos ? videoId : "";
+        const voice = !hasSounds || isMuxed() ? "" : remembered;
+        if (!picture && !voice) return null;
+        return { video: picture, sound: voice, merge: shownMerge() && mergeBox.checked === true };
+      };
+
+      let phase = "idle";
+      const button = element("button", "picker-download", "Download");
+      const state = element("span", "state");
+      button.append(state);
+      const tell = (text) => (state.textContent = text);
+      const update = () => {
+        videoPick.field.hidden = !hasVideos;
+        soundPick.field.hidden = !hasSounds;
+        videoPick.setValue(videoId);
+        if (hasSounds) {
+          const muxed = isMuxed();
+          soundPick.setDisabled(muxed, included);
+          if (!muxed) soundPick.setValue(remembered);
+        }
+        const visible = shownMerge();
+        if (visible !== mergeShown) {
+          mergeShown = visible;
+          mergeBox.checked = visible && canMerge;
+        }
+        mergeLabel.hidden = !visible;
+        mergeBox.disabled = !canMerge;
+        if (!canMerge || !visible) mergeBox.checked = false;
+        button.setAttribute("aria-disabled", phase !== "idle" || !pickNow() ? "true" : "false");
+      };
+      const changed = () => {
+        if (phase === "done") {
+          phase = "idle";
+          tell("");
+        }
+        update();
+      };
+      const videoPick = makePick("Video", videos, (id) => {
+        videoId = id;
+        changed();
+      });
+      const soundPick = makePick("Sound", sounds, (id) => {
+        remembered = id;
+        changed();
+      });
+      on(mergeBox, "change", changed);
+      on(button, "click", async () => {
+        const pick = phase === "idle" ? pickNow() : null;
+        if (!pick) return;
+        phase = "sending";
+        say("");
+        tell("Downloading…");
+        update();
+        const answer = await ask({ type: "overlay-download", url: entry?.url, ...pick });
+        if (!answer || answer.error) {
+          phase = "idle";
+          tell("");
+          say(answer?.error ?? "This did not work. Try again.", true);
+        } else {
+          phase = "done";
+          tell("Started");
+        }
+        update();
+      });
+
+      const notice = element("p", "notice", "ffmpeg is not installed. Video and sound download as two files.");
+      const install = this.#send(element("button", "install picker-install", "Install ffmpeg in blood-dm"), { type: "overlay-choose", url: entry?.url }, say);
+      const showNotice = !canMerge && hasSounds && videos.some((one) => one.sound !== true);
+      notice.hidden = !showNotice;
+      install.hidden = !showNotice;
+      update();
+      return [videoPick.field, soundPick.field, mergeLabel, notice, install, button];
     }
 
     #foot() {
@@ -534,14 +858,15 @@
 
     /** Lets `button` send one message. A second click does nothing, unless the first one failed. */
     #send(button, message, say, tell = say) {
+      const downloading = message.type === "overlay-download";
       on(button, "click", async () => {
         if (button.getAttribute("aria-disabled") === "true") return;
         button.setAttribute("aria-disabled", "true");
         say("");
-        tell(message.format === undefined ? "Opening blood-dm…" : "Downloading…");
+        tell(downloading ? "Downloading…" : "Opening blood-dm…");
         const answer = await ask(message);
         const failed = !answer || answer.error;
-        tell(failed ? "" : message.format === undefined ? "Sent to blood-dm" : "Started");
+        tell(failed ? "" : downloading ? "Started" : "Sent to blood-dm");
         if (!failed) return;
         say(answer?.error ?? "This did not work. Try again.", true);
         button.setAttribute("aria-disabled", "false");

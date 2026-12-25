@@ -22,7 +22,7 @@ async function showFound() {
   const parts = { title: find("found"), list: find("list"), more: find("more"), empty: find("empty") };
   const about = ({ kind, url }, message) => ask({ ...message, tabId: tab.id, url: kind === PAGE ? undefined : url });
   const actions = {
-    download: (entry, format) => about(entry, { type: "download", format }),
+    download: (entry, pick) => about(entry, { type: "download", ...pick }),
     choose: (entry) => about(entry, { type: "choose" }),
     // Only a click may start a closed app.
     qualities: async (entry, isClick) => (isClick || (await ready) === "ready" ? about(entry, { type: "qualities", start: isClick }) : null),

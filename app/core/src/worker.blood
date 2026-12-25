@@ -260,10 +260,16 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, background)
             .Probe { found: probe_answer(offer, w.q.tools(), title) }
         }
-        .Add { what, format } if !format.is_empty() => {
+        .Add { what, format, video, sound, merge } if !format.is_empty() || !video.is_empty() || !sound.is_empty() => {
             let answer = w.q.probed(what.url) ?? return .Refused
-            let chosen = quality_addition(what, answer, format) ?? return .Refused
-            .Done { id: add_placed(mut w, mut s, chosen)? }
+            let chosen = quality_addition(what, answer, format, video, sound, merge)
+            let first: i64 = 0
+            let added = false
+            while (try chosen.swap_remove(0)).ok() is .Some(one) {
+                let id = add_placed(mut w, mut s, one)?
+                if !added { first = id; added = true }
+            }
+            if added { .Done { id: first } } else { .Refused }
         }
         .Add { what, .. } => {
             if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }

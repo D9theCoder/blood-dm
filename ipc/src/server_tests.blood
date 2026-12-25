@@ -565,16 +565,23 @@ test "the browser asks about qualities and downloads one, with or without the wi
             let shown = test_ask(port, test_post("/v1/downloads", port, "{$film,\"show_dialog\":true}"))
             let waits = test_ask(port, test_post("/v1/downloads", port, "{$film,\"start_now\":false}"))
             let long = test_ask(port, test_post("/v1/downloads", port, "{$film,\"format_id\":\"${"v".repeat(1001)}\"}"))
+            let picked = test_ask(port, test_post("/v1/downloads", port, "{$film,\"video_id\":\"v-1\",\"sound_id\":\"a-1\",\"merge\":false}"))
+            let long_pick = test_ask(port, test_post("/v1/downloads", port, "{$film,\"video_id\":\"${"v".repeat(1001)}\"}"))
+            let long_sound = test_ask(port, test_post("/v1/downloads", port, "{$film,\"sound_id\":\"${"a".repeat(1001)}\"}"))
             stop.store(true, .Release)
             server.join()?
             let title = "A \\\"film\\\""
             let quality = "{\"id\":\"0\",\"label\":\"1080p\",\"height\":1080,\"ext\":\"mp4\",\"size_bytes\":5,\"format_id\":\"v-1\",\"url\":\"https://a.example/m.mpd\",\"is_audio\":false,\"title\":\"$title\"}"
             assert test_status(found) == "200"
-            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"kind\":\"\",\"qualities\":[$quality],\"files\":[],\"needs_tool\":\"\",\"error\":\"\"}")
+            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"kind\":\"\",\"qualities\":[$quality],\"files\":[],\"needs_tool\":\"\",\"error\":\"\",\"videos\":[],\"sounds\":[],\"can_merge\":true}")
             assert test_status(not_now) == "503" && test_status(started) == "201" && test_status(gone) == "409"
             assert test_status(shown) == "204" && test_status(waits) == "204" && test_status(long) == "400"
+            assert test_status(picked) == "201" && test_status(long_pick) == "400" && test_status(long_sound) == "400"
             let l = TestProbe.log()
-            assert l.added.len() == 6 && l.added[0].headers.len() == 1 && l.added[2].format_id == "v-1"
+            assert l.added.len() == 7 && l.added[0].headers.len() == 1 && l.added[2].format_id == "v-1"
+            // An older extension sends no pick fields, and they keep the old meaning.
+            assert l.added[2].video_id == "" && l.added[2].sound_id == "" && l.added[2].merge
+            assert l.added[6].url == "https://a.example/watch" && l.added[6].format_id == "" && l.added[6].video_id == "v-1" && l.added[6].sound_id == "a-1" && !l.added[6].merge
         }
     }
 }

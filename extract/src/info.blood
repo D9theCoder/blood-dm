@@ -95,6 +95,7 @@ priv fn ext_format(f: std.json.Value, mut found: Found, mut wanted: Vec<f64>, mu
     t.id = "${if is_audio { "a" } else { "v" }}$place"
     t.language = ext_language(ext_text(f, "language"))
     t.bandwidth = ext_bits(f)
+    t.ext = std.text.ascii_lower_str(ext_cut(ext_text(f, "ext").trim(), EXT_MAX_TEXT))
     if !is_audio {
         t.width = ext_size(f, "width")
         t.height = ext_size(f, "height")

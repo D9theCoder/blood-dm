@@ -355,7 +355,7 @@ test "a choice that is gone becomes the nearest one of the right group" {
     assert versions(m, .Audio, best_choice(m)).len() == 2
 }
 
-test "a sound that comes in several qualities is offered in the best one" {
+test "a sound that comes in several qualities is offered in each one, the best first" {
     let m = media.Manifest { duration_ms: 8000, tracks: [
         media.Track { kind: .Video, id: "v0", height: 720, bandwidth: 9, audio_group: "s" },
         media.Track { kind: .Audio, id: "low", language: "en", bandwidth: 50, audio_group: "s", codecs: "opus" },
@@ -363,7 +363,49 @@ test "a sound that comes in several qualities is offered in the best one" {
         media.Track { kind: .Audio, id: "middle", language: "en", bandwidth: 70, audio_group: "s", codecs: "opus" },
     ] }
     let sounds = versions(m, .Audio, best_choice(m))
-    assert sounds.len() == 1 && sounds[0].pick.id == "high" && sounds[0].size == .Some(130) && sounds[0].codecs == "mp4a.40.2"
+    assert sounds.len() == 3 && sounds[0].pick.id == "high" && sounds[1].pick.id == "middle" && sounds[2].pick.id == "low"
+    assert sounds[0].size == .Some(130) && sounds[0].codecs == "mp4a.40.2" && sounds[1].codecs == "opus"
+}
+
+test "every picture and sound that yt-dlp knows stays, and only a stream that repeats is shown once" {
+    let m = media.Manifest { duration_ms: 8000, tracks: [
+        media.Track { kind: .Video, id: "v0", height: 1080, bandwidth: 3000, codecs: "vp9", ext: "webm", audio_group: "sound" }
+        media.Track { kind: .Video, id: "v1", height: 1080, bandwidth: 3000, codecs: "vp9", ext: "webm", audio_group: "sound" }
+        media.Track { kind: .Video, id: "v2", height: 1080, bandwidth: 3000, codecs: "av01", ext: "mp4", audio_group: "sound" }
+        media.Track { kind: .Video, id: "v3", height: 360, bandwidth: 500, codecs: "avc1,mp4a", ext: "mp4" }
+        media.Track { kind: .Audio, id: "a0", language: "en", bandwidth: 130, codecs: "opus", ext: "webm", audio_group: "sound" }
+        media.Track { kind: .Audio, id: "a1", language: "en", bandwidth: 130, codecs: "opus", ext: "webm", audio_group: "sound" }
+        media.Track { kind: .Audio, id: "a2", language: "en", bandwidth: 50, codecs: "opus", ext: "webm", audio_group: "sound" }
+        media.Track { kind: .Audio, id: "a3", language: "en", bandwidth: 130, codecs: "mp4a.40.2", ext: "m4a", audio_group: "sound" }
+    ] }
+    let best = best_choice(m)
+    let videos = versions(m, .Video, best)
+    // The second copy of v0 is the one that stays; the other codec and the smaller picture are choices of their own.
+    assert videos.len() == 3
+    assert videos[0].pick.id == "v1" && videos[0].ext == "webm" && !videos[0].has_sound && videos[0].joins
+    assert videos[1].pick.id == "v2" && videos[1].codecs == "av01" && !videos[1].has_sound
+    assert videos[2].pick.id == "v3" && videos[2].has_sound && !videos[2].joins && videos[2].ext == "mp4"
+    let sounds = versions(m, .Audio, best)
+    assert sounds.len() == 3
+    assert sounds[0].pick.id == "a3" && sounds[0].codecs == "mp4a.40.2" && sounds[1].pick.id == "a1" && sounds[1].codecs == "opus" && sounds[2].pick.id == "a2"
+}
+
+test "a plan without merge keeps its old meaning, and merge off takes only the chosen tracks" {
+    let old = Plan { source: .Page, choice: .Some(Choice { video: .Some(Pick { id: "v0" }) }) }
+    let text = old.encode()
+    assert text.contains("\"merge\":true")
+    let plan = Plan.decode(text.replace(",\"merge\":true", "")) ?? Plan {}
+    assert plan.choice is .Some(c) && c.merge
+    let m = media.Manifest { tracks: [
+        media.Track { kind: .Video, id: "v0", height: 1080, bandwidth: 3000, audio_group: "sound" }
+        media.Track { kind: .Audio, id: "a0", language: "en", bandwidth: 130, audio_group: "sound", is_default: true }
+    ] }
+    let one = Choice { video: .Some(Pick { id: "v0", height: 1080, bandwidth: 3000 }), merge: false }
+    assert find_tracks(m, one) == [0]
+    let both = Choice { video: .Some(Pick { id: "v0", height: 1080, bandwidth: 3000 }), audio: [Pick { id: "a0", language: "en" }], merge: true }
+    assert find_tracks(m, both) == [0, 1]
+    let sound_only = Choice { audio: [Pick { id: "a0", language: "en" }], merge: false }
+    assert find_tracks(m, sound_only) == [1]
 }
 
 // The look inside of web pages.

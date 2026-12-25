@@ -6,9 +6,9 @@ priv const TEST_FILM: str = r#"{
  "id": "abc", "title": "A \u00fc clip \ud83c\udfac", "duration": 12.5, "_type": "video", "is_live": false, "live_status": "not_live",
  "formats": [
   {"format_id": "sb0", "protocol": "mhtml", "vcodec": "none", "acodec": "none", "url": "https://i.example/sb.jpg", "fragments": [{"url": "https://i.example/1.jpg"}]},
-  {"format_id": "139", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.5", "url": "https://v.example/139?a=1&b=2", "tbr": 48.8, "language": "en", "language_preference": 10, "http_headers": {"User-Agent": "low"}},
+  {"format_id": "139", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.5", "ext": "m4a", "url": "https://v.example/139?a=1&b=2", "tbr": 48.8, "language": "en", "language_preference": 10, "http_headers": {"User-Agent": "low"}},
   {"format_id": "140-de", "protocol": "https", "vcodec": "none", "acodec": "opus", "url": "https://v.example/de", "abr": 130, "tbr": null, "language": "de", "language_preference": -1},
-  {"format_id": "18", "protocol": "https", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "url": "https://v.example/18", "tbr": 500, "width": 640, "height": 360, "fps": 25},
+  {"format_id": "18", "protocol": "https", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "ext": "MP4", "url": "https://v.example/18", "tbr": 500, "width": 640, "height": 360, "fps": 25},
   {"format_id": "hls", "protocol": "m3u8_native", "vcodec": "avc1.4d401f", "acodec": "none", "url": "https://v.example/720.m3u8", "tbr": 1500.5, "width": 1280, "height": 720, "fps": 29.97, "has_drm": "maybe"},
   {"format_id": "wv", "protocol": "https", "vcodec": "avc1", "acodec": "none", "url": "https://v.example/drm", "has_drm": true},
   {"format_id": "wv2", "protocol": "https", "vcodec": "avc1", "acodec": "none", "url": "https://v.example/drm", "has_drm": "maybe"},
@@ -34,9 +34,9 @@ test "all kinds of formats become tracks" {
     assert found.title == "A ü clip 🎬" && found.manifest.duration_ms == 12_500
     assert found.headers == [engine.Header { name: "User-Agent", value: "Mozilla" }, engine.Header { name: "Referer", value: "https://page.example/" }]
     let want: Vec<media.Track> = [
-        media.Track { kind: .Audio, id: "a0", language: "en", bandwidth: 48_800, codecs: "mp4a.40.5", is_default: true, audio_group: "sound", segments: [test_file("https://v.example/139?a=1&b=2")] }
+        media.Track { kind: .Audio, id: "a0", language: "en", bandwidth: 48_800, codecs: "mp4a.40.5", ext: "m4a", is_default: true, audio_group: "sound", segments: [test_file("https://v.example/139?a=1&b=2")] }
         media.Track { kind: .Audio, id: "a1", language: "de", bandwidth: 130_000, codecs: "opus", audio_group: "sound", segments: [test_file("https://v.example/de")] }
-        media.Track { kind: .Video, id: "v0", bandwidth: 500_000, width: 640, height: 360, frame_rate: 25.0, codecs: "avc1.42001E,mp4a.40.2", subtitle_group: "text", segments: [test_file("https://v.example/18")] }
+        media.Track { kind: .Video, id: "v0", bandwidth: 500_000, width: 640, height: 360, frame_rate: 25.0, codecs: "avc1.42001E,mp4a.40.2", ext: "mp4", subtitle_group: "text", segments: [test_file("https://v.example/18")] }
         media.Track { kind: .Video, id: "v1", bandwidth: 1_500_500, width: 1280, height: 720, frame_rate: 29.97, codecs: "avc1.4d401f", audio_group: "sound", subtitle_group: "text", playlist: .Some("https://v.example/720.m3u8") }
         media.Track {
             kind: .Video, id: "v2", bandwidth: 3_000_000, width: 1920, height: 1080, frame_rate: 50.0, codecs: "vp9", audio_group: "sound", subtitle_group: "text"
