@@ -36,7 +36,7 @@ priv fn show_offer(languages: u64) -> film.Offer {
 /// The add dialog with `link`, and the answer of the queue to it.
 priv fn offered(link: str, offer: film.Offer) -> Model {
     let m = Model {}
-    let _ = send(mut m, .Offer(link.clone()))
+    let _ = send(mut m, .Pasted(link.clone()))
     let _ = send(mut m, .Tick)
     let answer = queue.Answer { no: 1, url: link.clone(), offer: .Some(offer.clone()) }
     let _ = send(mut m, .Arrived(queue.Snapshot { answer: .Some(answer) }))
@@ -45,7 +45,7 @@ priv fn offered(link: str, offer: film.Offer) -> Model {
 
 test "a pasted link is asked about at once, a typed one after a rest, and each only once" {
     let m = Model {}
-    let _ = send(mut m, .Offer("https://h/a"))
+    let _ = send(mut m, .Pasted("https://h/a"))
     assert send(mut m, .Tick) == [.Ask { url: "https://h/a", headers: [], page_url: "" }]
     assert send(mut m, .Tick).is_empty()
     for typed in ["https://h/ab", "https://h/abc"] {
@@ -160,7 +160,7 @@ test "the dialog of a video with 20 languages fits into the smallest window, and
 test "a link from the start of the program gets the stored folder when the settings arrive" {
     let m = Model {}
     let _ = send(mut m, .Offer("https://h/a"))
-    assert m.dialog == .Add && m.add_dir == ""
+    assert m.prompt == .Add && m.add_dir == ""
     let _ = send(mut m, .Stored(["D:\\Files"]))
     assert m.add_dir == "D:\\Files"
     let _ = send(mut m, .AddDir("E:\\Own"))
@@ -191,7 +191,7 @@ priv fn answered_with(mut m: Model, offer: Option<film.Offer>, tools: queue.Tool
 
 test "Enter never adds a web page, and only a button does" {
     let m = Model {}
-    let _ = send(mut m, .Offer(PAGE.clone()))
+    let _ = send(mut m, .Pasted(PAGE.clone()))
     // Nobody knows yet what this is, so the wish waits, and a second Enter changes nothing.
     assert can_add(m) && send(mut m, .ConfirmAdd) == [.Ask { url: PAGE, headers: [], page_url: "" }] && m.dialog == .Add
     assert send(mut m, .ConfirmAdd).is_empty() && offer_line(m) == ("Checking the link…", false)
@@ -265,17 +265,18 @@ test "a page from the browser is asked about with its headers, which an edit dro
     let page = Offered { url: PAGE, name: "A film", headers: cookie(), page_url: PAGE }
     let m = Model {}
     let _ = send(mut m, .OfferPage(page.clone()))
-    assert m.dialog == .Add && m.add_url == PAGE && m.add_name == "A film"
+    assert m.prompt == .Add && m.dialog == .None && m.add_url == PAGE && m.add_name == "A film"
     assert send(mut m, .Tick) == [.Ask { url: PAGE, headers: cookie(), page_url: PAGE }]
-    // The same page again changes nothing, and another one waits.
+    // The same page again only comes to the front, and another one waits.
     let _ = send(mut m, .OfferPage(page.clone()))
+    assert m.asks == [.RaisePrompt] && m.offered.is_empty()
     let _ = send(mut m, .OfferPage(Offered { url: "https://other.example/", name: "Other" }))
     assert m.add_url == PAGE && m.offered.len() == 1
     let file = film.Offer.File { url: "https://cdn.example/x.mp4", name: "x.mp4", size: .None }
     answered_with(mut m, .Some(file), queue.Tools {})
     let orders = send(mut m, .ConfirmAdd)
     assert orders[0] == .Add { url: "https://cdn.example/x.mp4", dir: "", name: .Some("A film.mp4"), film: .None, sha256: "" }
-    assert m.dialog == .Add && m.add_url == "https://other.example/" && m.add_name == "Other" && m.add_headers.is_empty()
+    assert m.prompt == .Add && m.prompt_no == 2 && m.add_url == "https://other.example/" && m.add_name == "Other" && m.add_headers.is_empty()
 
     let edited = Model {}
     let _ = send(mut edited, .OfferPage(page.clone()))
@@ -311,7 +312,7 @@ test "a click on a found file goes on with it, and another site gets no cookies"
 
 test "the dialog installs what is missing, shows how far it is, and goes on by itself" {
     let b = open_bench(820.0, 480.0, queue.Snapshot {})
-    let _ = send(mut b.rig.model, .Offer(PAGE.clone()))
+    let _ = send(mut b.rig.model, .Pasted(PAGE.clone()))
     let _ = send(mut b.rig.model, .Tick)
     let needs = film.Offer.NeedsTools { yt_dlp: true, ffmpeg: true }
     answered_with(mut b.rig.model, .Some(needs.clone()), missing(true, true, kit.Status {}))
@@ -357,7 +358,7 @@ test "a video that must be joined waits for ffmpeg" {
 
 test "the dialog of a page shows its files and fits into the smallest window" {
     let b = open_bench(820.0, 480.0, queue.Snapshot {})
-    let _ = send(mut b.rig.model, .Offer(PAGE.clone()))
+    let _ = send(mut b.rig.model, .Pasted(PAGE.clone()))
     let _ = send(mut b.rig.model, .Tick)
     answered_with(mut b.rig.model, .Some(page_offer(true)), missing(true, false, kit.Status {}))
     settle(mut b)

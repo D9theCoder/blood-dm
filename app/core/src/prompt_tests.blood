@@ -1,0 +1,129 @@
+namespace app.core
+
+priv fn form_id(name: str) -> ui.Id { prompt_id().child("form").child(name) }
+
+priv fn answers(mut m: Model, url: str, offer: film.Offer) {
+    let answer = queue.Answer { no: 1, url: url.clone(), offer: .Some(offer.clone()) }
+    let _ = send(mut m, .Arrived(queue.Snapshot { answer: .Some(answer) }))
+}
+
+test "a link from outside borrows the form of the main window and gives it back as it was" {
+    let m = Model {}
+    m.saved[0] = "D:\\Files"
+    let _ = send(mut m, .Pasted("https://h/own"))
+    let _ = send(mut m, .Tick)
+    answers(mut m, "https://h/own", .Page { title: "Own", links: [], note: "", no_yt_dlp: false })
+    for msg in [Msg.AddDir("E:\\own"), .AddName("own.zip"), .MoreOptions] { let _ = send(mut m, msg.clone()) }
+    let _ = send(mut m, .OfferPage(Offered { url: "https://h/page", name: "A page", page_url: "https://h/page" }))
+    assert m.dialog == .None && m.prompt == .Add && m.add_url == "https://h/page" && m.add_dir == "D:\\Files" && !m.more && m.look.offer.is_none()
+    assert send(mut m, .Tick) == [.Ask { url: "https://h/page", headers: [], page_url: "https://h/page" }]
+    // Another dialog of the main window does not lose it either.
+    let _ = send(mut m, .AskBatch)
+    let _ = send(mut m, .ClosePrompt)
+    assert m.prompt == .None && m.dialog == .Batch
+    let _ = send(mut m, .CloseDialog)
+    assert m.dialog == .Add && m.add_url == "https://h/own" && m.add_dir == "E:\\own" && m.add_name == "own.zip" && m.more && can_add_anyway(m)
+    assert send(mut m, .Tick) == [.Ask { url: "https://h/own", headers: [], page_url: "" }]
+    let _ = send(mut m, .CloseDialog)
+    assert m.dialog == .None && m.parked.is_none()
+}
+
+test "a link from outside waits while the main window is about to add its own" {
+    let m = Model {}
+    let _ = send(mut m, .Pasted("https://h/own"))
+    let _ = send(mut m, .ConfirmAdd)
+    assert m.look.wants
+    let _ = send(mut m, .Offer("https://h/b"))
+    assert m.dialog == .Add && m.prompt == .None && m.offered.len() == 1
+    answers(mut m, "https://h/own", .File { url: "https://h/own", name: "own.zip", size: .None })
+    assert m.dialog == .None && m.prompt == .Add && m.add_url == "https://h/b"
+}
+
+test "while a link from outside is asked about, the add button of the main window shows it, and a pasted link waits" {
+    let m = Model {}
+    let _ = send(mut m, .Offer("https://h/a"))
+    let _ = send(mut m, .AskAdd)
+    assert m.dialog == .None && m.asks == [.RaisePrompt] && m.offered.is_empty() && m.add_url == "https://h/a"
+    let _ = send(mut m, .Pasted("https://h/b"))
+    assert m.offered.len() == 1 && m.add_url == "https://h/a"
+    let _ = send(mut m, .ClosePrompt)
+    assert m.prompt == .Add && m.add_url == "https://h/b"
+}
+
+test "Ctrl+V on a button of the prompt pastes nothing into the main window" {
+    let m = Model {}
+    let _ = send(mut m, .Intercept(Arrival { no: 1, url: "https://h/a.zip", name: "a.zip" }))
+    let _ = send(mut m, .PromptActive(true))
+    let _ = send(mut m, .Paste)
+    assert m.asks.is_empty()
+    let _ = send(mut m, .PromptActive(false))
+    let _ = send(mut m, .Paste)
+    assert m.asks == [.ReadClipboard]
+}
+
+test "the window for a link is as high as its form, grows with it, and its buttons and keys work" {
+    let m = Model {}
+    let _ = send(mut m, .Offer("https://h/a.zip"))
+    let b = open_popup(move m, PROMPT_ROOM)
+    assert b.scene.rect_of(dialog_id()).is_none() && shows(b, "Add Download") && shows(b, "Save to")
+    let low = rect(b, prompt_id()).h
+    click(mut b, form_id("more-row").child("more"))
+    fit_popup(mut b)
+    let all = rect(b, prompt_id())
+    assert all.h > low + 60.0 && all.h <= PROMPT_ROOM && rect(b, form_id("sum")).bottom() <= all.h
+    click(mut b, form_id("url"))
+    input(mut b, .Key { key: .Enter })
+    assert b.rig.model.prompt == .None && b.rig.orders.any({ o => o is .Add { .. } })
+    for by_key in [true, false] {
+        let next = Model {}
+        let _ = send(mut next, .Offer("https://h/a.zip"))
+        let c = open_popup(move next, PROMPT_ROOM)
+        if by_key { input(mut c, .Key { key: .Escape }) } else { click(mut c, prompt_id().child("buttons").child("cancel")) }
+        assert c.rig.model.prompt == .None && c.rig.orders.is_empty()
+    }
+}
+
+test "the prompt fits into a low screen in both themes" {
+    for awake in [false, true] {
+        for room in [300.0f32, 430.0, PROMPT_ROOM] {
+            let m = Model {}
+            if awake { m.eclipse.restore(.Awake) }
+            let _ = send(mut m, .Offer("https://h/a.zip"))
+            let _ = send(mut m, .MoreOptions)
+            let b = open_popup(move m, room)
+            let all = rect(b, prompt_id())
+            assert all.h <= room && rect(b, prompt_id().child("buttons").child("confirm")).bottom() <= all.h - PROMPT_PAD + 0.5
+        }
+    }
+}
+
+test "the window opens in the middle of the free part of the screen and stays on it" {
+    // A screen at the left of the main one, with a taskbar of 48 points.
+    let free = ui.Rect.new(-1920.0, 0.0, 1920.0, 1032.0)
+    assert prompt_corner(free, 520.0, 400.0) == (-1220.0, 316.0)
+    // Too big for the screen: the title stays there.
+    assert prompt_corner(free, 520.0, 2000.0).1 == 0.0
+    assert prompt_kept(free, -1220.0, 316.0, 520.0, 400.0) == (-1220.0, 316.0)
+    assert prompt_kept(free, -300.0, 900.0, 520.0, 400.0) == (-520.0, 632.0)
+    assert prompt_kept(free, -2000.0, -5.0, 520.0, 2000.0) == (-1920.0, 0.0)
+}
+
+test "a new prompt asks for the front and the keyboard, one more that waits only for the front" {
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(["https://h/a"])
+    let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+    let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+    provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let d = Desktop { guarded: true, hidden: true, refocus: false }
+        assert !popup_waits(d)
+        assert tick(mut d, mail) && d.hidden && popup_waits(d) && !d.popup.raise
+        d.popup = Popup { h: 300.0, ready: true, shown: true, no: d.model.prompt_no }
+        assert !popup_waits(d)
+        messages.with({ mut m => m.push("https://h/b") })
+        assert tick(mut d, mail) && d.popup.raise && !d.popup.refocus && d.model.add_url == "https://h/a"
+        let _ = std.sync.Mutex.into_inner(move mail)
+    }
+    let _ = std.sync.Mutex.into_inner(move messages)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move events)
+}

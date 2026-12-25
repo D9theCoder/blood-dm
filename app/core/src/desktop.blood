@@ -2,6 +2,31 @@ namespace app.core
 
 const TITLE: str = "blood-dm"
 const TICK_MS: i64 = 250
+/// How high the window of a prompt starts, unseen, until its content has a size.
+const POPUP_H: f32 = 400.0
+
+@derive(Copy, Eq, Show)
+priv enum Pane { Main, Prompt }
+
+/// The window of a prompt, which is there only while something asks.
+@derive(Copy, Eq, Show)
+priv struct Popup {
+    /// Its height in points, which is that of its content. 0: nobody knows it yet.
+    h: f32 = 0.0
+    /// It has its fonts, its icon and its level.
+    ready: bool = false
+    /// It has its place on the screen, so the user may see it.
+    shown: bool = false
+    /// It goes in front of the other windows.
+    raise: bool = false
+    /// Its first field gets the keyboard.
+    refocus: bool = false
+    /// The prompt that it shows, by `Model.prompt_no`.
+    no: u64 = 0
+    kind: Prompt = .None
+    /// What the user worked in before, from `Instance.front`.
+    back: u64 = 0
+}
 
 /// The window's state.
 priv struct Desktop {
@@ -23,6 +48,9 @@ priv struct Desktop {
     quits: bool = false
     /// Only `update` can move the focus. The window needs a first one, and a dialog can open outside of `update`.
     refocus: bool = true
+    popup: Popup = Popup {}
+    /// A link started the app, so its window stays away while the icon near the clock can bring it back.
+    by_link: bool = false
 }
 
 @derive(Eq, Show)
@@ -53,11 +81,17 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
 priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { system.Shell } {
     let was = d.model.dialog
+    let (prompt, no) = (d.model.prompt, d.model.prompt_no)
     // A click on the logo takes the focus, and nothing there needs it.
     let clicked = msg is .LetGo
+    let settles = msg is .Settle && d.refocus
+    if msg is .SettlePrompt { cmds.focus(prompt_focus_id(d.model)) }
     if msg is .CloseWindow { d.closing = true }
     on(mut d.model, move msg, mut d.orders)
-    if d.model.dialog != was || d.refocus || clicked {
+    if d.model.dialog != was && (d.model.prompt != prompt || d.model.prompt_no != no) {
+        // The message came from the prompt, and `cmds` reaches only its window.
+        d.refocus = true
+    } else if d.model.dialog != was || settles || clicked {
         d.refocus = false
         cmds.focus(focus_id(d.model))
     }
@@ -89,6 +123,10 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
         }
         .StartWithWindows { on } => {
             d.wants_startup = .Some(on)
+            true
+        }
+        .RaisePrompt => {
+            d.popup.raise = true
             true
         }
     }
@@ -130,6 +168,10 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
             .Quit => { d.quits = true }
         }
     }
+    if fresh && d.by_link && d.model.prompt == .None {
+        d.by_link = false
+        if d.hidden && !system.Tray.is_there() { reveal(mut d) }
+    }
     if !d.closing { return }
     d.closing = false
     // Without the icon nobody could bring the window back.
@@ -160,6 +202,8 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     needs { system.Instance, system.Shell, system.Look, std.sys.Clock } {
     let changed = false
     let dialog = d.model.dialog
+    let (prompt, prompt_no) = (d.model.prompt, d.model.prompt_no)
+    let asked = d.model.offered.len() + d.model.arrivals.len()
     let silent = d.model.notice.is_empty()
     let copied = !d.model.copied.is_empty()
     if d.ticks % 4 == 0 {
@@ -178,18 +222,17 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     if d.guarded {
         for link in system.Instance.received() {
-            reveal(mut d)
             // Another program of this user can write to the pipe too.
-            if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) }
+            if is_web_link(link) { on(mut d.model, .Offer(link.trim()), mut d.orders) } else { reveal(mut d) }
+            changed = true
         }
     }
     let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone } = mail.with({ mut m => m.take_news() })
     for page in pages {
-        reveal(mut d)
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
+        changed = true
     }
     for what in arrivals {
-        reveal(mut d)
         on(mut d.model, .Intercept(what.clone()), mut d.orders)
         changed = true
     }
@@ -223,18 +266,20 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     on(mut d.model, .Tick, mut d.orders)
     if d.model.dialog != dialog { d.refocus = true }
-    changed || d.refocus || !d.orders.is_empty() || d.model.notice.is_empty() != silent || d.model.copied.is_empty() == copied
+    // One more that waits: the user has just been in the browser, so the open one is behind it.
+    if d.model.prompt_no == prompt_no && d.model.offered.len() + d.model.arrivals.len() > asked { d.popup.raise = true }
+    changed || d.refocus || d.model.prompt != prompt || !d.orders.is_empty() || d.model.notice.is_empty() != silent || d.model.copied.is_empty() == copied
 }
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened.
 pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags) -> u8
     needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
-    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray && flags.link.is_empty() }
+    let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray || !flags.link.is_empty(), by_link: !flags.link.is_empty() && !flags.tray }
     desktop.model.startup = system.Startup.is_on()
     desktop.model.still = system.Look.reduced_motion()
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    let r = ui.app.Runner.open<Pane, Msg>()
     defer r.close()
     // `tray_turn` decides what a closed window means.
     r.set_quit_policy(.Explicit)
@@ -245,71 +290,184 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     let turned: u64 = 0
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
-        sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
+        sh.window_with(.Main, TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)), visible: !d.hidden }
             motion: if d.model.still { .Instant } else { .Full }
         })
         sh.on_close(.CloseWindow)
         sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale } })
-        if d.refocus { sh.every("settle", std.time.millis(1), .Settle) }
-    }, { _, d, mut v => draw(d.model, mut v) }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
-        if !opened && r.is_open(ui.app.MAIN) {
-            opened = true
-            // Windows 10 has no Variable faces.
-            let _ = r.with_window(ui.app.MAIN, { mut w =>
-                for (slot, file, family, weight) in FACES {
-                    for spec in [font_spec(fonts, file, family), family.clone(), "Segoe UI"] {
-                        if w.font(slot, spec, weight) { break }
-                    }
+        if d.model.prompt != .None {
+            sh.window_with(.Prompt, prompt_title(d.model.prompt), ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, POPUP_H))
+                    min: .Some(ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, 120.0)))
+                    visible: d.popup.shown
                 }
+                motion: if d.model.still { .Instant } else { .Full }
             })
+            sh.on_close(.ClosePrompt)
+            sh.on_change({ info => .PromptActive(info.focused) })
+        }
+    }, { pane, d, mut v => if pane == .Prompt { draw_prompt(d.model, mut v) } else { draw(d.model, mut v) } }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
+        if !opened && r.is_open(.Main) {
+            opened = true
+            dress(mut r, .Main, fonts)
             let _ = system.Look.show_icon(TITLE)
+        }
+        if desktop.refocus { let _ = r.send(mut desktop, .Main, .Settle, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) }
+        if popup_turn(mut r, mut desktop, fonts) {
+            let _ = r.send(mut desktop, .Prompt, .SettlePrompt, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) })
         }
         if desktop.wants_clipboard {
             desktop.wants_clipboard = false
             let text = ""
-            let _ = r.with_window(ui.app.MAIN, { mut w => text = w.clipboard_read() ?? "" })
+            let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
             let was = desktop.model.dialog
             on(mut desktop.model, .Pasted(text), mut desktop.orders)
             if desktop.model.dialog != was { desktop.refocus = true }
-            r.invalidate(ui.app.MAIN)
+            r.invalidate(.Main)
         }
         if std.mem.replace(mut desktop.copies, .None) is .Some(text) {
             let written = false
-            let _ = r.with_window(ui.app.MAIN, { mut w => written = w.clipboard_write(text) })
+            let _ = r.with_window(.Main, { mut w => written = w.clipboard_write(text) })
             if !written {
                 desktop.model.copied = ""
                 tell_user(mut desktop.model, "Windows is still busy. Try again in a moment.")
-                r.invalidate(ui.app.MAIN)
+                r.invalidate(.Main)
             }
         }
         let now = std.sys.Clock.now()
         let glided = desktop.model.glides.turn(now) && !desktop.model.away
         let beats = moon_frame(mut desktop, now)
-        if glided || beats { r.invalidate(ui.app.MAIN) }
+        if glided || beats { r.invalidate(.Main) }
         if now >= due {
             due = now + TICK_MS.to_u64() * 1_000_000
             let was_away = desktop.model.away
             let corner: Option<(f32, f32)> = .None
-            let _ = r.with_window(ui.app.MAIN, { mut w => corner = w.panel_origin() })
+            let _ = r.with_window(.Main, { mut w => corner = w.panel_origin() })
             desktop.model.away = desktop.hidden || is_minimized(corner)
             let fresh = desktop.ticks % 4 == 0
             // Drawing is most of what the window costs, and the model stays new without it.
-            let new = tick(mut desktop, mail) && (!desktop.model.away || desktop.refocus)
+            let changed = tick(mut desktop, mail)
+            let new = changed && (!desktop.model.away || desktop.refocus)
+            if changed { r.invalidate(.Prompt) }
             tray_turn(mut desktop, fresh)
             let turned_on = startup_turn(mut desktop, fresh)
-            if new || turned_on || (was_away && !desktop.model.away) { r.invalidate(ui.app.MAIN) }
+            if new || turned_on || (was_away && !desktop.model.away) { r.invalidate(.Main) }
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
         let was_hidden = desktop.hidden
         tray_turn(mut desktop, false)
-        if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(ui.app.MAIN) }
+        if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(.Main) }
         send_orders(mut desktop, mail, bells)
         if desktop.quits { break }
-        r.set_idle_wait_ms(turn_wait_ms(desktop.model, now - turned, due - now))
+        r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now - turned, due - now) })
         turned = now
     }
     if !opened || r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+/// Windows 10 has no Variable faces.
+priv fn dress(mut r: ui.app.Runner<Pane, Msg>, pane: Pane, fonts: str) needs { ui.WindowHost } {
+    let _ = r.with_window(pane, { mut w =>
+        for (slot, file, family, weight) in FACES {
+            for spec in [font_spec(fonts, file, family), family.clone(), "Segoe UI"] {
+                if w.font(slot, spec, weight) { break }
+            }
+        }
+    })
+    r.invalidate(pane)
+}
+
+/// Whether the window of the prompt still has a step to go before the user can type there.
+priv fn popup_waits(d: Desktop) -> bool {
+    if d.model.prompt == .None { return false }
+    !d.popup.shown || d.popup.raise || d.popup.refocus || d.popup.no != d.model.prompt_no
+}
+
+/// Opens the window of the prompt, fits it to its content and brings it in front, a step each turn: it is drawn once
+/// before anybody knows how high it is. Returns whether its first field can get the focus now.
+priv fn popup_turn(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, fonts: str) -> bool needs { ui.WindowHost, system.Instance, system.Look } {
+    if d.model.prompt == .None {
+        // The window closes in the next turn.
+        if d.popup.back != 0 { let _ = system.Instance.give_front(prompt_title(d.popup.kind), d.popup.back) }
+        d.popup = Popup {}
+        d.model.prompt_active = false
+        return false
+    }
+    if !r.is_open(.Prompt) { return false }
+    if !d.popup.ready {
+        d.popup.ready = true
+        dress(mut r, .Prompt, fonts)
+        let _ = r.with_window(.Prompt, { mut w =>
+            let _ = w.set_window_level(ui.WindowLevel.Floating)
+            // The screen that the user looks at.
+            let screen = w.display_at_pointer()
+            if screen.is_none() { screen = w.window_display() }
+            if screen is .Some(s) && s.visible_rect().h > 0.0 { d.model.prompt_room = s.visible_rect().h - FRAME_H }
+        })
+        let _ = system.Look.show_icon(prompt_title(d.model.prompt))
+        return false
+    }
+    if d.popup.no != d.model.prompt_no {
+        d.popup.no = d.model.prompt_no
+        d.popup.kind = d.model.prompt
+        d.popup.raise = true
+        d.popup.refocus = true
+        r.invalidate(.Prompt)
+    }
+    let h = popup_height(mut r)
+    if h > 0.0 && h != d.popup.h {
+        d.popup.h = h
+        let first = !d.popup.shown
+        let _ = r.with_window(.Prompt, { mut w => popup_fit(mut w, h, first) })
+        if first { d.popup.back = system.Instance.front(prompt_title(d.model.prompt)) }
+        d.popup.shown = true
+        return false
+    }
+    if !d.popup.shown { return false }
+    if d.popup.raise {
+        d.popup.raise = false
+        let front = system.Instance.front(prompt_title(d.model.prompt))
+        if front != 0 { d.popup.back = front }
+        let _ = system.Instance.show_window(prompt_title(d.model.prompt))
+    }
+    std.mem.replace(mut d.popup.refocus, false)
+}
+
+/// How high the content is in whole points.
+priv fn popup_height(mut r: ui.app.Runner<Pane, Msg>) -> f32 {
+    let at = r.find_slot(.Prompt) ?? return 0.0
+    let h: f32 = 0.0
+    let leased = r.take_slot(at)
+    if move leased is .Some(slot) {
+        if slot.session.scene.rect_of(prompt_id()) is .Some(rect) { h = std.f32.ceil(rect.h) }
+        r.restore_slot(at, move slot)
+    }
+    h
+}
+
+/// Makes the window as high as its content. The first time it goes to the middle of the screen with the pointer, later it
+/// only moves when a part would leave the screen.
+priv fn popup_fit(mut w: ui.Window, h: f32, first: bool) needs { ui.WindowHost } {
+    // The old height is still the least, and a form can get shorter.
+    let _ = w.set_min_size(DIALOG_W, h)
+    w.set_logical_size(DIALOG_W.to_u32(), h.to_u32())
+    // `ui` takes a new size only from an event of the window, and there is none for a size that comes from here.
+    let _ = w.post_event(ui.engine.EV_RESIZE, 0, (DIALOG_W * 16.0).to_i32(), (h * 16.0).to_i32())
+    let .Some(here) = w.window_display() else { return }
+    let (wide, high) = (DIALOG_W + FRAME_W, h + FRAME_H)
+    if !first {
+        let .Some((x, y)) = w.panel_origin() else { return }
+        let kept = prompt_kept(here.visible_rect(), x, y, wide, high)
+        if kept != (x, y) && !is_minimized(.Some((x, y))) { let _ = w.set_panel_origin(kept.0, kept.1) }
+        return
+    }
+    let screen = w.display_at_pointer() ?? here
+    let corner = prompt_corner(screen.visible_rect(), wide, high)
+    // Each screen has its own points, and a window counts in those of the screen where it is.
+    let ratio = if here.scale > 0.0 { screen.scale / here.scale } else { 1.0 }
+    let _ = w.set_panel_origin(corner.0 * ratio, corner.1 * ratio)
 }
 
 /// The next frame of the Blood Moon, when it has one. `ui` ends each frame at the next refresh of the screen, so a

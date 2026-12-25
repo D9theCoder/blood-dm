@@ -48,27 +48,7 @@ priv fn lose_arrival(mut m: Model, no: u64) {
     m.arrivals.retain({ a => a.no != no })
     if m.hand.what.no != no { return }
     m.hand = Hand {}
-    if m.dialog is .Intercept { .. } { m.dialog = .None }
-}
-
-/// Opens the next confirmation when no other dialog is open. One that another dialog has replaced comes back first.
-priv fn next_arrival(mut m: Model) {
-    if m.hand.what.no != 0 {
-        let no = m.hand.what.no
-        if m.dialog == .None { m.dialog = .Intercept { no } }
-        return
-    }
-    if m.dialog != .None || m.arrivals.is_empty() { return }
-    let what = m.arrivals.remove(0) ?? return
-    m.dialog = .Intercept { no: what.no }
-    m.hand = Hand { name: what.name.clone(), dir: m.saved[0].clone(), what }
-}
-
-priv fn decide(mut m: Model, choice: Choice) {
-    if !(m.dialog is .Intercept { .. }) || m.hand.what.no == 0 { return }
-    let hand = std.mem.replace(mut m.hand, Hand {})
-    m.decisions.push(Decision { no: hand.what.no, choice, dir: hand.dir.trim(), name: finished_name(hand) })
-    m.dialog = .None
+    m.prompt = .None
 }
 
 /// The name for the file. One without an ending that Windows needs gets the old one back.
@@ -92,15 +72,10 @@ priv fn kind_line(what: Arrival) -> str {
     "${kind.label()}, ${if what.size is .Some(n) { size_text(n) } else { "Size unknown" }}"
 }
 
-priv fn intercept_dialog(m: Model, p: Palette, mut v: ui.View<Msg>) {
-    dialog(p, mut v, "Download file") { mut v => intercept_form(m, p, mut v) }
-}
-
 priv fn intercept_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let what = m.hand.what
-    let most = std.num.max(v.height() - 190.0, 200.0)
-    v.scroll("form", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: most, gap: 6.0 }) { mut v =>
-        v.row("head", ui.Box { w: .Fixed { pt: DIALOG_IN }, gap: 12.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+    v.scroll("form", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: prompt_form_most(m), gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed { pt: DIALOG_IN }, gap: 12.0, align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
             let ground = v.style(ui.Style { bg: .Some(p.blood), radius: p.round(6.0), pad: ui.Insets.xy(10.0, 6.0) })
             v.row("badge", ui.Box { w: .Hug, style: ground }) { mut v =>
                 v.text("text", if what.film { "VIDEO" } else { badge_text(what.name) }, v.style(ui.Style { font: font(p, STRONG, 14.0), color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) }))
