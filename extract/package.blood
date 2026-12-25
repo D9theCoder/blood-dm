@@ -1,7 +1,8 @@
-/// Asks yt-dlp.exe which tracks a video page has. Pure text in, except for one call of the program and its
+/// Asks yt-dlp which tracks a video page has. Pure text in, except for one call of the program and its
 /// cookie file.
 Package {
     name: "extract"
     caps: [.Fs, .Random]
+    test_caps: [.Env]
     deps: [Dep { name: "engine" }, Dep { name: "media" }, Dep { name: "system" }, Dep { name: "webpage" }]
 }
