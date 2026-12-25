@@ -5,6 +5,8 @@ pub const MAX_PREFIX: u64 = 524_288
 
 priv const MAX_MEDIA: u64 = 20
 priv const MAX_LINKS: u64 = 40
+/// So many links are compared before the best of them stay.
+priv const MAX_ANCHORS: u64 = 200
 priv const MAX_ADDRESS: u64 = 8192
 priv const MAX_LABEL: u64 = 120
 
@@ -25,6 +27,8 @@ pub struct Link {
     pub kind: Kind
     /// What the page calls it, or else the name of the file.
     pub label: str
+    /// The name that the page gives the file on the disk. Mostly empty.
+    pub name: str = ""
 }
 
 @derive(Eq, Show)
@@ -34,8 +38,10 @@ pub struct Scan {
     pub media: Vec<Link> = []
     /// Where the page sends the browser by itself.
     pub forward: Option<str> = .None
-    /// Files that the page links to.
+    /// Files that the page links to, the ones that somebody comes for first.
     pub links: Vec<Link> = []
+    /// Something says that the page plays a film or a sound, also when nobody can see its address.
+    pub plays: bool = false
 }
 
 /// Something that the page plays, with its rank. The lowest is the best.
@@ -50,11 +56,23 @@ priv struct Reader {
     og_title: str = ""
     forward: Option<str> = .None
     found: Vec<Candidate> = []
-    links: Vec<Link> = []
+    /// With their ranks, as `found`.
+    links: Vec<Candidate> = []
     /// An open `<a>` that leads to a file, and where its text starts.
-    anchor: Option<(str, u64)> = .None
+    anchor: Option<Anchor> = .None
+    plays: bool = false
+    /// The page says that its download starts by itself.
+    starts: bool = false
     /// The open `<video>` or `<audio>` only decorates the page.
     decoration: bool = false
+}
+
+priv struct Anchor {
+    url: str
+    from: u64
+    /// The page wants its file saved and not shown.
+    saves: bool
+    name: str
 }
 
 priv struct Attribute {
@@ -102,18 +120,47 @@ pub fn scan(html: str, base: str) -> Scan {
         read_tag(mut r, tag, attributes, after)
     }
     close_anchor(mut r, html, html.len())
+    for words in ["download will start", "download should start", "download will begin", "download should begin", "download starts", "download has started", "download doesn't start", "download does not start", "download didn't start", "download did not start"] {
+        if low.contains(words) { r.starts = true }
+    }
     finish(move r)
 }
 
 priv fn finish(move r: Reader) -> Scan {
-    let Reader { title, og_title, forward, found, links, .. } = move r
+    let Reader { title, og_title, forward, found, links: anchors, plays, starts, .. } = move r
     let media: Vec<Link> = []
     for rank in 0..RANKS {
         for c in found {
             if c.rank == rank && media.len() < MAX_MEDIA && !media.any({ m => m.url == c.link.url }) { media.push(c.link.clone()) }
         }
     }
-    Scan { title: if og_title.is_empty() { title } else { og_title }, media, forward, links }
+    let links: Vec<Link> = []
+    for rank in 0..LINK_RANKS {
+        for c in anchors { if c.rank == rank && links.len() < MAX_LINKS { links.push(c.link.clone()) } }
+    }
+    // With one file only, nobody can mean another one.
+    let next = if forward.is_none() && starts && !plays && media.is_empty() && links.len() == 1 && is_main_file(links[0]) { Option.Some(links[0].url.clone()) } else { forward }
+    Scan { title: if og_title.is_empty() { title } else { og_title }, plays: plays || !media.is_empty(), media, forward: next, links }
+}
+
+priv const LINK_RANKS: u64 = 5
+
+/// How probable it is that somebody comes to a page for this file. The lowest is the best.
+priv fn link_rank(url: str, saves: bool) -> u64 {
+    let ending = engine.file_ending(url)
+    if ending == "srt" || ending == "vtt" || ending == "ass" { return 4 }
+    if saves { return 0 }
+    match engine.file_kind(url) ?? return 3 {
+        .Archive | .Program => 1
+        .Document => 2
+        _ => 3
+    }
+}
+
+/// Whether a page offers this file for itself. Pictures and subtitles stand on pages about something else.
+pub fn is_main_file(link: Link) -> bool {
+    if engine.file_kind(link.url) is .Some(.Image) { return false }
+    link_rank(link.url, false) < 4
 }
 
 priv const RANKS: u64 = 8
@@ -192,13 +239,17 @@ priv fn read_tag(mut r: Reader, tag: str, list: Vec<Attribute>, after: u64) {
         "video" | "audio" | "source" => read_player(mut r, tag, list)
         "iframe" | "embed" => {
             for name in ["src", "data-src"] {
+                let low = std.text.ascii_lower_str(attribute(list, name))
+                if low.contains("/embed") || low.contains("player") || low.contains("video") { r.plays = true }
                 if absolute(r.base, attribute(list, name)) is .Some(url) && is_player_page(url) { add(mut r, url, .Embed, RANK_EMBED, attribute(list, "title")) }
             }
         }
         "a" => {
             r.anchor = .None
             let .Some(url) = absolute(r.base, attribute(list, "href")) else { return }
-            if kind_of(url, "").is_some() || has(list, "download") { r.anchor = .Some((url, after)) }
+            let saves = has(list, "download")
+            if !saves && is_picture_page(url) { return }
+            if kind_of(url, "").is_some() || saves { r.anchor = .Some(Anchor { url, from: after, saves, name: attribute(list, "download") }) }
         }
         _ => ()
     }
@@ -211,6 +262,7 @@ priv fn read_player(mut r: Reader, tag: str, list: Vec<Attribute>) {
     if tag != "source" {
         // A silent film in a loop without controls is wallpaper.
         r.decoration = has(list, "muted") && has(list, "loop") && has(list, "autoplay") && !has(list, "controls")
+        if !r.decoration { r.plays = true }
     }
     if r.decoration { return }
     for name in PLAYER_SOURCES {
@@ -233,6 +285,7 @@ priv fn read_meta(mut r: Reader, list: Vec<Attribute>) {
     }
     let name = std.text.ascii_lower_str(attribute(list, "property"))
     if name.is_empty() { name = std.text.ascii_lower_str(attribute(list, "name")) }
+    if name.starts_with("og:video") || name.starts_with("og:audio") || name == "twitter:player" || (name == "og:type" && (content.starts_with("video") || content.starts_with("music"))) { r.plays = true }
     match name {
         "og:title" => if r.og_title.is_empty() { r.og_title = clean_text(content) }
         "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream" | "og:audio" | "og:audio:url" | "og:audio:secure_url" => {
@@ -312,6 +365,7 @@ priv fn ends_address(b: u8) -> bool { b == '"' || b == '\'' || b == '`' || b == 
 priv fn read_data(mut r: Reader, text: str) {
     let low = std.text.ascii_lower_str(text)
     if !low.contains("videoobject") && !low.contains("audioobject") { return }
+    r.plays = true
     for (key, rank) in [("\"contenturl\"", RANK_DATA), ("\"embedurl\"", RANK_EMBED)] {
         let at: u64 = 0
         while true {
@@ -432,12 +486,19 @@ priv fn clean_text(raw: str) -> str {
 
 priv fn close_anchor(mut r: Reader, html: str, end: u64) {
     let open = std.mem.replace(mut r.anchor, .None)
-    let .Some((url, from)) = open else { return }
-    if r.links.len() >= MAX_LINKS || r.links.any({ l => l.url == url }) { return }
+    let .Some(Anchor { url, from, saves, name: own }) = open else { return }
+    if r.links.len() >= MAX_ANCHORS || r.links.any({ l => l.link.url == url }) { return }
     let label = clean_text(slice(html, from, std.num.min(end, from + 4096)))
-    let name = engine.filename_from_url(url) ?? ""
-    r.links.push(Link { kind: kind_of(url, "") ?? .File, label: if label.is_empty() { slice(name, 0, std.num.min(name.len(), MAX_LABEL)) } else { label }, url })
+    let name = if own.is_empty() { engine.filename_from_url(url) ?? "" } else { own.clone() }
+    let link = Link {
+        kind: kind_of(url, "") ?? .File, label: if label.is_empty() { slice(name, 0, std.num.min(name.len(), MAX_LABEL)) } else { label }
+        name: slice(own, 0, std.num.min(own.len(), MAX_LABEL)), url
+    }
+    r.links.push(Candidate { rank: link_rank(link.url, saves), link })
 }
+
+/// `File:Moon.jpg` on a wiki is a page about the picture.
+priv fn is_picture_page(url: str) -> bool { (engine.filename_from_url(url) ?? "").contains(":") }
 
 priv fn add(mut r: Reader, url: str, kind: Kind, rank: u64, label: str) {
     if r.found.len() >= MAX_MEDIA * 4 || r.found.any({ c => c.link.url == url && c.rank <= rank }) { return }
@@ -457,19 +518,15 @@ priv fn absolute(base: str, text: str) -> Option<str> {
 priv fn kind_of(url: str, declared: str) -> Option<Kind> {
     let kind = std.text.ascii_lower_str(declared)
     if kind.contains("mpegurl") || kind.contains("dash+xml") { return .Some(.Manifest) }
-    let name = std.text.ascii_lower_str(engine.filename_from_url(url) ?? "")
-    let dot = (try std.text.rfind(name, ".")).ok()
-    // Scripts also hold a lone ending, to compare names with it.
-    if dot is .Some(at) && at > 0 {
-        match name[at + 1..].clone() {
-            "m3u8" | "mpd" => return .Some(.Manifest)
-            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi" | "ogv" | "flv" | "wmv" | "mpg" | "mpeg" => return .Some(.Video)
-            "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "wav" | "wma" => return .Some(.Audio)
-            "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "img" | "exe" | "msi" | "msix" | "apk" | "dmg"
-                | "pkg" | "deb" | "rpm" | "appimage" | "jar" | "pdf" | "epub" | "mobi" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
-                | "csv" | "torrent" | "srt" | "vtt" | "ass" | "psd" | "ttf" | "otf" | "bin" => return .Some(.File)
-            _ => ()
-        }
+    let ending = engine.file_ending(url)
+    if ending == "m3u8" || ending == "mpd" { return .Some(.Manifest) }
+    // Scripts also hold a lone ending, to compare names with it. That has no name in front, so it is no kind.
+    if engine.file_kind(url) is .Some(known) {
+        return .Some(match known {
+            .Video => .Video
+            .Audio => .Audio
+            _ => .File
+        })
     }
     if kind.starts_with("video/") { return .Some(.Video) }
     if kind.starts_with("audio/") { .Some(.Audio) } else { .None }

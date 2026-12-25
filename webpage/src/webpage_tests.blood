@@ -78,9 +78,9 @@ test "players of video sites are embeds, other frames are not" {
 test "files that the page links to come with their names" {
     let html = "<a href='/f/setup.zip'><b>Get</b> it\n now</a><a href='about.html'>About</a><a href='doc.pdf'></a><a href='/f/setup.zip'>again</a><a download href='/get/5'>Data</a><a href='mailto:a@b.example'>x.zip</a>"
     assert scan(html, PAGE).links == [
+        Link { url: "https://site.example/get/5", kind: .File, label: "Data" }
         Link { url: "https://site.example/f/setup.zip", kind: .File, label: "Get it now" }
         Link { url: "https://site.example/watch/doc.pdf", kind: .File, label: "doc.pdf" }
-        Link { url: "https://site.example/get/5", kind: .File, label: "Data" }
     ]
 }
 
@@ -145,4 +145,51 @@ test "share pages lead to their files" {
     assert direct_link("https://github.com/a/b/blob/main/x/blob/app.zip") == .Some("https://github.com/a/b/raw/main/x/blob/app.zip")
     assert direct_link("https://github.com/a/b") == .None
     assert direct_link("https://dropbox.com.evil.example/s/ab/f?dl=0") == .None
+}
+
+priv fn links_of(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in scan(html, "https://site.example/").links { out.push(l.url["https://site.example/".len()..].clone()) }
+    out
+}
+
+test "the files that somebody comes for stand first, and subtitles do not push them out" {
+    assert links_of("<a href='a.jpg'></a><a href='a.srt'></a><a href='a.pdf'></a><a href='a.exe'></a><a href='get/5' download></a><a href='a.tar.gz'></a>")
+        == ["get/5", "a.exe", "a.tar.gz", "a.pdf", "a.jpg", "a.srt"]
+    let html = ""
+    for i in 0..60 { html.push("<a href='$i.vtt'>$i</a>") }
+    assert links_of("$html<a href='setup.exe'>x</a>")[0] == "setup.exe"
+    assert links_of("<a href='/wiki/File:Moon.jpg'></a><a href='page.php'></a><a href='page.html'></a>") == []
+}
+
+test "a page can name the file that it wants to be saved" {
+    let links = scan("<a href='/get/5' download='My data.zip'>Get</a>", PAGE).links
+    assert links == [Link { url: "https://site.example/get/5", kind: .File, label: "Get", name: "My data.zip" }]
+}
+
+test "a page that plays something says so, and a list of files does not" {
+    for html in [
+        "<video></video>", "<audio></audio>", "<meta property='og:video' content='https://site.example/p/5'>", "<meta property='og:type' content='video.movie'>"
+        "<iframe src='https://host.example/embed/5'></iframe>", "<iframe src='https://player.vimeo.com/video/1'></iframe>", "<script>f = 'https://h.example/a.m3u8'</script>"
+    ] { assert scan(html, PAGE).plays }
+    for html in ["<a href='a.zip'>A</a>", "<video muted loop autoplay src='bg.mp4'></video>", "<iframe src='https://ads.example/x'></iframe>", ""] { assert !scan(html, PAGE).plays }
+}
+
+test "a page that only speaks of a download is not left for a small file" {
+    let words = "<p>Your download will start soon.</p>"
+    for rest in ["<video src='a.mp4'></video><a href='terms.pdf'>T</a>", "<iframe src='https://p.example/embed/4'></iframe><a href='terms.pdf'>T</a>", "<a href='a.srt'>S</a>", "<a href='a.jpg'>P</a>"] {
+        assert scan("$words$rest", PAGE).forward.is_none()
+    }
+}
+
+test "a page whose download starts by itself leads to its only file" {
+    let one = "<p>Your download will start soon. If not, use the <a href='/f/setup.exe'>direct link</a>.</p>"
+    assert scan(one, PAGE).forward == .Some("https://site.example/f/setup.exe")
+    assert scan("$one<a href='/f/other.zip'>Other</a>", PAGE).forward.is_none()
+    assert scan("<a href='/f/setup.exe'>Setup</a>", PAGE).forward.is_none()
+}
+
+test "files and pictures of a video site are no videos" {
+    for url in ["https://preview.redd.it/a.png?x=1", "https://i.redd.it/abc", "https://vk.com/doc1_2", "https://cdn.streamable.com/x/a", "https://x.com/a/files/a.zip", "https://files.kick.com/5"] { assert !is_video_site(url) }
+    for url in ["https://v.redd.it/abc", "https://vk.com/video1_2", "https://www.reddit.com/r/a/comments/1/b/", "https://media.example/x"] { assert is_video_site(url) == !url.contains("media.example") }
 }

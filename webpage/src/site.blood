@@ -42,6 +42,7 @@ pub fn is_youtube_page(url: str) -> bool { is_youtube(host_of(url)) }
 pub fn is_video_site(url: str) -> bool {
     let host = host_of(url)
     if is_youtube(host) { return true }
+    if is_file_place(host, path_of(url)) { return false }
     for site in [
         "vimeo.com", "twitch.tv", "tiktok.com", "twitter.com", "x.com", "bilibili.com", "b23.tv", "dailymotion.com", "dai.ly"
         "facebook.com", "fb.watch", "instagram.com", "reddit.com", "redd.it", "soundcloud.com", "nicovideo.jp", "rumble.com"
@@ -50,6 +51,15 @@ pub fn is_video_site(url: str) -> bool {
         if belongs_to(host, site) { return true }
     }
     false
+}
+
+/// Where these sites keep files that people send each other, and pictures. yt-dlp knows nothing there.
+priv fn is_file_place(host: str, path: str) -> bool {
+    let first = host[..host.find(".") ?? host.len()].clone()
+    for name in ["cdn", "static", "i", "img", "image", "images", "preview", "media", "file", "files", "dl", "download", "downloads", "asset", "assets", "attachment", "attachments", "upload", "uploads", "lookaside"] {
+        if first == name || first.starts_with("$name-") { return true }
+    }
+    (belongs_to(host, "vk.com") && path.starts_with("/doc")) || path.contains("/attachments/") || engine.file_kind("https://$host$path").is_some()
 }
 
 /// The page of one video, as players stand inside other pages.
