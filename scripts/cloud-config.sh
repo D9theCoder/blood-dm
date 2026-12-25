@@ -10,7 +10,7 @@ BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 WINDOWS_ONLY="app disk/win32 ipc/win32 smoke/ffi system/win32"
 
 # What the C code of the Linux packages and their tests need. `tools` installs it.
-LINUX_PACKAGES="libcurl4-openssl-dev libdbus-1-dev libssl-dev ffmpeg dbus python3-dbus python3-gi"
+LINUX_PACKAGES="libcurl4-openssl-dev libdbus-1-dev libssl-dev libwayland-dev libxcb1-dev ffmpeg dbus python3-dbus python3-gi"
 
 # The test targets. `<dir>/src` selects one package only: a bare `system` would also select `system.win32`.
 test_targets() {

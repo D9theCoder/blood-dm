@@ -4,8 +4,8 @@
     python3 tools/linux/fake_desktop.py ROLE...
 
 It starts a bus of its own and writes the address as its first line. After that it reads one command per line and
-answers each with one line. It ends, together with the bus, when its input ends. Roles: login, power, session.
-Needs the Ubuntu packages dbus, python3-dbus and python3-gi.
+answers each with one line. It ends, together with the bus, when its input ends. Roles: login, power, session,
+watcher, notes, portal and files. Needs the Ubuntu packages dbus, python3-dbus and python3-gi.
 """
 
 import glob
@@ -125,7 +125,154 @@ class SessionManager(Role):
         note("session -", cookie)
 
 
-ROLES = {"login": Login, "power": PowerManager, "session": SessionManager}
+class Watcher(Role):
+    """The part of a panel that knows the tray icons. `hosts` says whether a panel shows them."""
+
+    NAME = "org.kde.StatusNotifierWatcher"
+    PATH = "/StatusNotifierWatcher"
+
+    def __init__(self, bus):
+        self.hosts = True
+        self.item = ""
+        super().__init__(bus)
+
+    @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s")
+    def RegisterStatusNotifierItem(self, name):
+        self.item = str(name)
+        note("item", "org.kde.StatusNotifierItem" if name.startswith("org.kde.StatusNotifierItem-") else name)
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, _interface, name):
+        return self.hosts if name == "IsStatusNotifierHostRegistered" else 0
+
+    @dbus.service.signal("org.kde.StatusNotifierWatcher")
+    def StatusNotifierHostRegistered(self):
+        pass
+
+    @dbus.service.signal("org.kde.StatusNotifierWatcher")
+    def StatusNotifierHostUnregistered(self):
+        pass
+
+    def ask(self, path, interface, method, *args):
+        return self.bus.get_object(self.item, path, introspect=False).get_dbus_method(method, interface)(*args)
+
+    def properties(self):
+        return self.ask("/StatusNotifierItem", "org.freedesktop.DBus.Properties", "GetAll", "org.kde.StatusNotifierItem")
+
+    def menu(self):
+        _, top = self.ask("/MenuBar", "com.canonical.dbusmenu", "GetLayout", 0, -1, dbus.Array([], signature="s"))
+        return ", ".join(f"{int(i)}:{p.get('label', '---')}" for i, p, _ in top[2])
+
+
+class Notes(Role):
+    """The notifications of the desktop."""
+
+    NAME = "org.freedesktop.Notifications"
+    PATH = "/org/freedesktop/Notifications"
+    count = 0
+
+    @dbus.service.method("org.freedesktop.Notifications", out_signature="as")
+    def GetCapabilities(self):
+        return ["actions", "body", "body-markup", "sound"]
+
+    @dbus.service.method("org.freedesktop.Notifications", in_signature="susssasa{sv}i", out_signature="u")
+    def Notify(self, app, _replaces, _icon, title, body, actions, hints, _wait):
+        self.count += 1
+        image = hints.get("image-data", [0, 0])
+        note("note", app, title, body, "/".join(actions), hints.get("sound-name"), hints.get("desktop-entry"), f"{image[0]}x{image[1]}")
+        return self.count
+
+    @dbus.service.signal("org.freedesktop.Notifications", signature="us")
+    def ActionInvoked(self, note_id, action):
+        pass
+
+
+class Files(Role):
+    """A file manager."""
+
+    NAME = "org.freedesktop.FileManager1"
+    PATH = "/org/freedesktop/FileManager1"
+
+    @dbus.service.method("org.freedesktop.FileManager1", in_signature="ass")
+    def ShowItems(self, items, _start):
+        note("show", *items)
+
+
+class Portal(Role):
+    """The desktop portal: settings, the folder dialog and opening. `folder` is what the user chooses: an address, or
+    1 for "Cancel" and 2 for a portal that cannot show the dialog."""
+
+    NAME = "org.freedesktop.portal.Desktop"
+    PATH = "/org/freedesktop/portal/desktop"
+
+    def __init__(self, bus):
+        self.folder = "1"
+        self.settings = {}
+        super().__init__(bus)
+
+    @dbus.service.method("org.freedesktop.portal.Settings", in_signature="ss", out_signature="v")
+    def Read(self, space, key):
+        if (space, key) not in self.settings:
+            raise dbus.exceptions.DBusException("no such key", name="org.freedesktop.portal.Error.NotFound")
+        # As the real one does, for the sake of old programs.
+        return dbus.types.Boolean(self.settings[space, key], variant_level=2) if isinstance(self.settings[space, key], bool) \
+            else self.settings[space, key]
+
+    @dbus.service.signal("org.freedesktop.portal.Settings", signature="ssv")
+    def SettingChanged(self, space, key, value):
+        pass
+
+    @dbus.service.method("org.freedesktop.portal.OpenURI", in_signature="ssa{sv}", out_signature="o")
+    def OpenURI(self, _window, address, _options):
+        note("portal page", address)
+        return "/org/freedesktop/portal/desktop/request/x/y"
+
+    @dbus.service.method("org.freedesktop.portal.OpenURI", in_signature="sha{sv}", out_signature="o")
+    def OpenFile(self, _window, file, _options):
+        fd = file.take()
+        note("portal file", os.path.basename(os.readlink(f"/proc/self/fd/{fd}")))
+        os.close(fd)
+        return "/org/freedesktop/portal/desktop/request/x/y"
+
+    def answer_with(self, path):
+        code = int(self.folder) if self.folder in ("1", "2") else 0
+        signal = dbus.lowlevel.SignalMessage(path, "org.freedesktop.portal.Request", "Response")
+        results = {} if code else {"uris": dbus.Array([self.folder], signature="s", variant_level=1)}
+        signal.append(dbus.UInt32(code), dbus.Dictionary(results, signature="sv"), signature="ua{sv}")
+        self.bus.send_message(signal)
+        return False
+
+
+class Chooser:
+    """`OpenFile` of the folder dialog. A class of its own, because `Portal` has another method with this name."""
+
+    def __init__(self, portal):
+        self.portal = portal
+
+    def handle(self, _connection, message):
+        if message.get_member() != "OpenFile" or message.get_interface() != "org.freedesktop.portal.FileChooser":
+            return dbus.lowlevel.HANDLER_RESULT_NOT_YET_HANDLED
+        _window, title, options = message.get_args_list(byte_arrays=True)
+        start = bytes(options.get("current_folder", b"")).rstrip(b"\0").decode()
+        note("dialog", title, "directory" if options.get("directory") else "file", start)
+        sender = message.get_sender()[1:].replace(".", "_")
+        path = f"{Portal.PATH}/request/{sender}/{options['handle_token']}"
+        reply = dbus.lowlevel.MethodReturnMessage(message)
+        reply.append(dbus.ObjectPath(path))
+        self.portal.bus.send_message(reply)
+        GLib.timeout_add(20, self.portal.answer_with, path)
+        return dbus.lowlevel.HANDLER_RESULT_HANDLED
+
+
+ROLES = {
+    "login": Login,
+    "power": PowerManager,
+    "session": SessionManager,
+    "watcher": Watcher,
+    "notes": Notes,
+    "files": Files,
+    "portal": Portal,
+}
 
 
 def answer(roles, words):
@@ -137,16 +284,48 @@ def answer(roles, words):
         return text
     if verb == "own":
         roles[rest[0]].own()
-        return "ok"
-    if verb == "drop":
+    elif verb == "drop":
         roles[rest[0]].drop()
-        return "ok"
-    if verb == "sleep":
+    elif verb == "sleep":
         roles["login"].PrepareForSleep(rest[0] == "1")
-        return "ok"
-    if verb == "locks":
+    elif verb == "locks":
         return roles["login"].locks()
-    return "unknown command"
+    elif verb == "host":
+        watcher = roles["watcher"]
+        watcher.hosts = rest[0] == "1"
+        if watcher.hosts:
+            watcher.StatusNotifierHostRegistered()
+        else:
+            watcher.StatusNotifierHostUnregistered()
+    elif verb == "menu":
+        return roles["watcher"].menu()
+    elif verb == "item":
+        item = roles["watcher"].properties()
+        sizes = "/".join(f"{int(w)}:{len(d)}" for w, _, d in item["IconPixmap"])
+        return f"{item['Id']} {item['Status']} {item['Menu']} {bool(item['ItemIsMenu'])} {sizes} {item['ToolTip'][2]}"
+    elif verb == "pixel":
+        # The bytes of one pixel of a picture: size, x, y.
+        size, x, y = (int(w) for w in rest)
+        for w, _, data in roles["watcher"].properties()["IconPixmap"]:
+            if w == size:
+                return bytes(data[(y * size + x) * 4:(y * size + x) * 4 + 4]).hex()
+    elif verb == "click":
+        roles["watcher"].ask("/StatusNotifierItem", "org.kde.StatusNotifierItem", "Activate", 0, 0)
+    elif verb == "choose":
+        roles["watcher"].ask("/MenuBar", "com.canonical.dbusmenu", "Event", int(rest[0]), "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
+    elif verb == "action":
+        roles["notes"].ActionInvoked(int(rest[0]), "default")
+    elif verb == "folder":
+        roles["portal"].folder = rest[0]
+    elif verb == "setting":
+        space, key, value = rest
+        value = {"true": True, "false": False}.get(value, value)
+        value = dbus.UInt32(value) if isinstance(value, str) and value.isdigit() and "Factor" not in key else value
+        roles["portal"].settings[space, key] = value
+        roles["portal"].SettingChanged(space, key, value)
+    else:
+        return "unknown command"
+    return "ok"
 
 
 def main():
@@ -165,6 +344,9 @@ def main():
         DBusGMainLoop(set_as_default=True)
         bus = dbus.bus.BusConnection(address)
         roles = {name: ROLES[name](bus) for name in sys.argv[1:]}
+        if "portal" in roles:
+            chooser = Chooser(roles["portal"])
+            bus.add_message_filter(chooser.handle)
         loop = GLib.MainLoop()
 
         waiting = bytearray()

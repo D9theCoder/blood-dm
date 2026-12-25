@@ -5,6 +5,8 @@ pub enum ShellEvent {
     FolderChosen { path: str }
     /// The user closed the folder dialog, or Windows could not show it.
     FolderNotChosen
+    /// A desktop of Linux without a folder dialog. The user has to type the folder.
+    NoFolderDialog
     /// The file to open or to show is no longer there.
     Missing { path: str }
     /// Windows could not open or show the file.
