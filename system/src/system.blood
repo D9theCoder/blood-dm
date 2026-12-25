@@ -14,9 +14,14 @@ pub service Instance {
     fn forward(message: str) -> bool;
     /// For the first process: messages that arrived since the last call. Never blocks.
     fn received() -> Vec<str>;
-    /// Restores this process's window with exactly this title when it is minimized or hidden, and asks Windows to
-    /// put it in front. `false` when there is no such window.
+    /// Restores this process's window with exactly this title when it is minimized or hidden, and puts it in
+    /// front with the keyboard, also when the user has just used another program. `false` when there is no such window.
     fn show_window(title: str) -> bool;
+    /// The window that the user works in now, of any program. 0 when there is none or when it is the one with this title.
+    fn front(title: str) -> u64;
+    /// Before the window with exactly this title closes: when it is in front, gives the front back to `window`, which
+    /// came from `front`. Else Windows would take another window of this process. `false` when nothing was done.
+    fn give_front(title: str, window: u64) -> bool;
 }
 
 pub service Folders {

@@ -87,7 +87,7 @@ test "Instance.Memory hands messages from a second process to the first" {
         for _ in 0..MAX_WAITING { assert Instance.forward("x") }
         assert !Instance.forward("x")
         assert Instance.received().len() == MAX_WAITING
-        assert !Instance.show_window("blood-dm")
+        assert !Instance.show_window("blood-dm") && Instance.front("blood-dm") == 0 && !Instance.give_front("blood-dm", 1)
     }
 }
 
