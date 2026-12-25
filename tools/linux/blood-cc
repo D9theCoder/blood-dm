@@ -1,0 +1,38 @@
+#!/bin/sh
+# The C compiler for Blood on Linux:
+#
+#     export BLOOD_CC="$PWD/tools/linux/blood-cc"
+#
+# Blood 0.0.23 cannot build a program with a window on Linux without it. `pkg/ui` names its libraries (Wayland, XCB, wgpu
+# and more) in assembly of its own, and Blood compiles the C code of a fetched package with -fno-gnu-inline-asm, which
+# refuses that. Without __ELF__ `ui` leaves the assembly out, and this script names the libraries when it links.
+#
+# `ui` puts its shaders in with #embed, which clang has since version 19. `clang` of Ubuntu 24.04 is 18, so a name with the
+# version goes first. BDM_CLANG names another one.
+
+clang="${BDM_CLANG:-}"
+for name in clang-19 clang-20 clang-21 clang-22 clang; do
+    if [ -z "$clang" ] && command -v "$name" > /dev/null; then clang="$name"; fi
+done
+if [ -z "$clang" ]; then
+    echo "blood-cc needs clang 19 or newer. tools/linux/setup.sh installs it." >&2
+    exit 1
+fi
+
+for word in "$@"; do
+    case "$word" in
+    -c | -E | -S | -fsyntax-only | --version | -v | -dumpmachine | -print-* | -\#\#\#)
+        # The manifests name the header folders of Debian and Ubuntu. Other systems have some of them elsewhere, and a
+        # folder that is missing or named twice does no harm. Blood ends the options with --, so these come first.
+        exec "$clang" -U__ELF__ -Wno-unused-command-line-argument -idirafter /usr/lib64/dbus-1.0/include \
+            -idirafter /usr/lib/dbus-1.0/include "$@"
+        ;;
+    esac
+done
+
+# --as-needed drops what a program does not use, so the command line program and the browser host stay without a desktop.
+# A release has libwgpu_native.so beside the program, and a build at home has it in /usr/local/lib. A manifest cannot
+# name $ORIGIN.
+# shellcheck disable=SC2016 # The loader reads $ORIGIN, not this shell.
+exec "$clang" "$@" -Wl,--as-needed -L/usr/local/lib '-Wl,-rpath,$ORIGIN:/usr/local/lib' \
+    -lwayland-client -lxkbcommon -lxcb -lxcb-randr -lwgpu_native -lharfbuzz -lfontconfig -lfreetype
