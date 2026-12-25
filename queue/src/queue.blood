@@ -955,7 +955,7 @@ priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
     let done = q.entries[i].done.clone()
     let total = done.total()
     let known = job.resume.is_some()
-    let policy = engine.Scheduler.resume(options, if known { q.entries[i].record.size } else { .None }, move done)
+    let policy = engine.Scheduler.resume(move options, if known { q.entries[i].record.size } else { .None }, move done)
     q.lane += 1
     push_run(mut q, now_ns, i, work_of_file(download.Download.new(move job, move policy, q.lane)), total, known)
 }

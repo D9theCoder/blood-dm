@@ -260,7 +260,7 @@ priv fn skip(mut i: Installer, now_ns: u64) needs { transport.Transport, disk.Di
 priv fn fetch(mut i: Installer, now_ns: u64, url: str, name: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
     let job = download.Job { id: i.at + 1, url: url.clone(), dir: std.path.join(i.folder, WORK), name: .Some(name.clone()) }
     let options = engine.SchedulerOptions { concurrency: engine.ConcurrencyOptions { min: 1, start: 2, max: FEW } }
-    let policy = engine.Scheduler.resume(options, .None, engine.SpanSet.new())
+    let policy = engine.Scheduler.resume(move options, .None, engine.SpanSet.new())
     let d = download.Download.new(move job, move policy, i.lane)
     d.begin(now_ns)
     i.downloads.clear()
