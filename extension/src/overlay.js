@@ -71,38 +71,38 @@
     .row[aria-disabled="true"] { cursor: default; }
     .words, .status, .choose, .more, .hide, .dismiss { color: #B3A6A9; font-size: 12px; line-height: 16px; }
     .install { color: #F6F0F0; font-weight: 600; }
-    .pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; padding: 4px 12px; color: #B3A6A9; font-size: 12px; line-height: 16px; }
-    .pick-trigger { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; padding: 4px 24px 4px 7px; border: 1px solid #3A2E32; border-radius: 6px; background: #221C1E; color: #F6F0F0; font: inherit; font-size: 13px; line-height: 18px; text-align: left; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    .pick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; padding: 4px 12px; color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .pick-trigger { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; padding: 6px 28px 6px 10px; border: 1px solid #3A2E32; border-radius: 6px; background: #221C1E; color: #F6F0F0; font: inherit; font-size: 14px; line-height: 20px; text-align: left; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
     .pick-trigger:hover { background: #2A2225; }
     .pick-trigger[aria-expanded="true"] { border-color: #6A555B; background: #2A2225; }
     .pick-trigger[aria-disabled="true"] { border-color: #3A2E32; background: #221C1E; color: #B3A6A9; cursor: default; }
     .pick-trigger[aria-disabled="true"]:hover { border-color: #3A2E32; background: #221C1E; }
-    .pick-trigger::after { content: ""; position: absolute; top: 50%; right: 10px; width: 5px; height: 5px; margin-top: -4px; border: solid #B3A6A9; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); transition: transform 120ms ease-out, margin-top 120ms ease-out; }
-    .pick-trigger[aria-expanded="true"]::after { margin-top: -1px; transform: rotate(-135deg); }
+    .pick-trigger::after { content: ""; position: absolute; top: 50%; right: 12px; width: 5px; height: 5px; margin-top: -4px; border: solid #B3A6A9; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); transition: transform 120ms ease-out; }
+    .pick-trigger[aria-expanded="true"]::after { transform: translateY(3px) rotate(-135deg); }
     .pick-trigger[aria-disabled="true"]::after { display: none; }
     .pick-value { display: flex; gap: 6px; align-items: baseline; width: 100%; min-width: 0; }
     .pick-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .pick-tag { flex: none; color: #A19497; font-size: 12px; }
+    .pick-tag { flex: none; color: #A19497; font-size: 13px; }
     .pick-tag::before { content: "·"; margin-right: 5px; color: #B3A6A9; }
-    .pick-list { max-height: 212px; overflow-y: auto; overflow-x: hidden; padding: 3px; border: 1px solid #3A2E32; border-radius: 6px; background: #1C1719; scrollbar-width: thin; }
-    .pick-option { display: block; padding: 5px 7px; border-radius: 4px; color: #F6F0F0; overflow-wrap: anywhere; cursor: pointer; }
+    .pick-list { max-height: 240px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 4px; border: 1px solid #6A555B; border-radius: 6px; background: #1C1719; box-shadow: 0 14px 32px rgb(0 0 0 / 70%); scrollbar-color: #6A555B transparent; scrollbar-width: thin; }
+    .pick-option { display: block; padding: 6px; border-radius: 4px; color: #F6F0F0; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; cursor: pointer; }
     .pick-option:hover, .pick-option[data-active="true"] { background: #2E2528; }
     .pick-option[aria-selected="true"] { background: #281F22; }
     .pick-option[aria-selected="true"]:hover, .pick-option[aria-selected="true"][data-active="true"] { background: #33292C; }
     .pick-option .pick-text { display: inline; overflow: visible; white-space: normal; }
     .pick-option .pick-tag { display: inline-block; margin-left: 6px; }
-    .pick-group + .pick-group, .pick-list > .pick-option + .pick-group { margin-top: 3px; padding-top: 4px; border-top: 1px solid #3A2E32; }
-    .merge { display: flex; align-items: center; gap: 6px; padding: 4px 12px; cursor: pointer; }
-    input[role="switch"] { position: relative; width: 36px; height: 20px; margin: 0; appearance: none; border: 1px solid #B3A6A9; border-radius: 10px; background: #221C1E; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
-    input[role="switch"]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: #B3A6A9; transition: transform 120ms ease-out, background-color 120ms ease-out; }
+    .pick-group + .pick-group, .pick-list > .pick-option + .pick-group { margin-top: 4px; padding-top: 5px; border-top: 1px solid #3A2E32; }
+    .merge { display: flex; align-items: center; gap: 8px; padding: 4px 12px; font-size: 14px; line-height: 20px; cursor: pointer; }
+    input[role="switch"] { position: relative; width: 40px; height: 24px; margin: 0; appearance: none; border: 1px solid #B3A6A9; border-radius: 12px; background: #221C1E; cursor: pointer; transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+    input[role="switch"]::before { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #B3A6A9; transition: transform 120ms ease-out, background-color 120ms ease-out; }
     input[role="switch"]:checked { border-color: #C81E3A; background: #C81E3A; }
     input[role="switch"]:checked::before { background: #F6F0F0; transform: translateX(16px); }
-    input[role="switch"]:disabled { cursor: default; opacity: 0.55; }
+    input[role="switch"]:disabled { cursor: default; opacity: 0.7; }
     .merge input:disabled + .merge-text { color: #B3A6A9; }
     .notice { padding: 4px 12px 0; color: #E8A93E; font-size: 12px; line-height: 16px; }
-    .picker-install { display: block; width: 100%; padding: 6px 12px; }
+    .picker-install { display: block; width: 100%; padding: 8px 14px; font-size: 14px; line-height: 20px; }
     .picker-install:hover { background: #221C1E; }
-    .picker-download { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 6px 12px; font-weight: 600; }
+    .picker-download { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 8px 14px; font-size: 14px; line-height: 20px; font-weight: 600; }
     .picker-download:hover { background: #221C1E; }
     .picker-download .state { margin-left: auto; color: #4DBD83; font-size: 12px; font-weight: 400; }
     .picker-download[aria-disabled="true"] { cursor: default; }

@@ -156,7 +156,7 @@ function pickerRows(document, entry, picker, actions, say, open) {
   });
 
   const notice = element(document, "p", "notice", PICKER_BANNER);
-  const install = open("install", "Install ffmpeg in blood-dm");
+  const install = open("install picker-install", "Install ffmpeg in blood-dm");
   const showNotice = !canMerge && hasSounds && videos.some((one) => one.sound !== true);
   notice.hidden = !showNotice;
   install.hidden = !showNotice;
@@ -191,8 +191,10 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
     else say(options > 0 ? "" : needsTool ? `This video needs ${needsTool}, free software.` : EMPTY);
     closeOpenPick();
     if (picker && options > 0) {
+      list.className = "qualities picker";
       list.replaceChildren(...pickerRows(document, entry, picker, actions, say, open), open("choose", "Choose folder in blood-dm…"));
     } else {
+      list.className = "qualities";
       const rows = qualities.map(({ format, label, words }) => {
         const made = button("quality", "");
         const state = element(document, "span", "state");

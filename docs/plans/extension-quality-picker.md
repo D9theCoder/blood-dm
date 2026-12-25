@@ -556,5 +556,16 @@ Follow-up after trying v1 in the browser. It supersedes the native `<select>` pi
   `STYLE`.
 - **Merge control:** `Merge into one file` is an `input[type="checkbox"][role="switch"]` drawn as
   the same pill switch as the popup footer options (popup CSS and overlay inline `STYLE`), so it
-  matches the other switches and stays keyboard/Space operable. The disabled state dims it when
+  matches the other switches and stays keyboard/Space operable. Switches are `40 × 24` with a
+  `16`-unit knob so the pointer target clears the 24 px web floor. The disabled state dims it when
   ffmpeg is missing.
+- **Popup layout (unslop-anything pass):** the picker list (`.qualities.picker`) spaces fields,
+  merge switch, actions and the quiet folder choice 10 px apart while a label sits 4 px from its
+  trigger; labels and "Found N files" are quiet 12 px semibold so the film name and controls lead.
+  `Download` fills the popup width as the single primary action; the picker's `Install ffmpeg in
+  blood-dm` is a full-width outlined secondary button (`.install.picker-install`), not a second
+  red primary. Dropdown triggers and options are 14 px (tags 13 px). The popup dropdown list floats
+  under its trigger (absolute, with shadow and dark thin scrollbar) instead of pushing the layout,
+  and the file list no longer has its own scroll area, so an open dropdown adds only its own
+  scrollbar when it has more options than fit; the page scrolls only if the popup itself grows past
+  the browser limit.

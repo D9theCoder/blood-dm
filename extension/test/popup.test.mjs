@@ -171,6 +171,7 @@ test("a closed app waits for a click, a missing program and an error say what to
   const closed = await show(null);
   assert.ok(!closed.find("download")[0].hidden && closed.find("reason")[0].textContent === "");
   const missing = await show({ qualities: [], needsTool: "yt-dlp" });
+  assert.equal(missing.find("qualities")[0].className, "qualities");
   assert.equal(missing.find("reason")[0].textContent, "This video needs yt-dlp, free software.");
   assert.equal(missing.find("install")[0].textContent, "Install yt-dlp in blood-dm");
   const broken = await show({ error: "This is a live stream.", qualities: [], needsTool: "" });
@@ -397,6 +398,7 @@ async function pickerShown(answer) {
 test("the picker shows Video and Sound with None first, the best preselected, and sends the pick", async () => {
   const { row, list, picks, video, sound, box, button, calls } = await pickerShown(FILM);
   assert.equal(picks.length, 2);
+  assert.equal(list.find("qualities")[0].className, "qualities picker");
   assert.ok(!video.field.hidden && !sound.field.hidden);
   assert.deepEqual([video.name.textContent, sound.name.textContent], ["Video", "Sound"]);
   assert.deepEqual([video.trigger.getAttribute("aria-label"), sound.trigger.getAttribute("aria-label")], [
@@ -670,7 +672,7 @@ test("without ffmpeg the picker shows a banner, disables merge, and still downlo
   assert.equal(picks.length, 2);
   assert.ok(!video.field.hidden && !sound.field.hidden);
   assert.ok(!notice.hidden && notice.textContent === "ffmpeg is not installed. Video and sound download as two files.");
-  assert.ok(!install.hidden && install.textContent === "Install ffmpeg in blood-dm");
+  assert.ok(!install.hidden && install.textContent === "Install ffmpeg in blood-dm" && install.className === "install picker-install");
   assert.deepEqual([box.checked, box.disabled], [false, true]);
   assert.ok(!list.find("merge")[0].hidden);
   // The old install line for more qualities is not shown.
