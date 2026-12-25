@@ -8,7 +8,7 @@ statuses [('complete', 40)]
 PASS the window opens with a list
 == empty
 == list
-client (68, 71) (1100, 680) dpi 96 classes [(327866, 'Shell_TrayWnd', 7656), (393382, 'BloodUiWindowClass', 688), (131470, 'PseudoConsoleWindow', 3408), (196808, 'CASCADIA_HOSTING_WINDOW_CLASS', 3540), (65680, '#32770', 7700), (131340, 'DummyDWMListenerWindow', 7656), (65842, 'EdgeUiInputTopWndClass', 7656), (65830, 'DummyDWMListenerWindow', 7656), (65828, 'DummyDWMListenerWindow', 7656), (65826, 'DummyDWMListenerWindow', 7656), (131320, 'DummyDWMListenerWindow', 7656), (65758, 'Progman', 7656)]
+client (68, 71) (1100, 680) dpi 96 classes [(131270, 'Shell_TrayWnd', 800), (393618, 'BloodUiWindowClass', 7188), (262616, 'PseudoConsoleWindow', 1776), (131454, 'CASCADIA_HOSTING_WINDOW_CLASS', 2064), (65682, '#32770', 792), (131340, 'DummyDWMListenerWindow', 800), (65846, 'EdgeUiInputTopWndClass', 800), (65834, 'DummyDWMListenerWindow', 800), (65832, 'DummyDWMListenerWindow', 800), (65830, 'DummyDWMListenerWindow', 800), (65828, 'DummyDWMListenerWindow', 800), (65760, 'Progman', 800)]
 PASS the window draws (345 colours)
 rows at rest [(14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12)]
 PASS the row under the pointer lights up (14, 11, 12) -> (23, 19, 20)
@@ -23,7 +23,7 @@ PASS Ctrl+A and Ctrl+C copy the text of a field: 'keynote'
 PASS Ctrl+V pastes: 'photos ü 2026'
 == dialogs
 PASS Browse opens the folder dialog of Windows
-dialogs [('#32770', 7700, 'System Properties')] front blood-dm
+dialogs [('#32770', 792, 'System Properties')] front blood-dm
 PASS Esc closes the folder dialog
 == panel
 PASS marked text of an error is copied: 'The disk is full. Fre'
@@ -40,7 +40,7 @@ smallest size (820, 480)
 == tray
 PASS the X hides the window and the app goes on
 == real icon
-taskbar ['Start', 'Search', 'Task View', 'File Explorer pinned', 'Microsoft Edge pinned', 'Terminal - 1 running window', 'Show Hidden Icons', 'Azure Arc', 'Network Network\nInternet access\n\nEthernet 4\nNo internet access', 'Volume No audio device is installed', 'Clock 10:42 PM\n\u200e12/\u200e25/\u200e2026', 'Notifications No new notifications (Do not disturb on)', 'Show Desktop']
+taskbar ['Start', 'Search', 'Task View', 'File Explorer pinned', 'Microsoft Edge pinned', 'Terminal - 1 running window', 'Show Hidden Icons', 'Azure Arc', 'Network Network\nInternet access\n\nEthernet 4\nNo internet access', 'Volume No audio device is installed', 'Clock 10:51 PM\n\u200e12/\u200e25/\u200e2026', 'Notifications No new notifications (Do not disturb on)', 'Show Desktop']
 icon 'blood-dm 0.7.0' TopLevelWindowForOverflowXamlIsland (L1322, T795, R1362, B835)
 PASS a right click on the real icon opens its menu
 PASS the icon near the clock has its window

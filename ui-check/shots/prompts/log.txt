@@ -3,7 +3,7 @@ screen 1600 900
 app D:\a\blood-dm\blood-dm\target\ui\new\blood-dm.exe
 statuses [('complete', 40)]
 == prompt tray
-prompt after 0.06 s (532, 231, 1068, 620)
+prompt after 0.09 s (532, 231, 1068, 620)
 PASS tray: the window has the keyboard (front is 'Download file')
 PASS tray: it is over the others
 PASS tray: it is on the screen (532, 231, 1068, 620)
@@ -14,27 +14,27 @@ PASS and the download runs under the typed name {'my name.zip': 'active'}
 PASS the other program is in front again: '*Untitled - Notepad'
 PASS the main window did not come
 == prompt ends
-prompt after 0.06 s (532, 231, 1068, 620)
+prompt after 0.34 s (532, 231, 1068, 620)
 PASS Esc cancels
-prompt after 0.28 s (532, 231, 1068, 620)
+prompt after 0.25 s (532, 231, 1068, 620)
 PASS the cross cancels
 prompt after 0.28 s (532, 231, 1068, 620)
 PASS Download Later puts it into the list {'my name.zip': 'active', 'later.zip': 'paused'}
-prompt after 0.15 s (532, 231, 1068, 620)
+prompt after 0.22 s (532, 231, 1068, 620)
 back (204, '')
 PASS it closes when the browser takes the download back
 PASS the other program is in front again: '*Untitled - Notepad'
 PASS the main window did not come
 == prompt several
-prompt after 0.19 s (532, 220, 1068, 631)
+prompt after 0.22 s (532, 220, 1068, 631)
 PASS it says that two more wait
 PASS the next one comes in the same window with the keyboard
 place (532, 220, 1068, 631) (532, 220, 1068, 631)
 PASS both get their typed names {'my name.zip': 'active', 'later.zip': 'paused', 'second.zip': 'active', 'third.zip': 'active'}
 == prompt text
-prompt after 0.06 s (532, 231, 1068, 620)
+prompt after 0.16 s (532, 231, 1068, 620)
 PASS copy and paste work in the name: 'pasted ü name'
-PASS the button copies the address: 'http://127.0.0.1:57904/text.zip'
+PASS the button copies the address: 'http://127.0.0.1:50226/text.zip'
 PASS Ctrl+V on a button opens nothing else
 PASS the folder dialog belongs to the small window
 PASS and is in front of it
@@ -43,7 +43,7 @@ PASS and the small window has the keyboard again
 PASS it can be moved (732, 331, 1268, 720)
 == prompt page
 page (204, '')
-prompt after 0.13 s (532, 256, 1068, 596)
+prompt after 0.09 s (532, 256, 1068, 596)
 PASS link: the window has the keyboard (front is 'Add download')
 PASS link: it is over the others
 PASS link: it is on the screen (532, 256, 1068, 596)
@@ -56,39 +56,39 @@ PASS Add Download closes it
 rows {'my name.zip': 'active', 'later.zip': 'paused', 'second.zip': 'active', 'third.zip': 'active', 'A page.bin': 'queued'}
 == prompt main window
 PASS the icon opens the main window
-prompt after 0.24 s (532, 231, 1068, 620)
+prompt after 0.06 s (532, 231, 1068, 620)
 PASS minimized: the window has the keyboard (front is 'Download file')
 PASS minimized: it is over the others
 PASS minimized: it is on the screen (532, 231, 1068, 620)
 PASS the main window stays minimized
 PASS also afterwards, front is '*Untitled - Notepad'
-prompt after 0.06 s (532, 231, 1068, 620)
+prompt after 0.09 s (532, 231, 1068, 620)
 PASS behind: the window has the keyboard (front is 'Download file')
 PASS behind: it is over the others
 PASS behind: it is on the screen (532, 231, 1068, 620)
 PASS the other program is in front afterwards, not '*Untitled - Notepad'
-prompt after 0.24 s (532, 231, 1068, 620)
+prompt after 0.25 s (532, 231, 1068, 620)
 PASS behind: the window has the keyboard (front is 'Download file')
 PASS behind: it is over the others
 PASS behind: it is on the screen (532, 231, 1068, 620)
 PASS the other program is in front afterwards, not '*Untitled - Notepad'
-prompt after 0.28 s (532, 231, 1068, 620)
+prompt after 3.97 s (532, 231, 1068, 620)
 PASS in front: the window has the keyboard (front is 'Download file')
 PASS in front: it is over the others
 PASS in front: it is on the screen (532, 231, 1068, 620)
 page (204, '')
-prompt after 0.16 s (532, 256, 1068, 596)
-FAIL the form of the main window is back with its link and the keyboard: 'http://127.0.0.1:57904/text.zip'
-prompt after 0.22 s (532, 231, 1068, 620)
+prompt after 0.28 s (532, 256, 1068, 596)
+PASS the form of the main window is back with its link and the keyboard: 'https://downloads.example.com/mine.zip'
+prompt after 0.12 s (532, 231, 1068, 620)
 PASS Quit works while it is open: 0
 == prompt moon
 statuses [('complete', 40)]
-prompt after 0.22 s (532, 230, 1068, 621)
+prompt after 0.21 s (532, 230, 1068, 621)
 PASS Blood Moon: the window has the keyboard (front is 'Download file')
 PASS Blood Moon: it is over the others
 PASS Blood Moon: it is on the screen (532, 230, 1068, 621)
 page (204, '')
-prompt after 0.25 s (532, 255, 1068, 596)
+prompt after 0.09 s (532, 255, 1068, 596)
 == prompt starts
 PASS a start with a link shows only the small window
 PASS with the keyboard, front is 'Add download'
@@ -99,13 +99,13 @@ PASS a second start with a link shows only the small window too
 statuses [('complete', 40)]
 query 0 1
 scale 2 0
-prompt after 0.16 s (398, 122, 1200, 703)
+prompt after 0.19 s (398, 122, 1200, 703)
 PASS the screen has a bigger scale: 144
 PASS scaled: the window has the keyboard (front is 'Download file')
 PASS scaled: it is over the others
 PASS scaled: it is on the screen (398, 122, 1200, 703)
 page (204, '')
-prompt after 0.18 s (398, 158, 1200, 666)
+prompt after 0.28 s (398, 158, 1200, 666)
 PASS scaled link: the window has the keyboard (front is 'Add download')
 PASS scaled link: it is over the others
 PASS scaled link: it is on the screen (398, 80, 1200, 825)
