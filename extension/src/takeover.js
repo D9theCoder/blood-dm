@@ -21,8 +21,8 @@ function isFileForApp(item, states = ["in_progress"]) {
   return states.includes(item.state) && !item.byExtensionId && isForApp(item.mime ?? "", [item.url, item.finalUrl || item.url]);
 }
 
-/** Null when nobody knows it: browsers say 0 or -1 then. */
-const sizeOf = ({ totalBytes }) => (totalBytes > 0 ? totalBytes : null);
+/** Null when nobody knows it: browsers say 0 or -1 then. For a complete file Firefox still says how much came through the net. */
+const sizeOf = ({ state, totalBytes, fileSize }) => [state === "complete" && fileSize, totalBytes].find((size) => size > 0) ?? null;
 
 /** Firefox reports a small file when it is already complete. */
 const FIREFOX_STATES = ["in_progress", "complete"];

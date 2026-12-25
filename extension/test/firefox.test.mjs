@@ -186,10 +186,10 @@ test("a refused download was never touched", async (t) => {
 
 test("a small file that Firefox has already completed goes to the app all the same", async (t) => {
   for (const early of [true, false]) {
-    const complete = (all) => Object.assign(all.browser.items.get(1), { state: "complete", totalBytes: 1601 });
+    const complete = (all) => Object.assign(all.browser.items.get(1), { state: "complete", totalBytes: 326, fileSize: 1601 });
     const all = await setup(t, { states: () => (early || complete(all), "taken") });
     const url = "https://a.test/a.ini";
-    await load(all.worker.sniffer, url, { type: "main_frame", originUrl: "https://a.test/page" });
+    await load(all.worker.sniffer, url, { type: "main_frame", originUrl: "https://a.test/page", headers: { "Content-Encoding": "gzip" } });
     const item = { id: 1, url, state: "in_progress", filename: "/dl/a(1).txt", mime: "text/plain", totalBytes: -1 };
     all.browser.items.set(1, { ...item });
     if (early) complete(all);

@@ -339,6 +339,7 @@ test("the app hears the real name when the browser made another ending of it", a
     ["Makefile.txt", "Makefile", PLAIN, "Makefile"],
     ["gitignore.txt", ".gitignore", PLAIN, ".gitignore"],
     ["_gitignore", ".gitignore", PLAIN, ".gitignore"],
+    ["Untitled.gitignore", ".gitignore", PLAIN, ".gitignore"],
     ["_eslintrc.txt", ".eslintrc.yml", PLAIN, ".eslintrc.yml"],
     ["h.html", "h.py", "text/html", "h.py"],
     ["b.json", "b.ipynb", "application/json", "b.ipynb"],

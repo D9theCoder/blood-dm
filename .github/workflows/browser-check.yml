@@ -69,6 +69,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           blood build host.main -o target/blood-dm-host.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Save them
+        if: steps.app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/app.exe
+            target/blood-dm-host.exe
+            third_party/build/curl/dll
+          key: ${{ steps.app.outputs.cache-primary-key }}
       - name: Install it as people do
         run: |
           pwsh -File tools/install.ps1

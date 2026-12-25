@@ -7,7 +7,7 @@ base = data / "blood-dm.db"
 
 
 def start():
-    return subprocess.Popen([str(exe)], close_fds=True, creationflags=0x00000008 | 0x00000200 | 0x01000000, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen([str(exe)], close_fds=True, creationflags=0x00000008 | 0x00000200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 if sys.argv[1:] == ["list"]:

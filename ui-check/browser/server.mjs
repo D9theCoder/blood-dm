@@ -19,7 +19,7 @@ for (const name of ["a.ini", "a.cfg", "a.conf", "a.toml", "a.yaml", "a.json", "a
 link("bin-ini", "b.ini", "ct=application/octet-stream", { attribute: "" });
 link("att-ini", "c.ini", `${PLAIN}&att=1`, { attribute: "" });
 link("att-py", "c.py", "ct=text/x-python&att=1", { attribute: "" });
-link("type-py", "d.py", "ct=text/x-python", { attribute: "", chromium: "page" });
+link("type-py", "d.py", "ct=text/x-python", { attribute: "", want: "page" });
 link("type-sh", "d.sh", "ct=application/x-sh", { attribute: "" });
 link("type-toml", "d.toml", "ct=application/toml", { attribute: "" });
 link("type-yaml", "d.yaml", "ct=application/yaml", { attribute: "" });
@@ -155,7 +155,7 @@ export function standIn(folder, log) {
       handoffs.set(++next, one);
       const save = (bytes) => {
         one.state = bytes ? "taken" : "refused";
-        if (bytes) fs.writeFileSync(path.join(folder, offer.file_name ?? "no name"), bytes);
+        if (bytes) fs.writeFileSync(path.join(folder, offer.file_name ?? decodeURIComponent(new URL(offer.url).pathname.split("/").pop())), bytes);
         log("decided", { name: offer.file_name, state: one.state });
       };
       if (offer.content_bytes !== undefined) { one.bytes = []; one.left = offer.content_bytes; one.save = save; if (one.left === 0) save(Buffer.alloc(0)); } else {

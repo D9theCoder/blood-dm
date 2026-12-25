@@ -315,9 +315,9 @@ export function realName(name, address, type) {
   if (!own || shown === own) return name;
   const [at, ownAt] = [endingAt(shown), endingAt(own)];
   const ownEnding = own.slice(ownAt + 1).toLowerCase();
-  // Browsers also take the dot of `.gitignore` away.
+  // Chromium takes the dot of `.gitignore` away, and Firefox makes `Untitled.gitignore` of it.
   const isRenamed = (whole) => [whole, whole.replace(/^\./, ""), whole.replace(/^\./, "_")].includes(shown.slice(0, at));
-  if (own.startsWith(".") && (isRenamed(own) || own.slice(1) === shown.replace(/^_/, ""))) return own;
+  if (own.startsWith(".") && (isRenamed(own) || own.slice(1) === shown.replace(/^_/, "") || (ownEnding === "" && shown.slice(at) === own))) return own;
   if (!ENDINGS_OF_BROWSER.get(type)?.includes(shown.slice(at + 1).toLowerCase())) return name;
   if (ownEnding) return !SCRIPT_ENDINGS.has(ownEnding) && isRenamed(own.slice(0, ownAt)) ? own : name;
   return BARE_NAMES.has(own.toLowerCase()) && isRenamed(own) ? own : name;

@@ -134,8 +134,7 @@ async function firefox() {
       const element = await call("POST", `${at}/element`, { using: "css selector", value: `[id="${id}"]` });
       if (!isInside) return void (await call("POST", `${at}/element/${Object.values(element)[0]}/click`, {}));
       await call("POST", `${at}/frame`, { id: element });
-      const button = await call("POST", `${at}/element`, { using: "css selector", value: "button" });
-      await call("POST", `${at}/element/${Object.values(button)[0]}/click`, {});
+      await run("document.querySelector('button').click()");
       await call("POST", `${at}/frame`, { id: null });
     },
     async tabs() { return (await call("GET", `${at}/window/handles`)).filter((one) => one !== main); },
@@ -174,8 +173,14 @@ try {
         const inBrowser = filesIn(mine).filter((name) => !before.has(name)).map((name) => ["browser", path.join(mine, name)]);
         const inApp = filesIn(appFolder).filter((name) => !had.has(name)).map((name) => ["app", path.join(appFolder, name)]);
         fresh = [...inBrowser, ...inApp];
-        if (fresh.length > 0) {
+        if (fresh.some(([who]) => who === "app") || (fresh.length > 0 && kind === "chromium")) {
           await wait(500);
+        } else if (fresh.length > 0) {
+          // The extension removes what Firefox had already.
+          await wait(one.big ? 4000 : 2500);
+        }
+        if (fresh.length > 0) {
+          fresh = [mine, appFolder].flatMap((folder, i) => filesIn(folder).filter((name) => !(i ? had : before).has(name)).map((name) => [i ? "app" : "browser", path.join(folder, name)]));
           break;
         }
       }
