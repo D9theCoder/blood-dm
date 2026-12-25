@@ -364,7 +364,7 @@ test("the button comes to tabs that were open before the extension, once", async
   browser.openTabs.set(4, { url: "https://a.test/" });
   await placeInOpenTabs(browser);
   await placeInOpenTabs(browser);
-  const placed = (tabId) => [["src/watcher.js", "MAIN"], ["src/overlay.js", "ISOLATED"]].map(([file, world]) => [{ tabId, allFrames: true }, [file], world]);
+  const placed = (tabId) => [["src/watcher.js", "MAIN"], ["src/keeper.js", "MAIN"], ["src/overlay.js", "ISOLATED"]].map(([file, world]) => [{ tabId, allFrames: true }, [file], world]);
   assert.deepEqual(browser.placed, [...placed(1), ...placed(4)]);
 });
 

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { App } from "../src/app.js";
 import { Refresh } from "../src/refresh.js";
 import { Requests } from "../src/requests.js";
@@ -8,6 +10,53 @@ import { Sync } from "../src/sync.js";
 import { Takeover } from "../src/takeover.js";
 
 export const OWN_ID = "jfkpkoffdaclggofoacehilaefkdgjib";
+
+const KEEPER = readFileSync(new URL("../src/keeper.js", import.meta.url), "utf8");
+
+/**
+ * A frame of a page with `keeper.js`. `make` and `takeAway` are what the page does with a file, and `run` is what the browser
+ * does with a function of the extension, in the world of its content scripts.
+ */
+export function fakeFrame(origin, { hasKeeper = true } = {}) {
+  const document = new EventTarget();
+  const files = new Map();
+  const timers = [];
+  let last = 0;
+  class PageURL extends URL {
+    static createObjectURL(file) {
+      const address = `blob:${origin}/${++last}`;
+      files.set(address, file);
+      return address;
+    }
+    static revokeObjectURL(address) {
+      files.delete(address);
+    }
+  }
+  const common = { document, CustomEvent, EventTarget, Blob, setTimeout: (run, time) => timers.push([run, time]) };
+  const page = vm.createContext({ ...common, URL: PageURL });
+  page.window = page;
+  if (hasKeeper) for (let twice = 0; twice < 2; twice++) vm.runInContext(KEEPER, page);
+  const read = async (address) => {
+    if (!files.has(address)) throw new TypeError("Failed to fetch");
+    return new Response(files.get(address));
+  };
+  class FileReader {
+    async readAsDataURL(file) {
+      this.result = `data:;base64,${Buffer.from(await file.arrayBuffer()).toString("base64")}`;
+      this.onload();
+    }
+  }
+  const script = vm.createContext({ ...common, URL, fetch: read, FileReader, origin });
+  return {
+    page,
+    document,
+    make: (...parts) => page.URL.createObjectURL(new Blob(parts)),
+    takeAway: (address) => page.URL.revokeObjectURL(address),
+    late: () => timers.splice(0).forEach(([run]) => run()),
+    // Only what JSON has comes through.
+    run: async (func, args) => JSON.parse(JSON.stringify((await vm.runInContext(`(${func})`, script)(...args)) ?? null)),
+  };
+}
 
 function area(name, listeners) {
   const values = new Map();
@@ -51,10 +100,11 @@ export function fakeBrowser() {
     tabs: {
       async get(id) {
         if (!browser.openTabs.has(id)) throw new Error("No tab");
-        return { id, ...browser.openTabs.get(id) };
+        const { frames, ...tab } = browser.openTabs.get(id);
+        return { id, ...tab };
       },
       async query() {
-        return [...browser.openTabs].map(([id, tab]) => ({ id, ...tab }));
+        return [...browser.openTabs].map(([id, { frames, ...tab }]) => ({ id, ...tab }));
       },
       async remove(id) {
         browser.tabsClosed.push(id);
@@ -77,6 +127,10 @@ export function fakeBrowser() {
         browser.log.push(`cancel ${id}`);
         if (items.get(id)?.state === "in_progress") items.get(id).state = "interrupted";
       },
+      async removeFile(id) {
+        browser.log.push(`remove ${id}`);
+        if (items.get(id)?.state !== "complete") throw new Error("Download must be complete");
+      },
       async erase({ id }) {
         browser.log.push(`erase ${id}`);
         items.delete(id);
@@ -92,8 +146,13 @@ export function fakeBrowser() {
     },
     placed: [],
     scripting: {
-      async executeScript({ target, files, world = "ISOLATED" }) {
-        if (browser.openTabs.get(target.tabId).url.startsWith("https://store.test")) throw new Error("Cannot access contents of the page");
+      async executeScript({ target, files, func, args, world = "ISOLATED" }) {
+        const { url, frames = [] } = browser.openTabs.get(target.tabId);
+        if (url.startsWith("https://store.test")) throw new Error("Cannot access contents of the page");
+        if (func) {
+          const ids = target.allFrames ? [...frames.keys()] : target.frameIds;
+          return Promise.all(ids.map(async (frameId) => ({ frameId, result: await frames[frameId].run(func, args) })));
+        }
         browser.placed.push([target, files, world]);
       },
     },
@@ -191,11 +250,13 @@ export function determine({ browser, worker }, item) {
 
 /** The app behind a real local server. `states(id)` says what it does with an offered download. */
 export async function fakeApp(test, { token = "secret", states = () => "taken", status = 201 } = {}) {
-  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
+  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), contents: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
-    let body = "";
-    for await (const part of request) body += part;
+    const parts = [];
+    for await (const part of request) parts.push(part);
+    const bytes = Buffer.concat(parts);
+    const body = bytes.toString();
     const answer = (code, value) => {
       response.writeHead(code, { "Content-Type": "application/json" });
       response.end(value === undefined ? "" : JSON.stringify(value));
@@ -228,7 +289,16 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
         await app.beforeOffer?.();
         if (app.status !== 201) return answer(app.status);
         app.offered.set(++nextId, JSON.parse(body));
+        app.contents.set(nextId, []);
         return answer(201, { id: nextId });
+      }
+      if (request.method === "PUT") {
+        const all = app.contents.get(id);
+        const at = Number(request.url.split("/")[5]);
+        if (request.headers["content-type"] !== "application/octet-stream" || bytes.length > 1024 * 1024) return answer(400);
+        if (app.refusesContent || at !== all.reduce((sum, { length }) => sum + length, 0)) return answer(404);
+        all.push(bytes);
+        return answer(204);
       }
       if (request.method === "DELETE") {
         app.dropped.push(id);
