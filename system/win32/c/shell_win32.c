@@ -102,10 +102,58 @@ static uint32_t bdm_shell_open_page(const bdm_job *job) {
     return ShellExecuteExW(&info) ? 0 : GetLastError();
 }
 
+static size_t bdm_shell_wlen(const wchar_t *text) {
+    size_t len = 0;
+    while (text[len] != L'\0') len++;
+    return len;
+}
+
+static int bdm_shell_wstarts(const wchar_t *text, const wchar_t *prefix) {
+    size_t at = 0;
+    while (prefix[at] != L'\0') {
+        wchar_t c = text[at];
+        wchar_t p = prefix[at];
+        if (c == L'\0') return 0;
+        if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+        if (p >= L'a' && p <= L'z') p = (wchar_t)(p - L'a' + L'A');
+        if (c != p) return 0;
+        at++;
+    }
+    return 1;
+}
+
+/* The path as `SHParseDisplayName` takes it: backslashes only, and no `\\?\` or `\\.\` prefix.
+   Blood paths join with '/', which the file APIs accept but the shell namespace parser refuses
+   (E_INVALIDARG), and a long-path prefix is refused the same way. `\\?\UNC\share` becomes
+   `\\share`. The caller frees the result. */
+static wchar_t *bdm_shell_display_path(const wchar_t *path) {
+    const wchar_t *use = path;
+    size_t lead = 0;
+    if (bdm_shell_wstarts(path, L"\\\\?\\UNC\\") || bdm_shell_wstarts(path, L"\\\\.\\UNC\\")) {
+        use = path + 8;
+        lead = 2;
+    } else if (bdm_shell_wstarts(path, L"\\\\?\\") || bdm_shell_wstarts(path, L"\\\\.\\")) {
+        use = path + 4;
+    }
+    size_t len = bdm_shell_wlen(use);
+    wchar_t *out = calloc(len + lead + 1, sizeof(wchar_t));
+    if (out == NULL) return NULL;
+    size_t at = 0;
+    while (at < lead) out[at++] = L'\\';
+    for (size_t i = 0; i < len; i++) {
+        wchar_t c = use[i];
+        out[at++] = c == L'/' ? L'\\' : c;
+    }
+    return out;
+}
+
 static uint32_t bdm_shell_show(const bdm_job *job) {
     if (GetFileAttributesW(job->path) == INVALID_FILE_ATTRIBUTES) return GetLastError();
+    wchar_t *display = bdm_shell_display_path(job->path);
+    if (display == NULL) return ERROR_NOT_ENOUGH_MEMORY;
     PIDLIST_ABSOLUTE item = NULL;
-    HRESULT hr = SHParseDisplayName(job->path, NULL, &item, 0, NULL);
+    HRESULT hr = SHParseDisplayName(display, NULL, &item, 0, NULL);
+    free(display);
     if (SUCCEEDED(hr)) hr = SHOpenFolderAndSelectItems(item, 0, NULL, 0);
     ILFree(item);
     return SUCCEEDED(hr) ? 0 : ERROR_GEN_FAILURE;
