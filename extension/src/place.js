@@ -1,5 +1,5 @@
 const DONE = "placed";
-const SCRIPTS = [{ files: ["src/watcher.js"], world: "MAIN" }, { files: ["src/overlay.js"] }];
+const SCRIPTS = [{ files: ["src/watcher.js"], world: "MAIN" }, { files: ["src/keeper.js"], world: "MAIN" }, { files: ["src/overlay.js"] }];
 
 /**
  * Browsers give a content script only to pages that open later. Without this, a tab that was open before the extension

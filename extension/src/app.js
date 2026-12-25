@@ -77,6 +77,11 @@ export class App {
     return id;
   }
 
+  /** Gives the app the next bytes of a file that a page made, for an offer with `content_bytes`. At most 1 MiB at once. */
+  async content(id, at, bytes) {
+    await this.#call("PUT", `/v1/handoffs/${id}/content/${at}`, { bytes });
+  }
+
   /** "waiting", "taken" or "refused". */
   async handoffState(id) {
     return (await this.#call("GET", `/v1/handoffs/${id}`))?.state;
@@ -100,12 +105,12 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
-  async #call(method, path, { body, start = false, quiet = false } = {}) {
+  async #call(method, path, { body, bytes, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");
     for (let again = true; ; again = false) {
       const connection = await this.#connect(start, quiet);
-      const response = await this.#send(connection, method, path, text);
+      const response = await this.#send(connection, method, path, bytes ?? text);
       if (response && response.status !== 401 && response.status !== 403) {
         if (!response.ok) throw new AppError(REASONS[response.status] ?? "failed");
         if (response.status === 204) return null;
@@ -120,7 +125,7 @@ export class App {
 
   async #send({ port, token }, method, path, body) {
     const headers = { Authorization: `Bearer ${token}` };
-    if (body) headers["Content-Type"] = "application/json";
+    if (body) headers["Content-Type"] = typeof body === "string" ? "application/json" : "application/octet-stream";
     try {
       return await this.#browser.fetch(`http://127.0.0.1:${port}${path}`, {
         method,
