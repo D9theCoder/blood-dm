@@ -89,7 +89,7 @@ test "another download is not marked where the last one was" {
 
 test "an error in the add dialog can be copied, and a problem in the background too" {
     let b = open_bench(820.0, 480.0, queue.Snapshot {})
-    let _ = send(mut b.rig.model, .Offer(PAGE.clone()))
+    let _ = send(mut b.rig.model, .Pasted(PAGE.clone()))
     let _ = send(mut b.rig.model, .Tick)
     answered_with(mut b.rig.model, .Some(.Failed { reason: "yt-dlp needs the login of the browser for this video" }), queue.Tools {})
     settle(mut b)

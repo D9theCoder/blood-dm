@@ -1,0 +1,117 @@
+namespace app.core
+
+/// The frame of Windows around the window, about: its title and its borders.
+const FRAME_H: f32 = 40.0
+const FRAME_W: f32 = 16.0
+const PROMPT_PAD: f32 = 24.0
+/// The most that a prompt gets on a screen that nobody knows.
+const PROMPT_ROOM: f32 = 640.0
+/// The buttons and the space around the part that scrolls.
+const PROMPT_REST: f32 = PROMPT_PAD * 2.0 + CONTROL_H + 16.0 + 6.0
+
+/// The form for a new download with what the user did there. What the queue knows about its link is asked again.
+pub struct Draft {
+    pub url: str
+    pub dir: str
+    pub name: str
+    pub sum: str
+    pub title: bool
+    pub headers: Vec<engine.Header>
+    pub page_url: str
+    pub look: Look
+    pub more: bool
+}
+
+/// Opens the next prompt when there is none, one after the other: a second one must not replace what the user is typing.
+priv fn next_prompt(mut m: Model) {
+    if m.prompt != .None { return }
+    if !m.arrivals.is_empty() {
+        let what = m.arrivals.remove(0) ?? return
+        m.prompt = .Intercept { no: what.no }
+        m.prompt_no += 1
+        m.hand = Hand { name: what.name.clone(), dir: m.saved[0].clone(), what }
+        return
+    }
+    // The main window adds its link as soon as the answer is there.
+    if m.offered.is_empty() || (m.dialog == .Add && m.look.wants) {
+        if m.dialog == .None { unpark(mut m) }
+        return
+    }
+    if m.dialog == .Add { park(mut m) }
+    fill_add(mut m, m.offered.remove(0) ?? return)
+    m.prompt = .Add
+    m.prompt_no += 1
+}
+
+/// There is one form for new downloads. The prompt gets it, and the main window has its own content back afterwards.
+priv fn park(mut m: Model) {
+    let look = std.mem.replace(mut m.look, Look {})
+    look.asked = ""
+    look.rested = REST_TICKS
+    m.parked = .Some(Draft {
+        url: m.add_url.clone(), dir: m.add_dir.clone(), name: m.add_name.clone(), sum: m.add_sum.clone(), title: m.add_title
+        headers: m.add_headers.clone(), page_url: m.add_page_url.clone(), look, more: m.more
+    })
+    m.dialog = .None
+}
+
+priv fn unpark(mut m: Model) {
+    let parked = std.mem.replace(mut m.parked, .None)
+    if move parked is .Some(old) {
+        m.add_url = old.url
+        m.add_dir = old.dir
+        m.add_name = old.name
+        m.add_sum = old.sum
+        m.add_title = old.title
+        m.add_headers = old.headers
+        m.add_page_url = old.page_url
+        m.look = old.look
+        m.more = old.more
+        m.dialog = .Add
+    }
+}
+
+priv fn decide(mut m: Model, choice: Choice) {
+    if !(m.prompt is .Intercept { .. }) { return }
+    let hand = std.mem.replace(mut m.hand, Hand {})
+    m.decisions.push(Decision { no: hand.what.no, choice, dir: hand.dir.trim(), name: finished_name(hand) })
+    m.prompt = .None
+}
+
+/// The title of the window. Other parts of the app find the window by it, so no other window has it.
+pub fn prompt_title(prompt: Prompt) -> str { if prompt == .Add { "Add download" } else { "Download file" } }
+
+pub fn prompt_id() -> ui.Id { ui.key("prompt").child("panel") }
+
+/// The field that gets the keyboard when a prompt opens.
+pub fn prompt_focus_id(m: Model) -> ui.Id { prompt_id().child("form").child(if m.prompt == .Add { "url" } else { "name" }) }
+
+priv fn prompt_form_most(m: Model) -> f32 { std.num.max(m.prompt_room - PROMPT_REST, 120.0) }
+
+/// Draws the window of a prompt. It is as high as what it shows, so only a very low screen makes it scroll.
+pub fn draw_prompt(m: Model, mut v: ui.View<Msg>) {
+    let p = m.eclipse.inks(m.eclipse.h * 0.5)
+    // The Blood Moon shines through its panels, but there is nothing behind this one.
+    let ground = v.style(ui.Style { bg: .Some(p.panel.with_alpha(1.0)) })
+    v.col("prompt", ui.Box { w: .Fill, h: .Fill, align: .Center, style: ground }) { mut v =>
+        if p.inked() { corners(mut v) }
+        v.key(.Escape, ui.Mods {}, .ClosePrompt)
+        v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, h: .Hug, gap: 6.0, pad: ui.Insets.all(PROMPT_PAD) }) { mut v =>
+            match m.prompt {
+                .None => {}
+                .Add => add_form(m, p, prompt_form_most(m), .ClosePrompt, mut v)
+                .Intercept { .. } => intercept_form(m, p, mut v)
+            }
+        }
+    }
+}
+
+/// The left upper corner that puts a window of `w` by `h` into the middle of the free part of a screen.
+priv fn prompt_corner(free: ui.Rect, w: f32, h: f32) -> (f32, f32) {
+    (free.x + std.num.max((free.w - w) / 2.0, 0.0), free.y + std.num.max((free.h - h) / 2.0, 0.0))
+}
+
+/// The nearest corner that keeps all of the window on the screen, its title first.
+priv fn prompt_kept(free: ui.Rect, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    (std.num.max(std.num.min(x, free.right() - w), free.x), std.num.max(std.num.min(y, free.bottom() - h), free.y))
+}

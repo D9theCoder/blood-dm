@@ -1,0 +1,170 @@
+namespace app.core
+
+priv fn made(name: str, mime: str, size: u64) -> ipc.Takeover {
+    ipc.Takeover { url: "blob:https://site.example/5f", page_url: "https://site.example/export", file_name: .Some(name.clone()), mime: mime.clone(), size_bytes: .Some(size), content_bytes: .Some(size) }
+}
+
+priv fn give(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64, at: u64, text: str) -> bool needs { queue.Services } {
+    let reply = (try grant(mut w, mut s, mail, .Content { no, at, data: std.bytes.of_str(text) })).ok() ?? .Refused
+    reply is .Done { .. }
+}
+
+priv fn incoming() -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in (try std.sys.Fs.list("/data/incoming")).ok() ?? [] { names.push(e.name.clone()) }
+    names
+}
+
+test "a file that a page made comes from the browser, is asked about and goes where the user wants" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/own", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let a = hand_over(mail, made("app.config", "text/plain", 9))
+        turns(mut w, mut s, mail, bells, 20)
+        assert way_of(mail, a) == .Some(.Waiting) && give(mut w, mut s, mail, a, 0, "[a]\nb=") && incoming() == ["$a.bloodpart"]
+        turns(mut w, mut s, mail, bells, 20)
+        assert way_of(mail, a) == .Some(.Waiting) && news(mail).arrivals.is_empty()
+        assert give(mut w, mut s, mail, a, 6, "1\n\n")
+        // Another name would be wrong: plain text can be anything.
+        assert news(mail).arrivals == [Arrival { no: a, url: "https://site.example/export", name: "app.config", size: .Some(9) }]
+        assert way_of(mail, a) == .Some(.Taken) && incoming() == ["app.config"] && items(w).is_empty()
+        assert !give(mut w, mut s, mail, a, 9, "x")
+        decide_as(mail, a, .Start, "/own", "mine.config")
+        turns(mut w, mut s, mail, bells, 5)
+        assert std.sys.Fs.read_text("/own/mine.config")? == "[a]\nb=1\n\n" && incoming().is_empty()
+        let item = items(w)[0].clone()
+        assert item.status == .Complete && item.name == "mine.config" && item.dir == "/own" && item.size == .Some(9) && item.page_url == "https://site.example/export"
+        assert grant(mut w, mut s, mail, .DropHandoff { no: a })? == .Refused
+
+        // Nothing is left to load, so "later" and a folder that is gone put it into the list and the usual folder.
+        let b = hand_over(mail, made("report", "application/json", 2))
+        turns(mut w, mut s, mail, bells, 1)
+        assert give(mut w, mut s, mail, b, 0, "{}") && news(mail).arrivals[0].name == "report.json" && way_of(mail, b) == .Some(.Taken)
+        decide_as(mail, b, .Later, "/gone", "")
+        turns(mut w, mut s, mail, bells, 5)
+        assert std.sys.Fs.read_text("/dl/report.json")? == "{}"
+
+        // Cancel, and a browser that keeps its file, leave nothing here.
+        let c = hand_over(mail, made("c.ini", "", 1))
+        let d = hand_over(mail, made("d.ini", "", 2))
+        turns(mut w, mut s, mail, bells, 1)
+        assert give(mut w, mut s, mail, c, 0, "c") && give(mut w, mut s, mail, d, 0, "d") && news(mail).arrivals.len() == 1 && incoming().len() == 2
+        decide_as(mail, c, .Cancel, "", "")
+        assert grant(mut w, mut s, mail, .DropHandoff { no: d })? is .Done { .. }
+        turns(mut w, mut s, mail, bells, 5)
+        assert incoming().is_empty() && items(w).len() == 2
+
+        // An empty file needs no bytes, and the same name gets a number.
+        put(mail, .Setting { key: "confirm_browser", value: "off" })
+        for _ in 0..2 {
+            let e = hand_over(mail, made("__init__.py", "text/x-python", 0))
+            turns(mut w, mut s, mail, bells, 5)
+            assert way_of(mail, e) == .Some(.Taken)
+        }
+        assert std.sys.Fs.read("/dl/__init__.py")?.is_empty() && std.sys.Fs.read("/dl/__init__ (1).py")?.is_empty() && incoming().is_empty()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "wrong, missing and unwanted bytes give the file back to the browser" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        transport.scripted.Script.page(page("a.zip", 1, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for (at, text) in [(1u64, "a"), (0, "abcd"), (std.u64.MAX, "")] {
+            let no = hand_over(mail, made("a.ini", "", 3))
+            turns(mut w, mut s, mail, bells, 1)
+            assert !give(mut w, mut s, mail, no, at, text) && way_of(mail, no) == .Some(.Refused) && incoming().is_empty()
+            assert !give(mut w, mut s, mail, no, 0, "abc")
+        }
+        // One with an address loads by itself.
+        let link = hand_over(mail, takeover("a.zip", .None))
+        turns(mut w, mut s, mail, bells, 1)
+        assert !give(mut w, mut s, mail, link, 0, "abc") && !give(mut w, mut s, mail, 99, 0, "abc") && way_of(mail, link) == .Some(.Waiting)
+        // A browser that broke down in the middle.
+        let gone = hand_over(mail, made("a.ini", "", 3))
+        turns(mut w, mut s, mail, bells, 1)
+        assert give(mut w, mut s, mail, gone, 0, "ab")
+        w.now += CONTENT_NS
+        assert handoffs_turn(mut w, mut s, mail)? == false && way_of(mail, gone) == .Some(.Refused) && incoming().is_empty()
+        assert items(w).is_empty()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a file whose bytes are here survives the end and the crash of the app" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let w = worker_open(mail, mut s, test_places())?
+        let let_go = hand_over(mail, made("a.ini", "", 1))
+        let kept = hand_over(mail, made("b.ini", "", 1))
+        let half = hand_over(mail, made("c.ini", "", 2))
+        turns(mut w, mut s, mail, bells, 1)
+        for no in [let_go, kept, half] { assert give(mut w, mut s, mail, no, 0, "x") }
+        assert news(mail).arrivals.len() == 2 && way_of(mail, let_go) == .Some(.Taken)
+        worker_end(mut w, mut s, mail, bells)?
+        // The browser never heard of the second one, so it still has it.
+        assert std.sys.Fs.read_text("/dl/a.ini")? == "x" && items(w).len() == 1 && incoming().is_empty()
+
+        std.sys.write_text("/data/incoming/left.toml", "y")?
+        std.sys.write_text("/data/incoming/7.bloodpart", "half")?
+        let next = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move next)
+        let again = worker_open(next, mut s, test_places())?
+        assert std.sys.Fs.read_text("/dl/left.toml")? == "y" && incoming().is_empty()
+        assert items(again).len() == 2 && items(again)[1].status == .Complete && items(again)[1].name == "left.toml"
+        worker_end(mut again, mut s, next, bells)?
+    }
+}
+
+test "a web page is a file when the browser saves one, and only then" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let html: Vec<engine.Header> = [engine.Header { name: "Content-Type", value: "text/html" }]
+        for name in ["page.html", "get", "code.py", "login.py"] {
+            let text = if name == "code.py" { "print(1)\n" } else { "<!doctype html><title>x</title>" }
+            transport.scripted.Script.page(transport.scripted.Page { url: "https://cdn.example/$name", body: std.bytes.of_str(text), headers: html.clone(), uses: 9 })
+        }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Setting { key: "confirm_browser", value: "off" })
+        for (address, name, mime, saved) in [("page.html", "page.html", "text/html", "page.html"), ("get", "export", "text/html", "export.html"), ("code.py", "code.py", "text/html", "code.py"), ("get", "a.zip", "text/html", ""), ("login.py", "login.py", "text/html", "")] {
+            let what = takeover(address, .None)
+            what.file_name = .Some(name.clone())
+            what.mime = mime.clone()
+            let no = hand_over(mail, what)
+            turns(mut w, mut s, mail, bells, 200)
+            assert way_of(mail, no) == .Some(if saved.is_empty() { .Refused } else { .Taken })
+            if !saved.is_empty() { assert std.sys.Fs.read_text("/dl/$saved")?.len() > 0 }
+        }
+        assert items(w).len() == 3 && items(w).all({ i => i.status == .Complete })
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}

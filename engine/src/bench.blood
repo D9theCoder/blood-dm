@@ -21,7 +21,7 @@ pub fn bench_scheduler_received(mut b: std.perf.Bencher) -> u64 {
     // So large that no lease ends, because the bench never sends `Finished`.
     let lease = 1u64 << 50
     let options = SchedulerOptions { concurrency: ConcurrencyOptions { start: 16, max: 16 }, min_lease: lease, max_lease: lease }
-    let s = Scheduler.new(options)
+    let s = Scheduler.new(move options)
     let out: Vec<Command> = []
     s.on(0, .Begin, mut out)
     for w in 0u32..16 { s.on(1_000_000, .Opened { worker: w, size: .Some(1u64 << 60), ranges: true }, mut out) }

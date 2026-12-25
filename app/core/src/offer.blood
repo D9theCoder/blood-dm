@@ -36,7 +36,7 @@ priv fn look_again(mut m: Model, text: str) {
 /// Asks the queue about the link in the add dialog, once for each link.
 priv fn look_behind(mut m: Model, mut orders: Vec<queue.Order>) {
     let url = m.add_url.trim()
-    if m.dialog != .Add || !is_web_link(url) || m.look.asked == url { return }
+    if !adding(m) || !is_web_link(url) || m.look.asked == url { return }
     m.look.rested += 1
     if m.look.rested < REST_TICKS { return }
     ask_queue(mut m, mut orders)
@@ -50,7 +50,7 @@ priv fn ask_queue(mut m: Model, mut orders: Vec<queue.Order>) {
 /// Goes on with a file that the page links to. It gets what a browser would send for a click there.
 priv fn follow_link(mut m: Model, at: u64) {
     let .Some(.Page { links, .. }) = m.look.offer else { return }
-    if m.dialog != .Add || at >= links.len() { return }
+    if !adding(m) || at >= links.len() { return }
     let page = m.add_url.trim()
     let headers = engine.redirect_headers(m.add_headers, page, links[at].url)
     headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "referer") })
@@ -67,7 +67,7 @@ priv fn follow_link(mut m: Model, at: u64) {
 /// Adds the link of the dialog, at once when it is known or says itself that it is a file. The server can still send a web
 /// page there, and then the download says so.
 priv fn confirm_add(mut m: Model, mut orders: Vec<queue.Order>) {
-    if m.dialog != .Add || !can_add(m) || m.look.wants { return }
+    if !adding(m) || !can_add(m) || m.look.wants { return }
     if m.look.offer.is_some() || film.is_file_link(webpage.direct_link(m.add_url.trim()) ?? m.add_url.trim()) {
         add_link(mut m, mut orders)
         return
@@ -89,7 +89,7 @@ priv fn add_link(mut m: Model, mut orders: Vec<queue.Order>) {
         .None => webpage.direct_link(typed) ?? typed.clone()
     }
     orders.push(.Add { url, dir: m.add_dir.trim(), name: chosen_name(m), film: film_of(m), sha256: m.add_sum.trim() })
-    m.dialog = .None
+    close_add(mut m)
 }
 
 /// The name for the new download. `.None`: the server knows it.
@@ -153,7 +153,7 @@ priv fn stop_looking(mut m: Model, mut orders: Vec<queue.Order>) {
 
 priv fn take_answer(mut m: Model) {
     let .Some(answer) = m.snapshot.answer else { return }
-    if m.dialog == .Add && answer.url == m.look.asked && answer.url == m.add_url.trim() { m.look.offer = answer.offer.clone() }
+    if adding(m) && answer.url == m.look.asked && answer.url == m.add_url.trim() { m.look.offer = answer.offer.clone() }
 }
 
 /// The pictures that differ for the user, the best one first.

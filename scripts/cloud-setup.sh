@@ -35,7 +35,7 @@ chmod +x /usr/local/bin/gx-ready /usr/local/bin/gx-build
 mkdir -p "$HOME/.claude"
 grep -qs gx-ready "$HOME/.claude/CLAUDE.md" || cat >> "$HOME/.claude/CLAUDE.md" <<'NOTE'
 
-In the blood-dm repo on Linux, run `gx-ready` first. It installs nothing by hand: it copies the warm Blood store into the checkout and prints any setup part that failed (details in /var/log/gx-setup.log).
+In the blood-dm repo on Linux, run `gx-ready` first. It installs nothing by hand: it gives the checkout a copy of the warm Blood store and prints any setup part that failed (details in /var/log/gx-setup.log).
 - Inner loop: run `blood test <pkg>/src` for the changed package, or `blood test --engine vm` for pure packages. Skip check and lint there.
 - `gx-build` runs the Linux gate once at the end of a task: guardrails, extension tests, `blood check`, `blood lint`, the tests that run on Linux, then a cache prune.
 - It is a partial gate. The app, CLI and Win32 packages do not link on Linux, so say that they were not built or tested here and rely on Windows CI.

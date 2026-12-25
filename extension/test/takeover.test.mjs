@@ -177,7 +177,7 @@ test("an error anywhere gives exactly one answer", async (t) => {
     ({ browser }) => (browser.downloads.search = async () => { throw new Error("no"); }),
     ({ browser }) => (browser.storage.session.set = async () => { throw new Error("full"); }),
     ({ browser }) => (browser.downloads.pause = async () => { throw new Error("no"); }),
-    ({ worker }) => (worker.sniffer.request = async () => { throw new Error("no"); }),
+    ({ worker }) => (worker.sniffer.anyRequest = async () => { throw new Error("no"); }),
   ];
   for (const breakIt of broken) {
     const all = await setup(t);
@@ -228,7 +228,7 @@ test("a closed app is started with one question", async (t) => {
   const { port, token } = all.app;
   all.browser.native = ({ start }) => (start ? { port, token } : { error: "not_running" });
   await download(all);
-  assert.deepEqual(all.browser.nativeCalls.map(({ host, start }) => [host, start]), [["com.blood_dm.host", true]]);
+  assert.deepEqual(all.browser.nativeCalls.map(({ host, start, quiet }) => [host, start, quiet]), [["com.blood_dm.host", true, true]]);
   assert.deepEqual(all.browser.log, TAKEN());
 });
 
@@ -268,17 +268,11 @@ test("a new port is asked for when the old one is dead", async (t) => {
 
 test("the browser keeps what is not a plain file link, and waits for nothing", async (t) => {
   const kept = {
-    blob: { url: "blob:https://a.test/1", method: null },
-    data: { url: "data:text/plain,1", method: null },
-    filesystem: { url: "filesystem:https://a.test/1", method: null },
+    ftp: { url: "ftp://a.test/1", method: null },
     "blob at the end": { finalUrl: "blob:https://a.test/1" },
     finished: { state: "complete" },
     "of an extension": { byExtensionId: "abc" },
-    "a crx": { url: "https://a.test/x.crx" },
-    "a crx type": { mime: "application/x-chrome-extension" },
-    "this computer": { url: "http://127.0.0.1:9/x.zip" },
-    "a saved page": { mime: "text/html" },
-    "a saved XHTML page": { mime: "application/xhtml+xml" },
+    "a crx that the browser installs": { mime: "application/x-chrome-extension" },
   };
   for (const [name, options] of Object.entries(kept)) {
     const all = await setup(t);
@@ -286,7 +280,14 @@ test("the browser keeps what is not a plain file link, and waits for nothing", a
     assert.deepEqual(all.browser.log, [], name);
     assert.deepEqual(all.app.calls, [], name);
   }
-  for (const [name, options] of Object.entries({ post: { method: "POST" }, "unknown request": { method: null } })) {
+  const later = {
+    post: { method: "POST" },
+    "a request that nobody reported, without a size": { method: null },
+    "a saved page": { url: "https://a.test/page", mime: "text/html" },
+    "a saved XHTML page": { url: "https://a.test/page#part", mime: "application/xhtml+xml" },
+    "a saved page that nobody reported": { url: "https://a.test/page", mime: "text/html", method: null, totalBytes: 9 },
+  };
+  for (const [name, options] of Object.entries(later)) {
     const all = await setup(t);
     await download(all, 1, options);
     assert.deepEqual(all.browser.log, ["suggest 1"], name);
@@ -294,15 +295,109 @@ test("the browser keeps what is not a plain file link, and waits for nothing", a
   }
 });
 
-test("a form that leads to a file stays in the browser, also at the same address", async (t) => {
+test("the address that a form leads to gives the file, also when it is the same one", async (t) => {
   for (const url of [FILE, "https://a.test/form"]) {
     const all = await setup(t);
-    const common = { requestId: "form", tabId: 1, frameId: 0, type: "main_frame", requestHeaders: [] };
+    const common = { requestId: "form", tabId: 1, frameId: 0, type: "main_frame", requestHeaders: [{ name: "Cookie", value: "a=1" }] };
     await all.worker.sniffer.sent({ ...common, url, method: "POST" });
     await all.worker.sniffer.sent({ ...common, url: FILE, method: "GET" });
     await download(all, 1, { url, finalUrl: FILE, method: null });
-    assert.deepEqual(all.browser.log, ["suggest 1"]);
+    assert.deepEqual(all.browser.log, TAKEN());
+    const { url: offered, final_url, headers } = all.app.offered.get(1);
+    assert.deepEqual([offered, final_url, headers], [FILE, "", [{ name: "Cookie", value: "a=1" }]]);
   }
+  // The server can also ask the browser to send the form once more to another address.
+  const all = await setup(t);
+  const common = { requestId: "form", tabId: 1, frameId: 0, type: "main_frame", requestHeaders: [], method: "POST" };
+  for (const url of ["https://a.test/form", FILE]) await all.worker.sniffer.sent({ ...common, url });
+  await download(all, 1, { url: "https://a.test/form", finalUrl: FILE, method: null });
+  assert.deepEqual(all.browser.log, ["suggest 1"]);
+});
+
+test("every kind of file goes to the app, whatever its name and type", async (t) => {
+  const all = await setup(t);
+  const names = "a.ini a.cfg a.toml a.yaml a.json a.xml a.py a.rs a.c a.h a.sh a.bat a.ts a.reg a.crx a.html a.unknown7 app.config Makefile .gitignore".split(" ");
+  const types = ["text/plain", "application/octet-stream", "", "text/html", "application/json", "application/x-sh", "text/x-python"];
+  let id = 0;
+  for (const name of names) for (const mime of types) {
+    const url = `http://127.0.0.1:8888/files/${name}`;
+    await load(all.worker.sniffer, url, { type: "other", headers: { "Content-Type": mime } });
+    await determine(all, { id: ++id, url, finalUrl: url, state: "in_progress", filename: name, mime });
+    assert.equal(all.app.offered.get(id)?.file_name, name, `${name} as ${mime}`);
+  }
+  assert.equal(all.app.offered.size, names.length * types.length);
+});
+
+test("the app hears the real name when the browser made another ending of it", async (t) => {
+  const PLAIN = "text/plain";
+  const cases = [
+    ["a.txt", "a.ini", PLAIN, "a.ini"],
+    ["a (1).txt", "a.ini", PLAIN, "a.ini"],
+    ["a(2).txt", "a.ini", PLAIN, "a.ini"],
+    ["app.txt", "app.config", PLAIN, "app.config"],
+    ["my file.txt", "my%20file.toml", PLAIN, "my file.toml"],
+    ["Makefile.txt", "Makefile", PLAIN, "Makefile"],
+    ["gitignore.txt", ".gitignore", PLAIN, ".gitignore"],
+    ["_gitignore", ".gitignore", PLAIN, ".gitignore"],
+    ["Untitled.gitignore", ".gitignore", PLAIN, ".gitignore"],
+    ["_eslintrc.txt", ".eslintrc.yml", PLAIN, ".eslintrc.yml"],
+    ["h.html", "h.py", "text/html", "h.py"],
+    ["b.json", "b.ipynb", "application/json", "b.ipynb"],
+    ["b.xml", "b.csproj", "text/xml", "b.csproj"],
+    // The browser or the page knows more than the address here.
+    ["report.txt", "a.ini", PLAIN, "report.txt"],
+    ["a.csv", "a.ini", PLAIN, "a.csv"],
+    ["get.csv", "get.php", "text/csv", "get.csv"],
+    ["get.txt", "get.php", PLAIN, "get.txt"],
+    ["export.txt", "export", PLAIN, "export.txt"],
+    ["v1.txt", "v1.2", PLAIN, "v1.txt"],
+    ["a (1).ini", "a.ini", PLAIN, "a (1).ini"],
+    ["a.zip", "", "application/zip", "a.zip"],
+  ];
+  const all = await setup(t);
+  let id = 0;
+  for (const [filename, path, mime, wanted] of cases) {
+    await download(all, ++id, { url: `https://a.test/get/${path}?key=1`, filename, mime });
+    assert.equal(all.app.offered.get(id).file_name, wanted, `${filename} from ${path}`);
+  }
+  // A name from the server is the right one.
+  await load(all.worker.sniffer, FILE, { type: "main_frame", headers: { "Content-Disposition": "attachment; filename=film.txt" } });
+  await download(all, ++id, { filename: "film.txt", mime: PLAIN, method: null });
+  assert.equal(all.app.offered.get(id).file_name, "film.txt");
+});
+
+test("a web page that the server or a link gives as a file goes to the app", async (t) => {
+  const url = "https://a.test/report.html";
+  for (const [type, headers, tab, taken] of [
+    ["other", {}, "https://a.test/page", true],
+    ["main_frame", { "Content-Disposition": "attachment" }, url, true],
+    ["other", {}, url, false],
+  ]) {
+    const all = await setup(t);
+    all.browser.openTabs.set(1, { url: tab });
+    await load(all.worker.sniffer, url, { type, headers });
+    await download(all, 1, { url, mime: "text/html", filename: "report.html", method: null });
+    assert.deepEqual(all.browser.log, taken ? TAKEN() : ["suggest 1"]);
+  }
+});
+
+test("a file that a worker of the site gave goes to the app when its size is known", async (t) => {
+  const all = await setup(t);
+  all.browser.jar = [{ name: "a", value: "open", path: "/" }, { name: "a", value: "private", path: "/", store: "1" }];
+  all.browser.stores = [{ id: "0", tabIds: [1] }, { id: "1", tabIds: [] }];
+  for (const [id, incognito, cookie] of [[1, false, "a=open"], [2, true, "a=private"]]) {
+    await download(all, id, { method: null, totalBytes: 9, incognito });
+    const { headers, size_bytes, page_url } = all.app.offered.get(id);
+    assert.deepEqual([headers.find(({ name }) => name === "Cookie").value, size_bytes, page_url], [cookie, 9, "https://a.test/from"]);
+  }
+  assert.deepEqual(all.browser.log, [...TAKEN(1), ...TAKEN(2)]);
+});
+
+test("the size of a packed answer is not the size of the file", async (t) => {
+  const all = await setup(t);
+  await load(all.worker.sniffer, FILE, { type: "main_frame", headers: { "Content-Encoding": "gzip", "Content-Length": 9 } });
+  await download(all, 1, { method: null, totalBytes: 9 });
+  assert.equal(all.app.offered.get(1).size_bytes, null);
 });
 
 test("a private window whose cookies nobody knows keeps its download", async (t) => {

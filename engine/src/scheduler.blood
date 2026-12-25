@@ -9,7 +9,6 @@ const MIN_BPS: f64 = 1024.0
 /// What TCP sends in the first round trip of a new connection: ten segments (RFC 6928).
 const INITIAL_WINDOW: f64 = 14_600.0
 
-@derive(Copy)
 pub struct SchedulerOptions {
     pub concurrency: ConcurrencyOptions = ConcurrencyOptions {}
     /// Smaller files stay on worker 0.
@@ -106,20 +105,20 @@ pub struct Scheduler {
     priv next_tick_ns: u64 = 0
 }
 
-pub fn Scheduler.new(options: SchedulerOptions) -> Scheduler {
-    Scheduler.resume(options, .None, SpanSet.new())
+pub fn Scheduler.new(move options: SchedulerOptions) -> Scheduler {
+    Scheduler.resume(move options, .None, SpanSet.new())
 }
 
 /// Continues a download whose `done` bytes are already on disk.
-pub fn Scheduler.resume(options: SchedulerOptions, size: Option<u64>, move done: SpanSet) -> Scheduler {
+pub fn Scheduler.resume(move options: SchedulerOptions, size: Option<u64>, move done: SpanSet) -> Scheduler {
     Scheduler {
-        options
         size
         done: move done
         concurrency: Concurrency.new(options.concurrency)
         budget: HedgeBudget.new(options.hedge_percent, options.hedge_floor)
         lease_times: LatencyWindow.new()
         edges: Edges.new(1)
+        options: move options
     }
 }
 

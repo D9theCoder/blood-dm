@@ -85,7 +85,7 @@ Upgrade the installed Blood (`0.x`) compiler on Windows x86-64, refresh this rep
    git diff .agents/skills/blood/SKILL.md
    ```
 
-4. Re-read any relevant built-in guides if `UPGRADE.md` mentions changes in those areas:
+4. Re-read any relevant built-in guides if `UPGRADE.md` mentions changes in those areas (inside the repository they run only after the pin is raised, see Step 4):
 
    ```powershell
    & $blood guide packages
@@ -98,16 +98,18 @@ Upgrade the installed Blood (`0.x`) compiler on Windows x86-64, refresh this rep
 
 Skip this step if the repository has no `workspace.blood` or `package.blood` yet.
 
-1. Check `workspace.blood` and any `package.blood` manifests for pinned `toolchain` versions or `.Blood` dependencies. Update pins if required.
+1. Check `workspace.blood` and any `package.blood` manifests for pinned `toolchain` versions or `.Blood` dependencies. Raise the pins before any other command: Blood refuses a pin below its minimum (`0.0.23` takes nothing older than `0.0.23`).
 2. Preview and refresh package locks:
 
    ```powershell
    & $blood pkg update --dry-run
    & $blood pkg lock
+   & $blood pkg fetch
    ```
 
-3. If the Blood **store vintage** hash changed (compare `#store vintage` in `blood --version`) and the local `.blood/` store refuses to open:
-   - Remove the local `.blood/` directory (it is gitignored and rebuilt from source).
+3. Blood keeps the store of this checkout in `%LOCALAPPDATA%\blood\cache\v1\ws\<key>\f<format>\`, and a version with another format starts a new one. If the Blood **store vintage** hash changed (compare `#store vintage` in `blood --version`) and the store refuses to open:
+   - Remove its `<key>` directory (the file `origin` in it names the checkout; the store is rebuilt from source).
+   - Remove a local `.blood/` directory too: `0.0.22` and older kept the store there, and newer versions ignore it.
    - Re-bind the checkout with `& $blood load .`.
 
 ## Step 5: Migrate Code & Run the Finish Gate

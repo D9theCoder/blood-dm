@@ -361,16 +361,41 @@ static HWND bdm_find_window(const uint8_t *title, size_t len) {
     return search.found != NULL ? search.found : search.hidden;
 }
 
+/* Windows lets a program take the front only when the user has just used it. After a download in the browser that is the
+   browser, which cannot pass its right on, so this thread shares the input of the front window for this one step. */
+static void bdm_take_front(HWND window) {
+    SetForegroundWindow(window);
+    HWND front = GetForegroundWindow();
+    if (front == NULL || front == window || IsHungAppWindow(front)) return;
+    DWORD own = GetCurrentThreadId(), other = GetWindowThreadProcessId(front, NULL);
+    if (other == 0 || other == own || !AttachThreadInput(own, other, TRUE)) return;
+    BringWindowToTop(window);
+    SetForegroundWindow(window);
+    AttachThreadInput(own, other, FALSE);
+}
+
 uint32_t bdm_system_show_window(const uint8_t *title, size_t len) {
     HWND window = bdm_find_window(title, len);
     if (window == NULL) return 0;
     if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
     else if (!IsWindowVisible(window)) ShowWindow(window, SW_SHOW);
-    SetForegroundWindow(window);
+    bdm_take_front(window);
     return 1;
 }
 
 /* Windows shows its own picture for a window class without an icon, even when the program has one. */
+uint64_t bdm_system_front(const uint8_t *title, size_t len) {
+    HWND front = GetForegroundWindow();
+    return front == NULL || front == bdm_find_window(title, len) ? 0 : (uint64_t)(uintptr_t)front;
+}
+
+uint32_t bdm_system_give_front(const uint8_t *title, size_t len, uint64_t window) {
+    HWND own = bdm_find_window(title, len), back = (HWND)(uintptr_t)window;
+    if (own == NULL || GetForegroundWindow() != own) return 0;
+    if (back == NULL || !IsWindow(back) || !IsWindowVisible(back) || IsIconic(back)) return 0;
+    return SetForegroundWindow(back) != FALSE;
+}
+
 uint32_t bdm_system_show_icon(const uint8_t *title, size_t len) {
     HWND window = bdm_find_window(title, len);
     if (window == NULL) return 0;

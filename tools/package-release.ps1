@@ -36,19 +36,6 @@ function Get-Id([string]$name) {
     $found.Matches[0].Groups[1].Value
 }
 
-# Patch PE subsystem from console (3) to Windows GUI (2) so double-clicking blood-dm.exe opens no console window.
-function Set-WindowsGuiSubsystem([string]$path) {
-    $bytes = [IO.File]::ReadAllBytes($path)
-    $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
-    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x4550) {
-        throw "'$path' is not a valid PE executable."
-    }
-    $subsystemOffset = $peOffset + 0x5c
-    $bytes[$subsystemOffset] = 2
-    $bytes[$subsystemOffset + 1] = 0
-    [IO.File]::WriteAllBytes($path, $bytes)
-}
-
 $chromiumId = Get-Id "EXTENSION_ID"
 $firefoxId = Get-Id "FIREFOX_ID"
 
@@ -102,7 +89,6 @@ if (-not $SkipBuild) {
     }
 }
 
-Set-WindowsGuiSubsystem $appExe
 Copy-Item -Force -LiteralPath $curlDll -Destination (Join-Path $bundleDir "libcurl-x64.dll")
 Copy-Item -Recurse -Force -LiteralPath (Join-Path $repoRoot "assets\fonts") -Destination (Join-Path $bundleDir "fonts")
 Copy-Item -Force -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $bundleDir "LICENSE")

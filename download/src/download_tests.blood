@@ -691,6 +691,48 @@ test "a text that its server calls a web page is a file when it does not begin l
     }
 }
 
+test "a server that packs every answer still gives the file as it is" {
+    let text = "[a]\nkey = 1\n"
+    let headers: Vec<engine.Header> = [engine.Header { name: "Content-Type", value: "text/plain" }, engine.Header { name: "Content-Encoding", value: "gzip" }]
+    // The transport unpacks only what it asked for like that.
+    let packed = transport.scripted.Page { url: "https://h.example/a.ini", body: std.bytes.of_str("packed"), headers: headers.clone(), uses: 1 }
+    let whole = transport.scripted.Page { url: "https://h.example/a.ini", body: std.bytes.of_str(text), headers, hide_length: true }
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(packed)
+        transport.scripted.Script.page(whole)
+        assert run(job("https://h.example/a.ini"), fast()) == .Complete { path: "/dl/a.ini" }
+        assert std.sys.Fs.read_text("/dl/a.ini")? == text
+        let seen = transport.scripted.Script.seen()
+        assert seen.len() == 2 && !seen[0].request.allow_compression
+        assert seen[1].request.allow_compression && seen[1].request.range.is_none()
+    }
+    // Some servers say this of an archive, and mean the archive itself.
+    for (name, kind) in [("a.tar.gz", "application/octet-stream"), ("a", "application/x-gzip")] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let p = answer("https://h.example/$name", kind, "attachment; filename=b.gz", "archive")
+            p.headers.push(engine.Header { name: "Content-Encoding", value: "gzip" })
+            transport.scripted.Script.page(p)
+            assert run(job("https://h.example/$name"), fast()) == .Complete { path: "/dl/b.gz" }
+            assert transport.scripted.Script.seen().all({ s => !s.request.allow_compression })
+        }
+    }
+}
+
+test "a packed file that stops on the way starts over" {
+    let headers: Vec<engine.Header> = [engine.Header { name: "Content-Encoding", value: "gzip" }]
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let plan: Vec<(u64, u64)> = [(0, 1), (MIB, 1), (0, 0)]
+        for (cut, uses) in plan {
+            transport.scripted.Script.page(transport.scripted.Page { url: CDN, size: 2 * MIB, headers: headers.clone(), cut_after: cut, uses })
+        }
+        assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 2 * MIB)
+    }
+}
+
 test "a server that is broken for a moment is tried again, and still sends parts later" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         std.sys.Fs.make_dir_all(DIR)?
