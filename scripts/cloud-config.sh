@@ -1,13 +1,13 @@
 # What Claude Code cloud sessions (Linux) need to know about this project. Read by cloud-setup.sh and cloud-build.sh.
 # The functions run in the root of a checkout.
 #
-# Linux is a partial gate. The app, the CLI and the Win32 packages do not link here, so Windows CI stays the finish gate.
+# Linux is a partial gate. The app and the Win32 packages do not link here, so Windows CI stays the finish gate.
 
 # The compiler version has one pin, in workspace.blood.
 BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 
 # Packages whose tests need Win32. Every other workspace member is tested, so a new package is picked up by itself.
-WINDOWS_ONLY="app cli disk/win32 host ipc/win32 remux smoke/ffi system/win32"
+WINDOWS_ONLY="app disk/win32 host ipc/win32 remux smoke/ffi system/win32"
 
 # What the C code of the Linux packages and their tests need. `tools` installs it.
 LINUX_PACKAGES="libcurl4-openssl-dev libdbus-1-dev libssl-dev ffmpeg dbus python3-dbus python3-gi"
@@ -52,4 +52,10 @@ build() {
     blood check &&
     blood lint &&
     blood test --all-reaching $(test_targets)
+}
+
+# The real command line program against a small server. Python 3 and openssl are on every Ubuntu.
+end_to_end() {
+  blood build cli.main -o target/blood-dm-cli &&
+    python3 tools/linux/test-cli.py target/blood-dm-cli
 }
