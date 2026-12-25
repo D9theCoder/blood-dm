@@ -7,7 +7,7 @@
 BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 
 # Packages whose tests need Win32. Every other workspace member is tested, so a new package is picked up by itself.
-WINDOWS_ONLY="app disk/win32 host ipc/win32 smoke/ffi system/win32"
+WINDOWS_ONLY="app disk/win32 ipc/win32 smoke/ffi system/win32"
 
 # What the C code of the Linux packages and their tests need. `tools` installs it.
 LINUX_PACKAGES="libcurl4-openssl-dev libdbus-1-dev libssl-dev ffmpeg dbus python3-dbus python3-gi"
@@ -52,8 +52,11 @@ build() {
     blood test --all-reaching $(test_targets)
 }
 
-# The real command line program against a small server. Python 3 and openssl are on every Ubuntu.
+# The real command line program against a small server, and the real host behind the manifests of all browsers. Python 3 and
+# openssl are on every Ubuntu.
 end_to_end() {
   blood build cli.main -o target/blood-dm-cli &&
-    python3 tools/linux/test-cli.py target/blood-dm-cli
+    python3 tools/linux/test-cli.py target/blood-dm-cli &&
+    blood build host.main -o target/blood-dm-host &&
+    python3 tools/linux/test-browsers.py target/blood-dm-host
 }
