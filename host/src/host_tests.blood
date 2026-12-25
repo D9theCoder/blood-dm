@@ -92,6 +92,15 @@ test "frames come out whole, whatever way the bytes arrive" {
     }
 }
 
+test "the app is beside the host" {
+    for (own, app) in [
+        ("C:\\Users\\me\\blood-dm\\blood-dm-host.exe", "C:\\Users\\me\\blood-dm\\blood-dm.exe")
+        ("C:\\blood-dm-host.exe", "C:\\blood-dm.exe")
+        ("\\\\nas\\apps\\blood-dm-host.exe", "\\\\nas\\apps\\blood-dm.exe")
+        ("blood-dm-host.exe", "blood-dm.exe")
+    ] { assert host_app(own) == app }
+}
+
 test "only our extension may call" {
     let own = "chrome-extension://${ipc.EXTENSION_ID}/"
     assert host_caller(["host.exe", own.clone()]) == .Some(.Chromium)

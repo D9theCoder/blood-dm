@@ -96,17 +96,10 @@ priv fn rmx_delete(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.rem
 
 priv fn rmx_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
 
-/// Where the name in a path starts. `std.path` only knows `/`.
-priv fn rmx_name_at(path: str) -> u64 {
-    let at = path.len()
-    while at > 0 && path.byte(at - 1) != '\\' && path.byte(at - 1) != '/' { at -= 1 }
-    at
-}
+priv fn rmx_name(path: str) -> str { std.path.file_name_in(.Windows, path) ?? "" }
 
-priv fn rmx_name(path: str) -> str { path[rmx_name_at(path)..].clone() }
-
-/// With the separator at its end.
-priv fn rmx_folder(path: str) -> str { path[..rmx_name_at(path)].clone() }
+/// The folder of a file, with the separator at its end.
+priv fn rmx_folder(path: str) -> str { path[..path.len() - rmx_name(path).len()].clone() }
 
 priv fn rmx_io(e: std.sys.IoError) -> Error {
     if e.kind is .Other { code } {

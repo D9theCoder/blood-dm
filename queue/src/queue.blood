@@ -762,14 +762,6 @@ priv fn settle(mut q: Queue, mut s: store.Store, now_ns: u64) -> bool
     any
 }
 
-priv fn file_name(path: str) -> str {
-    let from: u64 = 0
-    for i in 0..path.len() {
-        if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 }
-    }
-    path[from..].clone()
-}
-
 priv fn host_of(r: store.Record) -> Option<str> {
     let origin = engine.parse_origin(r.source_url) ?? return .None
     .Some(origin.host)
@@ -795,7 +787,7 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
             q.entries[i].record.status = .Complete
             q.entries[i].record.error = ""
             // The name can have got a number, and `Remove` must find the right file.
-            q.entries[i].record.name = file_name(path)
+            q.entries[i].record.name = std.path.file_name_in(.Windows, path) ?? ""
             q.entries[i].record.part_path = ""
             q.entries[i].record.size = if q.runs[j].work.films.is_empty() { work_size(q.runs[j].work) } else { size_on_disk(path) }
             q.entries[i].record.finished_ms = now_ms()

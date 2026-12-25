@@ -18,15 +18,9 @@ pub fn unpack(archive: str, out: str, stop: std.sync.Atomic<bool>) needs { std.s
     let options = zip.Options { max_archive_bytes: MAX_ARCHIVE, max_entry_bytes: MAX_PROGRAM, max_inflated_bytes: MAX_PROGRAM * 4, max_inflate_bytes: MAX_PROGRAM }
     let opened = zip.Archive.from_bytes_with(data, options) catch { e => fail .Failed { detail: "the archive is broken: $e" } }
     if stop.load(.Acquire) { fail .Stopped }
-    let name = "/bin/${file_name(out)}"
+    let name = "/bin/${std.path.file_name_in(.Windows, out) ?? ""}"
     let at = opened.entries().find_index({ e => e.path.ends_with(name) }) ?? fail .Failed { detail: "the archive has no $name" }
     let program = opened.bytes_at(at, options) catch { e => fail .Failed { detail: "the archive is broken: $e" } }
     if stop.load(.Acquire) { fail .Stopped }
     std.sys.Fs.write(out, program) catch { std.sys.IoError { kind, .. } => fail .Failed { detail: "cannot write $out: ${kind.message()}" } }
-}
-
-priv fn file_name(path: str) -> str {
-    let from: u64 = 0
-    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
-    path[from..].clone()
 }
