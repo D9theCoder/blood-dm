@@ -1,5 +1,5 @@
 Workspace {
-    members: ["app", "app/core", "bench", "cli", "disk", "disk/linux", "disk/win32", "download", "engine", "extract", "film", "host", "ipc", "ipc/win32", "kit", "loopback", "media", "power", "queue", "remux", "sim", "smoke/ffi", "smoke/ui", "store", "stream", "system", "system/win32", "transport", "transport/curl", "transport/scripted", "webpage"]
+    members: ["app", "app/core", "bench", "cli", "disk", "disk/linux", "disk/win32", "download", "engine", "extract", "film", "host", "ipc", "ipc/win32", "kit", "loopback", "media", "power", "queue", "remux", "sim", "smoke/ffi", "smoke/ui", "store", "stream", "system", "system/linux", "system/win32", "transport", "transport/curl", "transport/scripted", "webpage"]
     toolchain: "0.0.23"
     // `http` pulls these in. Nothing here uses its TLS: external HTTPS goes through libcurl only.
     grants: [

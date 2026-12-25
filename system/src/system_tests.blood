@@ -196,3 +196,11 @@ test "the tray and the start with Windows in memory do what the test says" {
     let _ = std.sync.Mutex.into_inner(move events)
     let _ = std.sync.Mutex.into_inner(move state)
 }
+
+test "a URL without its name and password" {
+    let same: Vec<str> = ["", "https://a", "https://a/x@y", "https://a?x@y", "https://a#x@y", "https://a\\x@y", "about:x@y", "https://ä/日本"]
+    for url in same { assert without_login(url) == url }
+    assert without_login("https://u:p@w@a/x") == "https://a/x"
+    assert without_login("https://ü:p@ä/x") == "https://ä/x"
+    assert without_login("https://u:p@") == "https://"
+}
