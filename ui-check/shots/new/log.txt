@@ -1,0 +1,57 @@
+display change (1600, 900) 0
+screen 1600 900
+app D:\a\blood-dm\blood-dm\target\ui\new\blood-dm.exe
+== console
+PASS a double-click opens the window
+PASS no console window opens beside it (0 seen)
+statuses [('complete', 40)]
+PASS the window opens with a list
+== empty
+== list
+client (68, 71) (1100, 680) dpi 96 classes [(327866, 'Shell_TrayWnd', 7656), (393382, 'BloodUiWindowClass', 688), (131470, 'PseudoConsoleWindow', 3408), (196808, 'CASCADIA_HOSTING_WINDOW_CLASS', 3540), (65680, '#32770', 7700), (131340, 'DummyDWMListenerWindow', 7656), (65842, 'EdgeUiInputTopWndClass', 7656), (65830, 'DummyDWMListenerWindow', 7656), (65828, 'DummyDWMListenerWindow', 7656), (65826, 'DummyDWMListenerWindow', 7656), (131320, 'DummyDWMListenerWindow', 7656), (65758, 'Progman', 7656)]
+PASS the window draws (345 colours)
+rows at rest [(14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12), (14, 11, 12)]
+PASS the row under the pointer lights up (14, 11, 12) -> (23, 19, 20)
+PASS the light goes when the pointer jumps out of the window: (14, 11, 12)
+PASS the button goes back too: (200, 30, 58) (216, 50, 76) (200, 30, 58)
+PASS the wheel scrolls the list under the pointer
+PASS the sidebar stays where it is
+PASS the wheel over the sidebar does not move the list
+PASS the wheel goes back to the top
+== text
+PASS Ctrl+A and Ctrl+C copy the text of a field: 'keynote'
+PASS Ctrl+V pastes: 'photos ü 2026'
+== dialogs
+PASS Browse opens the folder dialog of Windows
+dialogs [('#32770', 7700, 'System Properties')] front blood-dm
+PASS Esc closes the folder dialog
+== panel
+PASS marked text of an error is copied: 'The disk is full. Fre'
+== settings
+PASS the wheel scrolls the settings of a small window
+PASS and back
+== active
+PASS a running download moves in the window
+PASS Pause turns into Resume
+== window
+PASS the window minimizes
+PASS it comes back (1100, 680)
+smallest size (820, 480)
+== tray
+PASS the X hides the window and the app goes on
+== real icon
+taskbar ['Start', 'Search', 'Task View', 'File Explorer pinned', 'Microsoft Edge pinned', 'Terminal - 1 running window', 'Show Hidden Icons', 'Azure Arc', 'Network Network\nInternet access\n\nEthernet 4\nNo internet access', 'Volume No audio device is installed', 'Clock 10:42 PM\n\u200e12/\u200e25/\u200e2026', 'Notifications No new notifications (Do not disturb on)', 'Show Desktop']
+icon 'blood-dm 0.7.0' TopLevelWindowForOverflowXamlIsland (L1322, T795, R1362, B835)
+PASS a right click on the real icon opens its menu
+PASS the icon near the clock has its window
+PASS the menu of the icon opens
+PASS Open blood-dm brings the window back
+PASS Quit in the menu ends the app: 0
+== moon
+statuses [('complete', 40)]
+== second
+PASS --tray starts without a window
+PASS a second start ends (0) and shows the window of the first
+== version
+PASS --version still prints into a pipe: 'blood-dm 0.7.0\n' 0
+done
