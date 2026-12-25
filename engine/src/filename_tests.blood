@@ -135,6 +135,28 @@ test "filename choice prefers the disposition and drops its folders" {
     assert choose_filename(.None, "") == "download"
 }
 
+test "an answer gives a name with the right ending, and never two" {
+    let get = "https://h.example/get?id=5"
+    let bytes = "application/octet-stream"
+    let signed = "https://b.s3.example/k/9f86d0?X-Amz-Signature=a&response-content-disposition=attachment%3B%20filename%3D%22My+app.exe%22"
+    let cases: Vec<(str, str, str, str, str)> = [
+        ("", get.clone(), get.clone(), "application/zip", "get.zip")
+        ("", get.clone(), get.clone(), bytes.clone(), "get")
+        ("attachment; filename=setup", get.clone(), get.clone(), "application/x-msdownload", "setup.exe")
+        ("attachment; filename=setup.zip", get.clone(), get.clone(), "application/x-msdownload", "setup.zip")
+        ("attachment; filename=setup.xpi", get.clone(), get.clone(), "application/zip", "setup.xpi")
+        ("attachment", "https://h.example/a.7z", "https://h.example/a.7z", "text/plain", "a.7z")
+        ("", "https://h.example/a.tar.gz", "https://h.example/a.tar.gz", "application/gzip", "a.tar.gz")
+        ("", "https://h.example/v1.2", "https://h.example/v1.2", "application/pdf; charset=x", "v1.2.pdf")
+        ("", "https://h.example/dl.php?file=/up/a%20b.rar", "https://h.example/dl.php?file=/up/a%20b.rar", bytes.clone(), "a b.rar")
+        ("", "https://h.example/dl.php?name=John", "https://h.example/dl.php?name=John", "application/pdf", "dl.pdf")
+        ("", signed.clone(), signed.clone(), bytes.clone(), "My app.exe")
+        ("", "https://h.example/f/setup.msi", "https://cdn.example/9f86d0?sig=1", bytes.clone(), "setup.msi")
+        ("", "https://h.example/", "https://h.example/", "application/x-iso9660-image", "download.iso")
+    ]
+    for c in cases { std.test.assert_eq(c.1, answer_filename(if c.0.is_empty() { .None } else { .Some(c.0.clone()) }, c.1, c.2, c.3), c.4) }
+}
+
 test "filename numbering goes before the extension and stays in the limit" {
     let cases: Vec<(str, u64, str)> = [
         ("a.tar.gz", 0, "a.tar.gz"),
@@ -176,6 +198,7 @@ test "filename functions survive random text" {
         let _ = filename_from_disposition(s)
         let _ = filename_from_url(s)
         let name = choose_filename(.Some("attachment; filename$s"), s)
+        if !fname_safe(answer_filename(.None, s, "https://h/?file=$s&name=$s", "application/zip")) { return false }
         fname_safe(name) && fname_safe(numbered_filename(name, t.draw<u64>()))
             && fname_units(numbered_filename(s, t.uint_span(1, 100))) <= 240
     }

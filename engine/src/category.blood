@@ -7,19 +7,89 @@ pub enum Category { Video, Music, Archive, Program, Document, Other }
 /// Every kind that has a name for the user, in the order of the window.
 pub const CATEGORIES: [Category; 5] = [.Video, .Music, .Archive, .Program, .Document]
 
-priv const CATEGORY_ENDINGS: [(str, Category); 86] = [
+/// What a file is, in more detail than its folder says. The browser extension knows the same kinds and endings.
+@derive(Copy, Eq, Show)
+pub enum FileKind { Video, Audio, Image, Archive, Program, Document, File }
+
+/// The only list of file endings, for the folders, the menu of the browser and the links of a web page.
+priv const FILE_ENDINGS: [(str, FileKind); 107] = [
     ("mp4", .Video), ("mkv", .Video), ("webm", .Video), ("mov", .Video), ("avi", .Video), ("wmv", .Video), ("flv", .Video), ("m4v", .Video)
-    ("mpg", .Video), ("mpeg", .Video), ("ts", .Video), ("m2ts", .Video), ("3gp", .Video), ("ogv", .Video), ("vob", .Video), ("m3u8", .Video), ("mpd", .Video)
-    ("mp3", .Music), ("m4a", .Music), ("aac", .Music), ("flac", .Music), ("wav", .Music), ("ogg", .Music), ("oga", .Music), ("opus", .Music)
-    ("wma", .Music), ("aiff", .Music), ("aif", .Music), ("alac", .Music), ("mid", .Music), ("mka", .Music)
-    ("zip", .Archive), ("rar", .Archive), ("7z", .Archive), ("gz", .Archive), ("tgz", .Archive), ("bz2", .Archive), ("tbz2", .Archive), ("xz", .Archive)
-    ("txz", .Archive), ("zst", .Archive), ("tar", .Archive), ("lz4", .Archive), ("lzma", .Archive), ("cab", .Archive), ("arj", .Archive), ("iso", .Archive), ("img", .Archive)
+    ("mpg", .Video), ("mpeg", .Video), ("ts", .Video), ("m2ts", .Video), ("3gp", .Video), ("ogv", .Video), ("vob", .Video), ("m3u8", .Video)
+    ("mpd", .Video)
+    ("mp3", .Audio), ("m4a", .Audio), ("aac", .Audio), ("flac", .Audio), ("wav", .Audio), ("ogg", .Audio), ("oga", .Audio), ("opus", .Audio)
+    ("wma", .Audio), ("aiff", .Audio), ("aif", .Audio), ("alac", .Audio), ("mid", .Audio), ("mka", .Audio)
+    ("jpg", .Image), ("jpeg", .Image), ("png", .Image), ("gif", .Image), ("webp", .Image), ("avif", .Image), ("bmp", .Image), ("tif", .Image)
+    ("tiff", .Image), ("svg", .Image), ("ico", .Image), ("heic", .Image)
+    ("zip", .Archive), ("zipx", .Archive), ("rar", .Archive), ("7z", .Archive), ("tar", .Archive), ("gz", .Archive), ("tgz", .Archive), ("bz2", .Archive)
+    ("tbz2", .Archive), ("xz", .Archive), ("txz", .Archive), ("zst", .Archive), ("lz4", .Archive), ("lzma", .Archive), ("cab", .Archive), ("arj", .Archive)
+    ("iso", .Archive), ("img", .Archive)
     ("exe", .Program), ("msi", .Program), ("msix", .Program), ("msixbundle", .Program), ("appx", .Program), ("appxbundle", .Program), ("apk", .Program), ("xapk", .Program)
     ("dmg", .Program), ("pkg", .Program), ("deb", .Program), ("rpm", .Program), ("appimage", .Program), ("jar", .Program), ("bat", .Program), ("ps1", .Program)
     ("pdf", .Document), ("epub", .Document), ("mobi", .Document), ("azw3", .Document), ("djvu", .Document), ("doc", .Document), ("docx", .Document), ("xls", .Document)
     ("xlsx", .Document), ("ppt", .Document), ("pptx", .Document), ("odt", .Document), ("ods", .Document), ("odp", .Document), ("rtf", .Document), ("txt", .Document)
-    ("csv", .Document), ("tsv", .Document), ("md", .Document), ("tex", .Document), ("pages", .Document), ("numbers", .Document)
+    ("csv", .Document), ("tsv", .Document), ("md", .Document), ("tex", .Document), ("pages", .Document), ("numbers", .Document), ("srt", .Document), ("vtt", .Document)
+    ("ass", .Document)
+    ("bin", .File), ("torrent", .File), ("psd", .File), ("ttf", .File), ("otf", .File)
 ]
+
+/// The word that goes to the browser.
+pub fn FileKind.word(k: FileKind) -> str {
+    match k {
+        .Video => "video"
+        .Audio => "audio"
+        .Image => "image"
+        .Archive => "archive"
+        .Program => "program"
+        .Document => "document"
+        .File => "file"
+    }
+}
+
+/// The word for the user.
+pub fn FileKind.label(k: FileKind) -> str {
+    match k {
+        .Video => "Video"
+        .Audio => "Audio"
+        .Image => "Image"
+        .Archive => "Archive"
+        .Program => "Program"
+        .Document => "Document"
+        .File => "File"
+    }
+}
+
+priv fn kind_of_ending(ending: str) -> Option<FileKind> {
+    for (known, kind) in FILE_ENDINGS { if std.text.eq_ignore_ascii_case(ending, known) { return .Some(kind) } }
+    .None
+}
+
+/// The kind of a file name or a web address. `.None` when the ending is no known one.
+pub fn file_kind(text: str) -> Option<FileKind> { kind_of_ending(last_ending(name_in(text))) }
+
+/// The ending of a file name or a web address, in lower case and without the first dot: `zip`, or `tar.gz`. Empty when
+/// there is none that looks like one, so `v1.2` has none.
+pub fn file_ending(text: str) -> str {
+    let name = name_in(text)
+    let last = std.text.ascii_lower_str(last_ending(name))
+    if last.is_empty() || (kind_of_ending(last).is_none() && !could_be_ending(last)) { return "" }
+    let whole = std.text.ascii_lower_str(without_strokes(name))
+    let stem: view str = whole[..whole.len() - last.len() - 1]
+    if (last == "gz" || last == "xz" || last == "bz2" || last == "zst") && stem.len() > 4 && stem.ends_with(".tar") { "tar.$last" } else { last }
+}
+
+priv fn could_be_ending(ending: str) -> bool {
+    if ending.len() > 5 { return false }
+    let letters = false
+    for i in 0..ending.len() {
+        let b = ending.byte(i)
+        if !std.text.is_ascii_alnum(b) { return false }
+        if std.text.is_ascii_alpha(b) { letters = true }
+    }
+    letters
+}
+
+/// `text` itself, or the file name in a web address.
+priv fn name_in(text: str) -> str { if text.contains("://") { filename_from_url(text.trim()) ?? "" } else { text.trim() } }
 
 /// The kind of a file name or a web address. Case does not matter, and neither does what follows a `?` or a `#`.
 pub fn Category.of(text: str) -> Category {
@@ -33,18 +103,33 @@ pub fn Category.of(text: str) -> Category {
 }
 
 priv fn category_by_ending(name: str) -> Category {
+    let kind = kind_of_ending(last_ending(name)) ?? return .Other
+    match kind {
+        .Video => .Video
+        .Audio => .Music
+        .Archive => .Archive
+        .Program => .Program
+        .Document => .Document
+        .Image | .File => .Other
+    }
+}
+
+priv fn without_strokes(name: str) -> str {
     let end = name.len()
     while end > 0 && (name.byte(end - 1) == '/' || name.byte(end - 1) == '\\' || name.byte(end - 1) == ' ') { end -= 1 }
-    let from = end
+    name[..end].clone()
+}
+
+/// What follows the last dot of a name. Empty when nothing stands in front of the dot: then `.zip` is the name.
+priv fn last_ending(text: str) -> str {
+    let name = without_strokes(text)
+    let from = name.len()
     while from > 0 && name.byte(from - 1) != '.' {
         from -= 1
-        if name.byte(from) == '/' || name.byte(from) == '\\' { return .Other }
+        if name.byte(from) == '/' || name.byte(from) == '\\' { return "" }
     }
-    // Without a name in front of the dot, `.zip` is the name.
-    if from < 2 || name.byte(from - 2) == '/' || name.byte(from - 2) == '\\' { return .Other }
-    let ending: view str = name[from..end]
-    for (known, kind) in CATEGORY_ENDINGS { if std.text.eq_ignore_ascii_case(ending, known) { return kind } }
-    .Other
+    if from < 2 || name.byte(from - 2) == '/' || name.byte(from - 2) == '\\' { return "" }
+    name[from..].clone()
 }
 
 /// The name of the kind in the window.

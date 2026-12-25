@@ -136,6 +136,36 @@ pub fn resolve_redirect(base: str, location: str) -> Option<str> {
     .Some(meta_build_url(from, if folder.is_empty() { "/$target" } else { "$folder$target" }))
 }
 
+/// Whether an answer is a web page to read. One that comes as an attachment is a file.
+pub fn is_web_page(content_type: str, disposition: str) -> bool {
+    let kind = std.text.ascii_lower_str(content_type.trim())
+    (kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml")) && !is_attachment(disposition)
+}
+
+pub fn is_attachment(disposition: str) -> bool { std.text.ascii_lower_str(disposition.trim()).starts_with("attachment") }
+
+/// Whether a file name or an address is one of a web page.
+pub fn is_page_name(text: str) -> bool {
+    let ending = file_ending(text)
+    ending == "html" || ending == "htm" || ending == "xhtml" || ending == "mhtml" || ending == "shtml"
+}
+
+/// Whether a file name or an address is one of plain text. Some servers call every text `text/html`, so only the text
+/// itself can say whether it is a web page.
+pub fn is_text_name(text: str) -> bool {
+    let ending = file_ending(text)
+    for known in ["txt", "csv", "tsv", "md", "srt", "vtt", "ass", "tex", "json", "xml", "log", "ini", "yml", "yaml", "js", "css", "bat", "ps1", "sh"] {
+        if ending == known { return true }
+    }
+    false
+}
+
+/// Whether the first bytes of a file are those of a web page.
+pub fn begins_like_page(data: [u8]) -> bool {
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(data[..std.num.min(data.len(), 512)])).replace("\u{FEFF}", "").trim()
+    text.starts_with("<!doctype html") || text.starts_with("<html") || text.starts_with("<head") || text.starts_with("<!--")
+}
+
 /// Whether a header can carry a secret that another origin must not see.
 pub fn is_credential_header(name: str) -> bool {
     let lower = std.text.ascii_lower_str(name.trim())

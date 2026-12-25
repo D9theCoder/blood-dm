@@ -27,8 +27,8 @@ test "each kind has a name, and all but the last a folder" {
     assert labels == ["Videos", "Music", "Archives", "Programs", "Documents"]
     assert folders == ["Videos", "Music", "Compressed", "Programs", "Documents"]
     assert Category.Other.folder() == ""
-    for i in 0..CATEGORY_ENDINGS.len() {
-        for j in i + 1..CATEGORY_ENDINGS.len() { assert CATEGORY_ENDINGS[i].0 != CATEGORY_ENDINGS[j].0 }
+    for i in 0..FILE_ENDINGS.len() {
+        for j in i + 1..FILE_ENDINGS.len() { assert FILE_ENDINGS[i].0 != FILE_ENDINGS[j].0 }
     }
 }
 
@@ -38,4 +38,22 @@ test "files go into the folder of their kind only when the user wants that" {
     assert resolve_category_dir("D:\\dl", "https://h.example/a.mp4?x", true) == std.path.join("D:\\dl", "Videos")
     assert resolve_category_dir("D:\\dl", "a.jpg", true) == "D:\\dl"
     assert resolve_category_dir("D:\\videos\\", "a.mp4", true) == "D:\\videos\\" && resolve_category_dir("Videos", "a.mp4", true) == "Videos"
+}
+
+test "an ending is short, in lower case, and a packed tar has a double one" {
+    for (name, ending) in [
+        ("a.ZIP", "zip"), ("a.tar.gz", "tar.gz"), ("A.TAR.XZ", "tar.xz"), ("a.tar.zst", "tar.zst"), (".tar.gz", "gz"), ("a.gz", "gz"), ("v1.2", ""), ("setup", ""), ("", "")
+        ("App.msixbundle", "msixbundle"), ("a.xpi", "xpi"), ("a.sentence", ""), ("https://h.example/x/a.tar.bz2?b=c.zip", "tar.bz2"), ("https://h.example/", ""), ("https://h.zip", "")
+    ] { std.test.assert_eq(name, file_ending(name), ending) }
+}
+
+test "the browser and the window get a word for each kind" {
+    for (name, word, label) in [
+        ("a.mkv", "video", "Video"), ("a.opus", "audio", "Audio"), ("a.HEIC", "image", "Image"), ("a.tar.gz", "archive", "Archive"), ("a.msi", "program", "Program")
+        ("a.srt", "document", "Document"), ("a.torrent", "file", "File")
+    ] {
+        let kind = file_kind(name) ?? FileKind.File
+        assert kind.word() == word && kind.label() == label
+    }
+    for none in ["a.html", "a", "a.xyz", "https://h.example/get?file=a.zip"] { assert file_kind(none).is_none() }
 }

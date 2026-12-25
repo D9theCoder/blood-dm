@@ -234,3 +234,12 @@ test "meta parsers survive random text" {
         ok
     }
 }
+
+test "a web page is one to read, not one that comes as a file" {
+    assert is_web_page("Text/HTML; charset=utf-8", "") && is_web_page("application/xhtml+xml", "inline")
+    assert !is_web_page("text/html", " Attachment; filename=a.html") && !is_web_page("text/plain", "") && !is_web_page("", "")
+    assert is_page_name("https://h.example/a.HTML?x=1") && is_page_name("page.htm") && !is_page_name("a.zip") && !is_page_name("html")
+    assert is_text_name("a.csv") && !is_text_name("a.zip")
+    assert begins_like_page(std.bytes.of_str("\n <!DOCTYPE HTML><html>")) && begins_like_page(std.bytes.of_str("<HTML lang=en>"))
+    assert !begins_like_page(std.bytes.of_str("name,size\n<html>,5")) && !begins_like_page([])
+}

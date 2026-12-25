@@ -125,6 +125,110 @@ pub fn choose_filename(disposition: Option<str>, url: str) -> str {
     FNAME_FALLBACK.clone()
 }
 
+/// The name of a file from its server's answer: the disposition, then an address that ends like a file, then a name among
+/// the parameters of the address. `asked` is the address before any redirect, and `url` the one that answered. Without
+/// an ending, the content type gives one.
+pub fn answer_filename(disposition: Option<str>, asked: str, url: str, content_type: str) -> str {
+    if disposition is .Some(header) && filename_from_disposition(header).is_some() { return fname_with_type(choose_filename(disposition, url), content_type) }
+    let name = ""
+    for address in [url.clone(), asked.clone()] {
+        if name.is_empty() { name = fname_from_query(address, true) ?? "" }
+        if name.is_empty() && file_kind(address).is_some() { name = filename_from_url(address) ?? "" }
+        if name.is_empty() { name = fname_from_query(address, false) ?? "" }
+    }
+    fname_with_type(if name.is_empty() { choose_filename(.None, url) } else { sanitize_filename(name) }, content_type)
+}
+
+/// A file name among the parameters. `signed`: only the header that the store of the file was told to send, which the
+/// signed addresses of S3 and its relatives hold.
+priv fn fname_from_query(url: str, signed: bool) -> Option<str> {
+    let end = url.find("#") ?? url.len()
+    let from = (url[..end].find("?") ?? return .None) + 1
+    let query = url[from..end].clone()
+    let names: Vec<str> = if signed { ["response-content-disposition", "rscd"] } else { ["filename", "file_name", "file", "name"] }
+    for wanted in names {
+        for part in query.split("&") {
+            let at = part.find("=") ?? continue
+            if !std.text.eq_ignore_ascii_case(part[..at], wanted) { continue }
+            let plain = part[at + 1..].clone().replace("+", " ")
+            let text = std.text.from_utf8_lossy(fname_percent_decode(plain, false) ?? Vec.new<u8>())
+            let name = if signed { filename_from_disposition(text) ?? continue } else { text }
+            let start = name.len()
+            while start > 0 && name.byte(start - 1) != '/' && name.byte(start - 1) != '\\' { start -= 1 }
+            // `name=John` says nothing about a file.
+            if start < name.len() && (signed || file_kind(name[start..].clone()).is_some()) { return .Some(name[start..].clone()) }
+        }
+    }
+    .None
+}
+
+/// Puts the ending of the content type behind a name that has none. The program that sent the file, such as `get.php`,
+/// gives its place up.
+priv fn fname_with_type(name: str, content_type: str) -> str {
+    let ending = type_ending(content_type)
+    if ending.is_empty() { return name.clone() }
+    let own = file_ending(name)
+    if own.is_empty() { return sanitize_filename("$name.$ending") }
+    for script in ["php", "asp", "aspx", "ashx", "jsp", "cgi", "do"] {
+        if own == script { return sanitize_filename("${name[..name.len() - own.len()]}$ending") }
+    }
+    name.clone()
+}
+
+/// The ending for a content type. Empty for one that says nothing, such as `application/octet-stream`.
+pub fn type_ending(content_type: str) -> str {
+    let kind = std.text.ascii_lower_str(content_type[..content_type.find(";") ?? content_type.len()].trim())
+    match kind {
+        "application/zip" | "application/x-zip-compressed" | "application/x-zip" => "zip"
+        "application/x-7z-compressed" => "7z"
+        "application/vnd.rar" | "application/x-rar-compressed" | "application/x-rar" => "rar"
+        "application/gzip" | "application/x-gzip" => "gz"
+        "application/x-tar" => "tar"
+        "application/x-bzip2" => "bz2"
+        "application/x-xz" => "xz"
+        "application/zstd" => "zst"
+        "application/x-iso9660-image" => "iso"
+        "application/x-msdownload" | "application/vnd.microsoft.portable-executable" | "application/x-dosexec" => "exe"
+        "application/x-msi" | "application/x-ms-installer" => "msi"
+        "application/vnd.android.package-archive" => "apk"
+        "application/x-apple-diskimage" => "dmg"
+        "application/vnd.debian.binary-package" | "application/x-debian-package" => "deb"
+        "application/x-rpm" => "rpm"
+        "application/java-archive" => "jar"
+        "application/x-bittorrent" => "torrent"
+        "application/pdf" => "pdf"
+        "application/epub+zip" => "epub"
+        "application/msword" => "doc"
+        "application/vnd.ms-excel" => "xls"
+        "application/vnd.ms-powerpoint" => "ppt"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx"
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx"
+        "application/vnd.oasis.opendocument.text" => "odt"
+        "application/rtf" | "text/rtf" => "rtf"
+        "application/json" => "json"
+        "text/csv" => "csv"
+        "text/plain" => "txt"
+        "text/html" | "application/xhtml+xml" => "html"
+        "image/jpeg" => "jpg"
+        "image/png" => "png"
+        "image/gif" => "gif"
+        "image/webp" => "webp"
+        "image/avif" => "avif"
+        "image/svg+xml" => "svg"
+        "video/mp4" => "mp4"
+        "video/webm" => "webm"
+        "video/x-matroska" => "mkv"
+        "video/quicktime" => "mov"
+        "audio/mpeg" => "mp3"
+        "audio/mp4" | "audio/x-m4a" => "m4a"
+        "audio/flac" | "audio/x-flac" => "flac"
+        "audio/wav" | "audio/x-wav" => "wav"
+        "audio/ogg" => "ogg"
+        _ => ""
+    }
+}
+
 /// The `n`th alternative for a sanitized name that already exists: `a.zip` gives `a (1).zip`.
 pub fn numbered_filename(name: str, n: u64) -> str {
     if n == 0 { return name.clone() }
