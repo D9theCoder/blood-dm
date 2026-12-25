@@ -1,0 +1,109 @@
+namespace ipc.linux
+
+/// The rights of `path` as `stat` shows them, such as `600`.
+priv fn lnx_mode(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    lnx_run("stat", ["-c", "%a", path.clone()])?.trim()
+}
+
+priv fn lnx_run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    command.args = args
+    std.sys.Process.run(command)?.stdout
+}
+
+@target(os: "linux")
+test "the token file is for the current user only and survives a reload" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let token = ipc.load_token(dir.path())?
+        assert token.len() == 64
+        assert ipc.load_token(dir.path())? == token
+        assert lnx_mode(dir.join("token")?)? == "600"
+        ipc.save_port(dir.path(), 50123)?
+        ipc.save_port(dir.path(), 50124)?
+        assert lnx_mode(dir.join("port")?)? == "600"
+        assert std.bytes.to_str(ipc.Vault.read_private(dir.join("port")?)?)? == "50124"
+        // No temporary file stays behind.
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+@target(os: "linux")
+test "a token that others can read, write or execute is refused and replaced" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let path = dir.join("token")?
+        let token = ipc.load_token(dir.path())?
+        for mode in ["640", "620", "610", "604", "602", "601"] {
+            let _ = lnx_run("chmod", [mode.clone(), path.clone()])?
+            assert (try ipc.Vault.read_private(path)) == .Err(ipc.VaultError.Exposed)
+        }
+        let next = ipc.load_token(dir.path())?
+        assert next != token
+        assert lnx_mode(path)? == "600"
+        assert ipc.load_token(dir.path())? == next
+    }
+}
+
+@target(os: "linux")
+test "a folder that others can write to is refused, and becomes private with the next write" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let token = ipc.load_token(dir.path())?
+        for mode in ["770", "777", "1777"] {
+            let _ = lnx_run("chmod", [mode.clone(), dir.path().clone()])?
+            assert (try ipc.Vault.read_private(dir.join("token")?)) == .Err(ipc.VaultError.Exposed)
+            let next = ipc.load_token(dir.path())?
+            assert next != token
+            assert lnx_mode(dir.path())? == "700"
+            assert ipc.load_token(dir.path())? == next
+        }
+        // Others may look into a folder that they cannot change.
+        let _ = lnx_run("chmod", ["755", dir.path().clone()])?
+        ipc.save_port(dir.path(), 1)?
+        assert lnx_mode(dir.path())? == "755"
+        assert (try ipc.Vault.read_private(dir.join("port")?)).is_ok()
+    }
+}
+
+@target(os: "linux")
+test "a link, a folder and a pipe in the place of the token are never opened" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        let real = dir.join("real")?
+        ipc.Vault.write_private(real, "secret")?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(real, link)?
+        assert (try ipc.Vault.read_private(link)) == .Err(ipc.VaultError.Exposed)
+        let folder = dir.join("folder")?
+        std.sys.Fs.make_dir_all(folder)?
+        assert (try ipc.Vault.read_private(folder)) == .Err(ipc.VaultError.Exposed)
+        let pipe = dir.join("pipe")?
+        let _ = lnx_run("mkfifo", ["-m", "600", pipe.clone()])?
+        assert (try ipc.Vault.read_private(pipe)) == .Err(ipc.VaultError.Exposed)
+        // A write replaces the link itself, and not the file behind it.
+        ipc.Vault.write_private(link, "new")?
+        assert std.bytes.to_str(ipc.Vault.read_private(link)?)? == "new"
+        assert std.bytes.to_str(ipc.Vault.read_private(real)?)? == "secret"
+    }
+}
+
+@target(os: "linux")
+test "a missing file is told apart, a missing folder is made, and bad paths are errors" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-ipc")?
+        defer dir.close_quiet()
+        assert (try ipc.Vault.read_private(dir.join("token")?)) == .Err(ipc.VaultError.Missing)
+        assert (try ipc.Vault.read_private(dir.join("none/token")?)) == .Err(ipc.VaultError.Missing)
+        assert (try ipc.Vault.write_private(dir.join("none/deep/token")?, "x")).is_err()
+        assert (try ipc.Vault.write_private("${dir.path()}/a\0b", "x")).is_err()
+        assert (try ipc.Vault.write_private("${dir.path()}/", "x")).is_err()
+        assert std.sys.Fs.list(dir.path())?.len() == 0
+        ipc.Vault.write_private(dir.join("none/token")?, "x")?
+        assert lnx_mode(dir.join("none")?)? == "700"
+    }
+}
