@@ -4,6 +4,7 @@ Package {
     entry: "cli.main"
     deps: [
         Dep { name: "disk" }
+        Dep { name: "disk.linux", allow_ffi: true }
         Dep { name: "disk.win32", allow_ffi: true }
         Dep { name: "download" }
         Dep { name: "engine" }
