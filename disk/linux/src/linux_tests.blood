@@ -1,0 +1,408 @@
+namespace disk.linux
+
+priv const LNX_MIB: u64 = 1048576
+
+priv fn lnx_pattern(from: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in from..from + len { out.push(((i * 31 + i / 251) % 256).to_u8()) }
+    out
+}
+
+priv fn lnx_kind(e: disk.Error) -> str {
+    match e {
+        .Full => "full"
+        .TooLarge => "too large"
+        .NotFound { .. } => "not found"
+        .Denied { .. } => "denied"
+        .Io { .. } => "io"
+    }
+}
+
+priv fn lnx_put(path: str, text: str) needs { disk.Disk } fails { disk.Error } {
+    let f = disk.Disk.open(path)?
+    disk.Disk.write(f, 0, text)?
+    disk.Disk.close(f)
+}
+
+@target(os: "linux")
+test "4 GiB is reserved without zeros in between" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("big.part")?
+        let size = 4096 * LNX_MIB
+        let src = lnx_pattern(0, LNX_MIB)
+        let started = std.sys.Clock.now()
+        let f = disk.Disk.open(part)?
+        disk.Disk.reserve(f, size)?
+        disk.Disk.write(f, size - LNX_MIB, src)?
+        let spent = std.sys.Clock.now() - started
+        disk.Disk.flush(f)?
+        let allocated: u64 = 0
+        assert Native.allocated(part, mut allocated) == 0
+        std.sys.Stdio.eprintln("sparse: 4 GiB reserve and tail write took ${spent / 1000} us, $allocated bytes allocated")
+        assert spent < 1000000000
+        assert allocated >= LNX_MIB && allocated < 8 * LNX_MIB
+        let tail = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, size - LNX_MIB, 2 * LNX_MIB, mut tail)? == LNX_MIB
+        assert tail.view_of() == src.view_of()
+        let gap = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, 2048 * LNX_MIB, 16, mut gap)? == 16
+        assert gap.view_of() == std.bytes.Bytes.zeroed(16).view_of()
+        disk.Disk.close(f)
+    }
+}
+
+@target(os: "linux")
+test "blocks written out of order read back in order" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let src = lnx_pattern(0, 8 * LNX_MIB)
+        let f = disk.Disk.open(part)?
+        disk.Disk.reserve(f, 8 * LNX_MIB)?
+        for k in 0u64..8 {
+            let at = (k * 5 + 3) % 8 * LNX_MIB
+            disk.Disk.write(f, at, src.view_of()[at..at + LNX_MIB])?
+        }
+        disk.Disk.flush(f)?
+        let back = std.bytes.Bytes.new()
+        back.push_str("kept")
+        assert disk.Disk.read(f, 0, 100 * LNX_MIB, mut back)? == 8 * LNX_MIB
+        assert back.view_range(0, 4) == b"kept"
+        assert back.view_range(4, back.len()) == src.view_of()
+        assert disk.Disk.read(f, 9 * LNX_MIB, 10, mut back)? == 0
+        disk.Disk.close(f)
+        assert std.sys.Fs.read(part)? == src
+    }
+}
+
+@target(os: "linux")
+test "commit numbers the name when it is taken and replaces nothing" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let names: Vec<str> = ["a.zip", "a (1).zip", "a (2).zip"]
+        for i in 0u64..3 {
+            lnx_put(part, "file $i")?
+            assert disk.Disk.commit(part, dir.path(), "a.zip")? == std.path.join(dir.path(), names[i])
+            assert !std.sys.Fs.exists(part)?
+            for k in 0..=i { assert std.sys.Fs.read_text(dir.join(names[k])?)? == "file $k" }
+        }
+    }
+}
+
+@target(os: "linux")
+test "a deep path with the longest name works in every call" {
+    provide { std.sys.Host, Native, Live } {
+        let base = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer base.close_quiet()
+        let dir = base.path().clone()
+        while dir.len() < 3000 { dir = std.path.join(dir, "0123456789".repeat(20)) }
+        std.sys.Fs.make_dir_all(dir)?
+        // 120 characters of 2 bytes are the 240 bytes that `engine` allows, and the part file gets 10 more.
+        let stem = "é".repeat(120)
+        let part = std.path.join(dir, "$stem.bloodpart")
+        lnx_put(part, "long")?
+        let first = disk.Disk.commit(part, dir, stem)?
+        assert first == std.path.join(dir, stem)
+        lnx_put(part, "again")?
+        let second = disk.Disk.commit(part, dir, stem)?
+        assert second == std.path.join(dir, "${"é".repeat(118)} (1)")
+        let f = disk.Disk.open(first)?
+        let b = std.bytes.Bytes.new()
+        assert disk.Disk.read(f, 0, 100, mut b)? == 4
+        assert b.view_of() == b"long"
+        disk.Disk.close(f)
+        disk.Disk.remove(first)?
+        disk.Disk.remove(second)?
+        let bytes: u64 = 0
+        assert Native.allocated(first, mut bytes) == LNX_ENOENT
+        let seen: Vec<str> = []
+        try { let _ = disk.Disk.open("$dir/${"x".repeat(1200)}")? } catch { e => seen.push(lnx_kind(e)) }
+        try { let _ = disk.Disk.open("$dir/${"x".repeat(256)}")? } catch { e => seen.push(lnx_kind(e)) }
+        assert seen == ["io", "io"]
+    }
+}
+
+@target(os: "linux")
+test "a name of the longest length in any script fits with every ending" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        for letter in ["a", "é", "字", "🎬"] {
+            let name = engine.sanitize_filename("${letter.repeat(400)}.zip")
+            // The longest ending that a part file gets.
+            let part = dir.join("${engine.numbered_filename(name, 7)}.film.bloodpart")?
+            lnx_put(part, letter)?
+            assert disk.Disk.commit(part, dir.path(), name)? == dir.join(name)?
+            lnx_put(part, letter)?
+            let next = disk.Disk.commit(part, dir.path(), name)?
+            assert next.ends_with(" (1).zip") && std.sys.Fs.read_text(next)? == letter
+        }
+    }
+}
+
+@target(os: "linux")
+test "every way to move a file replaces nothing and leaves nothing behind" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        for way in 0u32..4 {
+            let to = dir.join("$way.zip")?
+            assert Native.move_file(part, to, way) == LNX_ENOENT
+            assert !std.sys.Fs.exists(to)?
+            let text = "$way".repeat(1500000)
+            lnx_put(part, text)?
+            assert Native.move_file(part, std.path.join(dir.path(), "missing/a"), way) == LNX_ENOENT
+            assert Native.move_file(part, to, way) == 0
+            assert !std.sys.Fs.exists(part)?
+            assert std.sys.Fs.read_text(to)? == text
+            lnx_put(part, "other")?
+            assert Native.move_file(part, to, way) == LNX_EEXIST
+            assert std.sys.Fs.read_text(to)? == text && std.sys.Fs.read_text(part)? == "other"
+            disk.Disk.remove(part)?
+            assert std.sys.Fs.list(dir.path())?.len() == way.to_u64() + 1
+        }
+    }
+}
+
+@target(os: "linux")
+test "a move to another file system copies the file" {
+    provide { std.sys.Host, Native, Live } {
+        // Every Linux with glibc has this one, in memory.
+        let shared = "/dev/shm"
+        if !std.sys.Fs.exists(shared)? { return }
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let there = std.r#test.TempDir.new_in(shared, "blood-dm-linux")?
+        defer there.close_quiet()
+        let part = dir.join("a.part")?
+        let src = lnx_pattern(0, 3 * LNX_MIB + 17)
+        for name in ["a.bin", "a (1).bin"] {
+            let f = disk.Disk.open(part)?
+            disk.Disk.write(f, 0, src)?
+            disk.Disk.close(f)
+            assert disk.Disk.commit(part, there.path(), "a.bin")? == there.join(name)?
+            assert std.sys.Fs.read(there.join(name)?)? == src
+            assert !std.sys.Fs.exists(part)?
+        }
+        assert std.sys.Fs.list(there.path())?.len() == 2
+    }
+}
+
+@target(os: "linux")
+test "commits at the same time each get a name of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        for i in 0u64..32 { lnx_put(dir.join("$i.part")?, "file $i")? }
+        let folder = dir.path().clone()
+        let done = std.tasks.par_map([i for i in 0u64..32]) { i =>
+            try { lnx_commit(std.path.join(folder, "$i.part"), folder, "a.zip")? } catch { e => lnx_kind(e) }
+        }
+        for i in 0u64..32 {
+            assert std.sys.Fs.read_text(done[i])? == "file $i"
+            for k in 0..i { assert done[k] != done[i] }
+        }
+        assert std.sys.Fs.list(folder)?.len() == 32
+    }
+}
+
+@target(os: "linux")
+test "a name outside ASCII survives" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("データ.part")?
+        lnx_put(part, "text")?
+        let done = disk.Disk.commit(part, dir.path(), "Añó 日本 🎬.mp4")?
+        let entries = std.sys.Fs.list(dir.path())?
+        assert entries.len() == 1
+        assert entries[0].name == "Añó 日本 🎬.mp4"
+        assert std.sys.Fs.read_text(done)? == "text"
+    }
+}
+
+@target(os: "linux")
+test "errors match the contract" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        let nowhere = std.path.join(dir.path(), "missing")
+        let seen: Vec<str> = []
+        try { let _ = disk.Disk.open(std.path.join(nowhere, "a.part"))? } catch { e => seen.push(lnx_kind(e)) }
+        try { disk.Disk.remove(part)? } catch { e => seen.push(lnx_kind(e)) }
+        try { let _ = disk.Disk.commit(part, dir.path(), "b")? } catch { e => seen.push(lnx_kind(e)) }
+        lnx_put(part, "x")?
+        try { let _ = disk.Disk.commit(part, nowhere, "b")? } catch { e => seen.push(lnx_kind(e)) }
+        assert seen == ["not found", "not found", "not found", "not found"]
+        seen.clear()
+
+        let f = disk.Disk.open(part)?
+        try { let _ = disk.Disk.open(part)? } catch { e => seen.push(lnx_kind(e)) }
+        try { let _ = disk.Disk.open(dir.path())? } catch { e => seen.push(lnx_kind(e)) }
+        // Neither a device nor what a link points to gets written.
+        try { let _ = disk.Disk.open("/dev/null")? } catch { e => seen.push(lnx_kind(e)) }
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(part, link)?
+        try { let _ = disk.Disk.open(link)? } catch { e => seen.push(lnx_kind(e)) }
+        assert seen == ["denied", "denied", "denied", "denied"]
+        seen.clear()
+
+        disk.Disk.close(f)
+        disk.Disk.close(f)
+        let b = std.bytes.Bytes.new()
+        try { disk.Disk.write(f, 0, "x")? } catch { e => seen.push(lnx_kind(e)) }
+        try { let _ = disk.Disk.read(f, 0, 1, mut b)? } catch { e => seen.push(lnx_kind(e)) }
+        try { disk.Disk.reserve(f, 1)? } catch { e => seen.push(lnx_kind(e)) }
+        try { disk.Disk.flush(f)? } catch { e => seen.push(lnx_kind(e)) }
+        try { disk.Disk.flush(999)? } catch { e => seen.push(lnx_kind(e)) }
+        try { let _ = disk.Disk.open("a\0b")? } catch { e => seen.push(lnx_kind(e)) }
+        assert seen == ["io", "io", "io", "io", "io", "io"]
+    }
+}
+
+@target(os: "linux")
+test "error numbers map to the contract" {
+    provide { Native } {
+        assert lnx_kind(lnx_error(LNX_ENOSPC, "x")) == "full"
+        assert lnx_kind(lnx_error(LNX_EDQUOT, "x")) == "full"
+        assert lnx_kind(lnx_error(LNX_EFBIG, "x")) == "too large"
+        assert lnx_kind(lnx_error(LNX_EACCES, "x")) == "denied"
+        assert lnx_kind(lnx_error(LNX_EROFS, "x")) == "denied"
+        let .Io { detail } = lnx_error(5, "x") else { fail std.NotFound {} }
+        assert detail.starts_with("x: ") && detail.ends_with("(system error 5)")
+        assert detail.len() > "x: (system error 5)".len()
+        let .Io { detail: unknown } = lnx_error(54321, "x") else { fail std.NotFound {} }
+        assert unknown == "x: system error 54321"
+    }
+}
+
+@target(os: "linux")
+test "free space is known for a real folder only" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        assert (disk.Disk.free_space(dir.path()) ?? 0) > 0
+        assert (disk.Disk.free_space("") ?? 0) > 0
+        assert disk.Disk.free_space(std.path.join(dir.path(), "missing")) is .None
+    }
+}
+
+@target(os: "linux")
+test "a file left open is closed with the layer" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let part = dir.join("a.part")?
+        provide { Live } { let _ = disk.Disk.open(part)? }
+        provide { Live } { let _ = disk.Disk.open(part)? }
+    }
+}
+
+@target(os: "linux")
+test "a close waits for a call that still uses the handle" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+        defer dir.close_quiet()
+        let table = std.sync.Shared.new_mutex<LnxTable>(lnx_table())
+        defer lnx_release(move table)
+        let f = lnx_open(table, dir.join("a.part")?)?
+        let handle = lnx_enter(table, f)?
+        lnx_close(table, f)
+        assert Native.write(handle, 0, "late") == 0
+        let refused = false
+        try { let _ = lnx_enter(table, f)? } catch { e => { refused = lnx_kind(e) == "io" } }
+        assert refused
+        lnx_leave(table, f, 0)?
+        assert table.with_mutex() { mut t => t.files.len() } == 0
+    }
+}
+
+/// Runs one fixed random sequence in `dir` and gives everything a caller could see.
+priv fn lnx_sequence(dir: str, seed: u64) -> Vec<str> needs { disk.Disk } {
+    let log: Vec<str> = []
+    let dice = seed
+    let open: Vec<u64> = [0, 0, 0]
+    for step in 0u64..300 {
+        dice = (dice * 48271 + 11) % 2147483647
+        let k = dice % 3
+        let at = dice / 3 % 200000
+        let len = dice / 7 % 70000
+        let path = std.path.join(dir, "$k.part")
+        let f = open[k]
+        try {
+            match dice / 11 % 12 {
+                0 | 1 | 2 => {
+                    if f == 0 { open[k] = disk.Disk.open(path)? }
+                    log.push("$step open")
+                }
+                3 | 4 | 5 => {
+                    disk.Disk.write(f, at, lnx_pattern(dice, len))?
+                    log.push("$step write")
+                }
+                6 | 7 => {
+                    let b = std.bytes.Bytes.new()
+                    let n = disk.Disk.read(f, at, len, mut b)?
+                    log.push("$step read $n ${std.hash.xxh64(b.view_of(), 0)}")
+                }
+                8 => {
+                    disk.Disk.reserve(f, at)?
+                    log.push("$step reserve")
+                }
+                9 => {
+                    disk.Disk.flush(f)?
+                    log.push("$step flush")
+                }
+                10 => {
+                    disk.Disk.close(f)
+                    open[k] = 0
+                    log.push("$step close")
+                }
+                _ => {
+                    disk.Disk.close(f)
+                    open[k] = 0
+                    if dice % 5 == 0 {
+                        disk.Disk.remove(path)?
+                        log.push("$step remove")
+                    } else {
+                        let done = disk.Disk.commit(path, dir, "out.bin")?
+                        log.push("$step commit ${done[dir.len()..]}")
+                    }
+                }
+            }
+        } catch { e => log.push("$step ${lnx_kind(e)}") }
+    }
+    for f in open { disk.Disk.close(f) }
+    log
+}
+
+@target(os: "linux")
+test "one random sequence gives the same results and bytes as the portable layer" {
+    provide { std.sys.Host, Native } {
+        let all = ""
+        for seed in 1u64..=6 {
+            let ours = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+            defer ours.close_quiet()
+            let theirs = std.r#test.TempDir.with_prefix("blood-dm-linux")?
+            defer theirs.close_quiet()
+            let a = provide { Live } { lnx_sequence(ours.path(), seed * 7919) }
+            let b = provide { disk.Disk.Portable } { lnx_sequence(theirs.path(), seed * 7919) }
+            assert a == b
+            for line in a { all.push("$line\n") }
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(ours.path())? { names.push(e.name.clone()) }
+            assert names.len() > 0
+            assert std.sys.Fs.list(theirs.path())?.len() == names.len()
+            for n in names { assert std.sys.Fs.read(ours.join(n)?)? == std.sys.Fs.read(theirs.join(n)?)? }
+        }
+        for step in ["open", "write", "read", "reserve", "flush", "close", "remove", "out.bin", "out (1).bin", "io", "not found"] {
+            assert all.contains(step)
+        }
+    }
+}
