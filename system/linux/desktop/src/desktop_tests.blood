@@ -328,6 +328,8 @@ test "a program without a window cannot show one" {
         Native.test_bus("")
         provide { Look, system.linux.Native, system.linux.Instance, Raise } {
             assert !system.Instance.show_window("blood-dm-no-such-window") && !system.Look.show_icon("blood-dm-no-such-window")
+            assert !system.Look.is_minimized("blood-dm-no-such-window")
+            system.Look.withdraw("blood-dm-no-such-window")
         }
     }
 }
