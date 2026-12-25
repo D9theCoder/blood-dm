@@ -16,6 +16,7 @@ priv enum Request {
 priv struct Waiting {
     job: u64
     request: Request
+    urgency: Urgency = .Normal
 }
 
 priv struct Finished {
@@ -29,6 +30,10 @@ priv struct Line {
     running: Option<u64> = .None
     /// `stop` was asked for the running one, so nobody wants its answer.
     unwanted: bool = false
+    /// The running one, when it may be stopped for a click. It then starts again later.
+    idle_work: Option<Waiting> = .None
+    /// It was stopped for a click.
+    set_aside: bool = false
 }
 
 /// Where the queue leaves slow work, behind one `Mutex`. `join_parts`, `read_pages` and `hash_files` do it, each on a
@@ -89,9 +94,13 @@ pub layer Helper.Programs(bench: view std.sync.Mutex<Bench>, signals: view Signa
     fn join(job: u64, order: remux.Order) -> () {
         bench.with({ mut j => j.joins.waiting.push(Waiting { job, request: .Join { order: order.clone() } }) })
     }
-    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> () {
-        bench.with({ mut j => j.pages.waiting.push(Waiting { job, request: .LookUp { url: url.clone(), headers: headers.clone() } }) })
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>, urgency: Urgency) -> () {
+        bench.with({ mut j =>
+            line_add(mut j.pages, Waiting { job, request: .LookUp { url: url.clone(), headers: headers.clone() }, urgency })
+            line_yield(mut j.pages, signals.stop_page)
+        })
     }
+    fn hurry(job: u64) -> () { bench.with({ mut j => line_hurry(mut j.pages, signals.stop_page, job) }) }
     fn hash(job: u64, path: str) -> () {
         bench.with({ mut j => j.hashes.waiting.push(Waiting { job, request: .Hash { path: path.clone() } }) })
     }
@@ -110,6 +119,42 @@ priv fn take_answer(mut j: Bench, job: u64) -> Option<Answer> {
     let at = j.finished.find_index({ f => f.job == job })?
     let done = (try j.finished.swap_remove(at)).ok()?
     .Some(done.answer)
+}
+
+/// Behind everything that is as urgent as it.
+priv fn line_add(mut line: Line, move w: Waiting) {
+    let at = line.waiting.find_index({ other => rank_of(other.urgency) < rank_of(w.urgency) }) ?? line.waiting.len()
+    let _ = (try line.waiting.insert(at, move w)).is_ok()
+}
+
+priv fn rank_of(urgency: Urgency) -> u64 {
+    match urgency {
+        .Background => 0
+        .Normal => 1
+        .Click => 2
+    }
+}
+
+/// Stops the running work when nobody clicked for it and a click waits.
+priv fn line_yield(mut line: Line, stop: std.sync.Atomic<bool>) {
+    if line.idle_work.is_none() || line.waiting.is_empty() || line.waiting[0].urgency != .Click { return }
+    line.set_aside = true
+    stop.store(true, .Release)
+}
+
+priv fn line_hurry(mut line: Line, stop: std.sync.Atomic<bool>, job: u64) {
+    if line.running == .Some(job) {
+        // It goes on, or starts again before all others.
+        if !line.set_aside { line.idle_work = .None } else if line.idle_work is .Some(w) { line.idle_work = .Some(Waiting { job, request: w.request.clone(), urgency: .Click }) }
+        return
+    }
+    let at = line.waiting.find_index({ w => w.job == job }) ?? return
+    let taken = (try line.waiting.remove(at)).ok()
+    if move taken is .Some(w) {
+        w.urgency = .Click
+        line_add(mut line, move w)
+    }
+    line_yield(mut line, stop)
 }
 
 /// Takes `job` out of the line. `true` when it runs, and must stop.
@@ -143,6 +188,8 @@ priv fn line_next(mut line: Line, stop: std.sync.Atomic<bool>) -> Option<Waiting
     if next is .Some(w) {
         line.running = .Some(w.job)
         line.unwanted = false
+        line.set_aside = false
+        line.idle_work = if w.urgency == .Background { .Some(w.clone()) } else { .None }
         stop.store(false, .Release)
     }
     next
@@ -150,6 +197,11 @@ priv fn line_next(mut line: Line, stop: std.sync.Atomic<bool>) -> Option<Waiting
 
 priv fn line_done(mut line: Line, mut finished: Vec<Finished>, job: u64, move answer: Answer) {
     line.running = .None
+    let again = std.mem.replace(mut line.idle_work, .None)
+    if line.set_aside && !line.unwanted && answer is .NotFound { error: .Stopped } {
+        if move again is .Some(w) { line_add(mut line, move w) }
+        return
+    }
     if !line.unwanted { finished.push(Finished { job, answer }) }
 }
 

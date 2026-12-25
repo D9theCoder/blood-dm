@@ -557,3 +557,143 @@ test "a share link leads to the file, and a link that ends like a file is one" {
     for yes in ["https://h/a.zip", "https://h/x/A.MP4?t=1#x", " https://h/a.m3u8 "] { assert is_file_link(yes) }
     for no in ["https://h/a", "https://h/", "https://h", "https://h/a.html", "https://h/a?f=b.zip", "https://h/.zip", "https://h.zip"] { assert !is_file_link(no) }
 }
+
+priv fn asked_pages(m: std.sync.Mutex<Memory>) -> u64 { m.with({ mut s => s.pages.len() }) }
+
+test "yt-dlp never starts for a file, a playlist or a page that only lists files" {
+    let m = std.sync.Mutex.new(Memory { page: .Some(.NotFound { error: .NotFound }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve("setup.exe", "application/octet-stream", "exe")
+        serve("get", "application/zip", "zip")
+        serve("clip.mp4", "video/mp4", "clip")
+        for name in ["setup.exe", "get", "clip.mp4"] { assert looked("$SITE$name", []).offer() is .Some(.File { .. }) }
+        assert asked_pages(m) == 0
+        serve_show()
+        let before = transport.scripted.Script.seen().len()
+        assert looked("${SITE}show.m3u8", []).offer() is .Some(.Film { .. })
+        assert asked_pages(m) == 0 && transport.scripted.Script.seen().len() == before + 2
+        serve("a.mpd", "application/dash+xml", "<MPD/>")
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}gone.m3u8", status: 403 })
+        for name in ["a.mpd", "gone.m3u8"] { assert looked("$SITE$name", []).offer() is .Some(_) }
+        assert asked_pages(m) == 0
+        serve("files", "text/html", "<title>Tool</title><a href='a.zip'>A</a><a href='b.exe'>B</a>")
+        assert looked("${SITE}files", []).offer() is .Some(.Page { links, no_yt_dlp: false, .. }) && links.len() == 2 && links[0].url == "${SITE}a.zip"
+        assert asked_pages(m) == 0
+        serve("two", "text/html", "<title>Reports</title><a href='a.pdf'>A</a><a href='b.pdf'>B</a>")
+        serve("tool", "text/html", "<title>Tool</title><a href='get?id=3' download='a.csv'>A</a>")
+        for name in ["two", "tool"] { assert looked("$SITE$name", []).offer() is .Some(.Page { links, .. }) && !links.is_empty() }
+        assert asked_pages(m) == 0
+        // A player or only pictures: yt-dlp can know more.
+        serve("player", "text/html", "<video></video><a href='a.zip'>A</a>")
+        serve("photos", "text/html", "<a href='a.jpg'>A</a>")
+        for name in ["player", "photos"] { assert looked("$SITE$name", []).offer() is .Some(.Page { links, .. }) && links.len() == 1 }
+        assert asked_pages(m) == 2
+        // A script can build the player, and then only words say it. The terms in the footer are no list of files.
+        serve("post", "text/html", "<title>News</title><a href='terms.pdf'>Terms</a>")
+        serve("watch/5", "text/html", "<a href='a.zip'>A</a>")
+        serve("p/6", "text/html", "<title>My holiday video</title><a href='a.zip'>A</a>")
+        for name in ["post", "watch/5", "p/6"] { assert looked("$SITE$name", []).offer() is .Some(.Page { .. }) }
+        assert asked_pages(m) == 5
+        for text in ["https://video.example/files", "https://h.example/livestock", "Delivery and clipboards"] { assert !says_video(text) }
+        for text in ["https://h.example/a/live?x=1", "Episode 4", "https://h.example/player"] { assert says_video(text) }
+    }
+}
+
+test "an attachment is a file whatever its type says, and a packed answer has no known size" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        for (name, kind, extra, value) in [("a", "text/html", "Content-Disposition", "attachment; filename=\"a.zip\""), ("b.csv", "text/csv", "Content-Encoding", "gzip")] {
+            let headers: Vec<engine.Header> = [engine.Header { name: "Content-Type", value: kind.clone() }, engine.Header { name: extra.clone(), value: value.clone() }]
+            transport.scripted.Script.page(transport.scripted.Page { url: "$SITE$name", body: bytes_of("12345"), headers, ranges: false })
+        }
+        assert looked("${SITE}a", []).offer() == .Some(.File { url: "${SITE}a", name: "a.zip", size: .Some(5) })
+        assert looked("${SITE}b.csv", []).offer() == .Some(.File { url: "${SITE}b.csv", name: "b.csv", size: .None })
+        serve("read.txt", "text/html", "only words")
+        assert looked("${SITE}read.txt", []).offer() == .Some(.File { url: "${SITE}read.txt", name: "read.txt", size: .Some(10) })
+        // The page of an error is no file, whatever its address says.
+        serve("gone.zip", "text/html", "<html>gone</html>")
+        assert looked("${SITE}gone.zip", []).offer() is .Some(.Page { .. })
+    }
+}
+
+test "a strict look takes a file as it is, and no page around it" {
+    let m = std.sync.Mutex.new(Memory { page: .Some(.NotFound { error: .NotFound }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        serve("page", "text/html", "<video src='a.mp4'></video>")
+        serve("a.zip", "application/zip", "zip")
+        serve_at("https://vimeo.com/get", "application/zip", "zip")
+        for (url, file) in [("${SITE}page", false), ("${SITE}a.zip", true), ("https://vimeo.com/get", true)] {
+            let f = Film.check(9, url, [], 4)
+            drive(mut f, 120_000)
+            assert f.offer() is .Some(offer) && (offer is .File { .. }) == file && (file || offer is .Page { .. })
+        }
+        assert asked_pages(m) == 0 && transport.scripted.Script.seen().len() == 3
+        // A text needs a look at its first bytes, because a login page can be in its place.
+        let long = "a,b,c\n".repeat(400)
+        serve("real.csv", "text/html", long)
+        serve("login.csv", "text/html", "<!doctype html><title>Log in</title><meta http-equiv='refresh' content='0; url=a.zip'><a href='a.zip'>A</a>")
+        serve("plain.txt", "text/plain", "words")
+        for (name, file) in [("real.csv", true), ("login.csv", false), ("plain.txt", true)] {
+            let f = Film.check(9, "$SITE$name", [], 4)
+            drive(mut f, 120_000)
+            if file { assert f.offer() is .Some(.File { .. }) } else { assert f.offer() == .Some(Offer.Page { title: "", links: [], no_yt_dlp: false, note: "" }) }
+        }
+        assert asked_pages(m) == 0 && transport.scripted.Script.seen().len() == 6
+    }
+}
+
+priv fn page_work(job: u64, urgency: Urgency) -> Waiting { Waiting { job, request: .LookUp { url: "https://h/$job", headers: [] }, urgency } }
+
+priv fn jobs_in(line: Line) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in line.waiting { out.push(w.job) }
+    out
+}
+
+test "a click goes before what nobody waits for, also when that runs" {
+    let line = Line {}
+    let stop = std.sync.Atomic.new(false)
+    let done: Vec<Finished> = []
+    for (job, urgency) in [(1u64, Urgency.Background), (2, .Background), (3, .Normal), (4, .Click), (5, .Click)] { line_add(mut line, page_work(job, urgency)) }
+    assert jobs_in(line) == [4, 5, 3, 1, 2]
+    line_hurry(mut line, stop, 2)
+    assert jobs_in(line) == [4, 5, 2, 3, 1]
+    line.waiting.clear()
+
+    line_add(mut line, page_work(1, .Background))
+    assert line_next(mut line, stop) is .Some(w) && w.job == 1
+    line_add(mut line, page_work(2, .Normal))
+    line_yield(mut line, stop)
+    assert !stop.load(.Acquire)
+    line_add(mut line, page_work(3, .Click))
+    line_yield(mut line, stop)
+    assert stop.load(.Acquire)
+    line_done(mut line, mut done, 1, .NotFound { error: .Stopped })
+    // It starts again later, and nobody heard of the stop.
+    assert done.is_empty() && jobs_in(line) == [3, 2, 1]
+    assert line_next(mut line, stop) is .Some(w) && w.job == 3 && !stop.load(.Acquire)
+    line_done(mut line, mut done, 3, .NotFound { error: .NotFound })
+    assert done.len() == 1
+
+    // The click is for the running one, so it goes on.
+    line.waiting.clear()
+    line_add(mut line, page_work(6, .Background))
+    let _ = line_next(mut line, stop)
+    line_hurry(mut line, stop, 6)
+    line_add(mut line, page_work(7, .Click))
+    line_yield(mut line, stop)
+    assert !stop.load(.Acquire)
+    // One that nobody wants any more does not come back.
+    line_done(mut line, mut done, 6, .NotFound { error: .NotFound })
+    line.waiting.clear()
+    line_add(mut line, page_work(8, .Background))
+    let _ = line_next(mut line, stop)
+    line_add(mut line, page_work(9, .Click))
+    line_yield(mut line, stop)
+    assert line_stop(mut line, 8)
+    line_done(mut line, mut done, 8, .NotFound { error: .Stopped })
+    assert jobs_in(line) == [9] && done.len() == 2
+}

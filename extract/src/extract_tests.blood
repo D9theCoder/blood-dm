@@ -272,10 +272,10 @@ test "the call of yt-dlp" {
     assert r == .Ok(parse_info(TEST_FILM)?)
     assert calls == [system.ProgramCall {
         path: "C:\\tools\\yt-dlp.exe"
-        args: ["-J", "--no-playlist", "--ignore-config", "--no-warnings", "--playlist-items", "1:2", "--", "https://page.example/watch?v=1&x=%20"]
+        args: ["-J", "--no-playlist", "--ignore-config", "--no-warnings", "--no-check-formats", "--socket-timeout", "15", "--playlist-items", "1:2", "--", "https://page.example/watch?v=1&x=%20"]
     }]
     let (_, through) = test_look("https://a.b/c", "socks5h://127.0.0.1:9050", [])
-    assert through[0].args.slice(4, 10) == ["--playlist-items", "1:2", "--proxy", "socks5h://127.0.0.1:9050", "--", "https://a.b/c"]
+    assert through[0].args.slice(7, 13) == ["--playlist-items", "1:2", "--proxy", "socks5h://127.0.0.1:9050", "--", "https://a.b/c"]
     for url in ["", "--exec=calc", "ytsearch:cats", "file:///C:/x", "ftp://a/b", "C:\\x.json", "page.example/x"] {
         let (bad, none) = test_look(url, "", [])
         assert bad is .Err(.Failed { .. }) && none.is_empty()

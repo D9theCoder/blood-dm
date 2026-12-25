@@ -14,6 +14,8 @@ priv struct Hunt {
     headers: Vec<engine.Header> = []
     title: str = ""
     links: Vec<webpage.Link> = []
+    /// The page plays something, so yt-dlp can know more about it.
+    plays: bool = false
     /// What the page plays and nobody has tried yet, the best last.
     left: Vec<webpage.Link> = []
     forwards: u32 = 0
@@ -30,17 +32,7 @@ priv struct Hunt {
 
 /// Whether the path of an address ends like a file, so that nobody has to ask the server what it is.
 pub fn is_file_link(url: str) -> bool {
-    let (stem, ending) = split_name(std.text.ascii_lower_str(engine.filename_from_url(url.trim()) ?? ""))
-    if stem.is_empty() { return false }
-    for known in [
-        "zip", "rar", "7z", "gz", "tgz", "bz2", "xz", "zst", "tar", "iso", "img", "dmg", "exe", "msi", "msix", "apk", "deb", "rpm", "appimage", "jar", "cab"
-        "pdf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "csv", "txt", "torrent", "bin"
-        "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "mpg", "mpeg", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus"
-        "jpg", "jpeg", "png", "gif", "webp", "svg", "psd", "m3u8", "mpd"
-    ] {
-        if ending == known { return true }
-    }
-    false
+    engine.file_kind(url.trim()).is_some()
 }
 
 /// Goes to a new address: a page of a video site to yt-dlp, everything else to its server.
@@ -48,6 +40,11 @@ priv fn visit(mut f: Film, now_ns: u64, url: str, headers: Vec<engine.Header>) n
     f.job.url = url.clone()
     f.job.headers = headers.clone()
     f.headers = headers.clone()
+    if f.strict {
+        // A login page can be in the place of a text, and only its first bytes tell the two apart.
+        load(mut f, now_ns, engine.is_text_name(url))
+        return
+    }
     if webpage.is_video_site(url) && !is_file_link(url) && f.hunt.asked.is_empty() { ask_site(mut f, now_ns) } else { load(mut f, now_ns, true) }
 }
 
@@ -71,6 +68,10 @@ priv fn load(mut f: Film, now_ns: u64, page: bool) {
 
 /// The start of a web page is here.
 priv fn on_page(mut f: Film, now_ns: u64, url: str, html: str) needs { transport.Transport, disk.Disk, Helper } {
+    if f.strict {
+        f.offer = .Some(.Page { title: "", links: [], no_yt_dlp: false, note: "" })
+        return
+    }
     let seen = webpage.scan(html, url)
     f.hunt.page = url.clone()
     // These went through every redirect.
@@ -79,6 +80,7 @@ priv fn on_page(mut f: Film, now_ns: u64, url: str, html: str) needs { transport
     for link in seen.links {
         if f.hunt.links.len() < MAX_FOUND_LINKS && !f.hunt.links.any({ l => l.url == link.url }) { f.hunt.links.push(link.clone()) }
     }
+    f.hunt.plays = seen.plays || says_video(url) || says_video(f.hunt.title)
     f.hunt.left = seen.media.clone()
     f.hunt.left.reverse()
     // A short address can lead to a video site.
@@ -149,13 +151,44 @@ priv fn try_next(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Dis
     f.job.url = f.hunt.page.clone()
     f.job.headers = f.hunt.headers.clone()
     let there = Helper.has_yt_dlp()
-    if there && f.hunt.asked.is_empty() {
+    // yt-dlp needs seconds to say that a list of files is no video.
+    let only_files = !f.hunt.plays && lists_files(f.hunt.links)
+    if there && f.hunt.asked.is_empty() && !only_files {
         f.hunt.asked.push(f.job.url.clone())
         ask_page(mut f, now_ns)
         return
     }
     f.offer = .Some(.Page { title: f.hunt.title.clone(), links: f.hunt.links.clone(), no_yt_dlp: !there, note: f.hunt.note.clone() })
 }
+
+/// Whether people come to a page for these files. One document alone can also be the terms of a video site.
+priv fn lists_files(links: Vec<webpage.Link>) -> bool {
+    let main: u64 = 0
+    for l in links {
+        if !webpage.is_main_file(l) { continue }
+        if !l.name.is_empty() || (engine.file_kind(l.url) is .Some(kind) && (kind == .Archive || kind == .Program)) { return true }
+        main += 1
+    }
+    main >= 2
+}
+
+/// Whether an address or a title has a word that only pages about videos have. A script can build the player there, and
+/// then nothing else says it.
+priv fn says_video(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let from: u64 = 0
+    if (try low.find("://")).ok() is .Some(at) { from = low.find_from("/", at + 3) ?? low.len() }
+    let start = from
+    for at in from..low.len() + 1 {
+        let inside = at < low.len() && ((low.byte(at) >= 'a' && low.byte(at) <= 'z') || low.byte(at) >= 128)
+        if inside { continue }
+        if VIDEO_WORDS.any({ w => w == low[start..at] }) { return true }
+        start = at + 1
+    }
+    false
+}
+
+priv const VIDEO_WORDS: [str; 18] = ["watch", "video", "videos", "episode", "episodes", "movie", "movies", "film", "films", "clip", "clips", "stream", "streams", "live", "embed", "player", "trailer", "tv"]
 
 /// What a browser sends for a player on `page`: cookies for the same origin only, and where the request comes from.
 priv fn player_headers(headers: Vec<engine.Header>, page: str, url: str) -> Vec<engine.Header> {
@@ -175,20 +208,12 @@ priv fn name_for(f: Film, url: str) -> str {
 /// The name that the server gives, else the one in the address, else the title of the page.
 priv fn file_name_for(f: Film, head: transport.Head, url: str, kind: str) -> str {
     let disposition = header(head, "content-disposition")
-    let name = engine.choose_filename(disposition, url)
+    let name = engine.answer_filename(disposition, f.job.url, url, kind)
     let says = disposition is .Some(d) && engine.filename_from_disposition(d).is_some()
     if says || f.hunt.title.is_empty() { return name }
-    let (stem, own) = split_name(engine.filename_from_url(url) ?? "")
+    let (stem, _) = split_name(name)
     let title = clean_name(f.hunt.title)
     if title.is_empty() || !says_nothing(stem) { return name }
-    let ending = if is_file_link("https://x/a.$own") { own } else {
-        match kind[..kind.find(";") ?? kind.len()].trim() {
-            "video/mp4" => "mp4"
-            "video/webm" => "webm"
-            "audio/mpeg" => "mp3"
-            "audio/mp4" => "m4a"
-            _ => ""
-        }
-    }
+    let ending = engine.file_ending(name)
     if ending.is_empty() { title } else { "$title.$ending" }
 }

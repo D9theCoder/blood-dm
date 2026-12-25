@@ -32,6 +32,17 @@ priv fn private_folder(data: str) -> str { if data.is_empty() { "" } else { std.
 /// Deletes cookies that a crash left. Call it before the first look.
 pub fn clear_private(data: str) needs { std.sys.Fs } { if !data.is_empty() { extract.clear_jars(private_folder(data)) } }
 
+/// Who waits for a look at a web page.
+@derive(Copy, Eq, Show)
+pub enum Urgency {
+    /// Nobody clicked for it. It gives its place up for a click.
+    Background
+    /// A download that goes on.
+    Normal
+    /// The user looks at the answer.
+    Click
+}
+
 /// Work that takes too long for the loop of the queue: `ffmpeg.exe`, `yt-dlp.exe`, the hashes of files
 /// and archives.
 /// `job` is a number that the caller chooses. Each job ends with one `answer` or with `stop`.
@@ -43,7 +54,9 @@ pub service Helper {
     /// `order.ffmpeg` may be empty.
     fn join(job: u64, order: remux.Order) -> ();
     /// `headers` are those that the server of `url` may see.
-    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> ();
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>, urgency: Urgency) -> ();
+    /// The user has clicked for a look that was not urgent before.
+    fn hurry(job: u64) -> ();
     /// The SHA-256 of a file.
     fn hash(job: u64, path: str) -> ();
     /// Takes the programs out of an archive, see `kit.unpack`.

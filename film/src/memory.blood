@@ -19,6 +19,8 @@ pub struct Memory {
     pub pages: Vec<str> = []
     /// The headers of each entry in `pages`.
     pub page_headers: Vec<Vec<engine.Header>> = []
+    pub urgencies: Vec<Urgency> = []
+    pub hurried: Vec<u64> = []
     pub unpacked: Vec<str> = []
     /// With this, an unpacked archive makes ffmpeg appear, and yt-dlp with this answer.
     pub grows: Option<Answer> = .None
@@ -41,13 +43,15 @@ pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.
             s.open.push((job, s.delay, .Join))
         })
     }
-    fn look_up(job: u64, url: str, headers: Vec<engine.Header>) -> () {
+    fn look_up(job: u64, url: str, headers: Vec<engine.Header>, urgency: Urgency) -> () {
         m.with({ mut s =>
+            s.urgencies.push(urgency)
             s.pages.push(url.clone())
             s.page_headers.push(headers.clone())
             s.open.push((job, s.delay, .Page))
         })
     }
+    fn hurry(job: u64) -> () { m.with({ mut s => s.hurried.push(job) }) }
     fn hash(job: u64, path: str) -> () {
         m.with({ mut s =>
             s.hashes.push(path.clone())
@@ -95,7 +99,8 @@ pub layer Helper.Without: Helper {
     fn has_ffmpeg() -> bool { false }
     fn has_yt_dlp() -> bool { false }
     fn join(_job: u64, _order: remux.Order) -> () { }
-    fn look_up(_job: u64, _url: str, _headers: Vec<engine.Header>) -> () { }
+    fn look_up(_job: u64, _url: str, _headers: Vec<engine.Header>, _urgency: Urgency) -> () { }
+    fn hurry(_job: u64) -> () { }
     fn hash(_job: u64, _path: str) -> () { }
     fn unpack(_job: u64, _archive: str, _out: str) -> () { }
     fn progress(_job: u64) -> u64 { 0 }

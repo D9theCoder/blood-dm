@@ -6,7 +6,7 @@ priv const LANE_BITS: u64 = 32
 /// Bytes of a name that comes from a page title. Windows allows 255 UTF-16 units, with the endings.
 priv const MAX_NAME: u64 = 150
 /// How often a running program is asked for its answer.
-priv const ASK_NS: u64 = 100_000_000
+priv const ASK_NS: u64 = 25_000_000
 /// How often yt-dlp is asked for new addresses while hardly anything arrives, and how much longer each wait is.
 priv const MAX_REFUSALS: u32 = 5
 priv const REFUSAL_WAIT_NS: u64 = 2_000_000_000
@@ -38,6 +38,9 @@ pub struct Film {
     priv job: Job
     /// Only finds out what the address offers.
     priv look: bool
+    /// A look at one address only, without the pages around it.
+    priv strict: bool = false
+    priv urgency: Urgency = .Normal
     priv hunt: Hunt = Hunt {}
     priv workers: engine.ConcurrencyOptions
     priv lane: u32
@@ -77,6 +80,22 @@ pub fn Film.look(id: u64, url: str, headers: Vec<engine.Header>, lane: u32) -> F
     let f = Film.new(Job { id, url: target, headers: own, dir: "", plan: Plan {} }, engine.ConcurrencyOptions {}, lane)
     f.look = true
     f
+}
+
+/// Finds out whether an address gives a file by itself, and never asks yt-dlp. A web page is offered as one that shows
+/// nothing.
+pub fn Film.check(id: u64, url: str, headers: Vec<engine.Header>, lane: u32) -> Film {
+    let f = Film.new(Job { id, url: url.clone(), headers: headers.clone(), dir: "", plan: Plan {} }, engine.ConcurrencyOptions {}, lane)
+    f.look = true
+    f.strict = true
+    f
+}
+
+/// Who waits for the answer. A look that is not urgent can become it, but not the other way round.
+pub fn Film.wait_as(mut f: Film, urgency: Urgency) needs { Helper } {
+    if f.urgency == .Click { return }
+    f.urgency = urgency
+    if urgency == .Click && f.stage == .Asking && !f.asks_again && f.end.is_none() && f.offer.is_none() { Helper.hurry(f.job.id) }
 }
 
 pub fn Film.owns(f: Film, id: u64) -> bool { id >> LANE_BITS == f.lane.to_u64() }
@@ -273,7 +292,7 @@ priv fn ask_page(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Dis
     }
     f.stage = .Asking
     f.next_ask_ns = now_ns
-    Helper.look_up(f.job.id, f.job.url, f.job.headers)
+    Helper.look_up(f.job.id, f.job.url, f.job.headers, f.urgency)
 }
 
 priv fn on_answer(mut f: Film, now_ns: u64, move answer: Answer) needs { transport.Transport, disk.Disk, Helper } {
@@ -393,12 +412,18 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
 priv fn on_other(mut f: Film, now_ns: u64, url: str, head: transport.Head)
     needs { transport.Transport, disk.Disk, Helper } {
     let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "").trim()
+    if f.strict && fetch_is_page(head) && !engine.is_text_name(f.job.url) {
+        f.offer = .Some(.Page { title: "", links: [], no_yt_dlp: false, note: "" })
+        return
+    }
     // A player address that answers with text sends an error or an advertisement.
-    if !f.look || (f.hunt.trying && (kind.starts_with("text/") || kind.starts_with("application/json") || kind.starts_with("application/xhtml"))) {
+    if !f.look || (f.hunt.trying && !engine.is_attachment(header(head, "content-disposition") ?? "") && (kind.starts_with("text/") || kind.starts_with("application/json") || kind.starts_with("application/xhtml"))) {
         give_up(mut f, now_ns, .Failed { reason: "the server sent no list of video parts" })
         return
     }
-    let size = (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok()
+    // The length of a packed answer is not the one of the file.
+    let packed = std.text.ascii_lower_str(header(head, "content-encoding") ?? "").trim()
+    let size: Option<u64> = if packed.is_empty() || packed == "identity" { (try std.num.parse_u64((header(head, "content-length") ?? "").trim())).ok() } else { .None }
     f.offer = .Some(.File { url: f.job.url.clone(), name: file_name_for(f, head, url, kind), size })
 }
 

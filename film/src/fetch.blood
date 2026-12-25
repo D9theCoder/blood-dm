@@ -6,6 +6,8 @@ priv const MAX_TRIES: u32 = 4
 priv const STALL_NS: u64 = 15_000_000_000
 /// The largest manifest or playlist that is read.
 priv const MAX_TEXT: u64 = 33_554_432
+/// So many bytes tell a text from a web page.
+priv const TEXT_START: u64 = 1024
 priv const HLS_START: str = "#EXTM3U"
 
 /// What a `Fetch` found.
@@ -168,8 +170,7 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
 }
 
 priv fn fetch_is_page(head: transport.Head) -> bool {
-    let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "").trim()
-    kind.starts_with("text/html") || kind.starts_with("application/xhtml+xml")
+    engine.is_web_page(header(head, "content-type") ?? "", header(head, "content-disposition") ?? "")
 }
 
 /// The server or the address says that this is a manifest.
@@ -184,7 +185,7 @@ priv fn fetch_is_manifest(url: str, head: transport.Head) -> bool {
 /// Some servers call every playlist plain text or unknown bytes.
 priv fn fetch_can_be_manifest(head: transport.Head) -> bool {
     let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
-    if (header(head, "content-disposition") ?? "").trim().starts_with("attachment") { return false }
+    if engine.is_attachment(header(head, "content-disposition") ?? "") { return false }
     let size = (try std.num.parse_u64((header(head, "content-length") ?? "0").trim())).ok() ?? 0
     size <= MAX_TEXT && (kind.is_empty() || kind.starts_with("text/plain") || kind.contains("octet-stream"))
 }
@@ -200,7 +201,8 @@ priv fn fetch_body(mut f: Fetch, data: [u8]) needs { transport.Transport } {
     if f.html {
         // The rest of a page is not worth its bytes, and some pages never end.
         f.body.push_bytes(data[..std.num.min(data.len(), webpage.MAX_PREFIX - f.body.len())])
-        if f.body.len() >= webpage.MAX_PREFIX { fetch_page_done(mut f) }
+        let is_text = f.body.len() >= TEXT_START && engine.is_text_name(f.url) && !engine.begins_like_page(f.body.view_of())
+        if is_text || f.body.len() >= webpage.MAX_PREFIX { fetch_page_done(mut f) }
         return
     }
     f.body.push_bytes(data)
@@ -218,6 +220,11 @@ priv fn fetch_body(mut f: Fetch, data: [u8]) needs { transport.Transport } {
 }
 
 priv fn fetch_page_done(mut f: Fetch) needs { transport.Transport } {
+    // Some servers call every text a web page.
+    if engine.is_text_name(f.url) && !engine.begins_like_page(f.body.view_of()) {
+        fetch_other(mut f)
+        return
+    }
     fetch_stop(mut f)
     f.end = .Some(.Page { url: f.url.clone(), html: std.text.from_utf8_lossy(f.body.view_of()) })
     f.body.clear()

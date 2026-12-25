@@ -40,6 +40,8 @@ pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir:
     if webpage.is_playlist(page) { fail .Playlist }
     let plain: Vec<str> = [
         "-J", "--no-playlist", "--ignore-config", "--no-warnings",
+        // Asking the server for each format needs seconds, and none of them goes away without it.
+        "--no-check-formats", "--socket-timeout", "15",
         // A channel can have thousands of films. Two are enough to see that it is not one film.
         "--playlist-items", "1:2",
     ]
