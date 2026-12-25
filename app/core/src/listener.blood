@@ -11,6 +11,9 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
     fn probe(h: ipc.Handoff) -> Option<ipc.Probe> {
         if ask(mail, bells, .Probe { what: addition(h), title: h.title.clone() }, ANSWER_NS) is .Probe { found } { .Some(found) } else { .None }
     }
+    fn take_over(_t: ipc.Takeover) -> u64 { 0 }
+    fn handoff(_id: u64) -> Option<ipc.HandoffState> { .None }
+    fn drop_handoff(_id: u64) -> bool { false }
     fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }
     fn state(id: u64) -> Option<ipc.State> {
         let known = known_id(id)?

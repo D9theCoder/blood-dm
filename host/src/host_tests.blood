@@ -50,6 +50,9 @@ priv layer TestInbox: ipc.Inbox {
     fn refreshed(_id: u64, _h: ipc.Handoff) -> bool { false }
     fn settings() -> Option<ipc.BrowserSettings> { .None }
     fn sync_settings(_theirs: ipc.BrowserSettings) -> Option<ipc.BrowserSettings> { .None }
+    fn take_over(_t: ipc.Takeover) -> u64 { 0 }
+    fn handoff(_id: u64) -> Option<ipc.HandoffState> { .None }
+    fn drop_handoff(_id: u64) -> bool { false }
 }
 
 priv fn test_install(data: str, port: u16) needs { ipc.Vault } fails { ipc.VaultError } {

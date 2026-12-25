@@ -21,6 +21,36 @@ pub struct Handoff {
     pub format_id: str = ""
     /// What the browser calls the video.
     pub title: str = ""
+    /// Nobody clicked for this question, so it never delays one of a click.
+    pub background: bool = false
+}
+
+/// A download that the browser has begun, and that the app takes over when its link gives the file here too.
+@derive(Eq, Show)
+pub struct Takeover {
+    /// What the browser asked for first. It can be resolved again after the last address has expired.
+    pub url: str
+    pub page_url: str = ""
+    pub file_name: Option<str> = .None
+    /// Those of the request to `url`.
+    pub headers: Vec<engine.Header> = []
+    /// Where the browser got the file. Empty when it is `url`.
+    pub final_url: str = ""
+    pub final_headers: Vec<engine.Header> = []
+    /// Empty when the browser does not know it.
+    pub mime: str = ""
+    pub size_bytes: Option<u64> = .None
+}
+
+/// Who has a download that the browser has begun.
+@derive(Copy, Eq, Show)
+pub enum HandoffState {
+    /// The app still looks at the link.
+    Waiting
+    /// The app. The browser ends its own transfer.
+    Taken
+    /// The browser goes on, because the link does not give the app the file.
+    Refused
 }
 
 /// One thing that the user can download from a page or a playlist.
@@ -43,13 +73,29 @@ pub struct Quality {
     pub title: str
 }
 
+/// A file that a page links to.
+@derive(Eq, Show, std.Json)
+pub struct File {
+    pub url: str
+    pub name: str
+    /// Lower case, without a dot. Empty when nobody knows it.
+    pub ext: str
+    /// One of the kinds of `Probe`, without `page`.
+    pub kind: str
+    pub size_bytes: Option<u64>
+}
+
 /// What is behind an address, for the menu of the extension.
 @derive(Eq, Show, std.Json)
 pub struct Probe {
-    /// `working`: ask again soon. `ready`, `needs_tool` or `error`.
+    /// `working`: ask again soon. `ready`, `empty`, `needs_tool` or `error`.
     pub status: str
     pub title: str = ""
+    /// `video`, `audio`, `image`, `archive`, `program`, `document`, `file` or `page`. Empty while nobody knows.
+    pub kind: str = ""
     pub qualities: Vec<Quality> = []
+    /// What a page links to.
+    pub files: Vec<File> = []
     /// The programs that blood-dm has to install first. With `ready`: for more qualities.
     pub needs_tool: str = ""
     /// Why there is nothing, in words for the user.
@@ -109,6 +155,12 @@ pub service Inbox {
     /// The browser keeps an unfinished download after all, so ours goes away with its parts. `false`: unknown id, or
     /// complete.
     fn give_back(id: u64) -> bool;
+    /// Looks at a download of the browser, and asks the user about it when its link works. Returns the number of the
+    /// handoff, which is not the id of a download. 0: the app cannot take it now.
+    fn take_over(t: Takeover) -> u64;
+    fn handoff(id: u64) -> Option<HandoffState>;
+    /// The browser keeps the download after all. `false`: unknown id, or complete.
+    fn drop_handoff(id: u64) -> bool;
     fn refreshes() -> Vec<Refresh>;
     /// `false`: unknown id.
     fn refreshed(id: u64, h: Handoff) -> bool;

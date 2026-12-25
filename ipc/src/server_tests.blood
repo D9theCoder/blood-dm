@@ -9,12 +9,14 @@ priv const TEST_SECOND_NS: u64 = 1_000_000_000
 priv struct TestLog {
     added: Vec<Handoff> = []
     refreshed: Vec<Handoff> = []
+    taken: Vec<Takeover> = []
     calls: u64 = 0
 }
 
 /// What reached the inbox.
 priv service TestProbe {
     fn change(refresh: Option<u64>, h: Handoff) -> u64;
+    fn take(t: Takeover) -> u64;
     fn look() -> ();
     fn log() -> TestLog;
 }
@@ -32,6 +34,13 @@ priv layer TestMemory: TestProbe {
                 l.added.push(h.clone())
                 40 + l.added.len()
             }
+        })
+    }
+    fn take(t: Takeover) -> u64 {
+        std.sync.Mutex.with(store, { mut l =>
+            l.calls += 1
+            l.taken.push(t.clone())
+            if t.url.ends_with("/busy") { 0 } else { 6 + l.taken.len() }
         })
     }
     fn look() -> () { std.sync.Mutex.with(store, { mut l => l.calls += 1 }) }
@@ -71,6 +80,20 @@ priv layer TestInbox: Inbox needs { TestProbe } {
     fn give_back(id: u64) -> bool {
         TestProbe.look()
         id == 5
+    }
+    fn take_over(t: Takeover) -> u64 { TestProbe.take(t) }
+    fn handoff(id: u64) -> Option<HandoffState> {
+        TestProbe.look()
+        match id {
+            1 => .Some(.Waiting)
+            2 => .Some(.Taken)
+            3 => .Some(.Refused)
+            _ => .None
+        }
+    }
+    fn drop_handoff(id: u64) -> bool {
+        TestProbe.look()
+        id == 2
     }
     fn refreshes() -> Vec<Refresh> {
         TestProbe.look()
@@ -234,6 +257,18 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("probe from another host", "421", test_request("POST /v1/probe", "Host: evil.example\r\n$auth$json$sized", TEST_BODY)),
         test_case("probe from a web page", "403", test_request("POST /v1/probe", "${good}Origin: https://evil.example\r\n$json$sized", TEST_BODY)),
         test_case("probe of a file url", "400", test_post("/v1/probe", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"headers\":[]}")),
+        test_case("put on handoffs", "405", test_request("PUT /v1/handoffs", "$good$json$sized", TEST_BODY)),
+        test_case("get on handoffs", "405", test_request("GET /v1/handoffs", good, "")),
+        test_case("post on one handoff", "405", test_request("POST /v1/handoffs/1", "$good$json$sized", TEST_BODY)),
+        test_case("handoff id that is no number", "404", test_request("GET /v1/handoffs/a", good, "")),
+        test_case("handoff without token", "401", test_request("POST /v1/handoffs", "$host$json$sized", TEST_BODY)),
+        test_case("handoff state without token", "401", test_request("GET /v1/handoffs/1", host, "")),
+        test_case("handoff from another host", "421", test_request("DELETE /v1/handoffs/1", "Host: evil.example\r\n$auth", "")),
+        test_case("handoff from a web page", "403", test_request("POST /v1/handoffs", "${good}Origin: https://evil.example\r\n$json$sized", TEST_BODY)),
+        test_case("handoff of a file url", "400", test_post("/v1/handoffs", port, "{\"url\":\"file:///C:/a\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null}")),
+        test_case("handoff that ends at a file url", "400", test_post("/v1/handoffs", port, "{\"url\":\"https://a.example/f\",\"final_url\":\"file:///C:/a\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null}")),
+        test_case("handoff of a negative size", "400", test_post("/v1/handoffs", port, "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":-1}")),
+        test_case("handoff with a line break in a last header", "400", test_post("/v1/handoffs", port, "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null,\"final_headers\":[{\"name\":\"Cookie\",\"value\":\"a\\nb\"}]}")),
         test_case("post on a get route", "405", test_request("POST /v1/refreshes", "$good$json$sized", TEST_BODY)),
         test_case("delete", "405", test_request("DELETE /v1/refreshes/7", good, "")),
         test_case("post on one download", "405", test_request("POST /v1/downloads/5", "$good$json$sized", TEST_BODY)),
@@ -451,6 +486,46 @@ test "the browser can ask for one download and take it back, and a busy app says
     }
 }
 
+test "a browser download is taken over, asked about and dropped by its own number" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let head = "Host: 127.0.0.1:$port\r\n${test_auth()}"
+            let own = "[{\"name\":\"Range\",\"value\":\"x\"},{\"name\":\"Cookie\",\"value\":\"a=b\"}]"
+            let body = "{\"url\":\"https://a.example/get?id=1\",\"page_url\":\"about:blank\",\"file_name\":\"../a:b.zip\",\"headers\":$own,\"final_url\":\"https://cdn.example/x\",\"final_headers\":$own,\"mime\":\"${"m".repeat(500)}\",\"size_bytes\":1234}"
+            let made = test_ask(port, test_post("/v1/handoffs", port, body))
+            let small = "{\"url\":\"https://a.example/busy\",\"page_url\":\"\",\"file_name\":null,\"headers\":[],\"final_url\":\"\",\"final_headers\":[],\"mime\":\"\",\"size_bytes\":null}"
+            let busy = test_ask(port, test_post("/v1/handoffs", port, small))
+            let states: Vec<str> = []
+            for id in 1..5 {
+                let answer = test_ask(port, test_request("GET /v1/handoffs/$id", head, ""))
+                states.push("${test_status(answer)} ${answer[(answer.find("\r\n\r\n") ?? 0) + 4..]}")
+            }
+            let gone = test_ask(port, test_request("DELETE /v1/handoffs/2", head, ""))
+            let unknown = test_ask(port, test_request("DELETE /v1/handoffs/9", head, ""))
+            let wrong = test_ask(port, test_request("DELETE /v1/handoffs", head, ""))
+            let quiet = test_ask(port, test_post("/v1/probe", port, "{\"url\":\"https://a.example/p\",\"page_url\":\"\",\"background\":true}"))
+            stop.store(true, .Release)
+            server.join()?
+            assert test_status(made) == "201" && made.ends_with("\r\n\r\n{\"id\":7}") && test_status(busy) == "503"
+            assert states == ["200 {\"state\":\"waiting\"}", "200 {\"state\":\"taken\"}", "200 {\"state\":\"refused\"}", "404 "]
+            assert test_status(gone) == "204" && test_status(unknown) == "404" && test_status(quiet) == "200"
+            assert test_status(wrong) == "405" && wrong.contains("\r\nAllow: POST\r\n")
+            let l = TestProbe.log()
+            let cookie: Vec<engine.Header> = [engine.Header { name: "Cookie", value: "a=b" }]
+            assert l.taken[0] == Takeover {
+                url: "https://a.example/get?id=1", file_name: .Some(engine.sanitize_filename("../a:b.zip")), headers: cookie.clone()
+                final_url: "https://cdn.example/x", final_headers: cookie, mime: "m".repeat(200), size_bytes: .Some(1234)
+            }
+            assert l.taken[1] == Takeover { url: "https://a.example/busy" } && l.added[0].background
+        }
+    }
+}
+
 test "a page goes to the dialog of the app, and a busy app says so" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
         let stop = std.sync.Atomic.new(false)
@@ -495,7 +570,7 @@ test "the browser asks about qualities and downloads one, with or without the wi
             let title = "A \\\"film\\\""
             let quality = "{\"id\":\"0\",\"label\":\"1080p\",\"height\":1080,\"ext\":\"mp4\",\"size_bytes\":5,\"format_id\":\"v-1\",\"url\":\"https://a.example/m.mpd\",\"is_audio\":false,\"title\":\"$title\"}"
             assert test_status(found) == "200"
-            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"qualities\":[$quality],\"needs_tool\":\"\",\"error\":\"\"}")
+            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"kind\":\"\",\"qualities\":[$quality],\"files\":[],\"needs_tool\":\"\",\"error\":\"\"}")
             assert test_status(not_now) == "503" && test_status(started) == "201" && test_status(gone) == "409"
             assert test_status(shown) == "204" && test_status(waits) == "204" && test_status(long) == "400"
             let l = TestProbe.log()
