@@ -55,10 +55,14 @@ test "filename length limit keeps the extension and whole characters" {
     let longest = ".${"x".repeat(15)}"
     assert sanitize_filename("${"a".repeat(300)}$longest") == "${"a".repeat(224)}$longest"
     assert sanitize_filename("${"a".repeat(300)}.${"x".repeat(16)}") == exact
-    assert sanitize_filename("${"a".repeat(239)}😀") == "a".repeat(239)
-    assert sanitize_filename("${"a".repeat(238)}😀") == "${"a".repeat(238)}😀"
-    assert sanitize_filename("${"😀".repeat(200)}.mp4") == "${"😀".repeat(118)}.mp4"
-    assert sanitize_filename("${"é".repeat(300)}.mp4") == "${"é".repeat(236)}.mp4"
+    // Windows counts UTF-16 code units, and Linux counts bytes.
+    let windows = std.os.target() is .Windows
+    let face: u64 = if windows { 2 } else { 4 }
+    assert sanitize_filename("${"a".repeat(241 - face)}😀") == "a".repeat(241 - face)
+    assert sanitize_filename("${"a".repeat(240 - face)}😀") == "${"a".repeat(240 - face)}😀"
+    assert sanitize_filename("${"😀".repeat(200)}.mp4") == "${"😀".repeat(236 / face)}.mp4"
+    assert sanitize_filename("${"é".repeat(300)}.mp4") == "${"é".repeat(if windows { 236 } else { 118 })}.mp4"
+    assert sanitize_filename("${"字".repeat(300)}.mp4") == "${"字".repeat(if windows { 236 } else { 78 })}.mp4"
     assert sanitize_filename("${"a".repeat(239)} b${"c".repeat(50)}") == "a".repeat(239)
     assert sanitize_filename("${".".repeat(300)}${"y".repeat(20)}") == "download"
     let padded = sanitize_filename("CON${" ".repeat(300)}x.txt")
@@ -171,7 +175,8 @@ test "filename numbering goes before the extension and stays in the limit" {
     for c in cases { std.test.assert_eq(c.0, numbered_filename(c.0, c.1), c.2) }
     let long = numbered_filename("${"a".repeat(233)}.tar.gz", std.u64.MAX)
     assert fname_units(long) == 240 && long.ends_with("a (18446744073709551615).tar.gz")
-    assert numbered_filename("${"😀".repeat(120)}", 1) == "${"😀".repeat(118)} (1)"
+    let faces: u64 = if std.os.target() is .Windows { 120 } else { 60 }
+    assert numbered_filename("${"😀".repeat(faces)}", 1) == "${"😀".repeat(faces - if faces == 120 { 2 } else { 1 })} (1)"
 }
 
 priv fn fname_random(mut t: std.Tape) -> str {
