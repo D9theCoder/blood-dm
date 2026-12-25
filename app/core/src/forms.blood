@@ -100,7 +100,7 @@ priv fn add_form(m: Model, p: Palette, most: f32, move close: Msg, mut v: ui.Vie
     }
 }
 
-/// A folder to type or to choose in the dialog of Windows.
+/// A folder to type or to choose in the dialog of the system.
 priv fn folder_field(p: Palette, mut v: ui.View<Msg>, key: str, text: str, place: Place, move enter: Msg) {
     let spec = field_spec(p, mut v, .Fill, text, false)
     v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -216,8 +216,8 @@ priv fn setting_words(row: u64) -> (str, str) {
         3 => ("At most", "Number")
         4 => ("Proxy server", "No proxy")
         5 => ("Extra header", "Name: value")
-        6 => ("Place of ffmpeg.exe", "blood-dm looks for it itself")
-        7 => ("Place of yt-dlp.exe", "blood-dm looks for it itself")
+        6 => (here("Place of ffmpeg.exe", "Place of ffmpeg"), "blood-dm looks for it itself")
+        7 => (here("Place of yt-dlp.exe", "Place of yt-dlp"), "blood-dm looks for it itself")
         SMALLEST_ROW => ("Leave files smaller than, in MB", "0")
         NOT_FROM_ROW => ("Never take files from", "example.com, example.org")
         CONCURRENT_ROW => ("Downloads at the same time", "3")
