@@ -1,6 +1,6 @@
 # Install blood-dm
 
-You need 64-bit Windows 10 or 11.
+You need 64-bit Windows 10 or 11 and a CPU with AVX2 support.
 
 ## Desktop app
 
