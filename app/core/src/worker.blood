@@ -225,7 +225,7 @@ priv fn without_stroke(dir: str) -> str {
 priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
         .Probe { what, title } => {
-            let offer = w.q.probe(w.now, what.url, what.headers, what.page_url)
+            let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, false)
             .Probe { found: probe_answer(offer, w.q.tools(), title) }
         }
         .Add { what, format } if !format.is_empty() => {

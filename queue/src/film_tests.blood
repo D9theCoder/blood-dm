@@ -296,7 +296,7 @@ test "a file from a page is loaded with what its server may see" {
 priv fn test_probe(mut q: Queue, mut s: store.Store, url: str, headers: Vec<engine.Header>) -> Option<film.Offer>
     needs { Services } fails { bsqlite.Error } {
     for _ in 0..200 {
-        let known = q.probe(q.now_ns, url, headers, "")
+        let known = q.probe(q.now_ns, url, headers, "", false)
         if known.is_some() { return known }
         test_step(mut q, mut s, 50)?
     }
@@ -319,7 +319,7 @@ test "the browser gets an answer that the window does not see, and downloads fro
 
         // Asked again, it is known at once.
         let requests = transport.scripted.Script.seen().len()
-        assert q.probe(q.now_ns, "https://site.example/watch", headers, "").is_some()
+        assert q.probe(q.now_ns, "https://site.example/watch", headers, "", false).is_some()
         assert transport.scripted.Script.seen().len() == requests && q.probes.len() == 1
         for url in ["https://site.example/watch", "https://cdn.example/a.mp4"] {
             let .Some(answer) = q.probed(url) else {
@@ -356,7 +356,7 @@ test "only a few questions of the browser wait, and those that nobody waits for 
         let s = store.Store.open(DB)?
         defer store.Store.close(move s)
         let q = Queue.load(mut s)?
-        for i in 0..MAX_PROBES + 1 { assert q.probe(q.now_ns, "$WATCH$i", [], "").is_none() }
+        for i in 0..MAX_PROBES + 1 { assert q.probe(q.now_ns, "$WATCH$i", [], "", true).is_none() }
         assert q.probes.len() == MAX_PROBES && m.with({ mut l => l.stopped.len() }) == 1
         test_step(mut q, mut s, 50)?
         assert !q.idle()
@@ -364,10 +364,84 @@ test "only a few questions of the browser wait, and those that nobody waits for 
         let until = q.now_ns + PROBE_WAITS_NS + SECOND
         while q.now_ns < until {
             test_step(mut q, mut s, 1000)?
-            let _ = q.probe(q.now_ns, last, [], "")
+            let _ = q.probe(q.now_ns, last, [], "", true)
         }
         assert q.probes.len() == 1 && q.probes[0].question.url == last
         q.shutdown(mut s)?
         assert q.probes.is_empty() && m.with({ mut l => l.stopped.len() }) == MAX_PROBES + 1
+    }
+}
+
+test "a question of a click never waits for one that nobody clicked for" {
+    let hosts = test_no_hosts()
+    let memory = test_memory("")
+    memory.page = .Some(.NotFound { error: .NotFound })
+    memory.delay = 100_000
+    let m = std.sync.Mutex.new(memory)
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        test_text("https://cdn.example/a.zip", "application/zip", "zip")
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        assert !q.asking()
+        assert test_probe(mut q, mut s, "https://cdn.example/a.zip", [])? is .Some(.File { .. })
+        assert !q.asking() && q.probe(q.now_ns, "https://cdn.example/a.zip#top", [], "", true).is_some()
+        assert q.probe(q.now_ns, "${WATCH}bg", [], "", true).is_none() && q.asking()
+        for i in 2..MAX_PROBES { assert q.probe(q.now_ns, "$WATCH$i", [], "", false).is_none() }
+        assert q.probes.len() == MAX_PROBES
+        // The answer goes first, then the question that nobody clicked for.
+        for url in ["${WATCH}x", "${WATCH}y"] { assert q.probe(q.now_ns, url, [], "", false).is_none() }
+        assert q.probes.len() == MAX_PROBES && q.probes[0].question.url == "${WATCH}2"
+        // Now every place has a click, and nobody loses it.
+        for background in [false, true] {
+            assert q.probe(q.now_ns, "${WATCH}z", [], "", background).is_none()
+            assert q.probes.len() == MAX_PROBES && !q.probes.any({ p => p.question.url.ends_with("z") })
+        }
+        // A click on an open question of the background raises that one.
+        drop_probe(mut q, 0)
+        assert q.probe(q.now_ns, "${WATCH}late", [], "", true).is_none()
+        test_step(mut q, mut s, 50)?
+        assert q.probe(q.now_ns, "${WATCH}late", [], "", false).is_none()
+        assert q.probes.len() == MAX_PROBES && m.with({ mut l => l.hurried.len() }) == 1
+        assert m.with({ mut l => l.urgencies.count({ u => u == .Background }) }) == 2
+        q.shutdown(mut s)?
+    }
+}
+
+test "a link of the browser is checked without yt-dlp, and its answer is no menu" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        test_text("https://site.example/get", "application/zip", "zip")
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let found: Option<film.Offer> = .None
+        for _ in 0..100 {
+            found = q.verify(q.now_ns, "https://site.example/get", [], "")
+            if found.is_some() { break }
+            assert q.probed("https://site.example/get").is_none()
+            test_step(mut q, mut s, 50)?
+        }
+        assert found == .Some(.File { url: "https://site.example/get", name: "get.zip", size: .Some(3) }) && q.probes.is_empty()
+        assert q.verify(q.now_ns, "https://site.example/get", [], "").is_none() && q.probes.len() == 1
+        q.forget_verify("https://site.example/get")
+        assert q.probes.is_empty()
+
+        // One for later waits for the user, also after a restart.
+        let id = q.add(mut s, 0, Addition { url: "https://site.example/get", dir: DIR, paused: true })?
+        for _ in 0..5 { test_step(mut q, mut s, 50)? }
+        assert test_item(q, id)?.status == .Paused && !q.busy()
+        q.shutdown(mut s)?
+        let again = Queue.load(mut s)?
+        assert test_item(again, id)?.status == .Paused
+        again.order(mut s, 0, .Resume { id })?
+        test_drain(mut again, mut s)?
+        assert test_item(again, id)?.status == .Complete
+        again.shutdown(mut s)?
     }
 }

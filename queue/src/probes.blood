@@ -1,7 +1,7 @@
 namespace queue
 
 /// How many addresses the browser may ask about at the same time.
-priv const MAX_PROBES: u64 = 4
+priv const MAX_PROBES: u64 = 12
 /// The browser asks again and again until it has the answer. When it stops, its page or menu is closed.
 priv const PROBE_WAITS_NS: u64 = 20_000_000_000
 /// Later the addresses inside of an answer can be too old.
@@ -10,6 +10,10 @@ priv const PROBE_KEEP_NS: u64 = 600_000_000_000
 /// A question of the browser. The window never sees it.
 priv struct Probe {
     priv question: Question
+    /// Nobody clicked for it.
+    priv background: bool = false
+    /// From `Queue.verify`.
+    priv strict: bool = false
     priv begun_ns: u64
     priv asked_ns: u64
 }
@@ -23,22 +27,62 @@ pub struct Probed {
 }
 
 /// What is behind an address, for the browser. `.None` while nobody knows: the same question later has the answer. An
-/// answer with nothing to download counts once, so that a new question tries again.
-pub fn Queue.probe(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Option<film.Offer> needs { Services } {
-    let at = probe_of(q, url) ?? {
-        if q.probes.len() >= MAX_PROBES { drop_probe(mut q, 0) }
-        q.probes.push(Probe { question: begin_question(mut q, now_ns, url, headers, page_url), begun_ns: now_ns, asked_ns: now_ns })
+/// answer with nothing to download counts once, so that a new question tries again. `background`: nobody clicked for it, so
+/// it never takes the place of a question that somebody did click for.
+pub fn Queue.probe(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, background: bool) -> Option<film.Offer> needs { Services } {
+    let at = probe_of(q, url, false) ?? {
+        if !make_room(mut q) { return .None }
+        let look = begin_question(mut q, now_ns, url, headers, page_url, false, if background { .Background } else { .Click })
+        q.probes.push(Probe { question: move look, background, begun_ns: now_ns, asked_ns: now_ns })
         q.probes.len() - 1
     }
     q.probes[at].asked_ns = now_ns
+    if !background && q.probes[at].background {
+        q.probes[at].background = false
+        q.probes[at].question.film.wait_as(.Click)
+    }
     let offer = q.probes[at].question.film.offer()?
     if offered_url(.Some(offer.clone())).is_empty() { drop_probe(mut q, at) }
     .Some(offer)
 }
 
+/// Whether an address gives a file by itself, for a download that the browser has begun. `.None` while nobody knows. The
+/// answer counts once.
+pub fn Queue.verify(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Option<film.Offer> needs { Services } {
+    let at = probe_of(q, url, true) ?? {
+        if !make_room(mut q) { return .None }
+        let look = begin_question(mut q, now_ns, url, headers, page_url, true, .Click)
+        q.probes.push(Probe { question: move look, strict: true, begun_ns: now_ns, asked_ns: now_ns })
+        q.probes.len() - 1
+    }
+    q.probes[at].asked_ns = now_ns
+    let offer = q.probes[at].question.film.offer()?
+    drop_probe(mut q, at)
+    .Some(offer)
+}
+
+/// Nobody waits for the answer to `verify` any more.
+pub fn Queue.forget_verify(mut q: Queue, url: str) needs { Services } { if probe_of(q, url, true) is .Some(at) { drop_probe(mut q, at) } }
+
+/// Whether somebody waits for an answer, so that the next one has to come soon.
+pub fn Queue.asking(q: Queue) -> bool {
+    q.questions.any({ question => question.film.offer().is_none() }) || q.probes.any({ p => p.question.film.offer().is_none() })
+}
+
+/// Answers go first, the oldest before the others, then questions that nobody clicked for. `false`: all places have
+/// questions of clicks, so the new one has to come again.
+priv fn make_room(mut q: Queue) -> bool needs { Services } {
+    if q.probes.len() < MAX_PROBES { return true }
+    let at = q.probes.find_index({ p => p.question.film.offer().is_some() })
+    if at.is_none() { at = q.probes.find_index({ p => p.background }) }
+    drop_probe(mut q, at ?? return false)
+    true
+}
+
 /// The answer that the browser has for this address, or in which it is the address to download.
 pub fn Queue.probed(q: Queue, url: str) -> Option<Probed> {
     for p in q.probes {
+        if p.strict { continue }
         let offer = p.question.film.offer() ?? continue
         let (headers, page_url) = question_loan(p.question, url) ?? continue
         // The first address is not always the one that the offer leads to, and every server has its own headers.
@@ -48,7 +92,16 @@ pub fn Queue.probed(q: Queue, url: str) -> Option<Probed> {
     .None
 }
 
-priv fn probe_of(q: Queue, url: str) -> Option<u64> { q.probes.find_index({ p => p.question.url == url }) }
+priv fn probe_of(q: Queue, url: str, strict: bool) -> Option<u64> { q.probes.find_index({ p => p.strict == strict && same_address(p.question.url, url) }) }
+
+/// The server never sees what follows a `#`. Some sites name the video there, like a path.
+priv fn same_address(a: str, b: str) -> bool { a == b || without_anchor(a) == without_anchor(b) }
+
+priv fn without_anchor(url: str) -> str {
+    let at = url.find("#") ?? return url.trim()
+    let rest = url[at..].clone()
+    if rest.contains("/") || rest.contains("!") || rest.contains("=") { url.trim() } else { url[..at].trim() }
+}
 
 priv fn drop_probe(mut q: Queue, at: u64) needs { Services } {
     if q.probes[at].question.film.offer().is_none() { q.probes[at].question.film.pause() }

@@ -32,6 +32,8 @@ pub struct Addition {
     pub sha256: str = ""
     /// The user chose `dir` for this download, so it is not sorted into a subfolder.
     pub own_folder: bool = false
+    /// It waits until the user starts it.
+    pub paused: bool = false
 }
 
 /// A download that needs a fresh address from the page it came from.
@@ -167,6 +169,7 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
         dir: if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
         name: a.name.clone() ?? ""
         created_ms: now_ms()
+        status: if a.paused { .Paused } else { .Queued }
     }
     let headers = a.headers.clone()
     if headers.is_empty() && !q.questions.is_empty() {
@@ -190,7 +193,7 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
 
 /// The headers and the page for a download from the answer to `question`.
 priv fn question_loan(question: Question, url: str) -> Option<(Vec<engine.Header>, str)> {
-    if question.url == url { return .Some((question.headers.clone(), question.page_url.clone())) }
+    if same_address(question.url, url) { return .Some((question.headers.clone(), question.page_url.clone())) }
     if offered_url(question.film.offer()) != url { return .None }
     .Some((question.film.headers(), if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() }))
 }
@@ -230,14 +233,16 @@ priv fn offered_url(offer: Option<film.Offer>) -> str {
 /// Asks what is behind an address. The answer comes in the snapshots, and a new question replaces it.
 pub fn Queue.ask(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) needs { Services } {
     q.forget_question()
-    q.questions.push(begin_question(mut q, now_ns, url, headers, page_url))
+    q.questions.push(begin_question(mut q, now_ns, url, headers, page_url, false, .Click))
 }
 
-priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Question needs { Services } {
+priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, strict: bool, urgency: film.Urgency) -> Question needs { Services } {
     q.asked += 1
     q.lane += 1
     // The numbers of downloads are positive `i64`, so these are free.
-    let look = film.Film.look(ASK_JOB | q.asked, url, with_defaults(q, headers), q.lane)
+    let job = ASK_JOB | q.asked
+    let look = if strict { film.Film.check(job, url, with_defaults(q, headers), q.lane) } else { film.Film.look(job, url, with_defaults(q, headers), q.lane) }
+    look.wait_as(urgency)
     look.begin(now_ns)
     Question { no: q.asked, url: url.clone(), headers: headers.clone(), page_url: page_url.clone(), film: move look }
 }
@@ -1274,7 +1279,7 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
             }
             q.headers = headers
         }
-        "speed_limiter_on" | "auto_sort_folders" | "notify_on_complete" => {
+        "speed_limiter_on" | "auto_sort_folders" | "notify_on_complete" | "confirm_browser" => {
             let on = value.trim() == "on"
             if !on && value.trim() != "off" { return false }
             if key == "speed_limiter_on" { q.limiter = on }
