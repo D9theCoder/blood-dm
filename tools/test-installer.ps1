@@ -40,6 +40,14 @@ function Assert-That([bool]$good, [string]$what) {
     Write-Host "ok  $what"
 }
 
+# 2 is a program with windows, and 3 one that runs in a console.
+function Get-Subsystem([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $header = [BitConverter]::ToInt32($bytes, 0x3c)
+    if ([BitConverter]::ToUInt32($bytes, $header) -ne 0x4550) { throw "'$path' is not a Windows program." }
+    [BitConverter]::ToUInt16($bytes, $header + 0x5c)
+}
+
 # Starts the host of a manifest the way a browser does: one message each way, with its length in front.
 function Get-HostAnswer([string]$manifest, [string[]]$callers, [string]$message) {
     $relative = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).path
@@ -69,6 +77,11 @@ try {
 
     foreach ($name in "blood-dm.exe", "blood-dm-cli.exe", "blood-dm-host.exe", "libcurl-x64.dll", "fonts\InterVariable.ttf", "extension\chromium\manifest.json") {
         Assert-That (Test-Path -LiteralPath (Join-Path $target $name) -PathType Leaf) "$name is there"
+    }
+    # The linker flag in power/package.blood has to reach the app, and only the app.
+    Assert-That ((Get-Subsystem (Join-Path $target "blood-dm.exe")) -eq 2) "the app opens no console window"
+    foreach ($name in "blood-dm-cli.exe", "blood-dm-host.exe") {
+        Assert-That ((Get-Subsystem (Join-Path $target $name)) -eq 3) "$name is a console program"
     }
     Assert-That (Test-Path -LiteralPath $shortcut) "the Start menu has a shortcut"
     # Without an address it only prints its usage, but it loads libcurl first.
