@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "blood-dm",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Send files, videos and downloads from your browser to blood-dm.",
   "browser_specific_settings": { "gecko": { "id": "blood-dm@blood-dm.local", "strict_min_version": "121.0" } },
   "permissions": ["webRequest", "webRequestBlocking", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"],

@@ -2,4 +2,4 @@ namespace engine
 
 /// The version of blood-dm, for all of its programs. The manifests of the extension have the same one, and
 /// `tools/check-guardrails.py` compares them. A release tag must match it.
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"

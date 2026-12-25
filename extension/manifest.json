@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "blood-dm",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Send files, videos and downloads from your browser to blood-dm.",
   "minimum_chrome_version": "120",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvo/jJAwCaCeQ7MAET9DUJM2uGkha+YijDLYknY97N3Hizz51+zMZte/nD0evULo6XxSKcXQ7K96SdkDdto1v7AnCIpNjFrqsr7hV+p1CtUBbcW/dTe/feDhIkLdPLNj/3mqMolo8yR25rKX0rEQGtlDsrm73owKc4rkX3juO6C3V6YwQs7Tx8JPE0/ouKhK0erznX0O54KYDUqAkcWLkx69+S2c+HlUoPJx0KibmU2Y8PmQAsNvseAIld69HV3RRtpFbSaBUgutLHqHA0vPIs5oqf+Nj1p2MbC6XWXJStl4ClOEf/tuByp2L3XxIY9SIoLOnrhV49mZS07zauJjGQQIDAQAB",
