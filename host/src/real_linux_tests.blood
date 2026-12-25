@@ -1,0 +1,118 @@
+namespace host
+
+// The real host, built here, between a stand-in for the browser and a stand-in for the app.
+
+/// Writes who it is beside itself and lives on for a minute, as the app does.
+priv const REAL_LINUX_APP: str = r#"#!/bin/sh
+dir=$(dirname "$0")
+[ "$(pwd -P)" = "$(cd "$dir" && pwd -P)" ] && own=true || own=false
+echo "$$|$#|$own" > "$dir/started.tmp"
+mv "$dir/started.tmp" "$dir/started.txt"
+exec sleep 60
+"#
+
+/// Does what a browser does: starts the host in its own process group, talks to it over pipes, and ends. Then
+/// everything in the group is killed, as when a user ends the browser in a system monitor. A `sleep` in the same group
+/// shows whether that worked.
+priv const REAL_LINUX_BROWSER: str = r#"
+import json, os, signal, struct, subprocess, sys
+
+if os.getpid() != os.getsid(0):
+    os.setsid()
+host, data, origin, words = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+other = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print("other=%d" % other.pid)
+child = subprocess.Popen([host, *words, "--data", data], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+signal.alarm(25)
+for start in (False, True):
+    wish = {"type": "connect", "start": start}
+    if origin:
+        wish["origin"] = origin
+    body = json.dumps(wish, indent=1).encode()
+    child.stdin.write(struct.pack("=I", len(body)) + body)
+    child.stdin.flush()
+    size = struct.unpack("=I", child.stdout.read(4))[0]
+    print("answer=" + child.stdout.read(size).decode())
+child.stdin.close()
+print("code=%d" % child.wait(3))
+# Somebody who still holds the pipe would keep this read waiting.
+print("rest=%d" % len(child.stdout.read()))
+sys.stdout.flush()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.killpg(0, signal.SIGTERM)
+"#
+
+/// Which of these processes still run. Ends them: this test started them.
+priv fn real_linux_end(ids: Vec<str>) -> Vec<bool> needs { std.sys.Process } {
+    [real_linux_ends(id) for id in ids]
+}
+
+priv fn real_linux_ends(id: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("kill")
+    command.args = ["-KILL", id.clone()]
+    let done = std.sys.Process.run_status(command) ?? return false
+    done.status == std.sys.Exit.Code { code: 0 }
+}
+
+// One test, because two builds at the same time disturb each other.
+@tag("slow")
+@target(os: "linux")
+test "the real host starts the app on Linux, and the app outlives the browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestInbox, ipc.linux.Native, ipc.linux.Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-host ü")?
+        defer dir.close_quiet()
+        let exe = dir.join("blood-dm-host")?
+        let build = std.sys.command("blood")
+        build.args = ["build", "host.main", "-o", exe.clone()]
+        assert std.sys.Process.run_status(build)?.status == std.sys.Exit.Code { code: 0 }
+        std.sys.write_text(dir.join("browser.py")?, REAL_LINUX_BROWSER)?
+        std.sys.write_text(dir.join("blood-dm")?, REAL_LINUX_APP)?
+        let right = std.sys.command("chmod")
+        right.args = ["755", dir.join("blood-dm")?]
+        let _ = std.sys.Process.run(right)?
+        assert real_stranger(exe, "")? && real_stranger(exe, "chrome-extension://abcdefghijklmnopabcdefghijklmnop/")?
+
+        let mark = dir.join("started.txt")?
+        let chromium: Vec<str> = ["", "chrome-extension://${ipc.EXTENSION_ID}/"]
+        let firefox: Vec<str> = [TEST_ORIGIN, "/none.json", ipc.FIREFOX_ID]
+        for caller in [chromium, firefox] {
+            let data = dir.join("data${caller.len()}")?
+            let token = ipc.load_token(data)?
+            // Once with the port file of an earlier run.
+            if caller.len() == 2 {
+                let (gone, old_port) = ipc.listen()?
+                std.sys.Net.close_quiet(move gone)
+                ipc.save_port(data, old_port)?
+            }
+
+            let stop = std.sync.Atomic.new(false)
+            let (listener, port) = ipc.listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let options = ipc.Options { token: token.clone(), extension_ids: [ipc.EXTENSION_ID] }
+            let args: Vec<str> = [dir.join("browser.py")?, exe.clone(), data.clone()]
+            for a in caller { args.push(a.clone()) }
+            scope {
+                let server = fork { ipc.serve(listener, port, options, stop)? }
+                let browser = fork { real_browser("python3", args)? }
+                let app = real_started(mark).trim().split("|")
+                let saved = try ipc.save_port(data, port)
+                let result = try { browser.join()? }
+                stop.store(true, .Release)
+                server.join()?
+                saved?
+                let out = result?
+                let ids: Vec<str> = [app[0].clone()]
+                for id in real_lines(out.stdout, "other") { ids.push(id.clone()) }
+                let alive = real_linux_end(ids)
+                std.sys.Fs.remove(mark)?
+
+                if out.stderr != "" { std.sys.Stdio.eprintln(out.stderr) }
+                assert real_lines(out.stdout, "answer") == ["{\"error\":\"not_running\"}", "{\"port\":$port,\"token\":\"$token\"}"]
+                assert real_lines(out.stdout, "code") == ["0"] && real_lines(out.stdout, "rest") == ["0"]
+                // No arguments, and its own folder.
+                assert app.len() == 3 && app[1] == "0" && app[2] == "true"
+                assert alive == [true, false]
+            }
+        }
+    }
+}

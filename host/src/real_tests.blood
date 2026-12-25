@@ -137,6 +137,7 @@ priv fn real_stranger(exe: str, origin: str) -> bool needs { std.sys.Process } f
 
 // One test, because two builds at the same time disturb each other.
 @tag("slow")
+@target(os: "windows")
 test "the real host starts the app, and the app outlives the browser" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestInbox, ipc.win32.Native, ipc.win32.Win32 } {
         let dir = std.r#test.TempDir.with_prefix("blood dm-host ü")?
