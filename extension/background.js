@@ -25,11 +25,22 @@ const withHeaders = ["requestHeaders", webRequest.OnSendHeadersOptions?.EXTRA_HE
 webRequest.onSendHeaders.addListener((details) => void sniffer.sent(details), watched, withHeaders);
 webRequest.onHeadersReceived.addListener((details) => void sniffer.received(details), watched, ["responseHeaders"]);
 webRequest.onCompleted.addListener((details) => void sniffer.finished(details), watched);
-webRequest.onErrorOccurred.addListener((details) => void sniffer.finished(details), watched);
+webRequest.onErrorOccurred.addListener((details) => {
+  takeover.ended(details);
+  void sniffer.finished(details);
+}, watched);
 
 browser.tabs.onUpdated.addListener((tabId, change) => void sniffer.tabUpdated(tabId, change));
 browser.tabs.onRemoved.addListener((tabId) => void sniffer.tabRemoved(tabId));
-browser.downloads.onCreated.addListener((item) => void takeover.created(item));
+const { onDeterminingFilename } = browser.downloads;
+if (onDeterminingFilename) {
+  onDeterminingFilename.addListener((item, suggest) => takeover.determining(item, suggest));
+} else {
+  // Firefox shows its own question before it reports a download, so there the answer of the server is held.
+  const pages = { urls: watched.urls, types: ["main_frame", "sub_frame"] };
+  webRequest.onHeadersReceived.addListener((details) => takeover.responded(details), pages, ["blocking", "responseHeaders"]);
+  browser.downloads.onCreated.addListener((item) => void takeover.created(item));
+}
 browser.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM) void refresh.run().then(() => sync.soon());
 });

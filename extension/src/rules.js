@@ -33,6 +33,72 @@ const HINTS = new Set(["m3u8", "hls", "mpd", "dash"]);
 const LARGEST_PLAYLIST = 1024 * 1024;
 const PLAYBACK_ONLY = ["range", "rn", "rbuf", "ump", "srfvp"];
 const PASSED_ON = new Set(["cookie", "referer", "user-agent", "origin", "authorization", "accept", "accept-language"]);
+/** The same lists as in the app. `overlay.js` has its own copy, because it cannot import. */
+const ENDINGS = {
+  archive: "zip zipx rar 7z tar gz tgz bz2 tbz2 xz txz zst lz4 lzma cab iso img",
+  program: "exe msi msix msixbundle appx appxbundle apk xapk dmg pkg deb rpm appimage jar bat ps1",
+  document: "pdf epub mobi azw3 doc docx xls xlsx ppt pptx odt ods odp rtf csv tsv txt md djvu srt vtt ass",
+  image: "jpg jpeg png gif webp avif bmp tif tiff svg ico heic",
+  audio: "mp3 m4a aac flac wav ogg oga opus wma",
+  video: "mp4 m4v mkv webm mov avi wmv flv mpg mpeg ogv 3gp ts",
+  file: "bin torrent psd ttf otf",
+};
+const KIND_BY_ENDING = new Map(Object.entries(ENDINGS).flatMap(([kind, list]) => list.split(" ").map((ext) => [ext, kind])));
+export const FILE_KINDS = new Set(Object.keys(ENDINGS));
+/** Types of files that browsers save and do not show, except PDF. */
+const ENDING_BY_TYPE = new Map(Object.entries({
+  "application/zip": "zip",
+  "application/x-zip-compressed": "zip",
+  "application/x-7z-compressed": "7z",
+  "application/vnd.rar": "rar",
+  "application/x-rar-compressed": "rar",
+  "application/x-tar": "tar",
+  "application/gzip": "gz",
+  "application/x-gzip": "gz",
+  "application/x-bzip2": "bz2",
+  "application/x-xz": "xz",
+  "application/zstd": "zst",
+  "application/vnd.ms-cab-compressed": "cab",
+  "application/x-iso9660-image": "iso",
+  "application/x-msdownload": "exe",
+  "application/x-msdos-program": "exe",
+  "application/vnd.microsoft.portable-executable": "exe",
+  "application/x-msi": "msi",
+  "application/vnd.android.package-archive": "apk",
+  "application/x-apple-diskimage": "dmg",
+  "application/vnd.debian.binary-package": "deb",
+  "application/x-debian-package": "deb",
+  "application/x-rpm": "rpm",
+  "application/x-redhat-package-manager": "rpm",
+  "application/java-archive": "jar",
+  "application/pdf": "pdf",
+  "application/epub+zip": "epub",
+  "application/x-mobipocket-ebook": "mobi",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.oasis.opendocument.text": "odt",
+  "application/vnd.oasis.opendocument.spreadsheet": "ods",
+  "application/vnd.oasis.opendocument.presentation": "odp",
+  "application/rtf": "rtf",
+  "text/csv": "csv",
+  "application/x-bittorrent": "torrent",
+}));
+const FRAMES = ["main_frame", "sub_frame"];
+const HTML = new Set(["text/html", "application/xhtml+xml"]);
+/** Parts of the browser itself, which it installs. */
+const EXTENSION_TYPES = new Set(["application/x-chrome-extension", "application/x-xpinstall"]);
+const EXTENSION_PATH = /\.(crx|xpi)\/*$/i;
+// These endings are mostly the pages or the parts of a site. Only the server or a `download` attribute makes them a file.
+const UNSURE = new Set(["ts", "md", "txt"]);
+const NAME_PARAMETERS = new Set(["filename", "file_name", "file", "fname", "download", "response-content-disposition", "rscd"]);
+// Some sites name every answer of their scripts like this, so that no browser runs it.
+const NO_NAMES = /^(f|json|response|api|data)\.(txt|bin|json)$/i;
+const SCRIPT_TYPE = /json|javascript|^text\/(plain|css|xml)$|^application\/(xml|x-protobuf|grpc)/;
+const LONGEST_NAME = 255;
 const PAGE_TYPE = /^(text|video|audio|image)\/|^application\/(xhtml\+xml|xml|json|pdf)$/;
 
 export const SMALLEST_MEDIA = 500 * 1024;
@@ -121,19 +187,57 @@ function hintsPlaylist({ searchParams }) {
   return [...searchParams].some(([name, value]) => HINT_NAMES.has(name.toLowerCase()) && HINTS.has(value.toLowerCase()));
 }
 
+function decoded(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return null;
+  }
+}
+
+/** Only the name: a server or a page can put folders before it. */
+export function plainName(text) {
+  return text.split(/[\\/]/).pop().replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(-LONGEST_NAME);
+}
+
+/** The ending and the kind of a file with this name: `{ext, kind}`. `ext` is "" when the ending is no known one. */
+export function kindOfName(name) {
+  const ext = /\.(tar\.(?:gz|xz|bz2|zst)|\w+)$/i.exec(name)?.[1].toLowerCase() ?? "";
+  if (ext.startsWith("tar.")) return { ext, kind: "archive" };
+  return KIND_BY_ENDING.has(ext) ? { ext, kind: KIND_BY_ENDING.get(ext) } : { ext: "", kind: "file" };
+}
+
+const isFileName = (name) => /[^.]\.\w+$/.test(name) && kindOfName(name).ext !== "";
+
+/** The name of the file in an address, or "" when the address does not look like one. */
+export function nameInAddress(address) {
+  const url = parse(address);
+  if (!url || /\.html?$/i.test(url.pathname)) return "";
+  // These show the file inside a page.
+  if (/(^|\.)git(hub|lab)\.com$/.test(url.hostname) && url.pathname.includes("/blob/") && !url.searchParams.has("raw")) return "";
+  const [last = "", before = ""] = url.pathname.split("/").filter(Boolean).map((part) => decoded(part) ?? part).reverse();
+  const inPath = /^download$/i.test(last) ? before : last;
+  if (isFileName(inPath) && !/^\w+:/.test(inPath)) return plainName(inPath);
+  for (const [key, value] of url.searchParams) {
+    if (!NAME_PARAMETERS.has(key.toLowerCase())) continue;
+    const name = plainName(/^\s*(attachment|inline)\b/i.test(value) ? nameInDisposition(value) : value);
+    if (isFileName(name)) return name;
+  }
+  return "";
+}
+
 /** The name that the server gives the file, or "". */
 function givenName(headers) {
-  const text = headerValue(headers, "content-disposition");
-  const coded = /;\s*filename\*\s*=\s*[\w-]+'[\w-]*'([^;\s]+)/i.exec(text)?.[1];
-  if (coded) {
-    try {
-      return decodeURIComponent(coded);
-    } catch {
-      // The plain name is there for this case.
-    }
-  }
+  return nameInDisposition(headerValue(headers, "content-disposition"));
+}
+
+function nameInDisposition(text) {
+  const coded = decoded(/;\s*filename\*\s*=\s*"?[\w-]+'[\w-]*'([^;\s"]+)/i.exec(text)?.[1] ?? "");
+  if (coded) return plainName(coded);
   const [, quoted, bare] = /;\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(text) ?? [];
-  return quoted?.replace(/\\(.)/g, "$1") ?? bare ?? "";
+  // Some servers send a whole Windows path, so a backslash before a letter is no escape.
+  const name = quoted?.replace(/\\(["\\])/g, "$1") ?? bare ?? "";
+  return plainName(decoded(name) ?? name);
 }
 
 function kindOf(type) {
@@ -144,9 +248,70 @@ function isSegment(url, type) {
   return SEGMENT_TYPES.has(type) || SEGMENT_PATH.test(url.pathname);
 }
 
-/** What a response offers: `{url, kind, type, size}` with kind "playlist", "video" or "audio", or null. */
-export function classify({ url: address, method, statusCode, responseHeaders }) {
-  if (method !== "GET" || (statusCode !== 200 && statusCode !== 206)) return null;
+function isAttachment(headers) {
+  return /^\s*attachment/i.test(headerValue(headers, "content-disposition"));
+}
+
+/** `{url, kind: "file", fileKind, ext, type, size, name}` for a response that is a file to keep and not a part of the page, or null. */
+function classifyFile({ url, type: place, statusCode, responseHeaders }) {
+  const type = contentType(responseHeaders);
+  const given = givenName(responseHeaders);
+  if (EXTENSION_TYPES.has(type)) return null;
+  if (isAttachment(responseHeaders)) {
+    if (HTML.has(type) && !given) return null;
+    if (!FRAMES.includes(place) && SCRIPT_TYPE.test(type) && (!given || NO_NAMES.test(given))) return null;
+  } else {
+    if (![...FRAMES, "other"].includes(place)) return null;
+    const isPlain = FILE_TYPES.has(type);
+    if (!isPlain && !ENDING_BY_TYPE.has(type)) return null;
+    const { ext, kind } = kindOfName(given || nameInAddress(url));
+    if (isPlain && (!["archive", "program", "document"].includes(kind) || UNSURE.has(ext))) return null;
+  }
+  const name = given || nameInAddress(url);
+  const known = kindOfName(name);
+  const ext = known.ext || (ENDING_BY_TYPE.get(type) ?? "");
+  const fileKind = KIND_BY_ENDING.get(ext) ?? known.kind;
+  return { url: withoutFragment(url), kind: "file", fileKind, ext, type, size: totalSize(statusCode, responseHeaders) || null, name };
+}
+
+/** What a response says of its file: `{name, type, size}`. A packed answer does not say how long the file is. */
+export function describeAnswer({ statusCode, responseHeaders }) {
+  const size = headerValue(responseHeaders, "content-encoding") ? null : totalSize(statusCode, responseHeaders);
+  return { name: givenName(responseHeaders), type: contentType(responseHeaders), size };
+}
+
+/** Whether Firefox saves this answer and does not show it, so that the app can have it instead. */
+export function isFileAnswer({ url, type: place, method, statusCode, responseHeaders }) {
+  if (method !== "GET" || statusCode !== 200 || !FRAMES.includes(place)) return false;
+  const type = contentType(responseHeaders);
+  if (!isForApp(type, [url])) return false;
+  if (isAttachment(responseHeaders)) return true;
+  if (type === "application/pdf") return false;
+  if (ENDING_BY_TYPE.has(type)) return true;
+  // Firefox can show a PDF that has the type of a plain file.
+  return FILE_TYPES.has(type) && type !== "" && kindOfName(nameInAddress(url)).ext !== "pdf";
+}
+
+/** Whether the app can have a download of this type and with these addresses at all. */
+export function isForApp(type, addresses) {
+  if (EXTENSION_TYPES.has(type) || HTML.has(type)) return false;
+  return addresses.every((address) => {
+    if (!isWeb(address)) return false;
+    const { hostname, pathname } = parse(address);
+    return hostname !== "127.0.0.1" && !EXTENSION_PATH.test(pathname);
+  });
+}
+
+/** What a response offers: `{url, kind, type, size}` with kind "playlist", "video", "audio" or "file", or null. */
+export function classify(details) {
+  if (details.method !== "GET" || (details.statusCode !== 200 && details.statusCode !== 206)) return null;
+  const media = classifyMedia(details);
+  if (media === undefined || (media === null && isAttachment(details.responseHeaders))) return classifyFile(details);
+  return media;
+}
+
+/** Undefined when the response is no media at all, null for a part or a piece that is too small. */
+function classifyMedia({ url: address, statusCode, responseHeaders }) {
   const url = parse(address);
   if (!url) return null;
   let type = contentType(responseHeaders);
@@ -176,7 +341,9 @@ export function classify({ url: address, method, statusCode, responseHeaders }) 
   }
 
   const kind = kindOf(type);
-  if (!kind || (size !== null && size < SMALLEST_MEDIA)) return null;
+  if (!kind) return undefined;
+  if (size !== null && size < SMALLEST_MEDIA) return null;
+  if (!name && isAttachment(responseHeaders)) name = givenName(responseHeaders);
   return { url: wholeAddress(address), kind, type, size, ...(name && { name }) };
 }
 
@@ -302,8 +469,9 @@ export function isYouTube(address) {
 /** A click on a file link is also a page request, but the page in the tab stays. */
 export function opensPage({ statusCode, responseHeaders }) {
   if (statusCode === 204 || statusCode === 205 || (statusCode >= 300 && statusCode < 400)) return false;
-  if (/^\s*attachment/i.test(headerValue(responseHeaders, "content-disposition"))) return false;
+  if (isAttachment(responseHeaders)) return false;
   const type = contentType(responseHeaders);
+  if (ENDING_BY_TYPE.has(type) && type !== "application/pdf") return false;
   return type === "" || PAGE_TYPE.test(type);
 }
 
@@ -320,11 +488,7 @@ export function samePage(one, other) {
 
 export function fileName(address) {
   const last = parse(address)?.pathname.replace(/\/+$/, "").split("/").pop() ?? "";
-  try {
-    return decodeURIComponent(last);
-  } catch {
-    return last;
-  }
+  return decoded(last) ?? last;
 }
 
 /** On googlevideo every file has the same path, so its format and length say which one it is. */

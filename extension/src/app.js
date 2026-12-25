@@ -2,6 +2,11 @@ import { isFirefox } from "./rules.js";
 
 const HOST = "com.blood_dm.host";
 const ANSWER_WITHIN = 5000;
+// The native host waits up to 15 seconds for an app that starts.
+const HOST_ANSWERS_WITHIN = 5000;
+const HOST_STARTS_WITHIN = 20_000;
+/** To ask a closed app starts a program each time. */
+const CLOSED_FOR = 60_000;
 const LARGEST_BODY = 1024 * 1024;
 
 /** Why the app did not take something: "not_installed", "not_running", "not_started", "busy", "bad_address", "unknown", "too_old", "slow" or "failed". */
@@ -33,17 +38,16 @@ export class App {
     }
   }
 
-  async isInstalled() {
-    try {
-      await this.#connect(false);
-      return true;
-    } catch (error) {
-      return error.reason !== "not_installed";
-    }
+  /** For questions that nobody clicked for: whether the app runs, without asking for a closed one again and again. */
+  async isOpen() {
+    if (await this.#stored()) return true;
+    const { closedUntil = 0 } = await this.#browser.storage.session.get("closedUntil");
+    if (this.#browser.now() < closedUntil) return false;
+    return this.#connect(false).then(() => true, () => false);
   }
 
   async add(download) {
-    const { id } = await this.#call("POST", "/v1/downloads", { body: download, start: true });
+    const { id } = (await this.#call("POST", "/v1/downloads", { body: download, start: true })) ?? {};
     if (!Number.isInteger(id)) throw new AppError("failed");
     return id;
   }
@@ -66,12 +70,20 @@ export class App {
     }
   }
 
-  async downloadState(id) {
-    return (await this.#call("GET", `/v1/downloads/${id}`)).state;
+  /** Offers a download of the browser. The number is only for the two calls below. */
+  async handOff(offer) {
+    const { id } = (await this.#call("POST", "/v1/handoffs", { body: offer, start: true })) ?? {};
+    if (!Number.isInteger(id)) throw new AppError("failed");
+    return id;
   }
 
-  async remove(id) {
-    await this.#call("DELETE", `/v1/downloads/${id}`);
+  /** "waiting", "taken" or "refused". */
+  async handoffState(id) {
+    return (await this.#call("GET", `/v1/handoffs/${id}`))?.state;
+  }
+
+  async dropHandoff(id) {
+    await this.#call("DELETE", `/v1/handoffs/${id}`);
   }
 
   async refreshes() {
@@ -140,8 +152,10 @@ export class App {
   async #connect(start, quiet = false) {
     const stored = await this.#stored();
     if (stored) return stored;
-    if (this.#asking && (this.#asking.start || !start)) return this.#asking.answer;
-    const asking = { start, answer: this.#askHost(start, quiet) };
+    // A quiet start keeps the window away, so it does not do for somebody who wants to see the app.
+    const isSame = this.#asking && (!start || (this.#asking.start && (quiet || !this.#asking.quiet)));
+    if (isSame) return this.#asking.answer;
+    const asking = { start, quiet, answer: this.#askHost(start, quiet) };
     this.#asking = asking;
     try {
       return await asking.answer;
@@ -159,14 +173,19 @@ export class App {
   async #askHost(start, quiet) {
     let answer;
     try {
-      answer = await this.#browser.runtime.sendNativeMessage(HOST, { type: "connect", start, ...(start && quiet && { quiet }), ...this.#origin() });
+      const asked = this.#browser.runtime.sendNativeMessage(HOST, { type: "connect", start, ...(start && quiet && { quiet }), ...this.#origin() });
+      const settled = asked.then((value) => (answer = value ?? {}), () => (answer = { error: "not_installed" }));
+      await this.#browser.within(settled, start ? HOST_STARTS_WITHIN : HOST_ANSWERS_WITHIN);
     } catch {
-      throw new AppError("not_installed");
+      answer ??= { error: start ? "not_started" : "not_running" };
     }
-    const { port, token, error } = answer ?? {};
-    if (error) throw new AppError(error);
+    const { port, token, error } = answer;
+    if (error) {
+      await this.#browser.storage.session.set({ closedUntil: this.#browser.now() + CLOSED_FOR });
+      throw new AppError(error);
+    }
     if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== "string") throw new AppError("failed");
-    await this.#browser.storage.session.set({ connection: { port, token } });
+    await this.#browser.storage.session.set({ connection: { port, token }, closedUntil: 0 });
     this.port = port;
     return { port, token };
   }

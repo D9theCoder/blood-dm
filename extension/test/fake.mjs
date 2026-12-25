@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import http from "node:http";
 import { App } from "../src/app.js";
 import { Refresh } from "../src/refresh.js";
@@ -8,8 +9,9 @@ import { Takeover } from "../src/takeover.js";
 
 export const OWN_ID = "jfkpkoffdaclggofoacehilaefkdgjib";
 
-function area() {
+function area(name, listeners) {
   const values = new Map();
+  const tell = (keys) => listeners.forEach((listener) => listener(Object.fromEntries(keys.map((key) => [key, {}])), name));
   return {
     values,
     async get(key) {
@@ -18,9 +20,11 @@ function area() {
     },
     async set(changes) {
       for (const [key, value] of Object.entries(changes)) values.set(key, structuredClone(value));
+      tell(Object.keys(changes));
     },
     async remove(keys) {
       for (const key of [keys].flat()) values.delete(key);
+      tell([keys].flat());
     },
   };
 }
@@ -29,6 +33,8 @@ function area() {
 export function fakeBrowser() {
   const items = new Map();
   const alarms = new Map();
+  const changed = [];
+  const limits = new Set();
   const browser = {
     time: 1_000_000,
     log: [],
@@ -40,7 +46,8 @@ export function fakeBrowser() {
       throw new Error("Specified native messaging host not found.");
     },
     nativeCalls: [],
-    storage: { session: area(), local: area() },
+    storage: { session: area("session", changed), local: area("local", changed), onChanged: { addListener: (listener) => changed.push(listener) } },
+    tabsClosed: [],
     tabs: {
       async get(id) {
         if (!browser.openTabs.has(id)) throw new Error("No tab");
@@ -49,8 +56,13 @@ export function fakeBrowser() {
       async query() {
         return [...browser.openTabs].map(([id, tab]) => ({ id, ...tab }));
       },
+      async remove(id) {
+        browser.tabsClosed.push(id);
+        browser.openTabs.delete(id);
+      },
     },
     downloads: {
+      onDeterminingFilename: {},
       async pause(id) {
         browser.log.push(`pause ${id}`);
         if (items.get(id)?.state !== "in_progress") throw new Error("Download must be in progress");
@@ -112,9 +124,20 @@ export function fakeBrowser() {
     fetch: (...request) => fetch(...request),
     now: () => browser.time,
     async wait(time) {
-      browser.time += time;
+      browser.pass(time);
       await new Promise((resolve) => setTimeout(resolve, 1));
     },
+    pass(time) {
+      browser.time += time;
+      for (const limit of limits) if (limit.at <= browser.time) limit.stop();
+    },
+    within(answer, time) {
+      let limit;
+      const late = new Promise((_, reject) => (limit = { at: browser.time + time, stop: () => reject(new Error("too late")) }));
+      limits.add(limit);
+      return Promise.race([answer, late]).finally(() => limits.delete(limit));
+    },
+    limits,
   };
   return browser;
 }
@@ -132,6 +155,14 @@ export function wake(browser) {
 
 export const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
+/** Waits for something that has to happen. On a busy computer `settle` alone can be too short for that. */
+export async function until(happened) {
+  for (let i = 0; !(await happened()); i++) {
+    if (i > 1000) throw new Error(`This never happened: ${happened}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 let lastRequest = 0;
 
 /** One request with its answer, as the browser reports it. */
@@ -145,9 +176,22 @@ export async function load(sniffer, url, { headers = {}, sent = { "User-Agent": 
   ]);
 }
 
-/** The app behind a real local server. `states(id)` says how a download goes on. */
-export async function fakeApp(test, { token = "secret", states = () => "running", status = 201 } = {}) {
-  const app = { token, states, status, forgets: 0, added: new Map(), pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
+/** Chromium with a new download: it asks for the name and shows "Save As" only after that. Resolves when it has its answer. */
+export function determine({ browser, worker }, item) {
+  browser.items.set(item.id, item);
+  return new Promise((resolve) => {
+    const held = worker.takeover.determining({ ...item }, (...given) => {
+      browser.log.push(`suggest ${item.id}`);
+      assert.deepEqual(given, []);
+      resolve(true);
+    });
+    if (held !== true) resolve(held);
+  });
+}
+
+/** The app behind a real local server. `states(id)` says what it does with an offered download. */
+export async function fakeApp(test, { token = "secret", states = () => "taken", status = 201 } = {}) {
+  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -178,6 +222,19 @@ export async function fakeApp(test, { token = "secret", states = () => "running"
     if (request.url.startsWith("/v1/refreshes/")) {
       app.refreshed.push({ id, ...JSON.parse(body) });
       return answer(204);
+    }
+    if (request.url.startsWith("/v1/handoffs")) {
+      if (request.method === "POST") {
+        await app.beforeOffer?.();
+        if (app.status !== 201) return answer(app.status);
+        app.offered.set(++nextId, JSON.parse(body));
+        return answer(201, { id: nextId });
+      }
+      if (request.method === "DELETE") {
+        app.dropped.push(id);
+        return answer(204);
+      }
+      return app.offered.has(id) ? answer(200, { state: app.states(id, app.offered.get(id)) }) : answer(404);
     }
     if (request.method === "POST" && request.url === "/v1/pages") {
       if (app.pageStatus === 204) app.pages.push(JSON.parse(body));

@@ -157,7 +157,7 @@ test("a new page clears only its own tab, a file link clears nothing", async () 
   await load(sniffer, "https://a.test/a.mp4", { headers: MP4, tab: 2 });
   await load(sniffer, "https://a.test/file.zip", { type: "main_frame", headers: { "Content-Type": "application/zip" } });
   await sniffer.tabUpdated(1, { url: "https://a.test/page#part", status: "loading" });
-  assert.equal((await sniffer.entries(1)).length, 1);
+  assert.deepEqual((await sniffer.entries(1)).map(({ kind }) => kind), ["video", "file"]);
   browser.time += 5000;
   await sniffer.tabUpdated(1, { url: "https://a.test/other" });
   assert.equal((await sniffer.entries(1)).length, 0);

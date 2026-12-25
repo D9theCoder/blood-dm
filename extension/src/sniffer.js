@@ -12,11 +12,14 @@ import {
   samePath,
   showsMedia,
   videoPage,
+  kindOfName,
+  nameInAddress,
   withoutFragment,
   wholeAddress,
 } from "./rules.js";
 
 const MOST_ENTRIES = 50;
+const MOST_FILES = 100;
 const MOST_FINISHED = 200;
 const MOST_REQUESTS = 400;
 const SAVE_AFTER = 500;
@@ -29,13 +32,13 @@ function source({ initiator, originUrl }) {
   return initiator ?? originUrl ?? "";
 }
 
-const emptyTab = () => ({ page: "", frames: {}, framePages: {}, entries: [] });
+const emptyTab = () => ({ page: "", frames: {}, framePages: {}, entries: [], files: [] });
 
 function isExtension(details) {
   return /^(chrome|moz)-extension:/.test(source(details));
 }
 
-/** The live requests of the browser, and per tab the videos that it found in them. */
+/** The live requests of the browser, and per tab the videos and the files that it found. */
 export class Sniffer {
   #browser;
   #app;
@@ -44,6 +47,8 @@ export class Sniffer {
   #tabs = new Map();
   #unsaved = new Set();
   #saving = false;
+  /** Called with the id of a tab that shows something else now, or that is closed. */
+  onLeft = () => {};
 
   constructor(browser, app) {
     this.#browser = browser;
@@ -72,13 +77,14 @@ export class Sniffer {
     }
     const earlier = this.#requests.get(url);
     // A form that is sent and then redirected keeps its request id: the last address alone does not give the file.
-    const plain =
-      details.method === "GET" &&
-      ![...this.#requests.values()].some((request) => request.id === details.requestId && !request.plain);
+    const before = [...this.#requests.values()].filter((request) => request.id === details.requestId);
+    const plain = details.method === "GET" && before.every((request) => request.plain);
     this.#requests.delete(url);
     this.#requests.set(url, {
       url,
       id: details.requestId,
+      // What the browser asked for before all redirects.
+      start: before[0]?.start ?? url,
       tabId: details.tabId,
       plain,
       // Chromium reports links with a `download` attribute without any headers: null says that nobody knows them.
@@ -108,6 +114,7 @@ export class Sniffer {
     if (type === "sub_frame" && opensPage(details)) {
       const tab = this.#tab(tabId);
       delete tab.frames[frameId];
+      tab.files = tab.files.filter((file) => !file.linked || file.frame !== frameId);
       tab.framePages[frameId] = withoutFragment(details.url);
       if (this.#addPage(tab, frameId, false)) this.#changed(tabId);
     }
@@ -117,6 +124,11 @@ export class Sniffer {
     const headers = this.#requests.get(withoutFragment(details.url))?.headers ?? null;
     await this.#learnPage(tabId);
     const tab = this.#tab(tabId);
+    if (found?.kind === "file") {
+      this.#addFile(tab, frameId, found, headers);
+      this.#changed(tabId);
+      return;
+    }
     const isNewPage = this.#addPage(tab, frameId, true);
     if (found) this.#add(tab, frameId, found, headers);
     if (found || isNewPage) this.#changed(tabId);
@@ -139,6 +151,27 @@ export class Sniffer {
     this.#changed(tabId);
   }
 
+  /** The links to files in one frame of a page. They replace those that the frame had before. */
+  async linked({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, links) {
+    await this.ready;
+    if (isWeb(tabUrl)) this.#follow(tabId, tabUrl);
+    const tab = this.#tab(tabId);
+    if (frameId !== 0) tab.framePages[frameId] = withoutFragment(frameUrl);
+    const now = this.#browser.now();
+    const kept = tab.files.filter((file) => !file.linked || file.frame !== frameId);
+    const known = new Set(kept.flatMap(({ url, start }) => [url, start]));
+    const added = [];
+    for (const { url: address, name, label } of links) {
+      const url = withoutFragment(address);
+      if (known.has(url) || this.#isToApp(url)) continue;
+      known.add(url);
+      const { ext, kind: fileKind } = kindOfName(name || nameInAddress(url));
+      added.push({ url, kind: "file", fileKind, ext, type: "", size: null, name, label, headers: null, first: now, time: now, extra: false, frame: frameId, linked: true });
+    }
+    tab.files = [...kept, ...added].slice(0, MOST_FILES);
+    this.#changed(tabId);
+  }
+
   async tabUpdated(tabId, change) {
     await this.ready;
     if (change.url) this.#follow(tabId, change.url);
@@ -150,12 +183,40 @@ export class Sniffer {
     await this.ready;
     this.#tabs.delete(tabId);
     this.#save(TAB_KEY + tabId);
+    this.onLeft(tabId);
   }
 
+  /** Pages and videos first, then the other files. */
   async entries(tabId) {
     await this.ready;
     await this.#checkPage(tabId);
-    return this.#tabs.get(tabId)?.entries ?? [];
+    return this.#listed(tabId);
+  }
+
+  #listed(tabId) {
+    const { entries, files } = this.#tabs.get(tabId) ?? emptyTab();
+    const media = new Set(entries.map(({ url }) => url));
+    return [...entries, ...files.filter(({ url }) => !media.has(url))];
+  }
+
+  /** The files that the app found in the page. The popup can stay open longer than this worker lives, so they are kept too. */
+  offer(tabId, files) {
+    this.#tab(tabId).offered = files;
+    this.#save(TAB_KEY + tabId);
+  }
+
+  async offered(tabId) {
+    await this.ready;
+    return this.#tabs.get(tabId)?.offered ?? [];
+  }
+
+  /** The first and the last address of the redirects around the last request for this one. */
+  async chain(address) {
+    await this.ready;
+    const url = withoutFragment(address);
+    const { id, start } = this.#requests.get(url) ?? {};
+    if (start === undefined) return { first: url, last: url };
+    return { first: start, last: [...this.#requests.values()].findLast((request) => request.id === id).url };
   }
 
   /** The last request for this address, when it was a plain GET. Its `headers` are null when unknown. */
@@ -207,11 +268,12 @@ export class Sniffer {
   #newPage(tabId, address, entries = []) {
     // The first playlist of a frame is the main one, also when it came before the address changed.
     const frames = Object.fromEntries(entries.filter(({ kind }) => kind === "playlist").map(({ frame }) => [frame, true]));
-    const tab = { page: withoutFragment(address), frames, framePages: {}, entries };
+    const tab = { page: withoutFragment(address), frames, framePages: {}, entries, files: [] };
     this.#tabs.set(tabId, tab);
     this.#addPage(tab, 0, entries.length > 0);
     this.#group(tab);
     this.#changed(tabId);
+    this.onLeft(tabId);
   }
 
   /** The address of the tab changed, mostly without a new document. */
@@ -294,6 +356,29 @@ export class Sniffer {
     if (found.kind === "playlist") tab.frames[frameId] = true;
   }
 
+  /** A file that the browser asked for. It takes the place of the link that led to it. */
+  #addFile(tab, frameId, found, headers) {
+    const now = this.#browser.now();
+    const start = this.#requests.get(found.url)?.start ?? found.url;
+    const isSame = ({ url, start: other }) => [found.url, start].includes(url) || other === found.url;
+    const known = tab.files.find(isSame);
+    const { label = "", first = now } = known ?? {};
+    const isKnown = known?.url === found.url;
+    const file = {
+      ...found,
+      start,
+      label,
+      headers: headers ?? (isKnown ? known.headers : null),
+      size: found.size ?? (isKnown ? known.size : null),
+      first,
+      time: now,
+      extra: false,
+      frame: frameId,
+      linked: false,
+    };
+    tab.files = [file, ...tab.files.filter((one) => !isSame(one))].slice(0, MOST_FILES);
+  }
+
   /** Pages stay in front of the files. */
   #pages({ entries }) {
     return entries.filter(({ kind }) => kind === "page").length;
@@ -335,7 +420,7 @@ export class Sniffer {
   }
 
   #badge(tabId) {
-    const shown = (this.#tabs.get(tabId)?.entries ?? []).filter((entry) => !entry.extra).length;
+    const shown = this.#listed(tabId).filter((entry) => !entry.extra).length;
     this.#browser.action.setBadgeText({ tabId, text: shown ? String(shown) : "" }).catch(() => {});
   }
 

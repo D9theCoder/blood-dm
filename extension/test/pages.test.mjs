@@ -105,8 +105,12 @@ test("a name from the server tells what a plain file is", () => {
   assert.equal(named("attachment; filename=\"x.bin\"; filename*=UTF-8''f%C3%AFlm.webm").name, "fïlm.webm");
   assert.equal(named("attachment; filename=a.mp4; filename*=UTF-8''%ff").name, "a.mp4");
   assert.equal(named('attachment; filename="list.m3u8"').kind, "playlist");
-  for (const none of ["attachment", "", 'attachment; filename="setup.exe"', 'attachment; filename="part.ts"', 'attachment; x="a.mp4"']) assert.equal(named(none), null, none);
-  assert.equal(named('attachment; filename="a.mp4"', undefined, { "Content-Type": "text/html" }), null);
+  assert.equal(named(""), null);
+  for (const [other, ext, fileKind] of [["attachment", "", "file"], ['attachment; filename="setup.exe"', "exe", "program"], ['attachment; filename="part.ts"', "ts", "video"], ['attachment; x="a.mp4"', "", "file"]]) {
+    const { kind, ...file } = named(other);
+    assert.deepEqual([kind, file.ext, file.fileKind], ["file", ext, fileKind], other);
+  }
+  assert.equal(named("attachment", undefined, { "Content-Type": "text/html" }), null);
   const entry = named('attachment; filename="My clip.mp4"');
   assert.deepEqual([nameWords(entry, "Page"), nameForApp(entry, "Page")], ["My clip.mp4", "My clip.mp4"]);
 });

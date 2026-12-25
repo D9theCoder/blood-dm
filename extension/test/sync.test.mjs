@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CHANGED, readSettings, saveSettings } from "../src/settings.js";
-import { connected, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
+import { connected, determine, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
 
 const FRESH = { changed: 0, take_over: true, floating_button: true, smaller_than: 0, not_from: "", hidden_on: "" };
 
@@ -114,10 +114,14 @@ test("a switch in the app counts for the next download and for the button on vid
   const { browser, app, sniffer, takeover, requests } = await setup(t, { ...FRESH, changed: 5, take_over: false, floating_button: false });
   const url = "https://a.test/film.zip";
   await load(sniffer, url, { type: "main_frame", headers: { "Content-Type": "application/zip" } });
-  browser.items.set(1, { id: 1, url, finalUrl: url, state: "in_progress", filename: "" });
-  await takeover.created({ ...browser.items.get(1) });
-  assert.deepEqual(browser.log, []);
-  assert.equal(app.added.size, 0);
+  const item = (id) => ({ id, url, finalUrl: url, state: "in_progress", filename: "" });
+  // The first one does not wait for the settings of the app, and the next one has them.
+  await determine({ browser, worker: { takeover } }, item(1));
+  for (let i = 0; i < 20 && (await readSettings(browser)).takeOver; i++) await settle();
+  browser.log.length = 0;
+  await determine({ browser, worker: { takeover } }, item(2));
+  assert.deepEqual(browser.log, ["suggest 2"]);
+  assert.equal(app.offered.size, 1);
   const sender = { id: "own", frameId: 0, url: "https://a.test/page", tab: { id: 1, url: "https://a.test/page" } };
   assert.deepEqual(await requests.answer({ type: "overlay-state" }, sender), { show: false });
 

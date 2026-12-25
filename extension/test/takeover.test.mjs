@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { connected, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
+import { connected, determine, fakeApp, fakeBrowser, load, settle, until, wake } from "./fake.mjs";
 
 const FILE = "https://a.test/get/film.zip?key=1";
+const CDN = "https://cdn.test/x?sig=1";
 const SENT = { Cookie: "a=1", Referer: "https://a.test/page", "User-Agent": "UA", Range: "bytes=0-" };
+const TAKEN = (id = 1) => [`pause ${id}`, `cancel ${id}`, `erase ${id}`, `suggest ${id}`];
+const BACK = (id = 1) => [`pause ${id}`, `resume ${id}`, `suggest ${id}`];
 
 async function setup(t, options) {
   const browser = fakeBrowser();
@@ -13,18 +16,19 @@ async function setup(t, options) {
   return { browser, app, worker: wake(browser) };
 }
 
-async function download({ browser, worker }, id = 1, { url = FILE, method, ...more } = {}) {
-  if (method !== null) await load(worker.sniffer, url, { sent: SENT, type: "main_frame", method, headers: { "Content-Type": "application/zip" } });
+async function download(all, id = 1, { url = FILE, method, ...more } = {}) {
+  if (method !== null) await load(all.worker.sniffer, url, { sent: SENT, type: "main_frame", method, headers: { "Content-Type": "application/zip" } });
   const item = { id, url, finalUrl: url, state: "in_progress", filename: "", referrer: "https://a.test/from", ...more };
-  browser.items.set(id, item);
-  await worker.takeover.created({ ...item });
+  const held = await determine(all, item);
+  await settle();
+  return held;
 }
 
-test("a download that runs in the app leaves the browser", async (t) => {
+test("a download that the app takes leaves the browser before it can show Save As", async (t) => {
   const all = await setup(t);
-  await download(all, 1, { filename: "C:\\Users\\me\\Downloads\\film (1).zip" });
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
-  assert.deepEqual(all.app.added.get(1), {
+  await download(all, 1, { filename: "C:\\Users\\me\\Downloads\\film (1).zip", mime: "application/zip", totalBytes: 1234 });
+  assert.deepEqual(all.browser.log, TAKEN());
+  assert.deepEqual(all.app.offered.get(1), {
     url: FILE,
     page_url: "https://a.test/page",
     file_name: "film (1).zip",
@@ -33,107 +37,208 @@ test("a download that runs in the app leaves the browser", async (t) => {
       { name: "Referer", value: "https://a.test/page" },
       { name: "User-Agent", value: "UA" },
     ],
-    stream: false,
+    final_url: "",
+    final_headers: [],
+    mime: "application/zip",
+    size_bytes: 1234,
   });
+  assert.deepEqual(all.app.dropped, []);
   assert.deepEqual(all.browser.alarmsSet.get("refresh"), { periodInMinutes: 0.5 });
   const { pending } = await all.browser.storage.session.get(null);
-  assert.deepEqual(await all.browser.storage.local.get(null), { lastHandover: all.browser.time });
+  assert.deepEqual(Object.keys(await all.browser.storage.local.get(null)), ["lastHandover"]);
   assert.deepEqual(pending, {});
+});
+
+test("the address after the redirects goes along with its own cookies", async (t) => {
+  for (const isKnown of [true, false]) {
+    const all = await setup(t);
+    all.browser.jar = [{ name: "a", value: "wrong", path: "/" }, { name: "c", value: "jar", path: "/", domain: "cdn.test" }];
+    if (isKnown) await load(all.worker.sniffer, CDN, { sent: { Cookie: "c=live" }, type: "main_frame" });
+    await download(all, 1, { finalUrl: CDN, totalBytes: -1 });
+    const { url, headers, final_url, final_headers, size_bytes } = all.app.offered.get(1);
+    assert.deepEqual([url, final_url, size_bytes], [FILE, CDN, null]);
+    assert.equal(headers.find(({ name }) => name === "Cookie").value, "a=1");
+    assert.equal(final_headers.find(({ name }) => name === "Cookie").value, isKnown ? "c=live" : "c=jar");
+  }
+});
+
+test("nothing uses the network before the offer, and the settings follow after the decision", async (t) => {
+  const all = await setup(t);
+  all.app.settings = { changed: 0, take_over: true, floating_button: true, smaller_than: 0, not_from: "", hidden_on: "" };
+  const asked = [];
+  const { fetch } = all.browser;
+  all.browser.fetch = (url, more) => (asked.push(`${more.method} ${new URL(url).pathname}`), fetch(url, more));
+  await download(all);
+  assert.deepEqual(asked, ["POST /v1/handoffs", "GET /v1/handoffs/1", "PUT /v1/settings"]);
+  assert.deepEqual(all.browser.nativeCalls, []);
+});
+
+test("no name is given while the app still looks, and the questions come fast", async (t) => {
+  const all = await setup(t);
+  const times = [];
+  await load(all.worker.sniffer, FILE, { sent: SENT, type: "main_frame" });
+  await settle();
+  const start = all.browser.time;
+  all.app.states = () => {
+    assert.deepEqual(all.browser.log, ["pause 1"]);
+    times.push(all.browser.time - start);
+    return times.length < 5 ? "waiting" : "taken";
+  };
+  await download(all, 1, { method: null });
+  assert.deepEqual(times, [50, 150, 350, 550, 750]);
+  assert.deepEqual(all.browser.log, TAKEN());
 });
 
 test("without a page in the tab the referrer is the page, and the name can be unknown", async (t) => {
   const all = await setup(t);
   all.browser.openTabs.set(1, { url: "about:blank" });
   await download(all);
-  assert.equal(all.app.added.get(1).page_url, "https://a.test/from");
-  assert.equal(all.app.added.get(1).file_name, null);
+  assert.equal(all.app.offered.get(1).page_url, "https://a.test/from");
+  assert.equal(all.app.offered.get(1).file_name, null);
 });
 
-for (const state of ["complete", "paused"]) {
-  test(`${state} counts as taken`, async (t) => {
-    const all = await setup(t, { states: () => state });
-    await download(all);
-    assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
-  });
-}
-
-test("still waiting after 10 seconds counts as taken", async (t) => {
-  const all = await setup(t, { states: () => "waiting" });
-  const start = all.browser.time;
-  await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
-  assert.equal(all.app.calls.filter((call) => call === "GET /v1/downloads/1").length, 35);
-  assert.ok(all.browser.time - start < 11_500);
-});
-
-test("a refused download stays in the browser", async (t) => {
+test("a refused download goes on in the browser with its own answer", async (t) => {
   let asked = 0;
   const all = await setup(t, { states: () => (++asked < 3 ? "waiting" : "refused") });
   await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "resume 1"]);
-  assert.deepEqual(all.app.removed, [1]);
+  assert.deepEqual(all.browser.log, BACK());
+  await until(() => all.app.dropped.length > 0);
+  assert.deepEqual(all.app.dropped, [1]);
   assert.equal(all.browser.items.get(1).paused, false);
   assert.equal(all.browser.alarmsSet.size, 0);
 });
 
-test("503 and 400 give the download back", async (t) => {
-  for (const status of [503, 400]) {
+test("503, 400 and an app that does not know the way yet give the download back", async (t) => {
+  for (const status of [503, 400, 404]) {
     const all = await setup(t, { status });
     await download(all);
-    assert.deepEqual(all.browser.log, ["pause 1", "resume 1"]);
-    assert.deepEqual(all.app.removed, []);
+    assert.deepEqual(all.browser.log, BACK());
+    assert.deepEqual(all.app.dropped, []);
   }
 });
 
-test("an app that stops in the middle gives the download back", async (t) => {
+test("an app that never decides gives the download back after 12 seconds at most", async (t) => {
   const all = await setup(t, { states: () => "waiting" });
+  const start = all.browser.time;
+  await download(all);
+  assert.deepEqual(all.browser.log, BACK());
+  await until(() => all.app.dropped.length > 0);
+  assert.deepEqual(all.app.dropped, [1]);
+  assert.ok(all.browser.time - start <= 12_000);
+  assert.equal(all.browser.limits.size, 0);
+});
+
+test("a number that comes too late is taken back", async (t) => {
+  const all = await setup(t);
+  let open;
+  all.app.beforeOffer = () => new Promise((resolve) => (open = resolve));
+  const going = download(all);
+  while (!open) await settle();
+  all.browser.pass(11_000);
+  await going;
+  assert.deepEqual(all.browser.log, BACK());
+  open();
+  await settle();
+  await until(() => all.app.dropped.length > 0);
+  assert.deepEqual(all.app.dropped, [1]);
+});
+
+test("a native host that never answers does not hold the download forever", async (t) => {
+  const all = await setup(t);
+  await all.browser.storage.session.remove("connection");
+  all.browser.native = () => new Promise(() => {});
+  const going = download(all);
+  await settle();
+  all.browser.pass(11_000);
+  await going;
+  assert.deepEqual(all.browser.log, BACK());
+});
+
+test("an app that stops in the middle gives the download back", async (t) => {
+  const all = await setup(t);
   all.app.states = () => {
     all.browser.native = () => ({ error: "not_running" });
     all.app.close();
     return "waiting";
   };
   await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "resume 1"]);
+  assert.deepEqual(all.browser.log, BACK());
 });
 
-test("a download that the app no longer knows goes back", async (t) => {
+test("a handoff that the app no longer knows goes back", async (t) => {
   const all = await setup(t);
-  all.app.added.set = () => {};
+  all.app.offered.set = () => {};
   await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "resume 1"]);
+  assert.deepEqual(all.browser.log, BACK());
 });
 
-test("a closed app is started", async (t) => {
+test("an error anywhere gives exactly one answer", async (t) => {
+  const broken = [
+    ({ browser }) => (browser.downloads.search = async () => { throw new Error("no"); }),
+    ({ browser }) => (browser.storage.session.set = async () => { throw new Error("full"); }),
+    ({ browser }) => (browser.downloads.pause = async () => { throw new Error("no"); }),
+    ({ worker }) => (worker.sniffer.request = async () => { throw new Error("no"); }),
+  ];
+  for (const breakIt of broken) {
+    const all = await setup(t);
+    await load(all.worker.sniffer, FILE, { type: "main_frame" });
+    breakIt(all);
+    await download(all, 1, { method: null });
+    assert.equal(all.browser.log.filter((line) => line === "suggest 1").length, 1);
+    assert.ok(!all.browser.log.includes("cancel 1"));
+  }
+  const all = await setup(t);
+  all.browser.items.set(1, { id: 1, state: "in_progress" });
+  await load(all.worker.sniffer, FILE, { type: "main_frame" });
+  all.worker.takeover.determining({ id: 1, url: FILE, state: "in_progress" }, () => { throw new Error("too late"); });
+  await settle();
+});
+
+test("a cancel that fails or never answers leaves the file only to the browser", async (t) => {
+  for (const cancel of [async () => { throw new Error("no"); }, () => new Promise(() => {})]) {
+    const all = await setup(t);
+    all.browser.downloads.cancel = (id) => (all.browser.log.push(`cancel ${id}`), cancel());
+    const going = download(all);
+    while (!all.browser.log.includes("cancel 1")) await settle();
+    const start = all.browser.time;
+    all.browser.pass(1000);
+    await going;
+    assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "resume 1", "suggest 1"]);
+    await until(() => all.app.dropped.length > 0);
+    assert.deepEqual(all.app.dropped, [1]);
+    assert.ok(all.browser.time - start < 12_000);
+  }
+});
+
+test("the same item is held once, and onCreated does not try too", async (t) => {
+  const all = await setup(t);
+  await load(all.worker.sniffer, FILE, { type: "main_frame" });
+  const item = { id: 1, url: FILE, finalUrl: FILE, state: "in_progress", filename: "" };
+  const going = determine(all, item);
+  assert.equal(all.worker.takeover.determining({ ...item }, () => assert.fail("nobody asked")), undefined);
+  await all.worker.takeover.created({ ...item });
+  await going;
+  assert.equal(all.app.offered.size, 1);
+  assert.deepEqual(all.browser.log, TAKEN());
+});
+
+test("a closed app is started with one question", async (t) => {
   const all = await setup(t);
   await all.browser.storage.session.remove("connection");
   const { port, token } = all.app;
   all.browser.native = ({ start }) => (start ? { port, token } : { error: "not_running" });
   await download(all);
-  assert.deepEqual(all.browser.nativeCalls.map(({ host, start }) => [host, start]), [
-    // For the settings, and to see that the app is installed.
-    ["com.blood_dm.host", false],
-    ["com.blood_dm.host", false],
-    ["com.blood_dm.host", true],
-  ]);
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
+  assert.deepEqual(all.browser.nativeCalls.map(({ host, start }) => [host, start]), [["com.blood_dm.host", true]]);
+  assert.deepEqual(all.browser.log, TAKEN());
 });
 
-test("an app that does not start gives the download back", async (t) => {
-  const all = await setup(t);
-  await all.browser.storage.session.remove("connection");
-  all.browser.native = ({ start }) => ({ error: start ? "not_started" : "not_running" });
-  await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "resume 1"]);
-});
-
-test("without blood-dm nothing is touched", async () => {
-  for (const native of [undefined, () => ({ error: "not_installed" })]) {
-    const browser = fakeBrowser();
-    if (native) browser.native = native;
-    const all = { browser, worker: wake(browser) };
+test("without blood-dm, or when it does not start, the browser goes on", async (t) => {
+  for (const native of [undefined, () => ({ error: "not_installed" }), () => ({ error: "not_started" })]) {
+    const all = await setup(t);
+    await all.browser.storage.session.remove("connection");
+    all.browser.native = native ?? (() => { throw new Error("Specified native messaging host not found."); });
     await download(all);
-    assert.deepEqual(browser.log, []);
-    assert.equal(browser.items.get(1).state, "in_progress");
+    assert.deepEqual(all.browser.log, BACK());
   }
 });
 
@@ -144,7 +249,7 @@ test("a new port and token are asked for once after 401", async (t) => {
   assert.equal(all.app.refused401, 1);
   assert.equal(all.browser.nativeCalls.length, 1);
   assert.deepEqual((await all.browser.storage.session.get("connection")).connection, { port: all.app.port, token: "secret" });
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
+  assert.deepEqual(all.browser.log, TAKEN());
 
   all.app.token = "changed";
   await assert.rejects(all.worker.app.add({}), { reason: "failed" });
@@ -158,14 +263,11 @@ test("a new port is asked for when the old one is dead", async (t) => {
   await dead.close();
   await all.browser.storage.session.set({ connection: { port: dead.port, token: "secret" } });
   await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1", "erase 1"]);
-  assert.deepEqual([...all.browser.storage.local.values.keys()], ["lastHandover"]);
+  assert.deepEqual(all.browser.log, TAKEN());
 });
 
-test("the browser keeps what is not a plain file link", async (t) => {
+test("the browser keeps what is not a plain file link, and waits for nothing", async (t) => {
   const kept = {
-    post: { method: "POST" },
-    "unknown request": { method: null },
     blob: { url: "blob:https://a.test/1", method: null },
     data: { url: "data:text/plain,1", method: null },
     filesystem: { url: "filesystem:https://a.test/1", method: null },
@@ -175,12 +277,20 @@ test("the browser keeps what is not a plain file link", async (t) => {
     "a crx": { url: "https://a.test/x.crx" },
     "a crx type": { mime: "application/x-chrome-extension" },
     "this computer": { url: "http://127.0.0.1:9/x.zip" },
+    "a saved page": { mime: "text/html" },
+    "a saved XHTML page": { mime: "application/xhtml+xml" },
   };
   for (const [name, options] of Object.entries(kept)) {
     const all = await setup(t);
-    await download(all, 1, options);
+    assert.equal(await download(all, 1, options), undefined, name);
     assert.deepEqual(all.browser.log, [], name);
     assert.deepEqual(all.app.calls, [], name);
+  }
+  for (const [name, options] of Object.entries({ post: { method: "POST" }, "unknown request": { method: null } })) {
+    const all = await setup(t);
+    await download(all, 1, options);
+    assert.deepEqual(all.browser.log, ["suggest 1"], name);
+    assert.equal(all.app.offered.size, 0, name);
   }
 });
 
@@ -191,25 +301,38 @@ test("a form that leads to a file stays in the browser, also at the same address
     await all.worker.sniffer.sent({ ...common, url, method: "POST" });
     await all.worker.sniffer.sent({ ...common, url: FILE, method: "GET" });
     await download(all, 1, { url, finalUrl: FILE, method: null });
-    assert.deepEqual(all.browser.log, []);
+    assert.deepEqual(all.browser.log, ["suggest 1"]);
   }
 });
 
-test("the switch turns it off", async (t) => {
+test("a private window whose cookies nobody knows keeps its download", async (t) => {
+  const all = await setup(t);
+  all.browser.stores = [{ id: "0", tabIds: [9] }];
+  await download(all, 1, { finalUrl: CDN });
+  assert.deepEqual(all.browser.log, ["suggest 1"]);
+  assert.equal(all.app.offered.size, 0);
+});
+
+test("the switch turns it off, at once", async (t) => {
   const all = await setup(t);
   await all.browser.storage.local.set({ takeOver: false });
   await download(all);
-  assert.deepEqual(all.browser.log, []);
+  assert.deepEqual(all.browser.log, ["suggest 1"]);
+  await all.browser.storage.local.set({ takeOver: true });
+  await download(all, 2);
+  assert.deepEqual(all.browser.log.slice(1), TAKEN(2));
 });
 
 test("small files stay in the browser when people want that", async (t) => {
   const MB = 1024 * 1024;
-  const cases = [[2, 2 * MB - 1, false], [2, 2 * MB, true], [2, -1, true], [2, undefined, true], [0, 1, true], [0.5, MB / 4, false]];
+  // Chromium says 0 when the server gives no length.
+  const cases = [[2, 2 * MB - 1, false], [2, 2 * MB, true], [2, -1, true], [2, 0, true], [2, undefined, true], [0, 1, true], [0.5, MB / 4, false]];
   for (const [smallerThan, totalBytes, taken] of cases) {
     const all = await setup(t);
     await all.browser.storage.local.set({ smallerThan });
     await download(all, 1, { totalBytes });
-    assert.equal(all.browser.log.length > 0, taken, `${totalBytes} with ${smallerThan}`);
+    assert.deepEqual(all.browser.log, taken ? TAKEN() : ["suggest 1"], `${totalBytes} with ${smallerThan}`);
+    if (taken) assert.equal(all.app.offered.get(1).size_bytes, totalBytes > 0 ? totalBytes : null);
   }
 });
 
@@ -228,7 +351,7 @@ test("sites that people name keep their downloads, by the page or by the file", 
     all.browser.openTabs.set(1, { url: "https://www.page.test/" });
     await all.browser.storage.local.set({ notFrom });
     await download(all, 1, options);
-    assert.equal(all.browser.log.length > 0, taken, notFrom);
+    assert.equal(all.browser.log.includes("pause 1"), taken, notFrom);
   }
 });
 
@@ -236,41 +359,42 @@ test("a download that is complete before the pause stays in the browser", async 
   const all = await setup(t);
   all.browser.downloads.pause = async (id) => void (all.browser.items.get(id).state = "complete");
   await download(all);
-  assert.deepEqual(all.browser.log, []);
-  assert.equal(all.app.added.size, 0);
+  assert.deepEqual(all.browser.log, ["suggest 1"]);
+  assert.equal(all.app.offered.size, 0);
 });
 
-test("a download that finishes meanwhile stays, and the app gives its own up", async (t) => {
-  const all = await setup(t, {
-    states: () => {
-      all.browser.items.get(1).state = "complete";
-      return "running";
-    },
-  });
-  await download(all);
-  assert.deepEqual(all.browser.log, ["pause 1", "cancel 1"]);
-  assert.deepEqual(all.app.removed, [1]);
-  assert.equal(all.browser.items.get(1).state, "complete");
+test("an item that finishes, fails or is cancelled meanwhile leaves no window in the app", async (t) => {
+  for (const [state, answer] of [["complete", "taken"], ["complete", "waiting"], ["interrupted", "waiting"]]) {
+    const all = await setup(t);
+    all.app.states = () => ((all.browser.items.get(1).state = state), answer);
+    await download(all);
+    assert.deepEqual(all.browser.log, answer === "taken" ? ["pause 1", "cancel 1", "suggest 1"] : ["pause 1", "suggest 1"]);
+    await until(() => all.app.dropped.length > 0);
+    assert.deepEqual(all.app.dropped, [1]);
+    assert.equal(all.browser.items.get(1).state, state);
+  }
 });
 
 test("five downloads at once go their own ways", async (t) => {
-  const all = await setup(t, { states: (_, { url }) => (/[24]\.zip/.test(url) ? "refused" : "running") });
+  const all = await setup(t, { states: (_, { url }) => (/[24]\.zip/.test(url) ? "refused" : "taken") });
   await all.browser.storage.session.remove("connection");
   await Promise.all([1, 2, 3, 4, 5].map((id) => download(all, id, { url: `https://a.test/${id}.zip` })));
   for (const id of [1, 2, 3, 4, 5]) {
-    const end = id === 2 || id === 4 ? [`pause ${id}`, `resume ${id}`] : [`pause ${id}`, `cancel ${id}`, `erase ${id}`];
-    assert.deepEqual(all.browser.log.filter((line) => line.endsWith(` ${id}`)), end);
+    assert.deepEqual(all.browser.log.filter((line) => line.endsWith(` ${id}`)), id === 2 || id === 4 ? BACK(id) : TAKEN(id));
   }
   assert.equal(all.browser.nativeCalls.length, 1);
-  assert.equal(all.app.removed.length, 2);
+  await until(() => all.app.dropped.length === 2);
 });
 
 test("a worker that stopped in the middle gives the paused download back", async (t) => {
   const all = await setup(t);
   all.browser.items.set(4, { id: 4, state: "in_progress", paused: true });
-  await all.browser.storage.session.set({ pending: { 4: 9 } });
+  all.browser.items.set(5, { id: 5, state: "interrupted" });
+  await all.browser.storage.session.set({ pending: { 4: 9, 5: 10, 6: null } });
   wake(all.browser);
   await settle();
+  await until(() => all.app.dropped.length === 2);
   assert.deepEqual(all.browser.log, ["resume 4"]);
-  assert.deepEqual(all.app.removed, [9]);
+  assert.deepEqual(all.app.dropped.sort(), [10, 9]);
+  assert.deepEqual((await all.browser.storage.session.get("pending")).pending, {});
 });

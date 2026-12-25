@@ -8,7 +8,11 @@ const read = (name) => JSON.parse(readFileSync(new URL(`../${name}`, import.meta
 test("the manifests differ only where the browsers do", () => {
   const { key, minimum_chrome_version, background, ...chromium } = read("manifest.json");
   const { browser_specific_settings, background: scripts, ...firefox } = read("manifest.firefox.json");
+  // Only Firefox lets an extension hold an answer, and only there it is needed.
+  assert.ok(firefox.permissions.includes("webRequestBlocking") && !chromium.permissions.includes("webRequestBlocking"));
+  firefox.permissions = firefox.permissions.filter((name) => name !== "webRequestBlocking");
   assert.deepEqual(firefox, chromium);
+  assert.equal(chromium.description, "Send files, videos and downloads from your browser to blood-dm.");
   assert.deepEqual(background, { service_worker: "background.js", type: "module" });
   assert.deepEqual(scripts, { scripts: ["background.js"], type: "module" });
   assert.deepEqual(browser_specific_settings, { gecko: { id: "blood-dm@blood-dm.local", strict_min_version: "121.0" } });
