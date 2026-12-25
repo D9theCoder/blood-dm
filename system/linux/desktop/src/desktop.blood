@@ -18,6 +18,8 @@ pub shareable extern service Native {
     /// These two answer 0 when there is no window with this title, and on Wayland.
     fn show_window(title: [u8]) -> u32 = "bdm_linux_desktop_show_window";
     fn show_icon(title: [u8]) -> u32 = "bdm_linux_desktop_show_icon";
+    fn is_minimized(title: [u8]) -> u32 = "bdm_linux_desktop_is_minimized";
+    fn withdraw(title: [u8]) -> () = "bdm_linux_desktop_withdraw";
 
     fn tray_open() -> u64 = "bdm_linux_desktop_tray_open";
     /// `offers` is 1 for "Pause all" plus 2 for "Resume all".
@@ -66,6 +68,8 @@ pub layer Look: system.Look needs { Native } {
 
     fn reduced_motion() -> bool { Native.look_reduced(look) != 0 }
     fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
+    fn is_minimized(title: str) -> bool { Native.is_minimized(title) != 0 }
+    fn withdraw(title: str) { Native.withdraw(title) }
 }
 
 /// `Tray` as a status notifier item, and the notifications of freedesktop.org. Some desktops, such as GNOME without

@@ -324,3 +324,70 @@ uint32_t bdm_linux_desktop_show_icon(const uint8_t *title, size_t len) {
     if (x != NULL) xcb_disconnect(x);
     return window != XCB_WINDOW_NONE;
 }
+
+static int bdm_has_value(xcb_connection_t *x, xcb_window_t window, const char *property, uint32_t wanted, int only_first,
+                         int *there) {
+    xcb_get_property_reply_t *got = xcb_get_property_reply(
+        x, xcb_get_property(x, 0, window, bdm_atom(x, property), XCB_GET_PROPERTY_TYPE_ANY, 0, 64), NULL);
+    if (got == NULL) return 0;
+    *there = 1;
+    int count = got->format == 32 ? xcb_get_property_value_length(got) / 4 : 0;
+    if (only_first && count > 1) count = 1;
+    int found = 0;
+    for (int i = 0; i < count; i++) found |= ((const uint32_t *)xcb_get_property_value(got))[i] == wanted;
+    free(got);
+    return found;
+}
+
+/* The app asks four times a second, so the connection and the window are kept. */
+uint32_t bdm_linux_desktop_is_minimized(const uint8_t *title, size_t len) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static xcb_connection_t *x;
+    static xcb_window_t window;
+    static xcb_window_t root;
+    pthread_mutex_lock(&lock);
+    if (x != NULL && xcb_connection_has_error(x)) {
+        xcb_disconnect(x);
+        x = NULL;
+    }
+    if (x == NULL) {
+        window = XCB_WINDOW_NONE;
+        x = bdm_screen(&root);
+    }
+    char *text = NULL;
+    if (x != NULL && window == XCB_WINDOW_NONE && bdm_text(title, len, &text)) window = bdm_find(x, root, text);
+    free(text);
+    uint32_t minimized = 0;
+    if (window != XCB_WINDOW_NONE) {
+        int there = 0;
+        /* 3 is the iconic state of the ICCCM. The hidden state is the one of today, and some set only one of them. */
+        minimized = bdm_has_value(x, window, "WM_STATE", 3, 1, &there) ||
+                    bdm_has_value(x, window, "_NET_WM_STATE", bdm_atom(x, "_NET_WM_STATE_HIDDEN"), 0, &there);
+        if (!there) window = XCB_WINDOW_NONE;
+    }
+    pthread_mutex_unlock(&lock);
+    return minimized;
+}
+
+/* The window manager has already taken a minimized window off the screen, so it does not notice when `ui` does the same,
+   and would keep an entry for it. The ICCCM has this message for that. */
+void bdm_linux_desktop_withdraw(const uint8_t *title, size_t len) {
+    if (!bdm_linux_desktop_is_minimized(title, len)) return;
+    char *text = NULL;
+    xcb_window_t root = XCB_WINDOW_NONE;
+    if (!bdm_text(title, len, &text)) return;
+    xcb_connection_t *x = bdm_screen(&root);
+    xcb_window_t window = x == NULL ? XCB_WINDOW_NONE : bdm_find(x, root, text);
+    free(text);
+    if (window != XCB_WINDOW_NONE) {
+        /* Every event is sent as 32 bytes. */
+        union { xcb_unmap_notify_event_t event; char bytes[32]; } gone;
+        memset(&gone, 0, sizeof(gone));
+        gone.event.response_type = XCB_UNMAP_NOTIFY;
+        gone.event.event = root;
+        gone.event.window = window;
+        xcb_send_event(x, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, gone.bytes);
+        free(xcb_get_input_focus_reply(x, xcb_get_input_focus(x), NULL));
+    }
+    if (x != NULL) xcb_disconnect(x);
+}
