@@ -284,7 +284,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     // `tray_turn` decides what a closed window means.
     r.set_quit_policy(.Explicit)
     let fonts = font_folder()
-    for (slot, file, family, weight) in FACES { r.font(slot, font_spec(fonts, file, family), weight) }
+    for (slot, file, family, weight) in faces() { r.font(slot, font_spec(fonts, file, family), weight) }
     let opened = false
     let due: u64 = 0
     let turned: u64 = 0
@@ -373,11 +373,12 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
 /// Windows 10 has no Variable faces.
 priv fn dress(mut r: ui.app.Runner<Pane, Msg>, pane: Pane, fonts: str) needs { ui.WindowHost } {
     let _ = r.with_window(pane, { mut w =>
-        for (slot, file, family, weight) in FACES {
+        for (slot, file, family, weight) in faces() {
             for spec in [font_spec(fonts, file, family), family.clone(), "Segoe UI"] {
                 if w.font(slot, spec, weight) { break }
             }
         }
+        load_scripts(mut w)
     })
     r.invalidate(pane)
 }
