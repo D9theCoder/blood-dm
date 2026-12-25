@@ -16,12 +16,12 @@ A native, D3D12-rendered download manager for Windows 10/11 (x64), written in [B
 
 ## Install
 
+Requires 64-bit Windows 10/11 with an AVX2-capable CPU.
+
 1. [Download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it.
 2. Add the browser extension once: [Chrome / Edge / Brave](docs/install.md#chrome-edge-and-brave) · [Firefox](docs/install.md#firefox)
 
-Runs on 64-bit Windows 10/11 with an AVX2-capable CPU. Portable build, SmartScreen info, updates and uninstalling are covered in the [install guide](docs/install.md).
-
-`ffmpeg.exe` and `yt-dlp.exe` are optional and install in one click under **Settings → Videos**.
+Portable build, SmartScreen info, updates and uninstalling: [install guide](docs/install.md).
 
 ## Highlights
 
@@ -30,7 +30,7 @@ Runs on 64-bit Windows 10/11 with an AVX2-capable CPU. Portable build, SmartScre
 - **Crash-safe resume:** `bsqlite` checkpoints and HTTP validators; restarts cleanly if the file changed.
 - **Native D3D12 UI:** GPU-accelerated window with tray, auto-start, single instance, battery-saver pause, and sleep prevention.
 - **Browser (MV3):** Chromium and Firefox extension with download interception, page-file discovery, live handoff, and video quality picker.
-- **Video:** non-DRM HLS/DASH, parallel segment fetching, lossless `ffmpeg` remuxing, and managed `yt-dlp`.
+- **Video:** non-DRM HLS/DASH, parallel segment fetching, lossless `ffmpeg` remuxing, and one-click setup for `ffmpeg` and `yt-dlp`.
 
 <details>
 <summary><strong>More screenshots</strong></summary>
