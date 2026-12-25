@@ -14,7 +14,7 @@ const add = (id, more) => CASES.push({ id, want: "app", ...more });
 const link = (id, name, query = "", more = {}) => add(id, { name, html: `<a id="${id}" href="/f/${encodeURIComponent(name)}?${query}" ${more.attribute ?? "download"}>${id}</a>`, body: text(name), ...more });
 
 const PLAIN = "ct=text/plain";
-for (const name of ["a.ini", "a.cfg", "a.conf", "a.toml", "a.yaml", "a.json", "a.xml", "a.py", "a.rs", "a.c", "a.h", "a.sh", "a.bat", "a.ts", "a.md", "a.properties", "app.config", "Makefile", "a.unknown7", "a.reg", "a.sql", "a.ipynb"])
+for (const name of ["a.ini", "a.cfg", "a.conf", "a.toml", "a.yaml", "a.json", "a.xml", "a.py", "a.rs", "a.c", "a.h", "a.sh", "a.bat", "a.ts", "a.md", "a.properties", "app.config", "Makefile", "a.unknown7", "a.reg", "a.sql", "a.ipynb", ".gitignore", ".eslintrc.yml", "LICENSE"])
   link(`dl-${name.replace(/\W/g, "_")}`, name, PLAIN);
 link("bin-ini", "b.ini", "ct=application/octet-stream", { attribute: "" });
 link("att-ini", "c.ini", `${PLAIN}&att=1`, { attribute: "" });
@@ -23,13 +23,19 @@ link("type-py", "d.py", "ct=text/x-python", { attribute: "", chromium: "page" })
 link("type-sh", "d.sh", "ct=application/x-sh", { attribute: "" });
 link("type-toml", "d.toml", "ct=application/toml", { attribute: "" });
 link("type-yaml", "d.yaml", "ct=application/yaml", { attribute: "" });
+link("json-ipynb", "j.ipynb", "ct=application/json");
+link("xml-csproj", "j.csproj", "ct=text/xml");
+link("js-ts", "j.mts", "ct=text/javascript");
 link("no-type", "e.ini", "ct=");
 link("gzip-ini", "gz.ini", `${PLAIN}&enc=gzip`);
 link("br-ini", "br.ini", `${PLAIN}&enc=br`);
 link("gzip-att", "gz2.ini", `${PLAIN}&enc=gzip&att=1`, { attribute: "" });
 link("gzip-always", "gz3.ini", `${PLAIN}&enc=gzip&always=1`);
 link("chunked", "ch.ini", `${PLAIN}&chunked=1`);
-link("differs", "live.ini", `${PLAIN}&grows=1&att=1`, { attribute: "", grows: true });
+link("differs", "live.ini", `${PLAIN}&grows=1&att=1`, { attribute: "", grows: true, want: "browser" });
+link("named", "stored-7f3", PLAIN, { attribute: 'download="named.ini"', name: "named.ini", body: text("stored-7f3") });
+link("script", "get.php", "ct=text/csv", { attribute: "download", name: "any" });
+link("tiny", "t.ini", `${PLAIN}&att=1&tiny=1`, { attribute: "", body: "a" });
 link("empty", "empty.ini", `${PLAIN}&empty=1`, { body: "" });
 link("html-dl", "page.html", "ct=text/html&page=1", { body: page("page.html") });
 link("html-att", "page2.html", "ct=text/html&page=1&att=1", { attribute: "", body: page("page2.html") });
@@ -47,18 +53,18 @@ add("post-then-get", { name: "pg.ini", body: text("pg.ini"), html: `<form method
 add("post-then-same", { name: "ps.ini", body: text("ps.ini"), html: `<form method="post" action="/f/ps.ini?${PLAIN}&att=1&prg=1"><button id="post-then-same">post-then-same</button></form>` });
 add("get-form", { name: "gf.ini", body: text("gf.ini"), html: `<form action="/f/gf.ini"><input type=hidden name=ct value=text/plain><input type=hidden name=att value=1><button id="get-form">get-form</button></form>` });
 const script = (id, name, code, more = {}) => add(id, { name, body: text(name), html: `<button id="${id}" data-text="${Buffer.from(text(name)).toString("base64")}" onclick="${code.replaceAll('"', "&quot;")}">${id}</button>`, ...more });
-const BLOB = "const t=atob(this.dataset.text);const b=new Blob([t],{type:'text/plain'});const u=URL.createObjectURL(b);const a=document.createElement('a');a.href=u;";
+const BLOB = "const t=atob(this.dataset.text);const b=new Blob([t],{type:'text/plain'});const u=window.URL.createObjectURL(b);const a=document.createElement('a');a.href=u;";
 script("blob", "blob.ini", `${BLOB}a.download='blob.ini';a.click();`);
-script("blob-revoked", "blobr.ini", `${BLOB}a.download='blobr.ini';document.body.append(a);a.click();a.remove();URL.revokeObjectURL(u);`);
-script("blob-saver", "blobs.ini", `${BLOB}a.download='blobs.ini';a.dispatchEvent(new MouseEvent('click'));setTimeout(()=>URL.revokeObjectURL(u),10);`);
-script("blob-binary", "blobb.dat", "const t=atob(this.dataset.text);const u=URL.createObjectURL(new Blob([t]));const a=document.createElement('a');a.href=u;a.download='blobb.dat';a.click();URL.revokeObjectURL(u);");
-script("blob-html", "blobh.html", `const t=atob(this.dataset.text);const u=URL.createObjectURL(new Blob([t],{type:'text/html'}));const a=document.createElement('a');a.href=u;a.download='blobh.html';a.click();URL.revokeObjectURL(u);`);
-script("blob-big", "big.bin", "const p=new Uint8Array(1048576);for(let i=0;i<p.length;i++)p[i]=i*31;const u=URL.createObjectURL(new Blob(Array(40).fill(p)));const a=document.createElement('a');a.href=u;a.download='big.bin';a.click();URL.revokeObjectURL(u);", { big: true });
+script("blob-revoked", "blobr.ini", `${BLOB}a.download='blobr.ini';document.body.append(a);a.click();a.remove();window.URL.revokeObjectURL(u);`);
+script("blob-saver", "blobs.ini", `${BLOB}a.download='blobs.ini';a.dispatchEvent(new MouseEvent('click'));setTimeout(()=>window.URL.revokeObjectURL(u),10);`);
+script("blob-binary", "blobb.dat", "const t=atob(this.dataset.text);const u=window.URL.createObjectURL(new Blob([t]));const a=document.createElement('a');a.href=u;a.download='blobb.dat';a.click();window.URL.revokeObjectURL(u);");
+script("blob-html", "blobh.html", `const t=atob(this.dataset.text);const u=window.URL.createObjectURL(new Blob([t],{type:'text/html'}));const a=document.createElement('a');a.href=u;a.download='blobh.html';a.click();window.URL.revokeObjectURL(u);`);
+script("blob-big", "big.bin", "const p=new Uint8Array(1048576);for(let i=0;i<p.length;i++)p[i]=i*31;const u=window.URL.createObjectURL(new Blob(Array(40).fill(p)));const a=document.createElement('a');a.href=u;a.download='big.bin';a.click();window.URL.revokeObjectURL(u);", { big: true });
 script("blob-worker", "worker.ini", "const w=new Worker('/worker.js');w.onmessage=(e)=>{const a=document.createElement('a');a.href=e.data;a.download='worker.ini';a.click();};w.postMessage(atob(this.dataset.text));");
 script("data", "data.ini", "const a=document.createElement('a');a.href='data:text/plain;base64,'+this.dataset.text;a.download='data.ini';a.click();");
 script("data-text", "datat.ini", "const a=document.createElement('a');a.href='data:text/plain;charset=utf-8,'+encodeURIComponent(atob(this.dataset.text));a.download='datat.ini';a.click();");
 script("data-big", "datab.ini", "const a=document.createElement('a');a.href='data:application/octet-stream;base64,'+btoa('abcdefghij'.repeat(60000));a.download='datab.ini';a.click();", { body: "abcdefghij".repeat(60000) });
-script("sw", "sw.ini", "const a=document.createElement('a');a.href='/sw/sw.ini';a.download='sw.ini';a.click();", { want: "any" });
+script("sw", "sw.ini", "const a=document.createElement('a');a.href='/sw/sw.ini';a.download='sw.ini';a.click();", { want: "any", chromium: "browser" });
 script("sw-pass", "swp.ini", `const a=document.createElement('a');a.href='/sw-pass/f/swp.ini?${PLAIN}&att=1';a.click();`);
 script("sw-stream", "sws.ini", "navigator.serviceWorker.controller.postMessage(atob(this.dataset.text));setTimeout(()=>{const f=document.createElement('iframe');f.hidden=true;f.src='/sw-stream/sws.ini';document.body.append(f)},300)", { want: "any" });
 script("location", "loc.ini", `location.href='/f/loc.ini?${PLAIN}&att=1'`);
@@ -83,7 +89,7 @@ export function site(log) {
     if (url.pathname === "/") return send(200, { "Content-Type": "text/html", "Set-Cookie": "session=yes; Path=/" }, `<!doctype html><title>Lab</title><body>${CASES.map(({ html }) => `<div>${html}</div>`).join("\n")}<script>navigator.serviceWorker.register('/sw.js')</script>`);
     if (url.pathname === "/frame") {
       const name = q.has("sandbox") ? "sblob.ini" : "fblob.ini";
-      return send(200, { "Content-Type": "text/html" }, `<!doctype html><body style="margin:0"><button id="in-frame" data-text="${Buffer.from(text(name)).toString("base64")}" style="width:200px;height:30px" onclick="${BLOB}a.download='${name}';a.click();URL.revokeObjectURL(u);">in-frame</button>`);
+      return send(200, { "Content-Type": "text/html" }, `<!doctype html><body style="margin:0"><button id="in-frame" data-text="${Buffer.from(text(name)).toString("base64")}" style="width:200px;height:30px" onclick="${BLOB}a.download='${name}';a.click();window.URL.revokeObjectURL(u);">in-frame</button>`);
     }
     if (url.pathname === "/worker.js") return send(200, { "Content-Type": "text/javascript" }, "onmessage=(e)=>postMessage(URL.createObjectURL(new Blob([e.data],{type:'text/plain'})))");
     if (url.pathname === "/sw.js") return send(200, { "Content-Type": "text/javascript" }, `let text='';oninstall=()=>skipWaiting();onactivate=(e)=>e.waitUntil(clients.claim());onmessage=(e)=>{text=e.data};onfetch=(e)=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/sw-pass/'))return e.respondWith(fetch(e.request.url.replace('/sw-pass','')));if(u.pathname==='/sw/sw.ini')return e.respondWith(new Response(atob('${Buffer.from(text("sw.ini")).toString("base64")}'),{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sw.ini'}}));if(u.pathname==='/sw-stream/sws.ini')return e.respondWith(new Response(text,{headers:{'Content-Type':'text/plain','Content-Disposition':'attachment; filename=sws.ini'}}));}`);
@@ -98,7 +104,7 @@ export function site(log) {
       if (used.has(name)) return send(410, { "Content-Type": "text/html" }, "<html>gone</html>");
       used.set(name, true);
     }
-    let body = q.has("empty") ? "" : q.has("page") ? page(name) : text(name);
+    let body = q.has("tiny") ? "a" : q.has("empty") ? "" : q.has("page") ? page(name) : text(name);
     if (q.has("grows")) { used.set(name, (used.get(name) ?? 0) + 1); body += "x".repeat(used.get(name)); }
     const headers = { ETag: `"${crypto.createHash("sha1").update(body).digest("hex").slice(0, 10)}"` };
     if (q.get("ct")) headers["Content-Type"] = `${q.get("ct")}${q.get("ct").startsWith("text/") ? "; charset=utf-8" : ""}`;
@@ -125,7 +131,8 @@ export function standIn(folder, log) {
     const isPage = /^text\/html/.test(type) && !/^attachment/i.test(asked.headers.get("content-disposition") ?? "");
     const body = Buffer.from(await asked.arrayBuffer());
     const size = asked.headers.get("content-encoding") ? null : Number(asked.headers.get("content-length") ?? NaN);
-    if (asked.status !== 200 || isPage) return null;
+    // The app looks into a text that the server calls a page.
+    if (asked.status !== 200 || (isPage && !/\.html?$/.test(offer.file_name ?? "") && /^\s*<(!doctype|html)/i.test(body.toString()))) return null;
     if (offer.size_bytes !== null && Number.isFinite(size) && size !== null && size !== offer.size_bytes) return null;
     return body;
   };

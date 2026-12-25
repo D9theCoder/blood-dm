@@ -150,7 +150,7 @@ async function firefox() {
 }
 
 const hash = (data) => crypto.createHash("sha1").update(data).digest("hex");
-const filesIn = (folder) => fs.readdirSync(folder).filter((name) => !/\.(part|crdownload|tmp|bloodpart)$/.test(name));
+const filesIn = (folder) => fs.readdirSync(folder).filter((name) => !/\.(part|crdownload|tmp|bloodpart)$|^\.com/.test(name));
 const appFolder = process.env.LAB_APP_FOLDER ?? theirs;
 const browser = await (kind === "firefox" ? firefox() : chromium());
 const results = [];
@@ -182,9 +182,10 @@ try {
       got = fresh.map(([who, file]) => {
         const data = fs.readFileSync(file);
         const right = one.grows || hash(data) === hash(bodyOf(one)) ? "" : `, WRONG BYTES (${data.length} for ${bodyOf(one).length})`;
-        const named = path.basename(file) === one.name ? "" : `, NAMED ${path.basename(file)}`;
+        const named = path.basename(file) === one.name || one.name === "any" ? "" : `, NAMED ${path.basename(file)}`;
         return who + named + right;
       }).join(" and ") || (one.want === "page" || (kind === "chromium" && one.chromium === "page") ? "page" : "nothing");
+      for (const [, file] of fresh) fs.rmSync(file, { force: true });
       for (const tab of await browser.tabs()) await browser.closeTab(tab);
       if ((await browser.run("document.title")) !== "Lab") { got += ", SHOWN IN THE TAB"; await browser.go(); await wait(800); }
     } catch (error) {
