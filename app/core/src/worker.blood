@@ -150,7 +150,7 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
         if w.awake { power.Power.hold() } else { power.Power.release() }
     }
     if power.Power.suspending() {
-        // Windows waits for the answer, so it comes even when the store refuses.
+        // The system waits for the answer, so it comes even when the store refuses.
         if (try w.q.checkpoint(mut s)) is .Err(e) { failure = .Some("$e") }
         power.Power.suspend_done()
     }
@@ -242,8 +242,11 @@ priv fn add_placed(mut w: Worker, mut s: store.Store, move what: queue.Addition)
     w.q.add(mut s, w.now, what)?
 }
 
-/// Windows ignores case, and a stroke at the end.
-priv fn same_folder(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(without_stroke(a), without_stroke(b)) }
+/// Both ignore a stroke at the end, and Windows ignores case.
+priv fn same_folder(a: str, b: str) -> bool {
+    let (left, right) = (without_stroke(a), without_stroke(b))
+    if std.os.target() is .Linux { left == right } else { std.text.eq_ignore_ascii_case(left, right) }
+}
 
 priv fn without_stroke(dir: str) -> str {
     let end = dir.len()

@@ -2,7 +2,6 @@ namespace app.core
 
 const SAYS_AGAIN: str = "The connection broke off. Check your internet connection, then press Try again."
 const SAYS_WRONG: str = "The server sent wrong data. Press Try again."
-const SAYS_DRIVE: str = "Windows could not write the file. Check the drive, then press Try again."
 const SAYS_EXPIRED: str = "Link expired. Refresh from browser or paste a new link"
 const SAYS_UNSAFE: str = "The connection to this server is not safe, so nothing was downloaded. Look for another link."
 const SAYS_SLOW: str = "The server took too long to answer. Wait a few minutes, then press Try again."
@@ -13,14 +12,16 @@ const SAYS_NOWHERE: str = "The server was not found. Check the link and your int
 const SAYS_SILENT: str = "The server does not answer. Check your internet connection, then press Try again."
 
 test "every error text of the engine becomes a sentence" {
+    let says_drive = here("Windows could not write the file. Check the drive, then press Try again.", "The file could not be written. Check the drive, then press Try again.")
     for (raw, want) in [
         ("the disk is full", "The disk is full. Free some space, then press Resume.")
         ("the drive cannot hold a file this large", "This drive cannot hold a file this large. Remove this download and choose another folder.")
         ("not found: D:\\ssl\\timeout", "The folder is not there any more. Put it back, then press Try again.")
-        ("access denied: C:\\Windows", "Windows does not let blood-dm write to this folder. Remove this download and choose another folder.")
-        ("D:\\connect: The device is not ready. (Windows error 21)", SAYS_DRIVE)
-        ("D:\\a.part: the volume took no bytes", SAYS_DRIVE)
-        ("file 3 is not open", SAYS_DRIVE)
+        ("access denied: C:\\Windows", here("Windows does not let blood-dm write to this folder. Remove this download and choose another folder.", "blood-dm may not write to this folder. Remove this download and choose another folder."))
+        ("D:\\connect: The device is not ready. (Windows error 21)", says_drive.clone())
+        ("/mnt/ssl: Input/output error (system error 5)", says_drive.clone())
+        ("D:\\a.part: the volume took no bytes", says_drive.clone())
+        ("file 3 is not open", says_drive.clone())
         ("the server refuses the URL", SAYS_EXPIRED)
         ("the server sent a web page instead of the file", "The server sent a web page instead of the file. Open the link in your browser and start the download there.")
         ("the server answered HTTP 400", "The server did not send the file. Check the link, then press Try again.")
@@ -56,6 +57,8 @@ test "every error text of the engine becomes a sentence" {
         ("Expired", SAYS_EXPIRED)
         ("Changed", "The file changed on the server. Press Try again to start over.")
         ("the list of the video parts is larger than 16 MiB", SAYS_VIDEO)
+        ("yt-dlp is needed for this page and was not found", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
+        ("ffmpeg is needed to join the parts and was not found", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
         ("yt-dlp.exe is needed for this page and was not found", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
         ("ffmpeg.exe is needed to join picture and sound and was not found", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
         ("ffmpeg.exe is needed to join the parts and was not found", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
