@@ -1,0 +1,31 @@
+# Temporary: tries downloads in real browsers. Never merge this.
+name: Browser check
+on:
+  push:
+    branches: [tmp/browser-check]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Which browsers
+        run: |
+          google-chrome --version; chromium --version || true; firefox --version; geckodriver --version | head -1; which chromium google-chrome firefox
+      - name: Chrome
+        if: always()
+        timeout-minutes: 12
+        run: xvfb-run -a node ui-check/browser/run.mjs chromium "$(which google-chrome)" extension lab-out/chrome
+      - name: Firefox
+        if: always()
+        timeout-minutes: 12
+        run: xvfb-run -a node ui-check/browser/run.mjs firefox "$(readlink -f "$(which firefox)")" extension lab-out/firefox
+      - name: What happened
+        if: always()
+        run: |
+          for one in chrome firefox; do echo "== $one"; cat lab-out/$one/log.txt || true; tail -40 lab-out/$one/browser.txt || true; done
