@@ -203,3 +203,10 @@ test "filename functions survive random text" {
             && fname_units(numbered_filename(s, t.uint_span(1, 100))) <= 240
     }
 }
+
+test "a name keeps every ending that it has, and gets one only when it has none" {
+    for name in ["a.ini", "app.config", "x.properties", "a.unknown7", ".gitignore", "a.tar.gz", "lib.so", "a.c++"] { assert has_ending(name) }
+    for name in ["", "Makefile", "v1.2", "Mr. Smith", "a.", "release 2.0"] { assert !has_ending(name) }
+    let cases = [("a.ini", "text/html", "a.ini"), ("export", "text/csv", "export.csv"), ("report", "text/html", "report.html"), ("Makefile", "text/plain", "Makefile"), ("v1.2", "application/zip", "v1.2.zip"), ("data", "", "data"), ("", "text/csv", "")]
+    for c in cases { std.test.assert_eq(c.0, name_for_type(c.0, c.1), c.2) }
+}
