@@ -1,0 +1,231 @@
+namespace disk.linux
+
+/// Every call answers 0 or an error number of Linux.
+pub shareable extern service Native {
+    fn open(path: [u8], mut file: u64) -> u32 = "bdm_linux_disk_open";
+    fn reserve(file: u64, size: u64, mut sparse: u32) -> u32 = "bdm_linux_disk_reserve";
+    fn write(file: u64, at: u64, data: [u8]) -> u32 = "bdm_linux_disk_write";
+    fn read(file: u64, at: u64, mut data: [u8], mut got: u64) -> u32 = "bdm_linux_disk_read";
+    fn flush(file: u64) -> u32 = "bdm_linux_disk_flush";
+    fn close(file: u64, size: u64) -> u32 = "bdm_linux_disk_close";
+    fn move_file(from: [u8], to: [u8], way: u32) -> u32 = "bdm_linux_disk_move";
+    fn remove(path: [u8]) -> u32 = "bdm_linux_disk_remove";
+    fn free_space(dir: [u8], mut free: u64) -> u32 = "bdm_linux_disk_free_space";
+    fn allocated(path: [u8], mut bytes: u64) -> u32 = "bdm_linux_disk_allocated";
+    fn message(code: u32, mut text: [u8]) -> u64 = "bdm_linux_disk_message";
+}
+
+priv const LNX_EPERM: u32 = 1
+priv const LNX_ENOENT: u32 = 2
+priv const LNX_EACCES: u32 = 13
+priv const LNX_EEXIST: u32 = 17
+priv const LNX_ENOTDIR: u32 = 20
+priv const LNX_EISDIR: u32 = 21
+priv const LNX_ETXTBSY: u32 = 26
+priv const LNX_EFBIG: u32 = 27
+priv const LNX_ENOSPC: u32 = 28
+priv const LNX_EROFS: u32 = 30
+priv const LNX_ELOOP: u32 = 40
+priv const LNX_EDQUOT: u32 = 122
+
+priv const LNX_READ_CHUNK: u64 = 1048576
+
+priv struct LnxFile {
+    id: u64
+    path: str
+    handle: u64
+    /// Size still to be set when the file closes, on a volume without sparse files. 0 means none.
+    size: u64
+    /// Calls that use the handle right now. A close waits for them, or Linux could give the
+    /// same number to another file while a write is under way.
+    busy: u64
+    closing: bool
+}
+
+priv struct LnxTable {
+    next: u64
+    files: Vec<LnxFile>
+}
+
+/// `Disk` on Linux. I/O runs without a lock, so writes to different offsets go in parallel.
+pub layer Live: disk.Disk needs { Native } {
+    let table: std.sync.Shared<std.sync.Mutex<LnxTable>> = std.sync.Shared.new_mutex<LnxTable>(lnx_table())
+    defer lnx_release(move table)
+
+    fn open(path: str) -> u64 fails { disk.Error } { lnx_open(table, path)? }
+    fn reserve(file: u64, size: u64) -> () fails { disk.Error } { lnx_reserve(table, file, size)? }
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { disk.Error } { lnx_write(table, file, at, data)? }
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { disk.Error } {
+        lnx_read(table, file, at, len, mut into)?
+    }
+    fn flush(file: u64) -> () fails { disk.Error } { lnx_flush(table, file)? }
+    fn close(file: u64) -> () { lnx_close(table, file) }
+    fn commit(path: str, dir: str, name: str) -> str fails { disk.Error } { lnx_commit(path, dir, name)? }
+    fn remove(path: str) -> () fails { disk.Error } {
+        let code = Native.remove(path)
+        if code != 0 { fail lnx_error(code, path) }
+    }
+    fn free_space(dir: str) -> Option<u64> { lnx_free_space(dir) }
+}
+
+priv fn lnx_table() -> LnxTable { LnxTable { next: 1, files: [] } }
+
+priv fn lnx_release(move table: std.sync.Shared<std.sync.Mutex<LnxTable>>) needs { Native } {
+    std.sync.Shared.release_mutex_with(move table) { move t =>
+        for f in t.files { let _ = Native.close(f.handle, f.size) }
+    }
+}
+
+priv fn lnx_message(code: u32) -> str needs { Native } {
+    let b = std.bytes.Bytes.zeroed(1536)
+    let len = Native.message(code, mut b.slice_mut(0, 1536))
+    b.truncate(len)
+    let text = std.bytes.Bytes.into_str_lossy(move b)
+    if text.is_empty() { "system error $code" } else { "$text (system error $code)" }
+}
+
+priv fn lnx_error(code: u32, path: str) -> disk.Error needs { Native } {
+    match code {
+        LNX_ENOENT | LNX_ENOTDIR => disk.Error.NotFound { path: path.clone() }
+        // Another program that writes to the file, a folder and a link count as refused too.
+        LNX_EACCES | LNX_EPERM | LNX_EROFS | LNX_ETXTBSY | LNX_EISDIR | LNX_ELOOP => disk.Error.Denied { path: path.clone() }
+        LNX_ENOSPC | LNX_EDQUOT => disk.Error.Full
+        LNX_EFBIG => disk.Error.TooLarge
+        _ => disk.Error.Io { detail: "$path: ${lnx_message(code)}" }
+    }
+}
+
+/// The index of an open file. A file that is closing counts only for the calls that still use it.
+priv fn lnx_find(t: LnxTable, file: u64, with_closing: bool) -> Option<u64> {
+    for i in 0..t.files.len() {
+        if t.files[i].id == file && (with_closing || !t.files[i].closing) { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives the native handle, which stays open until the matching `lnx_leave`.
+priv fn lnx_enter(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64) -> u64 fails { disk.Error } {
+    table.with_mutex() { mut t =>
+        let .Some(i) = lnx_find(t, file, false) else { fail disk.Error.Io { detail: "file $file is not open" } }
+        t.files[i].busy += 1
+        t.files[i].handle
+    }
+}
+
+priv fn lnx_leave(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64, code: u32)
+    needs { Native } fails { disk.Error } {
+    let path = ""
+    let last: Option<LnxFile> = table.with_mutex() { mut t =>
+        if lnx_find(t, file, true) is .Some(i) {
+            t.files[i].busy -= 1
+            if code != 0 { path = t.files[i].path.clone() }
+            lnx_take_idle(mut t, i)
+        } else { .None }
+    }
+    lnx_close_native(last)
+    if code != 0 { fail lnx_error(code, path) }
+}
+
+priv fn lnx_take_idle(mut t: LnxTable, i: u64) -> Option<LnxFile> {
+    if !t.files[i].closing || t.files[i].busy > 0 { return .None }
+    try { .Some(t.files.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn lnx_close_native(last: Option<LnxFile>) needs { Native } {
+    if last is .Some(f) { let _ = Native.close(f.handle, f.size) }
+}
+
+priv fn lnx_open(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, path: str) -> u64
+    needs { Native } fails { disk.Error } {
+    let handle: u64 = 0
+    let code = Native.open(path, mut handle)
+    if code != 0 { fail lnx_error(code, path) }
+    table.with_mutex() { mut t =>
+        let id = t.next
+        t.next += 1
+        t.files.push(LnxFile { id, path: path.clone(), handle, size: 0, busy: 0, closing: false })
+        id
+    }
+}
+
+priv fn lnx_reserve(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64, size: u64)
+    needs { Native } fails { disk.Error } {
+    let handle = lnx_enter(table, file)?
+    let sparse: u32 = 0
+    let code = Native.reserve(handle, size, mut sparse)
+    if code == 0 {
+        table.with_mutex() { mut t =>
+            if lnx_find(t, file, true) is .Some(i) { t.files[i].size = if sparse == 0 { size } else { 0 } }
+        }
+    }
+    lnx_leave(table, file, code)?
+}
+
+priv fn lnx_write(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64, at: u64, data: [u8])
+    needs { Native } fails { disk.Error } {
+    let handle = lnx_enter(table, file)?
+    let code = Native.write(handle, at, data)
+    lnx_leave(table, file, code)?
+}
+
+priv fn lnx_read(
+    table: view std.sync.Shared<std.sync.Mutex<LnxTable>>,
+    file: u64,
+    at: u64,
+    len: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { Native } fails { disk.Error } {
+    let handle = lnx_enter(table, file)?
+    let done: u64 = 0
+    let code: u32 = 0
+    // `len` may be far more than the file holds, so memory grows with the bytes that arrive.
+    while done < len {
+        let want = std.num.min(len - done, LNX_READ_CHUNK)
+        let from = into.len()
+        into.resize(from + want, 0)
+        let got: u64 = 0
+        code = Native.read(handle, at + done, mut into.slice_mut(from, from + want), mut got)
+        into.truncate(from + got)
+        done += got
+        if code != 0 || got < want { break }
+    }
+    lnx_leave(table, file, code)?
+    done
+}
+
+priv fn lnx_flush(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64)
+    needs { Native } fails { disk.Error } {
+    let handle = lnx_enter(table, file)?
+    let code = Native.flush(handle)
+    lnx_leave(table, file, code)?
+}
+
+priv fn lnx_close(table: view std.sync.Shared<std.sync.Mutex<LnxTable>>, file: u64) needs { Native } {
+    let last: Option<LnxFile> = table.with_mutex() { mut t =>
+        if lnx_find(t, file, false) is .Some(i) {
+            t.files[i].closing = true
+            lnx_take_idle(mut t, i)
+        } else { .None }
+    }
+    lnx_close_native(last)
+}
+
+priv fn lnx_commit(path: str, dir: str, name: str) -> str needs { Native } fails { disk.Error } {
+    loop (n: u64 = 0) {
+        let target = std.path.join(dir, engine.numbered_filename(name, n))
+        let code = Native.move_file(path, target, 0)
+        if code == LNX_EEXIST { continue(n + 1) }
+        if code != 0 {
+            // Linux has one answer for a missing file and for a missing target folder.
+            let bytes: u64 = 0
+            let missing = code == LNX_ENOENT && Native.allocated(path, mut bytes) == 0
+            fail lnx_error(code, if missing { target } else { path })
+        }
+        break target
+    }
+}
+
+priv fn lnx_free_space(dir: str) -> Option<u64> needs { Native } {
+    let free: u64 = 0
+    if Native.free_space(if dir.is_empty() { "." } else { dir }, mut free) == 0 { .Some(free) } else { .None }
+}
