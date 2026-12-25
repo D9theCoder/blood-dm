@@ -43,6 +43,48 @@ test("the app looks before the click, and the click needs one message and no que
   assert.equal(app.calls.length, calls);
 });
 
+const PICK = {
+  ...READY,
+  qualities: [],
+  videos: [{ id: "v-1", height: 1080, frame_rate: 30.0, ext: "mp4", codecs: "avc1.64002A", size_bytes: 2 * 1024 * 1024, sound: false, language: "" }],
+  sounds: [{ id: "a-1", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", size_bytes: 100 * 1024, sound: false, language: "English" }],
+  can_merge: true,
+};
+
+test("a cached picker answer is served without a new question", async (t) => {
+  const { app, say } = await setup(t, { probes: [PICK] });
+  const first = await say("overlay-qualities", { url: list("a") });
+  assert.deepEqual(first.picker, {
+    videos: [{ id: "v-1", label: "1080p · MP4 (H.264) · ~2 MB · video only", sound: false }],
+    sounds: [{ id: "a-1", label: "M4A · ~100 KB" }],
+    canMerge: true,
+  });
+  const asked = app.probed.length;
+  const second = await say("overlay-qualities", { url: list("a") });
+  assert.deepEqual(second, first);
+  assert.equal(app.probed.length, asked);
+  const { found } = await say("overlay-open");
+  assert.deepEqual(found.picker, first.picker);
+  assert.equal(app.probed.length, asked);
+});
+
+test("a picker answer without ffmpeg is kept only for the short time", async (t) => {
+  const { app, say, browser } = await setup(t, { probes: [{ ...PICK, needs_tool: "ffmpeg" }] });
+  const first = await say("overlay-qualities", { url: list("a") });
+  assert.equal(first.needsTool, "ffmpeg");
+  assert.equal(first.picker.sounds.length, 1);
+  assert.equal(app.probed.length, 1);
+  // A hover question within the short time uses the answer; after it the app is asked again.
+  browser.time += 10_000;
+  await say("overlay-hover");
+  await settle();
+  assert.equal(app.probed.length, 1);
+  browser.time += 6_000;
+  await say("overlay-hover");
+  await until(() => app.probed.length > 1);
+  assert.equal(app.probed[1].background, true);
+});
+
 test("a file needs no app, and an unknown answer says so", async (t) => {
   const { app, say, sniffer } = await setup(t);
   assert.equal((await say("overlay-open")).found, null);
@@ -136,7 +178,7 @@ test("an empty answer is not asked for again at once, but a click always tries",
   await settle();
   assert.equal(app.probed.length, 1);
   assert.equal((await say("overlay-open")).found, null);
-  assert.deepEqual(await say("overlay-qualities", { url: list("a") }), { name: "Film", qualities: [], needsTool: "" });
+  assert.deepEqual(await say("overlay-qualities", { url: list("a") }), { name: "Film", qualities: [], needsTool: "", picker: null });
   assert.equal(app.probed.length, 2);
   browser.time += 16_000;
   await say("overlay-hover");

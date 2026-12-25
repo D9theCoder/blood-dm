@@ -61,6 +61,146 @@ function fileRow(document, entry, { download }) {
   return item;
 }
 
+const PICKER_BANNER = "ffmpeg is not installed. Video and sound download as two files.";
+const INCLUDED_IN_VIDEO = "Included in video";
+
+/**
+ * The picker of one film: a Video and a Sound dropdown, a merge checkbox, the ffmpeg banner when ffmpeg is missing,
+ * and Download. Returns the nodes for the list. `open` makes the buttons that open the app.
+ */
+function pickerRows(document, entry, picker, actions, say, open) {
+  const { videos, sounds, canMerge } = picker;
+  const hasVideos = videos.length > 0;
+  const hasSounds = sounds.length > 0;
+  const makeSelect = (aria, list) => {
+    const select = element(document, "select", "");
+    select.setAttribute("aria-label", aria);
+    const none = element(document, "option", "", "None");
+    none.value = "";
+    const all = [none];
+    for (const { id, label } of list) {
+      const one = element(document, "option", "", label);
+      one.value = id;
+      all.push(one);
+    }
+    select.replaceChildren(...all);
+    return { select, all };
+  };
+  const makeField = (text, select) => {
+    const label = element(document, "label", "pick");
+    label.append(element(document, "span", "pick-name", text), select);
+    return label;
+  };
+
+  const video = makeSelect("Video", videos);
+  const videoField = makeField("Video", video.select);
+  let videoId = hasVideos ? videos[0].id : "";
+  const sound = makeSelect("Sound", sounds);
+  const tied = element(document, "option", "", INCLUDED_IN_VIDEO);
+  tied.value = "";
+  const soundField = makeField("Sound", sound.select);
+  let remembered = hasSounds ? sounds[0].id : "";
+
+  const mergeLabel = element(document, "label", "merge");
+  const mergeBox = element(document, "input", "");
+  mergeBox.type = "checkbox";
+  mergeBox.checked = false;
+  mergeLabel.append(mergeBox, element(document, "span", "merge-text", "Merge into one file"));
+  let mergeShown = false;
+  let tiedShown = false;
+
+  const isMuxed = () => {
+    const chosen = videos.find((one) => one.id === videoId);
+    return hasSounds && Boolean(chosen) && chosen.sound === true;
+  };
+  const shownMerge = () => {
+    const chosen = videos.find((one) => one.id === videoId);
+    return hasVideos && hasSounds && Boolean(chosen) && chosen.sound !== true && remembered !== "";
+  };
+  const pickNow = () => {
+    const picture = hasVideos ? videoId : "";
+    const voice = !hasSounds || isMuxed() ? "" : remembered;
+    if (!picture && !voice) return null;
+    return { video: picture, sound: voice, merge: shownMerge() && mergeBox.checked === true };
+  };
+
+  let phase = "idle";
+  const button = element(document, "button", "download picker-download", "Download");
+  button.type = "button";
+  const tell = (text) => {
+    button.textContent = text || "Download";
+    button.setAttribute("aria-label", `${text || "Download"} ${entry.name}`);
+  };
+  tell("");
+
+  const update = () => {
+    videoField.hidden = !hasVideos;
+    soundField.hidden = !hasSounds;
+    video.select.value = videoId;
+    if (hasSounds) {
+      const muxed = isMuxed();
+      if (muxed !== tiedShown) {
+        tiedShown = muxed;
+        sound.select.replaceChildren(...(muxed ? [tied] : []), ...sound.all);
+      }
+      sound.select.value = muxed ? "" : remembered;
+      sound.select.disabled = muxed;
+    }
+    const visible = shownMerge();
+    if (visible !== mergeShown) {
+      mergeShown = visible;
+      mergeBox.checked = visible && canMerge;
+    }
+    mergeLabel.hidden = !visible;
+    mergeBox.disabled = !canMerge;
+    if (!canMerge) mergeBox.checked = false;
+    if (!visible) mergeBox.checked = false;
+    button.setAttribute("aria-disabled", phase !== "idle" || !pickNow() ? "true" : "false");
+  };
+  const changed = () => {
+    if (phase === "done") {
+      phase = "idle";
+      tell("");
+    }
+    update();
+  };
+  video.select.addEventListener("change", () => {
+    videoId = hasVideos ? video.select.value : "";
+    changed();
+  });
+  sound.select.addEventListener("change", () => {
+    if (hasSounds && sound.select.disabled !== true) remembered = sound.select.value;
+    changed();
+  });
+  mergeBox.addEventListener("change", changed);
+  button.addEventListener("click", async () => {
+    const pick = phase === "idle" ? pickNow() : null;
+    if (!pick) return;
+    phase = "sending";
+    say("");
+    tell("Downloading…");
+    update();
+    const answer = await actions.download(entry, pick).catch(() => null);
+    if (!answer || answer.error) {
+      phase = "idle";
+      tell("");
+      say(reasonWords(answer?.error), true);
+    } else {
+      phase = "done";
+      tell("Started");
+    }
+    update();
+  });
+
+  const notice = element(document, "p", "notice", PICKER_BANNER);
+  const install = open("install", "Install ffmpeg in blood-dm");
+  const showNotice = !canMerge && hasSounds && videos.some((one) => one.sound !== true);
+  notice.hidden = !showNotice;
+  install.hidden = !showNotice;
+  update();
+  return [videoField, soundField, mergeLabel, notice, install, button];
+}
+
 /** A page or a playlist with its qualities. With `now` they are looked for at once, else after a click. */
 function listedRow(document, entry, actions, now, isClick, onFiles) {
   const item = element(document, "li", "row listed");
@@ -77,26 +217,31 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
     return made;
   };
 
-  const show = ({ name: title, qualities, files = [], needsTool, error }) => {
-    if (files.length > 0 && qualities.length === 0) {
+  const show = ({ name: title, qualities, files = [], needsTool, error, picker = null }) => {
+    const options = picker ? picker.videos.length + picker.sounds.length : qualities.length;
+    if (files.length > 0 && options === 0) {
       onFiles(entry, files, needsTool);
       return;
     }
     if (title) name.textContent = name.title = title;
     if (error) say(error, true);
-    else say(qualities.length > 0 ? "" : needsTool ? `This video needs ${needsTool}, free software.` : EMPTY);
-    const rows = qualities.map(({ format, label, words }) => {
-      const made = button("quality", "");
-      const state = element(document, "span", "state");
-      made.append(element(document, "span", "label", label), element(document, "span", "size", words && `· ${words}`), state);
-      const tell = (text) => (state.textContent = text);
-      once(made, () => actions.download(entry, format), { tell, fail: (words) => say(words, true), during: "Downloading…", after: "Started" });
-      return made;
-    });
-    if (needsTool) rows.push(open("install", rows.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
-    rows.push(open("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
-    list.replaceChildren(...rows);
-    look.hidden = !error && (qualities.length > 0 || needsTool !== "");
+    else say(options > 0 ? "" : needsTool ? `This video needs ${needsTool}, free software.` : EMPTY);
+    if (picker && options > 0) {
+      list.replaceChildren(...pickerRows(document, entry, picker, actions, say, open), open("choose", "Choose folder in blood-dm…"));
+    } else {
+      const rows = qualities.map(({ format, label, words }) => {
+        const made = button("quality", "");
+        const state = element(document, "span", "state");
+        made.append(element(document, "span", "label", label), element(document, "span", "size", words && `· ${words}`), state);
+        const tell = (text) => (state.textContent = text);
+        once(made, () => actions.download(entry, { format }), { tell, fail: (words) => say(words, true), during: "Downloading…", after: "Started" });
+        return made;
+      });
+      if (needsTool) rows.push(open("install", rows.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
+      rows.push(open("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
+      list.replaceChildren(...rows);
+    }
+    look.hidden = !error && (options > 0 || needsTool !== "");
     look.textContent = "Try again";
     look.setAttribute("aria-label", `Look for the qualities of ${entry.name} again`);
   };

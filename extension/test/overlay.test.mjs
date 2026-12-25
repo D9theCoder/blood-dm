@@ -471,6 +471,144 @@ test("the menu lists the qualities, and a click downloads one without the window
   assert.ok(page.part("menu").hidden && page.part("pill").focused);
 });
 
+const PAGE_OPEN = { entries: [{ url: "page", extra: false, name: "Page", words: "Video page" }], found: null };
+const pickerAnswer = (more = {}) => ({
+  name: "The film",
+  qualities: [],
+  needsTool: "",
+  picker: {
+    videos: [
+      { id: "v-2160", label: "2160p60 · MP4 (AV1) · ~1.2 GB · video only", sound: false },
+      { id: "v-360", label: "360p · MP4 (H.264) · ~15 MB · with sound", sound: true },
+    ],
+    sounds: [
+      { id: "a-251", label: "English · WEBM · ~5 MB" },
+      { id: "a-140", label: "English · M4A · ~5 MB" },
+    ],
+    canMerge: true,
+    ...more,
+  },
+});
+
+test("the menu's picker has Video and Sound with None first, and downloads the pick", async () => {
+  const page = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer() } });
+  await page.click(page.part("pill"));
+  const root = page.host().closedRoot;
+  const [video, sound] = root.querySelectorAll("select");
+  assert.deepEqual([video.getAttribute("aria-label"), sound.getAttribute("aria-label")], ["Video", "Sound"]);
+  assert.deepEqual(video.children.map((one) => [one.value, one.textContent]), [
+    ["", "None"],
+    ["v-2160", "2160p60 · MP4 (AV1) · ~1.2 GB · video only"],
+    ["v-360", "360p · MP4 (H.264) · ~15 MB · with sound"],
+  ]);
+  assert.deepEqual(sound.children.map((one) => [one.value, one.textContent]), [
+    ["", "None"],
+    ["a-251", "English · WEBM · ~5 MB"],
+    ["a-140", "English · M4A · ~5 MB"],
+  ]);
+  assert.deepEqual([video.value, sound.value], ["v-2160", "a-251"]);
+  assert.equal(root.find("row").length, 0);
+  const box = root.find("merge")[0].children[0];
+  assert.deepEqual([box.type, box.checked, box.disabled], ["checkbox", true, false]);
+  assert.ok(!page.part("pick").hidden && !page.part("merge").hidden);
+  assert.ok(page.part("notice").hidden && page.part("install").hidden);
+  assert.equal(page.part("choose").textContent, "Choose folder in blood-dm…");
+  const button = page.part("picker-download");
+  assert.equal(button.getAttribute("aria-disabled"), "false");
+
+  await page.click(button);
+  assert.equal(page.part("state").textContent, "Started");
+  assert.deepEqual(page.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "v-2160", sound: "a-251", merge: true }]);
+});
+
+test("the overlay picker hides merge for a muxed video and restores the sound choice after", async () => {
+  const page = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer() } });
+  await page.click(page.part("pill"));
+  const root = page.host().closedRoot;
+  const [video, sound] = root.querySelectorAll("select");
+  const box = root.find("merge")[0].children[0];
+  box.checked = false;
+  box.fire("change");
+  sound.value = "a-140";
+  sound.fire("change");
+  video.value = "v-360";
+  video.fire("change");
+  assert.equal(sound.disabled, true);
+  assert.deepEqual([sound.value, sound.children[0].textContent], ["", "Included in video"]);
+  assert.ok(page.part("merge").hidden);
+  await page.click(page.part("picker-download"));
+  assert.deepEqual(page.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "v-360", sound: "", merge: false }]);
+
+  video.value = "v-2160";
+  video.fire("change");
+  assert.equal(sound.disabled, false);
+  assert.equal(sound.value, "a-140");
+  assert.deepEqual(sound.children.map((one) => one.value), ["", "a-251", "a-140"]);
+  assert.ok(!page.part("merge").hidden && box.checked === true);
+  await page.click(page.part("picker-download"));
+  assert.deepEqual(page.of("overlay-download")[1], { type: "overlay-download", url: "page", video: "v-2160", sound: "a-140", merge: true });
+});
+
+test("without ffmpeg the overlay picker shows the banner and still downloads two files", async () => {
+  const page = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer({ canMerge: false }) } });
+  await page.click(page.part("pill"));
+  const root = page.host().closedRoot;
+  const box = root.find("merge")[0].children[0];
+  assert.ok(!page.part("notice").hidden && page.part("notice").textContent === "ffmpeg is not installed. Video and sound download as two files.");
+  assert.ok(!page.part("install").hidden && page.part("install").textContent === "Install ffmpeg in blood-dm");
+  assert.deepEqual([box.checked, box.disabled], [false, true]);
+  assert.ok(!page.part("merge").hidden);
+  assert.equal(root.querySelectorAll("select").length, 2);
+  await page.click(page.part("picker-download"));
+  assert.deepEqual(page.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "v-2160", sound: "a-251", merge: false }]);
+  assert.equal(page.part("state").textContent, "Started");
+  await page.click(page.part("install"));
+  assert.deepEqual(page.of("overlay-choose"), [{ type: "overlay-choose", url: "page" }]);
+  assert.equal(page.part("status").textContent, "Sent to blood-dm");
+
+  // No video-only format: merging is not on offer, so the banner would be noise.
+  const muxed = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer({ canMerge: false, videos: [pickerAnswer().picker.videos[1]] }) } });
+  await muxed.click(muxed.part("pill"));
+  assert.ok(muxed.part("notice").hidden && muxed.part("install").hidden);
+  assert.ok(muxed.part("merge").hidden);
+});
+
+test("the overlay picker disables Download on None and None, and hides the other half when only one kind exists", async () => {
+  const page = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer() } });
+  await page.click(page.part("pill"));
+  const root = page.host().closedRoot;
+  const [video, sound] = root.querySelectorAll("select");
+  video.value = "";
+  video.fire("change");
+  sound.value = "";
+  sound.fire("change");
+  assert.ok(page.part("merge").hidden);
+  assert.equal(page.part("picker-download").getAttribute("aria-disabled"), "true");
+  await page.click(page.part("picker-download"));
+  assert.equal(page.of("overlay-download").length, 0);
+  sound.value = "a-251";
+  sound.fire("change");
+  assert.equal(page.part("picker-download").getAttribute("aria-disabled"), "false");
+  await page.click(page.part("picker-download"));
+  assert.deepEqual(page.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "", sound: "a-251", merge: false }]);
+
+  const sounds = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer({ videos: [] }) } });
+  await sounds.click(sounds.part("pill"));
+  const picks = sounds.host().closedRoot.find("pick");
+  assert.ok(picks[0].hidden && !picks[1].hidden);
+  assert.ok(sounds.part("merge").hidden);
+  await sounds.click(sounds.part("picker-download"));
+  assert.deepEqual(sounds.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "", sound: "a-251", merge: false }]);
+
+  const videos = await run([player()], { answers: { "overlay-open": PAGE_OPEN, "overlay-qualities": pickerAnswer({ sounds: [] }) } });
+  await videos.click(videos.part("pill"));
+  const only = videos.host().closedRoot.find("pick");
+  assert.ok(!only[0].hidden && only[1].hidden);
+  assert.ok(videos.part("merge").hidden);
+  await videos.click(videos.part("picker-download"));
+  assert.deepEqual(videos.of("overlay-download"), [{ type: "overlay-download", url: "page", video: "v-2160", sound: "", merge: false }]);
+});
+
 test("the other videos of the page wait behind one line and open their own menu", async () => {
   const entry = (url, extra = false) => ({ url, extra, name: url, words: "Video" });
   const page = await run([player()], {

@@ -88,6 +88,29 @@ ul { max-height: 320px; overflow-y: auto; list-style: none; }
 .choose { justify-self: start; padding: 2px 0; border: 0; background: none; color: var(--quiet); font-size: 12px; }
 .choose:hover { background: none; color: var(--text); text-decoration: underline; }
 
+.pick { display: grid; gap: 2px; color: var(--quiet); font-size: 12px; line-height: 16px; }
+.pick select {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+}
+.pick select:disabled { color: var(--quiet); }
+.merge { display: flex; align-items: center; gap: 6px; width: fit-content; font-size: 13px; cursor: pointer; }
+.merge input { margin: 0; accent-color: var(--red); }
+.merge input:disabled { cursor: default; }
+.merge input:disabled + .merge-text { color: var(--quiet); }
+.notice { color: var(--amber); font-size: 12px; line-height: 16px; }
+.picker-install, .picker-download { justify-self: start; }
+.picker-download[aria-disabled="true"]:hover { background: var(--raised); }
+
 button {
   border: 1px solid var(--line);
   border-radius: 6px;

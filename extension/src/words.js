@@ -52,6 +52,55 @@ export function sizeWords(bytes) {
   return `${number} ${units[unit]}`;
 }
 
+/** The codec families that yt-dlp names. The first codec of a stream decides its family. */
+const CODEC_FAMILIES = [
+  ["avc", "H.264"],
+  ["hvc", "HEVC"],
+  ["hev", "HEVC"],
+  ["dvh", "HEVC"],
+  ["dva", "HEVC"],
+  ["vp09", "VP9"],
+  ["vp9", "VP9"],
+  ["vp8", "VP8"],
+  ["av01", "AV1"],
+  ["mp4v", "MPEG-4"],
+];
+
+/** The family of the first codec in a yt-dlp codec string, such as "AV1". Unknown codecs have no words. */
+export function codecWords(codecs) {
+  const first = typeof codecs === "string" ? (codecs.split(",")[0] ?? "").trim().toLowerCase() : "";
+  for (const [prefix, family] of CODEC_FAMILIES) if (first.startsWith(prefix)) return family;
+  return "";
+}
+
+function pictureWords({ height, frame_rate: rate }) {
+  if (!(height > 0)) return "Video";
+  const fps = rate >= 45 ? Math.round(rate) : 0;
+  return `${Math.round(height)}p${fps || ""}`;
+}
+
+/** The label of a picture stream: "2160p60 · MP4 (AV1) · ~1.2 GB · video only". Unknown parts are left out. */
+export function formatVideoWords(format, { tag = false } = {}) {
+  const parts = [pictureWords(format)];
+  const container = typeof format.ext === "string" && format.ext ? format.ext.toUpperCase() : "";
+  const codec = codecWords(format.codecs);
+  const kind = container && codec ? `${container} (${codec})` : container || codec;
+  if (kind) parts.push(kind);
+  if (format.size_bytes > 0) parts.push(`~${sizeWords(format.size_bytes)}`);
+  if (tag) parts.push(format.sound === true ? "with sound" : "video only");
+  return parts.join(" · ");
+}
+
+/** The label of a sound stream: "English · M4A · ~5 MB". The language is shown only when pages have several. */
+export function formatSoundWords(format, { language = false } = {}) {
+  const parts = [];
+  const name = typeof format.language === "string" ? format.language.trim() : "";
+  if (language && name) parts.push(name);
+  if (typeof format.ext === "string" && format.ext) parts.push(format.ext.toUpperCase());
+  if (format.size_bytes > 0) parts.push(`~${sizeWords(format.size_bytes)}`);
+  return parts.length > 0 ? parts.join(" · ") : "Audio";
+}
+
 /** The kind of a file as its ending, such as "MP4". */
 export function endingOf({ url, type, name, ext }) {
   if (ext) return ext.toUpperCase();

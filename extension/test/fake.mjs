@@ -248,7 +248,7 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
     if (request.method === "POST") {
       if (app.status !== 201) return answer(app.status);
       const video = JSON.parse(body);
-      if (video.format_id && app.forgets-- > 0) return answer(409);
+      if ((video.format_id || video.video_id || video.sound_id) && app.forgets-- > 0) return answer(409);
       app.added.set(++nextId, video);
       return answer(201, { id: nextId });
     }

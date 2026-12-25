@@ -18,7 +18,7 @@
   const SHORTEST_SOUND = 30;
   const GAP = 12;
   const MOST_WAITING = 5;
-  const MENU = { width: 256, height: 240, most: 420 };
+  const MENU = { width: 256, height: 280, most: 420 };
   // Players that load late keep the address here until somebody presses Play.
   const LATE = ["data-src", "data-hls", "data-video-src", "data-file"];
   const FILM_TAGS = new Set(["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]);
@@ -71,6 +71,21 @@
     .row[aria-disabled="true"] { cursor: default; }
     .words, .status, .choose, .more, .hide, .dismiss { color: #B3A6A9; font-size: 12px; line-height: 16px; }
     .install { color: #F6F0F0; font-weight: 600; }
+    .pick { display: grid; gap: 2px; padding: 4px 12px; color: #B3A6A9; font-size: 12px; line-height: 16px; }
+    .pick select { width: 100%; min-width: 0; padding: 3px 6px; border: 1px solid #3A2E32; border-radius: 6px; background: #221C1E; color: #F6F0F0; font: inherit; font-size: 13px; line-height: 18px; color-scheme: dark; text-overflow: ellipsis; }
+    .pick select:disabled { color: #B3A6A9; }
+    .merge { display: flex; align-items: center; gap: 6px; padding: 4px 12px; cursor: pointer; }
+    .merge input { margin: 0; accent-color: #C81E3A; }
+    .merge input:disabled { cursor: default; }
+    .merge input:disabled + .merge-text { color: #B3A6A9; }
+    .notice { padding: 4px 12px 0; color: #E8A93E; font-size: 12px; line-height: 16px; }
+    .picker-install { display: block; width: 100%; padding: 6px 12px; }
+    .picker-install:hover { background: #221C1E; }
+    .picker-download { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 6px 12px; font-weight: 600; }
+    .picker-download:hover { background: #221C1E; }
+    .picker-download .state { margin-left: auto; color: #4DBD83; font-size: 12px; font-weight: 400; }
+    .picker-download[aria-disabled="true"] { cursor: default; }
+    .picker-download[aria-disabled="true"]:hover { background: transparent; }
     .status { padding: 0 12px; }
     .status.error { color: #E8A93E; }
     .status:not(:empty) { padding: 6px 12px 8px; }
@@ -456,7 +471,7 @@
       const opening = known ? ++this.#opening : this.#wait(entry, entries);
       const found = known ?? (await ask({ type: "overlay-qualities", url: entry?.url }));
       if (opening !== this.#opening) return;
-      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error } = found ?? { error: "This did not work. Try again." };
+      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error, picker = null } = found ?? { error: "This did not work. Try again." };
       const title = element("div", "name title", name);
       title.title = name;
       const status = element("div", "status");
@@ -465,16 +480,148 @@
         status.className = isError ? "status error" : "status";
         status.textContent = text;
       };
+      const options = picker ? picker.videos.length + picker.sounds.length : qualities.length;
       if (error) say(error, true);
-      else if (qualities.length + files.length === 0) say(needsTool ? `This video needs ${needsTool}, free software.` : "No downloadable files or media found here.");
+      else if (options + files.length === 0) say(needsTool ? `This video needs ${needsTool}, free software.` : "No downloadable files or media found here.");
 
-      const parts = [title, ...qualities.map((quality) => this.#row(entry, quality, say)), ...files.map((file) => this.#direct(file, say)), status];
+      const listed = picker && options > 0 ? this.#picker(entry, picker, say) : qualities.map((quality) => this.#row(entry, quality, say));
+      const parts = [title, ...listed, ...files.map((file) => this.#direct(file, say)), status];
       const choose = (className, text) => this.#send(element("button", className, text), { type: "overlay-choose", url: entry?.url }, say);
-      if (needsTool) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
-      if (qualities.length > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
+      const picked = Boolean(picker && options > 0);
+      if (needsTool && !picked) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
+      if (options > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", options > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
       const others = entries.filter((one) => one !== entry);
       if (others.length > 0) parts.push(this.#more(others, entries));
       this.#menu.replaceChildren(...parts, this.#foot());
+    }
+
+    /** The picker of one film: Video and Sound dropdowns, the merge checkbox, the ffmpeg banner and Download. */
+    #picker(entry, picker, say) {
+      const { videos, sounds, canMerge } = picker;
+      const hasVideos = videos.length > 0;
+      const hasSounds = sounds.length > 0;
+      const makeSelect = (aria, list) => {
+        const select = element("select", "");
+        select.setAttribute("aria-label", aria);
+        const none = element("option", "", "None");
+        none.value = "";
+        const all = [none];
+        for (const { id, label } of list) {
+          const one = element("option", "", label);
+          one.value = id;
+          all.push(one);
+        }
+        select.replaceChildren(...all);
+        return { select, all };
+      };
+      const makeField = (text, select) => {
+        const label = element("label", "pick");
+        label.append(element("span", "pick-name", text), select);
+        return label;
+      };
+
+      const video = makeSelect("Video", videos);
+      const videoField = makeField("Video", video.select);
+      let videoId = hasVideos ? videos[0].id : "";
+      const sound = makeSelect("Sound", sounds);
+      const tied = element("option", "", "Included in video");
+      tied.value = "";
+      const soundField = makeField("Sound", sound.select);
+      let remembered = hasSounds ? sounds[0].id : "";
+      const mergeLabel = element("label", "merge");
+      const mergeBox = element("input", "");
+      mergeBox.type = "checkbox";
+      mergeBox.checked = false;
+      mergeLabel.append(mergeBox, element("span", "merge-text", "Merge into one file"));
+      let mergeShown = false;
+      let tiedShown = false;
+
+      const isMuxed = () => {
+        const chosen = videos.find((one) => one.id === videoId);
+        return hasSounds && Boolean(chosen) && chosen.sound === true;
+      };
+      const shownMerge = () => {
+        const chosen = videos.find((one) => one.id === videoId);
+        return hasVideos && hasSounds && Boolean(chosen) && chosen.sound !== true && remembered !== "";
+      };
+      const pickNow = () => {
+        const picture = hasVideos ? videoId : "";
+        const voice = !hasSounds || isMuxed() ? "" : remembered;
+        if (!picture && !voice) return null;
+        return { video: picture, sound: voice, merge: shownMerge() && mergeBox.checked === true };
+      };
+
+      let phase = "idle";
+      const button = element("button", "picker-download", "Download");
+      const state = element("span", "state");
+      button.append(state);
+      const tell = (text) => (state.textContent = text);
+      const update = () => {
+        videoField.hidden = !hasVideos;
+        soundField.hidden = !hasSounds;
+        video.select.value = videoId;
+        if (hasSounds) {
+          const muxed = isMuxed();
+          if (muxed !== tiedShown) {
+            tiedShown = muxed;
+            sound.select.replaceChildren(...(muxed ? [tied] : []), ...sound.all);
+          }
+          sound.select.value = muxed ? "" : remembered;
+          sound.select.disabled = muxed;
+        }
+        const visible = shownMerge();
+        if (visible !== mergeShown) {
+          mergeShown = visible;
+          mergeBox.checked = visible && canMerge;
+        }
+        mergeLabel.hidden = !visible;
+        mergeBox.disabled = !canMerge;
+        if (!canMerge) mergeBox.checked = false;
+        if (!visible) mergeBox.checked = false;
+        button.setAttribute("aria-disabled", phase !== "idle" || !pickNow() ? "true" : "false");
+      };
+      const changed = () => {
+        if (phase === "done") {
+          phase = "idle";
+          tell("");
+        }
+        update();
+      };
+      on(video.select, "change", () => {
+        videoId = hasVideos ? video.select.value : "";
+        changed();
+      });
+      on(sound.select, "change", () => {
+        if (hasSounds && sound.select.disabled !== true) remembered = sound.select.value;
+        changed();
+      });
+      on(mergeBox, "change", changed);
+      on(button, "click", async () => {
+        const pick = phase === "idle" ? pickNow() : null;
+        if (!pick) return;
+        phase = "sending";
+        say("");
+        tell("Downloading…");
+        update();
+        const answer = await ask({ type: "overlay-download", url: entry?.url, ...pick });
+        if (!answer || answer.error) {
+          phase = "idle";
+          tell("");
+          say(answer?.error ?? "This did not work. Try again.", true);
+        } else {
+          phase = "done";
+          tell("Started");
+        }
+        update();
+      });
+
+      const notice = element("p", "notice", "ffmpeg is not installed. Video and sound download as two files.");
+      const install = this.#send(element("button", "install picker-install", "Install ffmpeg in blood-dm"), { type: "overlay-choose", url: entry?.url }, say);
+      const showNotice = !canMerge && hasSounds && videos.some((one) => one.sound !== true);
+      notice.hidden = !showNotice;
+      install.hidden = !showNotice;
+      update();
+      return [videoField, soundField, mergeLabel, notice, install, button];
     }
 
     #foot() {
@@ -534,14 +681,15 @@
 
     /** Lets `button` send one message. A second click does nothing, unless the first one failed. */
     #send(button, message, say, tell = say) {
+      const downloading = message.type === "overlay-download";
       on(button, "click", async () => {
         if (button.getAttribute("aria-disabled") === "true") return;
         button.setAttribute("aria-disabled", "true");
         say("");
-        tell(message.format === undefined ? "Opening blood-dm…" : "Downloading…");
+        tell(downloading ? "Downloading…" : "Opening blood-dm…");
         const answer = await ask(message);
         const failed = !answer || answer.error;
-        tell(failed ? "" : message.format === undefined ? "Sent to blood-dm" : "Started");
+        tell(failed ? "" : downloading ? "Started" : "Sent to blood-dm");
         if (!failed) return;
         say(answer?.error ?? "This did not work. Try again.", true);
         button.setAttribute("aria-disabled", "false");
