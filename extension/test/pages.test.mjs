@@ -312,7 +312,8 @@ test("a closed app is started for a page", async (t) => {
   const app = await fakeApp(t);
   browser.native = () => ({ port: app.port, token: app.token });
   await wake(browser).app.openPage({ url: WATCH });
-  assert.deepEqual(browser.nativeCalls.map(({ start }) => start), [true]);
+  // The app asks in its own small window, so the main one stays away.
+  assert.deepEqual(browser.nativeCalls.map(({ start, quiet }) => [start, quiet]), [[true, true]]);
 });
 
 test("words for a page", () => {

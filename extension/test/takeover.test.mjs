@@ -228,7 +228,7 @@ test("a closed app is started with one question", async (t) => {
   const { port, token } = all.app;
   all.browser.native = ({ start }) => (start ? { port, token } : { error: "not_running" });
   await download(all);
-  assert.deepEqual(all.browser.nativeCalls.map(({ host, start }) => [host, start]), [["com.blood_dm.host", true]]);
+  assert.deepEqual(all.browser.nativeCalls.map(({ host, start, quiet }) => [host, start, quiet]), [["com.blood_dm.host", true, true]]);
   assert.deepEqual(all.browser.log, TAKEN());
 });
 

@@ -52,10 +52,10 @@ export class App {
     return id;
   }
 
-  /** Lets the app show the qualities of the video that a page is about. */
+  /** Lets the app show the qualities of the video that a page is about, in a small window of its own. */
   async openPage(page) {
     try {
-      await this.#call("POST", "/v1/pages", { body: page, start: true });
+      await this.#call("POST", "/v1/pages", { body: page, start: true, quiet: true });
     } catch (error) {
       throw error.reason === "unknown" ? new AppError("too_old") : error;
     }
@@ -70,9 +70,9 @@ export class App {
     }
   }
 
-  /** Offers a download of the browser. The number is only for the two calls below. */
+  /** Offers a download of the browser. The app asks in a small window of its own. The number is only for the two calls below. */
   async handOff(offer) {
-    const { id } = (await this.#call("POST", "/v1/handoffs", { body: offer, start: true })) ?? {};
+    const { id } = (await this.#call("POST", "/v1/handoffs", { body: offer, start: true, quiet: true })) ?? {};
     if (!Number.isInteger(id)) throw new AppError("failed");
     return id;
   }
