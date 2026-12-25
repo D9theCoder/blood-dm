@@ -17,6 +17,8 @@ pub struct Choice {
     pub video: Option<Pick> = .None
     pub audio: Vec<Pick> = []
     pub subtitles: Vec<Pick> = []
+    /// `false`: the picture and the sound go into two files. Plans from before this field decode to true.
+    pub merge: bool = true
 }
 
 /// A track that the user can choose.
@@ -26,6 +28,10 @@ pub struct Version {
     pub width: u32 = 0
     pub frame_rate: f64 = 0.0
     pub codecs: str = ""
+    /// The container that the stream comes in, such as `mp4` or `webm`. Empty when nobody says.
+    pub ext: str = ""
+    /// A picture that carries its sound inside the same stream.
+    pub has_sound: bool = false
     /// The film has this one unless the user chooses.
     pub is_default: bool = false
     /// A picture whose sound is a track of its own, so it needs ffmpeg.
@@ -94,9 +100,10 @@ priv fn find_tracks(m: media.Manifest, c: Choice) -> Vec<u64> {
     if video is .Some(v) { out.push(v) }
     let sound_group: Option<str> = if video is .Some(v) { .Some(m.tracks[v].audio_group.clone()) } else { .None }
     for p in c.audio { add_track(mut out, nearest_named(m, .Audio, p, sound_group)) }
-    // Without this a changed manifest could give a film without sound.
+    // Without this a changed manifest could give a film without sound. Two files want no sound that nobody chose.
+    let merge = c.merge
     let silent = !out.any({ i => m.tracks[i].kind == .Audio })
-    if silent && (sound_group ?? "").len() > 0 {
+    if merge && silent && (sound_group ?? "").len() > 0 {
         add_track(mut out, best_sound(m, sound_group))
     }
     let text_group: Option<str> = if video is .Some(v) { .Some(m.tracks[v].subtitle_group.clone()) } else { .None }
@@ -153,7 +160,31 @@ priv fn size_guess(m: media.Manifest, t: media.Track) -> Option<u64> {
     .Some((t.bandwidth.to_f64() * m.duration_ms.to_f64() / 8000.0).to_u64())
 }
 
-/// What the user can choose of one kind. Sound that several groups repeat in other qualities appears once, in the best one.
+/// Whether the codecs name a sound track. The video codecs are the ones this does not count.
+priv fn has_audio_codec(codecs: str) -> bool {
+    for codec in codecs.split(",") {
+        let name = std.text.ascii_lower_str(codec.trim())
+        if name.is_empty() || name.starts_with("avc") || name.starts_with("hvc") || name.starts_with("hev") || name.starts_with("dvh") || name.starts_with("dva") { continue }
+        if name.starts_with("vp0") || name.starts_with("vp8") || name.starts_with("vp9") || name.starts_with("av01") || name.starts_with("mp4v") { continue }
+        return true
+    }
+    false
+}
+
+/// A sound that two languages or names do not tell apart: the kindest one comes first.
+priv fn compare_sounds(a: Version, b: Version) -> Ordering {
+    if a.is_default != b.is_default { return if a.is_default { .Less } else { .Greater } }
+    if a.pick.bandwidth != b.pick.bandwidth { return if a.pick.bandwidth > b.pick.bandwidth { .Less } else { .Greater } }
+    let language = std.text.cmp(a.pick.language, b.pick.language)
+    if language != .Equal { return language }
+    let name = std.text.cmp(a.pick.name, b.pick.name)
+    if name != .Equal { return name }
+    let ending = std.text.cmp(a.ext, b.ext)
+    if ending != .Equal { return ending }
+    std.text.cmp(a.codecs, b.codecs)
+}
+
+/// What the user can choose of one kind, the best first. Only the same stream from another protocol is shown once: the later one stays.
 priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Version> {
     let out: Vec<Version> = []
     for t in m.tracks {
@@ -162,21 +193,16 @@ priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Versi
         if kind == .Audio && best.video.is_some() && t.audio_group.is_empty() { continue }
         let pick = pick_of(t)
         let again = if kind == .Video {
-            out.any({ v => v.pick.height == t.height && v.pick.bandwidth == t.bandwidth && v.codecs == t.codecs })
+            out.find_index({ v => v.pick.height == t.height && v.frame_rate == t.frame_rate && v.pick.bandwidth == t.bandwidth && v.codecs == t.codecs && v.ext == t.ext })
         } else {
-            out.any({ v => v.pick.language == t.language && v.pick.name == t.name })
+            out.find_index({ v => v.pick.language == t.language && v.pick.name == t.name && v.pick.bandwidth == t.bandwidth && v.codecs == t.codecs && v.ext == t.ext })
         }
-        if again {
-            // The first one can be the worst. The choice of a language means its best sound.
-            if kind == .Audio {
-                for v in mut out {
-                    let same = v.pick.language == t.language && v.pick.name == t.name
-                    if !same || t.bandwidth <= v.pick.bandwidth { continue }
-                    v.pick = pick.clone()
-                    v.codecs = t.codecs.clone()
-                    v.size = size_guess(m, t)
-                }
-            }
+        let joins = kind == .Video && !t.audio_group.is_empty() && m.tracks.any({ a => a.kind == .Audio && a.audio_group == t.audio_group })
+        let has_sound = kind == .Video && !joins && has_audio_codec(t.codecs)
+        if again is .Some(at) {
+            // yt-dlp lists the worse ones first, so the later one is the one it would pick.
+            let is_default = out[at].is_default
+            out[at] = Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), ext: t.ext.clone(), has_sound, is_default, size: size_guess(m, t) }
             continue
         }
         let is_default = match kind {
@@ -184,8 +210,7 @@ priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Versi
             .Audio => best.audio.any({ a => a.language == pick.language && a.name == pick.name })
             .Subtitle => false
         }
-        let joins = kind == .Video && !t.audio_group.is_empty() && m.tracks.any({ a => a.kind == .Audio && a.audio_group == t.audio_group })
-        out.push(Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), is_default, size: size_guess(m, t) })
+        out.push(Version { pick, joins, width: t.width, frame_rate: t.frame_rate, codecs: t.codecs.clone(), ext: t.ext.clone(), has_sound, is_default, size: size_guess(m, t) })
     }
     if kind == .Video {
         out.sort_by { a, b =>
@@ -193,6 +218,8 @@ priv fn versions(m: media.Manifest, kind: media.Kind, best: Choice) -> Vec<Versi
             let same = a.pick.height == b.pick.height && a.pick.bandwidth == b.pick.bandwidth
             if same { .Equal } else if up { .Less } else { .Greater }
         }
+    } else if kind == .Audio {
+        out.sort_by { a, b => compare_sounds(a, b) }
     }
     out
 }

@@ -24,17 +24,38 @@ test "the menu gets each quality once, with its sound in the size" {
     assert p.status == "ready" && p.title == "The film" && p.needs_tool == ""
     assert shown(p) == ["0 1080p60 mp4 13000", "1 1080p mp4 9000", "2 360p mp4 1000", "3 Audio, English m4a 0", "4 Audio, German m4a 4000"]
     assert p.qualities[3].is_audio && p.qualities[0].height == 1080 && p.qualities[0].url == "https://site.example/watch"
+    // The format picker gets every picture and every sound, not one for each label.
+    assert p.can_merge && p.videos.len() == 4 && p.sounds.len() == 2
+    assert p.videos[0].id == "v-1080-90--v1080" && p.videos[0].height == 1080 && p.videos[0].frame_rate == 60.0 && !p.videos[0].sound
+    assert p.sounds[0].id == "a-0-0-en-aen" && p.sounds[0].language == "English" && p.sounds[1].language == "German"
 }
 
 test "without ffmpeg the menu has what needs no joining, and says what is missing" {
     let none = queue.Tools { ffmpeg: false }
     let p = probe_answer(.Some(site_film([joined(1080, 30.0, 50), picture(360, 30.0, 10, false)])), none, "")
     assert p.status == "ready" && p.needs_tool == "ffmpeg" && shown(p)[0] == "0 360p mp4 1000" && p.qualities.len() == 3
+    // The picker still gets every stream, and says that it cannot merge.
+    assert !p.can_merge && p.videos.len() == 2 && p.sounds.len() == 2
     let silent = film.Offer.Film { url: SHOW, name: "", source: .Manifest, videos: [joined(720, 0.0, 5)], sounds: [], subtitles: [] }
     assert probe_answer(.Some(silent), none, "T").status == "needs_tool"
     let list = film.Offer.Film { url: SHOW, name: "video from h", source: .Manifest, videos: [picture(720, 0.0, 5, true)], sounds: [], subtitles: [] }
     let named = probe_answer(.Some(list), none, "My show")
     assert named.title == "My show" && shown(named) == ["0 720p ts 500"]
+    assert !named.can_merge && named.videos.len() == 1 && named.sounds.is_empty()
+}
+
+test "every final answer says whether the app has ffmpeg" {
+    let none = queue.Tools { ffmpeg: false }
+    let some = queue.Tools {}
+    assert probe_answer(.None, none, "T").can_merge
+    assert !probe_answer(.Some(.File { url: "https://h/a.mp4", name: "a.mp4", size: .None }), none, "").can_merge
+    assert probe_answer(.Some(.File { url: "https://h/a.mp4", name: "a.mp4", size: .None }), some, "").can_merge
+    assert !probe_answer(.Some(.NeedsTools { yt_dlp: false, ffmpeg: true }), none, "").can_merge
+    assert !probe_answer(.Some(.Page { title: "", links: [], no_yt_dlp: false, note: "" }), none, "T").can_merge
+    assert !probe_answer(.Some(.Refused), none, "").can_merge
+    assert !probe_answer(.Some(.Failed { reason: "x" }), none, "").can_merge
+    assert !probe_answer(.Some(show_offer(1)), none, "").can_merge
+    assert probe_answer(.Some(show_offer(1)), some, "").can_merge
 }
 
 test "every other answer has a state that the menu can show" {
@@ -93,14 +114,125 @@ test "a chosen quality becomes a download with only those tracks" {
     let answer = queue.Probed { offer: offer.clone(), headers: own.clone(), page_url: "https://site.example/list" }
     let what = queue.Addition { url: "https://short.example/x", dir: "", name: .Some("Watch"), headers: [engine.Header { name: "Cookie", value: "a=b" }] }
     let menu = probe_answer(.Some(offer.clone()), queue.Tools {}, "").qualities
-    let small = quality_addition(what, answer, menu[1].format_id) ?? what.clone()
+    let small = quality_addition(what, answer, menu[1].format_id, "", "", true)
+    assert small.len() == 1
     // The cookies of the short address are not for the site.
-    assert small.url == "https://site.example/watch" && small.name == .Some("The film") && small.page_url == "https://site.example/list" && small.headers == own
+    assert small[0].url == "https://site.example/watch" && small[0].name == .Some("The film") && small[0].page_url == "https://site.example/list" && small[0].headers == own
     let want = film.Choice { video: .Some(film.Pick { id: "v360", height: 360, bandwidth: 10 }) }
-    assert small.film == .Some(film.Plan { source: .Page, choice: .Some(want) })
-    let sound = quality_addition(what, answer, menu[3].format_id) ?? what.clone()
-    assert sound.film is .Some(plan) && plan.choice is .Some(c) && c.video.is_none() && c.audio.len() == 1 && c.audio[0].language == "de"
-    assert quality_addition(what, answer, "v-1-1--v1").is_none() && quality_addition(what, answer, "").is_none()
+    assert small[0].film == .Some(film.Plan { source: .Page, choice: .Some(want) })
+    let sound = quality_addition(what, answer, menu[3].format_id, "", "", true)
+    assert sound.len() == 1 && sound[0].film is .Some(plan) && plan.choice is .Some(c) && c.video.is_none() && c.audio.len() == 1 && c.audio[0].language == "de" && c.merge
+    assert quality_addition(what, answer, "v-1-1--v1", "", "", true).is_empty()
+    assert quality_addition(what, answer, "", "", "", true).is_empty()
     what.url = "https://site.example/watch"
-    assert (quality_addition(what, answer, menu[0].format_id) ?? what.clone()).headers == what.headers
+    let again = quality_addition(what, answer, menu[0].format_id, "", "", true)
+    assert again.len() == 1 && again[0].headers == what.headers
+}
+
+test "the picker gets every format with its container, codecs, size and sound" {
+    let videos: Vec<film.Version> = [
+        film.Version {
+            pick: film.Pick { id: "v0", height: 2160, bandwidth: 9000 }
+            frame_rate: 60.0, codecs: "av01.0.12M.10", ext: "mp4", size: .Some(1_200_000_000)
+        }
+        film.Version {
+            pick: film.Pick { id: "v1", height: 720, bandwidth: 1500 }
+            frame_rate: 30.0, codecs: "vp9", ext: "webm", joins: true, size: .Some(48_000_000)
+        }
+        film.Version {
+            pick: film.Pick { id: "v2", height: 360, bandwidth: 500 }
+            codecs: "avc1.42001E,mp4a.40.2", ext: "mp4", has_sound: true, size: .Some(15_000_000)
+        }
+    ]
+    let sounds: Vec<film.Version> = [
+        film.Version { pick: film.Pick { id: "a0", language: "en", bandwidth: 130 }, codecs: "opus", ext: "webm", is_default: true, size: .Some(5_000_000) }
+        film.Version { pick: film.Pick { id: "a1", language: "de", bandwidth: 128 }, codecs: "mp4a.40.2", ext: "m4a", size: .Some(5_100_000) }
+        film.Version { pick: film.Pick { id: "a2", name: "Commentary", bandwidth: 64 }, codecs: "opus", ext: "webm", size: .None }
+    ]
+    let offer: film.Offer = .Film { url: "https://site.example/watch", name: "The film", source: .Page, videos, sounds, subtitles: [] }
+    let p = probe_answer(.Some(offer), queue.Tools {}, "")
+    assert p.can_merge && p.status == "ready"
+    assert p.videos == [
+        ipc.Format { id: "v-2160-9000--v0", height: 2160, frame_rate: 60.0, ext: "mp4", codecs: "av01.0.12M.10", size_bytes: .Some(1_200_000_000) }
+        ipc.Format { id: "v-720-1500--v1", height: 720, frame_rate: 30.0, ext: "webm", codecs: "vp9", size_bytes: .Some(48_000_000) }
+        ipc.Format { id: "v-360-500--v2", height: 360, ext: "mp4", codecs: "avc1.42001E,mp4a.40.2", size_bytes: .Some(15_000_000), sound: true }
+    ]
+    assert p.sounds == [
+        ipc.Format { id: "a-0-130-en-a0", ext: "webm", codecs: "opus", size_bytes: .Some(5_000_000), language: "English" }
+        ipc.Format { id: "a-0-128-de-a1", ext: "m4a", codecs: "mp4a.40.2", size_bytes: .Some(5_100_000), language: "German" }
+        ipc.Format { id: "a-0-64--a2", ext: "webm", codecs: "opus", language: "Commentary" }
+    ]
+    // The older list keeps one row for each picture and one for each language that the add dialog knows.
+    assert shown(p) == ["0 2160p60 mp4 1200000000", "1 720p mp4 53000000", "2 360p mp4 15000000", "3 Audio, English m4a 5000000", "4 Audio, German m4a 5100000", "5 Audio, Commentary m4a 0"]
+}
+
+priv fn picker_film() -> film.Offer {
+    let videos: Vec<film.Version> = [
+        film.Version { pick: film.Pick { id: "v4", height: 2160, bandwidth: 90 }, frame_rate: 60.0, codecs: "av01", ext: "mp4", joins: true, size: .Some(900) }
+        film.Version { pick: film.Pick { id: "v3", height: 360, bandwidth: 10 }, codecs: "avc1.42001E,mp4a.40.2", ext: "mp4", has_sound: true, size: .Some(100) }
+    ]
+    let sounds: Vec<film.Version> = [
+        film.Version { pick: film.Pick { id: "a251", language: "en", bandwidth: 132 }, codecs: "opus", ext: "webm", is_default: true, size: .Some(50) }
+        film.Version { pick: film.Pick { id: "a140", language: "en", bandwidth: 129 }, codecs: "mp4a.40.2", ext: "m4a", is_default: true, size: .Some(49) }
+    ]
+    .Film { url: "https://site.example/watch", name: "The film", source: .Page, videos, sounds, subtitles: [] }
+}
+
+test "a picker choice makes one file, or two when merge is off" {
+    let offer = picker_film()
+    let own: Vec<engine.Header> = [engine.Header { name: "User-Agent", value: "B" }]
+    let answer = queue.Probed { offer: offer.clone(), headers: own.clone(), page_url: "https://site.example/list" }
+    let what = queue.Addition { url: "https://short.example/x", dir: "D:\\dl", name: .Some("Watch"), headers: [engine.Header { name: "Cookie", value: "a=b" }] }
+    let .Film { videos, sounds, .. } = offer else {
+        assert false
+        return
+    }
+    let picture_id = format_name("v", videos[0])
+    let muxed_id = format_name("v", videos[1])
+    let sound_id = format_name("a", sounds[0])
+    let want_video = videos[0].pick.clone()
+    let want_sound = sounds[0].pick.clone()
+
+    // One file: the picture and the sound are joined by ffmpeg.
+    let merged = quality_addition(what, answer, "", picture_id.clone(), sound_id.clone(), true)
+    assert merged.len() == 1 && merged[0].url == "https://site.example/watch" && merged[0].dir == "D:\\dl" && merged[0].name == .Some("The film")
+    assert merged[0].page_url == "https://site.example/list" && merged[0].headers == own
+    assert merged[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), audio: [want_sound.clone()], merge: true }) })
+
+    // Two files: neither needs ffmpeg, and each gets the name of its part.
+    let split = quality_addition(what, answer, "", picture_id.clone(), sound_id.clone(), false)
+    assert split.len() == 2
+    assert split[0].name == .Some("The film.video") && split[0].url == "https://site.example/watch"
+    assert split[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
+    assert split[1].name == .Some("The film.audio") && split[1].url == "https://site.example/watch" && split[1].headers == own
+    assert split[1].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { audio: [want_sound.clone()], merge: false }) })
+
+    // The browser's own name is kept when the offer has none of its own; without a name the app names the files by itself.
+    let bare: film.Offer = .Film { url: "https://site.example/watch", name: "", source: .Manifest, videos: videos.clone(), sounds: sounds.clone(), subtitles: [] }
+    let bare_answer = queue.Probed { offer: bare, headers: own.clone(), page_url: "" }
+    let same = queue.Addition { url: "https://site.example/watch", dir: "", name: .Some("My copy"), headers: [] }
+    let named = quality_addition(same, bare_answer, "", picture_id.clone(), sound_id.clone(), false)
+    assert named.len() == 2 && named[0].name == .Some("My copy.video") && named[1].name == .Some("My copy.audio")
+    let plain = queue.Addition { url: "https://site.example/watch", dir: "", name: .None, headers: [] }
+    let auto = quality_addition(plain, bare_answer, "", picture_id.clone(), sound_id.clone(), false)
+    assert auto.len() == 2 && auto[0].name.is_none() && auto[1].name.is_none()
+
+    // A picture with its own sound ignores the sound choice and stays one file.
+    let muxed = quality_addition(what, answer, "", muxed_id.clone(), sound_id.clone(), true)
+    assert muxed.len() == 1 && muxed[0].name == .Some("The film")
+    assert muxed[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(videos[1].pick.clone()), merge: false }) })
+
+    // Only one of the two: no automatic sound, and no suffix.
+    let alone = quality_addition(what, answer, "", picture_id.clone(), "", true)
+    assert alone.len() == 1 && alone[0].name == .Some("The film")
+    assert alone[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
+    let only_sound = quality_addition(what, answer, "", "", sound_id.clone(), true)
+    assert only_sound.len() == 1 && only_sound[0].name == .Some("The film")
+    assert only_sound[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { audio: [want_sound.clone()], merge: false }) })
+
+    // Unknown streams and an empty pick become nothing.
+    assert quality_addition(what, answer, "", "v-1-1--v1", sound_id.clone(), true).is_empty()
+    assert quality_addition(what, answer, "", picture_id, "a-1-1--a1", true).is_empty()
+    assert quality_addition(what, answer, "", "", "", true).is_empty()
+    assert quality_addition(what, answer, "file", "", "", true).is_empty()
 }

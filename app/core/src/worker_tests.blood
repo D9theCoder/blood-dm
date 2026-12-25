@@ -234,7 +234,7 @@ test "the browser sees that a download starts, and can take an unfinished one ba
     }
 }
 
-priv fn from_page(url: str) -> Wish { .Add { what: queue.Addition { url: url.clone(), dir: "", page_url: "https://page.example/" }, format: "" } }
+priv fn from_page(url: str) -> Wish { .Add { what: queue.Addition { url: url.clone(), dir: "", page_url: "https://page.example/" }, format: "", video: "", sound: "", merge: true } }
 
 test "an expired download that the browser starts again goes on, and the browser cannot take away what it had" {
     let hosts: Vec<str> = []
@@ -297,7 +297,7 @@ test "the browser asks about a video and downloads it, and the window hears only
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
         let what = queue.Addition { url: "https://cdn.example/clip.mp4", dir: "", name: .Some("My clip.mp4"), page_url: "https://page.example/" }
-        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: WHOLE_FILE.clone() })? == .Refused
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: WHOLE_FILE.clone(), video: "", sound: "", merge: true })? == .Refused
         let found = ipc.Probe { status: "" }
         for _ in 0..100 {
             if grant(mut w, mut s, mail, .Probe { what: what.clone(), title: "My clip", background: false })? is .Probe { found: now } { found = now.clone() }
@@ -307,8 +307,8 @@ test "the browser asks about a video and downloads it, and the window hears only
         assert found.status == "ready" && found.title == "My clip" && found.qualities.len() == 1
         let only = found.qualities[0]
         assert only.label == "Video" && only.ext == "mp4" && only.size_bytes == .Some(3 * MIB) && !only.is_audio
-        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: "v-1080" })? == .Refused
-        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: only.format_id.clone() })? == .Done { id: 1 }
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: "v-1080", video: "", sound: "", merge: true })? == .Refused
+        assert grant(mut w, mut s, mail, .Add { what: what.clone(), format: only.format_id.clone(), video: "", sound: "", merge: true })? == .Done { id: 1 }
         worker_turn(mut w, mut s, mail, bells)
         let heard = news(mail)
         assert heard.pages.is_empty() && (heard.snapshot ?? queue.Snapshot {}).answer.is_none()
@@ -322,7 +322,7 @@ test "the browser asks about a video and downloads it, and the window hears only
         for (dir, sorted) in [("", "/dl/Videos"), ("/other", "/other")] {
             let again = what.clone()
             again.dir = dir.clone()
-            let .Done { id } = grant(mut w, mut s, mail, .Add { what: again, format: only.format_id.clone() })? else {
+            let .Done { id } = grant(mut w, mut s, mail, .Add { what: again, format: only.format_id.clone(), video: "", sound: "", merge: true })? else {
                 assert false
                 return
             }

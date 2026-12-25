@@ -6,7 +6,7 @@ const WHOLE_FILE: str = "file"
 /// What the menu in the browser shows for an answer of the queue. `title` is what the browser calls the video.
 priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) -> ipc.Probe {
     let .Some(known) = offer else { return ipc.Probe { status: "working", title: title.clone() } }
-    match known {
+    let out = match known {
         .File { url, name, size } => {
             let ext = ending_of(name)
             let kind = engine.file_kind(name) ?? engine.file_kind(url) ?? .File
@@ -36,6 +36,8 @@ priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) 
         .Refused => ipc.Probe { status: "error", title: title.clone(), error: "The website refuses this link. Load the page again, then try again." }
         .Failed { reason } => ipc.Probe { status: "error", title: title.clone(), error: without_retry(friendly(reason)) }
     }
+    out.can_merge = tools.ffmpeg
+    out
 }
 
 /// A file that a page links to, for the list in the browser.
@@ -48,6 +50,20 @@ priv fn file_of(link: webpage.Link) -> ipc.File {
 
 priv fn film_answer(url: str, title: str, source: film.Source, videos: [film.Version], sounds: [film.Version], tools: queue.Tools) -> ipc.Probe {
     let out = ipc.Probe { status: "ready", title: title.clone(), kind: if videos.is_empty() { "audio" } else { "video" } }
+    // The format picker gets every stream that yt-dlp knows, best first, with what it needs for its labels.
+    for v in videos {
+        out.videos.push(ipc.Format {
+            id: format_name("v", v), height: v.pick.height, frame_rate: v.frame_rate, ext: v.ext.clone(), codecs: v.codecs.clone()
+            size_bytes: v.size, sound: v.has_sound, language: ""
+        })
+    }
+    for s in sounds {
+        out.sounds.push(ipc.Format {
+            id: format_name("a", s), height: 0, frame_rate: 0.0, ext: s.ext.clone(), codecs: s.codecs.clone()
+            size_bytes: s.size, sound: false, language: sound_language(s)
+        })
+    }
+    // The older list: one row for each picture and one for each sound that an extension without the picker can show.
     let sound_size: Option<u64> = if default_at(sounds) is .Some(at) { sounds[at].size } else { .None }
     for i in 0..videos.len() {
         let v = videos[i]
@@ -80,6 +96,11 @@ priv fn film_answer(url: str, title: str, source: film.Source, videos: [film.Ver
     out
 }
 
+/// The plain name of a sound: `English` for `en`, or the name of the track when it has no tag.
+priv fn sound_language(s: film.Version) -> str {
+    if !s.pick.language.is_empty() { language_text(s.pick.language) } else { s.pick.name.trim().clone() }
+}
+
 /// `1080p`, and `1080p60` when it moves more smoothly than most.
 priv fn picture_label(v: film.Version, at: u64) -> str {
     if v.pick.height == 0 { return if at == 0 { "Video" } else { "Video, version ${at + 1}" } }
@@ -94,29 +115,82 @@ priv fn raw_ending(url: str, source: film.Source, v: film.Version) -> str {
 /// The place in the list can change when the site is asked again, so this says what the track is.
 priv fn format_name(kind: str, v: film.Version) -> str { "$kind-${v.pick.height}-${v.pick.bandwidth}-${v.pick.language}-${v.pick.id}" }
 
-/// The download of one quality from an answer that the browser had. `.None` when the answer has no such quality.
-priv fn quality_addition(what: queue.Addition, answer: queue.Probed, format: str) -> Option<queue.Addition> {
-    let out = queue.Addition { url: what.url.clone(), dir: what.dir.clone(), headers: answer.headers.clone(), page_url: what.page_url.clone() }
-    if out.page_url.is_empty() { out.page_url = answer.page_url.clone() }
+/// The download of one quality from an answer that the browser had. Empty when the answer has no such quality.
+/// `format` is a row of the older list; `video` and `sound` are the two picks of the format picker. A picture and a
+/// sound with `merge` false become two downloads.
+priv fn quality_addition(what: queue.Addition, answer: queue.Probed, format: str, video: str, sound: str, merge: bool) -> Vec<queue.Addition> {
+    let out: Vec<queue.Addition> = []
+    let old = !format.is_empty()
+    if !old && video.is_empty() && sound.is_empty() { return out }
     match answer.offer {
         .File { url, name, .. } => {
-            if format != WHOLE_FILE { return .None }
-            out.name = if what.url == url && what.name.is_some() { what.name.clone() } else { .Some(name.clone()) }
-            out.url = url.clone()
+            if format != WHOLE_FILE { return out }
+            let own = what.url == url && what.name.is_some()
+            out.push(placed_addition(what, answer, url, if own { what.name.clone() } else { .Some(name.clone()) }, .None))
         }
         .Film { url, name, source, videos, sounds, .. } => {
-            let choice = film.Choice {}
-            if videos.find_index({ v => format_name("v", v) == format }) is .Some(i) { choice.video = .Some(videos[i].pick.clone()) }
-            else if sounds.find_index({ s => format_name("a", s) == format }) is .Some(i) { choice.audio.push(sounds[i].pick.clone()) }
-            else { return .None }
-            let own = source == .Page || what.url != url || what.name.is_none()
-            out.name = if own && !name.is_empty() { .Some(name.clone()) } else { what.name.clone() }
-            out.url = url.clone()
-            out.film = .Some(film.Plan { source, choice: .Some(choice) })
+            let base = film_name_of(what, url, name, source)
+            if old {
+                let choice = film.Choice {}
+                if videos.find_index({ v => format_name("v", v) == format }) is .Some(i) { choice.video = .Some(videos[i].pick.clone()) }
+                else if sounds.find_index({ s => format_name("a", s) == format }) is .Some(i) { choice.audio.push(sounds[i].pick.clone()) }
+                else { return out }
+                out.push(placed_addition(what, answer, url, base, .Some(film.Plan { source, choice: .Some(choice) })))
+                return out
+            }
+            let v_at: Option<u64> = if video.is_empty() { .None } else { videos.find_index({ v => format_name("v", v) == video }) }
+            if !video.is_empty() && v_at.is_none() { return out }
+            let s_at: Option<u64> = if sound.is_empty() { .None } else { sounds.find_index({ s => format_name("a", s) == sound }) }
+            if !sound.is_empty() && s_at.is_none() { return out }
+            if v_at is .Some(v) {
+                if s_at is .Some(s) && videos[v].joins {
+                    if merge {
+                        let choice = film.Choice { video: .Some(videos[v].pick.clone()), audio: [sounds[s].pick.clone()], merge: true }
+                        out.push(placed_addition(what, answer, url, base, .Some(film.Plan { source, choice: .Some(choice) })))
+                    } else {
+                        // Two files. Each one is a download of its own, and neither needs ffmpeg.
+                        let picture = film.Choice { video: .Some(videos[v].pick.clone()), merge: false }
+                        let voice = film.Choice { video: .None, audio: [sounds[s].pick.clone()], merge: false }
+                        out.push(placed_addition(what, answer, url, suffixed(base, "video"), .Some(film.Plan { source, choice: .Some(picture) })))
+                        out.push(placed_addition(what, answer, url, suffixed(base, "audio"), .Some(film.Plan { source, choice: .Some(voice) })))
+                    }
+                } else {
+                    // Without a sound of its own, or with a picture that carries its sound inside, one file is enough.
+                    let choice = film.Choice { video: .Some(videos[v].pick.clone()), merge: false }
+                    out.push(placed_addition(what, answer, url, base, .Some(film.Plan { source, choice: .Some(choice) })))
+                }
+            } else if s_at is .Some(s) {
+                let choice = film.Choice { video: .None, audio: [sounds[s].pick.clone()], merge: false }
+                out.push(placed_addition(what, answer, url, base, .Some(film.Plan { source, choice: .Some(choice) })))
+            }
         }
-        _ => return .None
+        _ => ()
+    }
+    out
+}
+
+/// The name of the single file: the one that the browser sent when it fits this address, else the name of the offer.
+priv fn film_name_of(what: queue.Addition, url: str, name: str, source: film.Source) -> Option<str> {
+    let own = source == .Page || what.url != url || what.name.is_none()
+    if own && !name.is_empty() { .Some(name.clone()) } else { what.name.clone() }
+}
+
+/// `Name.video` for the picture of two files. `.None` when the name comes by itself.
+priv fn suffixed(base: Option<str>, part: str) -> Option<str> {
+    if base is .Some(name) { .Some("$name.$part") } else { .None }
+}
+
+/// One download that goes to the queue, with the headers of the address it ends at.
+priv fn placed_addition(what: queue.Addition, answer: queue.Probed, url: str, name: Option<str>, plan: Option<film.Plan>) -> queue.Addition {
+    let out = queue.Addition {
+        url: url.clone()
+        dir: what.dir.clone()
+        name: name.clone()
+        headers: answer.headers.clone()
+        page_url: if what.page_url.is_empty() { answer.page_url.clone() } else { what.page_url.clone() }
+        film: plan.clone()
     }
     // Every server has its own headers. Those of the browser are the newest for the address that it knows.
-    if what.url == out.url && !what.headers.is_empty() { out.headers = what.headers.clone() }
-    .Some(out)
+    if what.url == url && !what.headers.is_empty() { out.headers = what.headers.clone() }
+    out
 }

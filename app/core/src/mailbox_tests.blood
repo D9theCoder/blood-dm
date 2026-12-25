@@ -6,7 +6,7 @@ priv fn first_id(n: News) -> i64 { if n.snapshot is .Some(s) { s.items[0].id } e
 
 priv fn wish(url: str) -> queue.Addition { queue.Addition { url: url.clone(), dir: "" } }
 
-priv fn add(url: str) -> Wish { .Add { what: wish(url), format: "" } }
+priv fn add(url: str) -> Wish { .Add { what: wish(url), format: "", video: "", sound: "", merge: true } }
 
 priv fn stale(id: i64) -> queue.Stale { queue.Stale { id, page_url: "https://page.example/", url: "https://h/a", film: false } }
 
@@ -110,7 +110,7 @@ test "a sender that gets no answer gives up, and the late ring does not count fo
     let mail = std.sync.Mutex.new(Mailbox.new())
     let bells = Bells.new()
     defer close_bells(move bells)
-    assert ask(mail, bells, .Add { what: addition(handoff("https://h/a")), format: "" }, 1_000_000) == .Refused
+    assert ask(mail, bells, .Add { what: addition(handoff("https://h/a")), format: "", video: "", sound: "", merge: true }, 1_000_000) == .Refused
     assert await_ring(bells, .Worker, 0) && !await_ring(bells, .Worker, 0)
     assert mail.with({ mut m => m.take_work() }).calls.is_empty()
     ring(bells, .Listener)

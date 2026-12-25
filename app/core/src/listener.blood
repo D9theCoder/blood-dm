@@ -8,7 +8,8 @@ const PROBE_ANSWER_NS: u64 = 500_000_000
 /// Hands what the browser sends to the worker.
 priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<Bells>): ipc.Inbox {
     fn add(h: ipc.Handoff) -> u64 {
-        if ask(mail, bells, .Add { what: addition(h), format: h.format_id.clone() }, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
+        let wish: Wish = .Add { what: addition(h), format: h.format_id.clone(), video: h.video_id.clone(), sound: h.sound_id.clone(), merge: h.merge }
+        if ask(mail, bells, wish, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
     }
     fn probe(h: ipc.Handoff) -> Option<ipc.Probe> {
         let reply = ask(mail, bells, .Probe { what: addition(h), title: h.title.clone(), background: h.background }, PROBE_ANSWER_NS)
