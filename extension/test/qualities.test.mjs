@@ -17,28 +17,37 @@ const WORKING = { status: "working", title: "", qualities: [], needs_tool: "", e
 const SHOWN = [{ format: "v-1080", label: "1080p MP4", words: "~48 MB" }, { format: "a-1", label: "Audio M4A", words: "" }];
 const PICK = {
   videos: [
-    { id: "v-2160", height: 2160, frame_rate: 60.0, ext: "mp4", codecs: "av01.0.09M.10", size_bytes: 1_288_490_189, sound: false, language: "" },
-    { id: "v-360", height: 360, frame_rate: 30.0, ext: "mp4", codecs: "avc1.42001E,mp4a.40.2", size_bytes: 15 * 1024 * 1024, sound: true, language: "" },
-    { id: "v-720", height: 720, frame_rate: 30.0, ext: "webm", codecs: "vp9", size_bytes: 48 * 1024 * 1024, sound: false, language: "" },
+    { id: "v-2160", height: 2160, frame_rate: 60.0, ext: "mp4", codecs: "av01.0.09M.10", bandwidth: 8_500_000, size_bytes: 1_288_490_189, sound: false, language: "" },
+    { id: "v-360", height: 360, frame_rate: 30.0, ext: "mp4", codecs: "avc1.42001E,mp4a.40.2", bandwidth: 700_000, size_bytes: 15 * 1024 * 1024, sound: true, language: "" },
+    { id: "v-720", height: 720, frame_rate: 30.0, ext: "webm", codecs: "vp9", bandwidth: 2_500_000, size_bytes: 48 * 1024 * 1024, sound: false, language: "" },
   ],
   sounds: [
-    { id: "a-251", height: 0, frame_rate: 0.0, ext: "webm", codecs: "opus", size_bytes: 5 * 1024 * 1024, sound: false, language: "English" },
-    { id: "a-140", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", size_bytes: 5 * 1024 * 1024, sound: false, language: "English" },
-    { id: "a-140-de", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", size_bytes: 6 * 1024 * 1024, sound: false, language: "German" },
+    { id: "a-251", height: 0, frame_rate: 0.0, ext: "webm", codecs: "opus", bandwidth: 129_502, size_bytes: 5 * 1024 * 1024, sound: false, language: "English" },
+    { id: "a-140", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", bandwidth: 128_930, size_bytes: 5 * 1024 * 1024, sound: false, language: "English" },
+    { id: "a-140-de", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", bandwidth: 128_000, size_bytes: 6 * 1024 * 1024, sound: false, language: "German" },
   ],
   can_merge: true,
 };
 const PICKER_READY = { ...READY, videos: PICK.videos, sounds: PICK.sounds, can_merge: true };
 const PICKER = {
   videos: [
-    { id: "v-2160", label: "2160p60 · MP4 (AV1) · ~1.2 GB · video only", sound: false },
-    { id: "v-360", label: "360p · MP4 (H.264) · ~15 MB · with sound", sound: true },
-    { id: "v-720", label: "720p · WEBM (VP9) · ~48 MB · video only", sound: false },
+    {
+      id: "v-2160", label: "2160p60 · MP4 (AV1) · ~1.2 GB · video only",
+      text: "2160p60 · MP4 (AV1) · ~1.2 GB", tag: "video only", sound: false, group: "2160p",
+    },
+    {
+      id: "v-360", label: "360p · MP4 (H.264) · ~15 MB · with sound",
+      text: "360p · MP4 (H.264) · ~15 MB", tag: "with sound", sound: true, group: "360p",
+    },
+    {
+      id: "v-720", label: "720p · WEBM (VP9) · ~48 MB · video only",
+      text: "720p · WEBM (VP9) · ~48 MB", tag: "video only", sound: false, group: "720p",
+    },
   ],
   sounds: [
-    { id: "a-251", label: "English · WEBM · ~5 MB" },
-    { id: "a-140", label: "English · M4A · ~5 MB" },
-    { id: "a-140-de", label: "German · M4A · ~6 MB" },
+    { id: "a-251", label: "English · WEBM · 130 kbps · ~5 MB", group: "English" },
+    { id: "a-140", label: "English · M4A · 129 kbps · ~5 MB", group: "English" },
+    { id: "a-140-de", label: "German · M4A · 128 kbps · ~6 MB", group: "German" },
   ],
   canMerge: true,
 };
@@ -169,12 +178,46 @@ test("a film answer carries a picker with every picture and sound, and an old an
   // Only one kind: the other list is empty, and the labels carry no tag or language when it has nothing to compare.
   const soundsOnly = await ask({ ...PICKER_READY, videos: [] });
   assert.equal(soundsOnly.picker.videos.length, 0);
-  assert.deepEqual(soundsOnly.picker.sounds.map(({ label }) => label), ["English · WEBM · ~5 MB", "English · M4A · ~5 MB", "German · M4A · ~6 MB"]);
+  assert.deepEqual(soundsOnly.picker.sounds.map(({ label }) => label), ["English · WEBM · 130 kbps · ~5 MB", "English · M4A · 129 kbps · ~5 MB", "German · M4A · 128 kbps · ~6 MB"]);
+  assert.deepEqual(soundsOnly.picker.sounds.map(({ group }) => group), ["English", "English", "German"]);
   const oneLanguage = await ask({ ...PICKER_READY, videos: [], sounds: [PICK.sounds[1]] });
-  assert.deepEqual(oneLanguage.picker.sounds, [{ id: "a-140", label: "M4A · ~5 MB" }]);
+  assert.deepEqual(oneLanguage.picker.sounds, [{ id: "a-140", label: "M4A · 129 kbps · ~5 MB", group: "English" }]);
   const videosOnly = await ask({ ...PICKER_READY, sounds: [] });
   assert.deepEqual(videosOnly.picker.videos.map(({ label }) => label), ["2160p60 · MP4 (AV1) · ~1.2 GB", "360p · MP4 (H.264) · ~15 MB", "720p · WEBM (VP9) · ~48 MB"]);
   assert.deepEqual(videosOnly.picker.videos.map(({ sound }) => sound), [false, true, false]);
+  assert.deepEqual(videosOnly.picker.videos.map(({ text, tag, group }) => [text, tag, group]), [
+    ["2160p60 · MP4 (AV1) · ~1.2 GB", "", "2160p"],
+    ["360p · MP4 (H.264) · ~15 MB", "", "360p"],
+    ["720p · WEBM (VP9) · ~48 MB", "", "720p"],
+  ]);
+});
+
+test("the dropdown groups keep the first group first, even when formats arrive mixed", async (t) => {
+  const { app, requests, browser } = await watching(t);
+  const video = (id, height) => ({ ...PICK.videos[0], id, height });
+  const sound = (id, language) => ({ ...PICK.sounds[0], id, language });
+  app.probes = [{
+    ...PICKER_READY,
+    videos: [video("v-2160", 2160), video("v-720", 720), video("v-1440", 1440), video("v-720b", 720), video("v-unknown", 0)],
+    sounds: [sound("a-en-1", "English"), sound("a-de", " German "), sound("a-en-2", "English"), sound("a-none", "")],
+  }];
+  browser.time += 6 * 60_000;
+  const { picker } = await requests.answer({ type: "qualities", tabId: 1, url: WATCH });
+  // Groups keep the order in which they first appear, and the items of each group stay together.
+  assert.deepEqual(picker.videos.map(({ id, group }) => [id, group]), [
+    ["v-2160", "2160p"], ["v-720", "720p"], ["v-720b", "720p"], ["v-1440", "1440p"], ["v-unknown", "Video"],
+  ]);
+  assert.deepEqual(picker.sounds.map(({ id, group }) => [id, group]), [
+    ["a-en-1", "English"], ["a-en-2", "English"], ["a-de", "German"], ["a-none", ""],
+  ]);
+  // Mixed items keep their own labels and tags, and a language without a name stays in its own last group.
+  assert.deepEqual(picker.videos.map(({ tag }) => tag), ["video only", "video only", "video only", "video only", "video only"]);
+  assert.deepEqual(picker.sounds.map(({ label }) => label), [
+    "English · WEBM · 130 kbps · ~5 MB",
+    "English · WEBM · 130 kbps · ~5 MB",
+    "German · WEBM · 130 kbps · ~5 MB",
+    "WEBM · 130 kbps · ~5 MB",
+  ]);
 });
 
 test("a picker answer with ffmpeg missing is still a picker, and is not kept for long", async (t) => {

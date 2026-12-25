@@ -79,6 +79,11 @@ function pictureWords({ height, frame_rate: rate }) {
   return `${Math.round(height)}p${fps || ""}`;
 }
 
+/** The short note on a picture that says whether it brings its own sound: "with sound" or "video only". */
+export function videoTagWords(format) {
+  return format.sound === true ? "with sound" : "video only";
+}
+
 /** The label of a picture stream: "2160p60 · MP4 (AV1) · ~1.2 GB · video only". Unknown parts are left out. */
 export function formatVideoWords(format, { tag = false } = {}) {
   const parts = [pictureWords(format)];
@@ -87,16 +92,27 @@ export function formatVideoWords(format, { tag = false } = {}) {
   const kind = container && codec ? `${container} (${codec})` : container || codec;
   if (kind) parts.push(kind);
   if (format.size_bytes > 0) parts.push(`~${sizeWords(format.size_bytes)}`);
-  if (tag) parts.push(format.sound === true ? "with sound" : "video only");
+  if (tag) parts.push(videoTagWords(format));
   return parts.join(" · ");
 }
 
-/** The label of a sound stream: "English · M4A · ~5 MB". The language is shown only when pages have several. */
+/** Bits per second as a short bitrate, such as "129 kbps" or "4.5 Mbps". Unknown bitrates have no words. */
+export function bitrateWords(bandwidth) {
+  if (typeof bandwidth !== "number" || !Number.isFinite(bandwidth) || !(bandwidth > 0)) return "";
+  const kbps = bandwidth / 1000;
+  if (kbps >= 999.5) return `${Math.round(kbps / 100) / 10} Mbps`;
+  if (kbps >= 10) return `${Math.round(kbps)} kbps`;
+  return `${Math.round(kbps * 10) / 10} kbps`;
+}
+
+/** The label of a sound stream: "English · M4A · 129 kbps · ~5 MB". The language is shown only when pages have several. */
 export function formatSoundWords(format, { language = false } = {}) {
   const parts = [];
   const name = typeof format.language === "string" ? format.language.trim() : "";
   if (language && name) parts.push(name);
   if (typeof format.ext === "string" && format.ext) parts.push(format.ext.toUpperCase());
+  const bitrate = bitrateWords(format.bandwidth);
+  if (bitrate) parts.push(bitrate);
   if (format.size_bytes > 0) parts.push(`~${sizeWords(format.size_bytes)}`);
   return parts.length > 0 ? parts.join(" · ") : "Audio";
 }

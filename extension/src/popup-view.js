@@ -1,11 +1,5 @@
+import { closeOpenPick, element, makePick } from "./pick.js";
 import { kindWords, reasonWords } from "./words.js";
-
-function element(document, name, className, text) {
-  const made = document.createElement(name);
-  made.className = className;
-  if (text) made.textContent = text;
-  return made;
-}
 
 /** The page itself, when no video is known on it. */
 export const PAGE = "this-page";
@@ -65,49 +59,23 @@ const PICKER_BANNER = "ffmpeg is not installed. Video and sound download as two 
 const INCLUDED_IN_VIDEO = "Included in video";
 
 /**
- * The picker of one film: a Video and a Sound dropdown, a merge checkbox, the ffmpeg banner when ffmpeg is missing,
+ * The picker of one film: a Video and a Sound dropdown, a merge switch, the ffmpeg banner when ffmpeg is missing,
  * and Download. Returns the nodes for the list. `open` makes the buttons that open the app.
  */
 function pickerRows(document, entry, picker, actions, say, open) {
   const { videos, sounds, canMerge } = picker;
   const hasVideos = videos.length > 0;
   const hasSounds = sounds.length > 0;
-  const makeSelect = (aria, list) => {
-    const select = element(document, "select", "");
-    select.setAttribute("aria-label", aria);
-    const none = element(document, "option", "", "None");
-    none.value = "";
-    const all = [none];
-    for (const { id, label } of list) {
-      const one = element(document, "option", "", label);
-      one.value = id;
-      all.push(one);
-    }
-    select.replaceChildren(...all);
-    return { select, all };
-  };
-  const makeField = (text, select) => {
-    const label = element(document, "label", "pick");
-    label.append(element(document, "span", "pick-name", text), select);
-    return label;
-  };
-
-  const video = makeSelect("Video", videos);
-  const videoField = makeField("Video", video.select);
   let videoId = hasVideos ? videos[0].id : "";
-  const sound = makeSelect("Sound", sounds);
-  const tied = element(document, "option", "", INCLUDED_IN_VIDEO);
-  tied.value = "";
-  const soundField = makeField("Sound", sound.select);
   let remembered = hasSounds ? sounds[0].id : "";
+  let mergeShown = false;
 
   const mergeLabel = element(document, "label", "merge");
   const mergeBox = element(document, "input", "");
   mergeBox.type = "checkbox";
+  mergeBox.setAttribute("role", "switch");
   mergeBox.checked = false;
   mergeLabel.append(mergeBox, element(document, "span", "merge-text", "Merge into one file"));
-  let mergeShown = false;
-  let tiedShown = false;
 
   const isMuxed = () => {
     const chosen = videos.find((one) => one.id === videoId);
@@ -134,17 +102,13 @@ function pickerRows(document, entry, picker, actions, say, open) {
   tell("");
 
   const update = () => {
-    videoField.hidden = !hasVideos;
-    soundField.hidden = !hasSounds;
-    video.select.value = videoId;
+    videoPick.field.hidden = !hasVideos;
+    soundPick.field.hidden = !hasSounds;
+    videoPick.setValue(videoId);
     if (hasSounds) {
       const muxed = isMuxed();
-      if (muxed !== tiedShown) {
-        tiedShown = muxed;
-        sound.select.replaceChildren(...(muxed ? [tied] : []), ...sound.all);
-      }
-      sound.select.value = muxed ? "" : remembered;
-      sound.select.disabled = muxed;
+      soundPick.setDisabled(muxed, INCLUDED_IN_VIDEO);
+      if (!muxed) soundPick.setValue(remembered);
     }
     const visible = shownMerge();
     if (visible !== mergeShown) {
@@ -153,8 +117,7 @@ function pickerRows(document, entry, picker, actions, say, open) {
     }
     mergeLabel.hidden = !visible;
     mergeBox.disabled = !canMerge;
-    if (!canMerge) mergeBox.checked = false;
-    if (!visible) mergeBox.checked = false;
+    if (!canMerge || !visible) mergeBox.checked = false;
     button.setAttribute("aria-disabled", phase !== "idle" || !pickNow() ? "true" : "false");
   };
   const changed = () => {
@@ -164,12 +127,12 @@ function pickerRows(document, entry, picker, actions, say, open) {
     }
     update();
   };
-  video.select.addEventListener("change", () => {
-    videoId = hasVideos ? video.select.value : "";
+  const videoPick = makePick(document, "Video", videos, (id) => {
+    videoId = id;
     changed();
   });
-  sound.select.addEventListener("change", () => {
-    if (hasSounds && sound.select.disabled !== true) remembered = sound.select.value;
+  const soundPick = makePick(document, "Sound", sounds, (id) => {
+    remembered = id;
     changed();
   });
   mergeBox.addEventListener("change", changed);
@@ -198,7 +161,7 @@ function pickerRows(document, entry, picker, actions, say, open) {
   notice.hidden = !showNotice;
   install.hidden = !showNotice;
   update();
-  return [videoField, soundField, mergeLabel, notice, install, button];
+  return [videoPick.field, soundPick.field, mergeLabel, notice, install, button];
 }
 
 /** A page or a playlist with its qualities. With `now` they are looked for at once, else after a click. */
@@ -226,6 +189,7 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
     if (title) name.textContent = name.title = title;
     if (error) say(error, true);
     else say(options > 0 ? "" : needsTool ? `This video needs ${needsTool}, free software.` : EMPTY);
+    closeOpenPick();
     if (picker && options > 0) {
       list.replaceChildren(...pickerRows(document, entry, picker, actions, say, open), open("choose", "Choose folder in blood-dm…"));
     } else {
@@ -321,6 +285,7 @@ export function showEntries(document, { title, list, more, empty }, entries, act
   more.hidden = waiting.length === 0;
   more.textContent = `Show ${waiting.length} more`;
   const last = offer ? [offerRow(document, offer.page, offer.needsTool, actions)] : [];
+  closeOpenPick();
   list.replaceChildren(...shown.map(row), ...last);
   more.onclick = () => {
     const rows = waiting.map(row);

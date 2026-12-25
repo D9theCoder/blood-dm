@@ -1,7 +1,7 @@
 import { AppError } from "./app.js";
 import { pauses } from "./poll.js";
 import { FILE_KINDS, isWeb, kindOfName, nameInAddress, plainName, withoutFragment } from "./rules.js";
-import { formatSoundWords, formatVideoWords, sizeWords } from "./words.js";
+import { formatSoundWords, formatVideoWords, sizeWords, videoTagWords } from "./words.js";
 
 const KEEP = 5 * 60_000;
 /** The same limit as in `requests.js`: a format id is never longer than this. */
@@ -43,6 +43,23 @@ function filesIn(files) {
     });
 }
 
+/** Items of one group kept together, with the groups in the order in which they first appear. */
+function grouped(items, keyOf) {
+  const keys = [];
+  const buckets = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(key, bucket);
+      keys.push(key);
+    }
+    bucket.push(item);
+  }
+  return keys.flatMap((key) => buckets.get(key));
+}
+
 /** The picker of a film: every picture and sound that the app sent, with labels. Null when the answer has none. */
 function pickerIn(videos, sounds, canMerge) {
   const listed = (list) =>
@@ -52,13 +69,24 @@ function pickerIn(videos, sounds, canMerge) {
   const allVideos = listed(videos);
   const allSounds = listed(sounds);
   if (allVideos.length === 0 && allSounds.length === 0) return null;
-  const languages = new Set(allSounds.map(({ raw }) => (typeof raw.language === "string" ? raw.language.trim() : "")).filter(Boolean));
+  const languageOf = (raw) => (typeof raw.language === "string" ? raw.language.trim() : "");
+  const heightOf = (raw) => (Number.isFinite(raw.height) && raw.height > 0 ? Math.round(raw.height) : 0);
+  const languages = new Set(allSounds.map(({ raw }) => languageOf(raw)).filter(Boolean));
   const byLanguage = languages.size > 1;
-  return {
-    videos: allVideos.map(({ id, raw }) => ({ id, label: formatVideoWords(raw, { tag: allSounds.length > 0 }), sound: raw.sound === true })),
-    sounds: allSounds.map(({ id, raw }) => ({ id, label: formatSoundWords(raw, { language: byLanguage }) })),
-    canMerge: canMerge !== false,
-  };
+  const hasSounds = allSounds.length > 0;
+  // Groups tell the dropdowns where a divider goes: a picture tier for Video, a language for Sound.
+  // The first item stays first, so the best format is still preselected.
+  const videoList = grouped(allVideos, ({ raw }) => heightOf(raw)).map(({ id, raw }) => {
+    const text = formatVideoWords(raw, { tag: false });
+    const tag = hasSounds ? videoTagWords(raw) : "";
+    const height = heightOf(raw);
+    return { id, label: tag ? `${text} · ${tag}` : text, text, tag, sound: raw.sound === true, group: height > 0 ? `${height}p` : "Video" };
+  });
+  const soundList = grouped(allSounds, ({ raw }) => languageOf(raw)).map(({ id, raw }) => {
+    const language = languageOf(raw);
+    return { id, label: formatSoundWords(raw, { language: byLanguage }), group: language };
+  });
+  return { videos: videoList, sounds: soundList, canMerge: canMerge !== false };
 }
 
 function read({ status, title, qualities, files, needs_tool: tool, error, videos, sounds, can_merge: canMerge }) {

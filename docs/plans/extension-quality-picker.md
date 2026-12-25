@@ -1,6 +1,6 @@
 # Plan/Spec — Extension format picker: Video and Sound dropdowns
 
-Status: proposed, not implemented yet.
+Status: v1 implemented; polish addendum implemented (section 10).
 Branch: `ui-extension-quality-dropdowns` (off `blood-0.0.22`, commit `ab4b2b5`).
 Date: 2026-12-25.
 
@@ -242,6 +242,8 @@ pub struct Format {
     pub sound: bool
     /// Sound only: the plain language name ("English"), empty when unknown.
     pub language: str
+    /// Bits per second; 0 when unknown. Added by the polish (section 10), defaults to 0.
+    pub bandwidth: u64 = 0
 }
 ```
 
@@ -505,7 +507,7 @@ Manual matrix (popup and overlay; real app with yt-dlp 2026.12.12):
 | old extension build + new app | flat list as before; 1080p row joins picture + sound; with ffmpeg missing the old skip + install line still appear |
 | new extension + old app (previous app build) | flat list as today; a click downloads the picked legacy row |
 | yt-dlp missing / error page (live stream, refused) | unchanged states and actions |
-| keyboard only | Tab through Video, Sound, checkbox, Download; Space toggles; Escape closes the overlay menu |
+| keyboard only | Tab through Video, Sound, merge switch, Download; arrows/Home/End/Enter/Space in an open dropdown; Escape closes an open dropdown first, then the overlay menu; choosing the current option again changes nothing |
 
 ## 9. Decisions already settled
 
@@ -517,3 +519,42 @@ Manual matrix (popup and overlay; real app with yt-dlp 2026.12.12):
   files, dropdowns stay complete.
 - Old `format_id`s keep working; new extension falls back to the flat list on an old app.
 - Desktop Add dialog keeps its current chips in v1.
+
+## 10. Addendum — polish (implemented)
+
+Follow-up after trying v1 in the browser. It supersedes the native `<select>` pieces of Part B.
+
+- **Custom dropdowns** replace both native `<select>` elements in the popup and overlay. Each field
+  is a button (`role="combobox"`, `aria-haspopup="listbox"`, `aria-expanded`, `aria-controls`,
+  `aria-activedescendant`) plus a `role="listbox"` list of `role="option"` rows in `role="group"`
+  blocks. `None` is the first row; every group after it starts with a divider, and a divider runs
+  between groups only (never between rows of one group). The popup widget lives in
+  `extension/src/pick.js`; the overlay carries the same widget inline in `src/overlay.js` because
+  content scripts are classic scripts and cannot import modules.
+- **Groups:** Video by resolution tier (`height`, e.g. `2160p`, `1440p`, `1080p`; unknown height
+  is its own group); Sound by trimmed language (empty language is one group). Items of one group
+  stay together; groups follow the order in which they first appear and the items inside each
+  group keep their original order, so the app's best format stays first.
+- **Keyboard and focus:** ArrowUp/ArrowDown open and move with wrap, Home/End jump, Enter/Space
+  open or pick, Escape closes only the dropdown (the overlay menu stays open), Tab closes and
+  moves on. Only one dropdown is open at a time; clicking outside closes it, and a re-render
+  closes an open dropdown. Rows use `aria-activedescendant` with focus kept on the trigger.
+  Choosing the option that is already picked closes the list without counting as a change (so
+  "Started" stays). A blocked Sound field keeps `aria-disabled="true"` only, not the native
+  `disabled` attribute, so it stays focusable and "Included in video" can be heard.
+- **Muted tag:** `video only` / `with sound` is a separate `.pick-tag` span (with the dot drawn by
+  CSS) in both the closed field and the list, so it is lighter than the main label. Sound labels
+  gain the stream bitrate from `ipc.Format.bandwidth` (bits per second): whole kbps for normal
+  values (rounded; e.g. `129 kbps`), one decimal under 10 kbps, Mbps at 999.5 kbps and above,
+  omitted when unknown. Example: `English · M4A · 129 kbps · ~5 MB`.
+- **App data:** `ipc.Format.bandwidth: u64 = 0` (bits per second), filled from
+  `film.Version.pick.bandwidth` for pictures and sounds. Old apps leave it 0 and the extension
+  simply omits the bitrate.
+- **Colours:** popup tokens `--pick-item` (dropdown option and trigger text; defaults to
+  `--text`), `--tag` (muted tag), `--pick-hover`, `--pick-edge`, `--pick-list`, `--pick-active`,
+  `--pick-selected`, `--pick-selected-active`. The overlay carries the same colours inline in
+  `STYLE`.
+- **Merge control:** `Merge into one file` is an `input[type="checkbox"][role="switch"]` drawn as
+  the same pill switch as the popup footer options (popup CSS and overlay inline `STYLE`), so it
+  matches the other switches and stays keyboard/Space operable. The disabled state dims it when
+  ffmpeg is missing.

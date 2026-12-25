@@ -46,8 +46,8 @@ test("the app looks before the click, and the click needs one message and no que
 const PICK = {
   ...READY,
   qualities: [],
-  videos: [{ id: "v-1", height: 1080, frame_rate: 30.0, ext: "mp4", codecs: "avc1.64002A", size_bytes: 2 * 1024 * 1024, sound: false, language: "" }],
-  sounds: [{ id: "a-1", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", size_bytes: 100 * 1024, sound: false, language: "English" }],
+  videos: [{ id: "v-1", height: 1080, frame_rate: 30.0, ext: "mp4", codecs: "avc1.64002A", bandwidth: 1_000_000, size_bytes: 2 * 1024 * 1024, sound: false, language: "" }],
+  sounds: [{ id: "a-1", height: 0, frame_rate: 0.0, ext: "m4a", codecs: "mp4a.40.2", bandwidth: 128_000, size_bytes: 100 * 1024, sound: false, language: "English" }],
   can_merge: true,
 };
 
@@ -55,8 +55,11 @@ test("a cached picker answer is served without a new question", async (t) => {
   const { app, say } = await setup(t, { probes: [PICK] });
   const first = await say("overlay-qualities", { url: list("a") });
   assert.deepEqual(first.picker, {
-    videos: [{ id: "v-1", label: "1080p · MP4 (H.264) · ~2 MB · video only", sound: false }],
-    sounds: [{ id: "a-1", label: "M4A · ~100 KB" }],
+    videos: [{
+      id: "v-1", label: "1080p · MP4 (H.264) · ~2 MB · video only",
+      text: "1080p · MP4 (H.264) · ~2 MB", tag: "video only", sound: false, group: "1080p",
+    }],
+    sounds: [{ id: "a-1", label: "M4A · 128 kbps · ~100 KB", group: "English" }],
     canMerge: true,
   });
   const asked = app.probed.length;

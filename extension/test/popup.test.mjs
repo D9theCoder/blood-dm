@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PAGE, showCheck, showEntries } from "../src/popup-view.js";
-import { codecWords, formatSoundWords, formatVideoWords, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "../src/words.js";
+import { bitrateWords, codecWords, formatSoundWords, formatVideoWords, kindWords, nameForApp, nameWords, reasonWords, sizeWords, videoTagWords } from "../src/words.js";
 import { connected, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
 
 class Element {
@@ -10,6 +10,8 @@ class Element {
     this.children = [];
     this.attributes = {};
     this.hidden = false;
+    this.listeners = {};
+    this.parentNode = null;
   }
   set innerHTML(_) {
     throw new Error("innerHTML is forbidden");
@@ -20,18 +22,41 @@ class Element {
   getAttribute(name) {
     return this.attributes[name] ?? null;
   }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
   append(...children) {
-    this.children.push(...children);
+    for (const child of children) {
+      if (child && typeof child === "object") child.parentNode = this;
+      this.children.push(child);
+    }
   }
   replaceChildren(...children) {
-    this.children = children;
+    this.children = [];
+    this.append(...children);
   }
   addEventListener(type, listener) {
-    (this.listeners ??= {})[type] = listener;
-    if (type === "click") this.click = listener;
+    (this.listeners[type] ??= []).push(listener);
+    if (type === "click") this.click = (more = {}) => this.fire("click", more);
   }
-  fire(type) {
-    return this.listeners?.[type]?.({ type, target: this });
+  fire(type, more = {}) {
+    const event = {
+      type,
+      target: this,
+      defaultPrevented: false,
+      stopped: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        this.stopped = true;
+      },
+      ...more,
+    };
+    this.lastEvent = event;
+    let result;
+    for (const listener of [...(this.listeners[type] ?? [])]) result = listener(event);
+    return result;
   }
   find(className) {
     return this.all().filter((element) => element.className?.split(" ").includes(className));
@@ -45,6 +70,22 @@ class Element {
   all() {
     return this.children.flatMap((child) => [child, ...child.all()]);
   }
+}
+
+function fakeDocument() {
+  const listeners = {};
+  return {
+    createElement: (name) => new Element(name),
+    addEventListener(type, listener) {
+      (listeners[type] ??= []).push(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners[type] = (listeners[type] ?? []).filter((one) => one !== listener);
+    },
+    fire(type, more = {}) {
+      for (const listener of [...(listeners[type] ?? [])]) listener({ type, target: this, preventDefault() {}, stopPropagation() {}, ...more });
+    },
+  };
 }
 
 const page = { createElement: (name) => new Element(name) };
@@ -283,23 +324,51 @@ test("the files that the app finds take the place of the page, with a quiet offe
 
 const PICKER = {
   videos: [
-    { id: "v-2160", label: "2160p60 · MP4 (AV1) · ~1.2 GB · video only", sound: false },
-    { id: "v-360", label: "360p · MP4 (H.264) · ~15 MB · with sound", sound: true },
+    {
+      id: "v-2160", label: "2160p60 · MP4 (AV1) · ~1.2 GB · video only",
+      text: "2160p60 · MP4 (AV1) · ~1.2 GB", tag: "video only", sound: false, group: "2160p",
+    },
+    {
+      id: "v-360", label: "360p · MP4 (H.264) · ~15 MB · with sound",
+      text: "360p · MP4 (H.264) · ~15 MB", tag: "with sound", sound: true, group: "360p",
+    },
   ],
   sounds: [
-    { id: "a-251", label: "English · WEBM · ~5 MB" },
-    { id: "a-140", label: "English · M4A · ~5 MB" },
+    { id: "a-251", label: "English · WEBM · 130 kbps · ~5 MB", group: "English" },
+    { id: "a-140", label: "English · M4A · 129 kbps · ~5 MB", group: "English" },
+    { id: "a-140-de", label: "German · M4A · 128 kbps · ~6 MB", group: "German" },
   ],
   canMerge: true,
 };
 const FILM = { name: "The film", qualities: [], needsTool: "", picker: PICKER };
 
+const pickOf = (field) => ({
+  field,
+  name: field.find("pick-name")[0],
+  trigger: field.find("pick-trigger")[0],
+  list: field.find("pick-list")[0],
+  groups: field.find("pick-group"),
+  options: field.find("pick-option"),
+});
+const textOf = (option) => option.find("pick-text")[0].textContent;
+const tagOf = (option) => option.find("pick-tag")[0]?.textContent ?? "";
+const triggerWords = (pick) => [textOf(pick.trigger), tagOf(pick.trigger)];
+const chosen = (pick) => pick.options.find((one) => one.getAttribute("aria-selected") === "true");
+const active = (pick) => pick.options.find((one) => one.getAttribute("data-active") === "true");
+const optionNamed = (pick, text) => {
+  const found = pick.options.find((one) => textOf(one) === text);
+  assert.ok(found, `no option "${text}"`);
+  return found;
+};
+const choose = (pick, text) => optionNamed(pick, text).click();
+
 /** Shows one page entry whose answer is `answer` and gives the parts of its picker. */
 async function pickerShown(answer) {
   const shown = parts();
+  const doc = fakeDocument();
   const calls = { download: [], choose: [] };
   showEntries(
-    page,
+    doc,
     shown,
     [{ url: "u", kind: "page", size: null, name: "n" }],
     actions({
@@ -310,10 +379,15 @@ async function pickerShown(answer) {
   );
   await settle();
   const list = shown.list;
+  const picks = list.find("pick").map(pickOf);
   return {
     row: list.children[0],
+    shown,
     list,
-    selects: list.all().filter((one) => one.name === "select"),
+    doc,
+    picks,
+    video: picks[0],
+    sound: picks[1],
     box: list.all().find((one) => one.name === "input"),
     button: list.find("picker-download")[0],
     calls,
@@ -321,15 +395,56 @@ async function pickerShown(answer) {
 }
 
 test("the picker shows Video and Sound with None first, the best preselected, and sends the pick", async () => {
-  const { row, list, selects, box, button, calls } = await pickerShown(FILM);
-  const [video, sound] = selects;
-  assert.equal(selects.length, 2);
-  assert.deepEqual([video.getAttribute("aria-label"), sound.getAttribute("aria-label")], ["Video", "Sound"]);
-  assert.deepEqual(video.children.map((one) => [one.value, one.textContent]), [["", "None"], ["v-2160", PICKER.videos[0].label], ["v-360", PICKER.videos[1].label]]);
-  assert.deepEqual(sound.children.map((one) => [one.value, one.textContent]), [["", "None"], ["a-251", PICKER.sounds[0].label], ["a-140", PICKER.sounds[1].label]]);
-  assert.deepEqual([video.value, sound.value, Boolean(video.disabled), Boolean(sound.disabled)], ["v-2160", "a-251", false, false]);
-  assert.ok(!list.find("pick")[0].hidden && !list.find("pick")[1].hidden);
-  assert.deepEqual([box.type, box.checked, box.disabled], ["checkbox", true, false]);
+  const { row, list, picks, video, sound, box, button, calls } = await pickerShown(FILM);
+  assert.equal(picks.length, 2);
+  assert.ok(!video.field.hidden && !sound.field.hidden);
+  assert.deepEqual([video.name.textContent, sound.name.textContent], ["Video", "Sound"]);
+  assert.deepEqual([video.trigger.getAttribute("aria-label"), sound.trigger.getAttribute("aria-label")], [
+    "Video: 2160p60 · MP4 (AV1) · ~1.2 GB · video only",
+    "Sound: English · WEBM · 130 kbps · ~5 MB",
+  ]);
+  for (const pick of picks) {
+    assert.equal(pick.trigger.getAttribute("role"), "combobox");
+    assert.equal(pick.trigger.getAttribute("aria-haspopup"), "listbox");
+    assert.equal(pick.trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(pick.trigger.getAttribute("aria-controls"), pick.list.id);
+    assert.equal(pick.list.getAttribute("role"), "listbox");
+    assert.ok(pick.list.hidden);
+  }
+  // None sits alone, then each group of one resolution or language follows.
+  assert.deepEqual(video.groups.map((one) => one.getAttribute("aria-label")), ["2160p", "360p"]);
+  assert.deepEqual(sound.groups.map((one) => one.getAttribute("aria-label")), ["English", "German"]);
+  assert.deepEqual(video.groups.map((one) => one.find("pick-option").length), [1, 1]);
+  assert.deepEqual(sound.groups.map((one) => one.find("pick-option").length), [2, 1]);
+  assert.equal(textOf(video.list.children[0]), "None");
+  assert.equal(video.list.children[0].getAttribute("role"), "option");
+  assert.deepEqual(video.options.map(textOf), [
+    "None",
+    "2160p60 · MP4 (AV1) · ~1.2 GB",
+    "360p · MP4 (H.264) · ~15 MB",
+  ]);
+  assert.deepEqual(video.options.map(tagOf), ["", "video only", "with sound"]);
+  assert.deepEqual(sound.options.map(textOf), [
+    "None",
+    "English · WEBM · 130 kbps · ~5 MB",
+    "English · M4A · 129 kbps · ~5 MB",
+    "German · M4A · 128 kbps · ~6 MB",
+  ]);
+  assert.deepEqual(sound.options.map(tagOf), ["", "", "", ""]);
+  assert.ok(!video.options[0].find("pick-tag").length && video.options[1].find("pick-tag").length === 1);
+
+  // The closed field shows the same primary text and a separate muted tag.
+  assert.deepEqual(triggerWords(video), ["2160p60 · MP4 (AV1) · ~1.2 GB", "video only"]);
+  assert.ok(!video.trigger.find("pick-tag")[0].hidden);
+  assert.equal(video.trigger.title, "2160p60 · MP4 (AV1) · ~1.2 GB · video only");
+  assert.deepEqual(triggerWords(sound), ["English · WEBM · 130 kbps · ~5 MB", ""]);
+  assert.ok(sound.trigger.find("pick-tag")[0].hidden);
+  assert.equal(chosen(video), video.options[1]);
+  assert.equal(chosen(sound), sound.options[1]);
+  assert.equal(video.options[0].getAttribute("aria-selected"), "false");
+  assert.equal(sound.options[2].getAttribute("aria-selected"), "false");
+
+  assert.deepEqual([box.type, box.getAttribute("role"), box.checked, box.disabled], ["checkbox", "switch", true, false]);
   assert.ok(!list.find("merge")[0].hidden && list.find("merge")[0].children[1].textContent === "Merge into one file");
   assert.ok(list.find("notice")[0].hidden && list.find("install")[0].hidden);
   assert.equal(list.find("choose")[0].textContent, "Choose folder in blood-dm…");
@@ -343,33 +458,144 @@ test("the picker shows Video and Sound with None first, the best preselected, an
   assert.equal(button.textContent, "Started");
   assert.equal(button.getAttribute("aria-disabled"), "true");
   assert.equal(list.find("reason")[0].textContent, "");
+
+  // Choosing the option that is already picked changes nothing, so Download stays done.
+  await choose(video, "2160p60 · MP4 (AV1) · ~1.2 GB");
+  await choose(sound, "English · WEBM · 130 kbps · ~5 MB");
+  assert.ok(video.list.hidden && sound.list.hidden);
+  assert.equal(button.textContent, "Started");
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  assert.equal(calls.download.length, 1);
+});
+
+test("a custom dropdown opens, moves with the keyboard, closes on Escape or outside, and picks", async () => {
+  const { doc, video, sound, box, button, calls } = await pickerShown(FILM);
+  // Closed trigger: ArrowDown opens on the chosen option; arrows wrap, Home/End jump.
+  video.trigger.fire("keydown", { key: "ArrowDown" });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.ok(!video.list.hidden && video.trigger.getAttribute("aria-expanded") === "true");
+  assert.equal(active(video), video.options[1]);
+  assert.equal(video.trigger.getAttribute("aria-activedescendant"), video.options[1].id);
+  video.trigger.fire("keydown", { key: "ArrowDown" });
+  assert.equal(active(video), video.options[2]);
+  video.trigger.fire("keydown", { key: "ArrowDown" });
+  assert.equal(active(video), video.options[0]);
+  video.trigger.fire("keydown", { key: "ArrowUp" });
+  assert.equal(active(video), video.options[2]);
+  video.trigger.fire("keydown", { key: "Home" });
+  assert.equal(active(video), video.options[0]);
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  video.trigger.fire("keydown", { key: "End" });
+  assert.equal(active(video), video.options[2]);
+  // Escape closes without picking, prevents the browser's default and leaves focus on the trigger.
+  video.trigger.fire("keydown", { key: "Escape" });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.equal(video.trigger.lastEvent.stopped, true);
+  assert.ok(video.list.hidden && video.trigger.getAttribute("aria-expanded") === "false");
+  assert.equal(video.trigger.getAttribute("aria-activedescendant"), null);
+  assert.equal(active(video), undefined);
+  assert.equal(triggerWords(video)[0], "2160p60 · MP4 (AV1) · ~1.2 GB");
+
+  // Enter opens, Enter picks the active option, and the field shows the pick at once.
+  video.trigger.fire("keydown", { key: "Enter" });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.ok(!video.list.hidden);
+  video.trigger.fire("keydown", { key: "End" });
+  video.trigger.fire("keydown", { key: "Enter" });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.ok(video.list.hidden);
+  assert.deepEqual(triggerWords(video), ["360p · MP4 (H.264) · ~15 MB", "with sound"]);
+  assert.equal(video.trigger.title, "360p · MP4 (H.264) · ~15 MB · with sound");
+  assert.equal(chosen(video), video.options[2]);
+  assert.ok(video.trigger.focused);
+  // The muxed picture disables Sound, which stays focusable so its reason can be heard.
+  assert.equal(sound.trigger.getAttribute("aria-disabled"), "true");
+  assert.ok(!sound.trigger.disabled);
+  assert.deepEqual(triggerWords(sound), ["Included in video", ""]);
+
+  // Space opens and picks too; Home goes to None.
+  video.trigger.fire("keydown", { key: " " });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.ok(!video.list.hidden);
+  video.trigger.fire("keydown", { key: "Home" });
+  video.trigger.fire("keydown", { key: " " });
+  assert.equal(video.trigger.lastEvent.defaultPrevented, true);
+  assert.ok(video.list.hidden);
+  assert.deepEqual(triggerWords(video), ["None", ""]);
+  assert.equal(sound.trigger.getAttribute("aria-disabled"), "false");
+  assert.deepEqual(triggerWords(sound), ["English · WEBM · 130 kbps · ~5 MB", ""]);
+
+  // With both sides None there is nothing to download.
+  await choose(sound, "None");
+  assert.deepEqual(triggerWords(sound), ["None", ""]);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  await button.click();
+  assert.equal(calls.download.length, 0);
+
+  await choose(sound, "German · M4A · 128 kbps · ~6 MB");
+  assert.deepEqual(triggerWords(sound), ["German · M4A · 128 kbps · ~6 MB", ""]);
+  assert.equal(chosen(sound), sound.options[3]);
+  assert.equal(button.getAttribute("aria-disabled"), "false");
+  await button.click();
+  assert.deepEqual(calls.download, [{ video: "", sound: "a-140-de", merge: false }]);
+
+  // Only one list stays open, Tab closes it, and a click outside closes it.
+  sound.trigger.click();
+  assert.ok(!sound.list.hidden);
+  video.trigger.click();
+  assert.ok(!video.list.hidden && sound.list.hidden);
+  sound.trigger.click();
+  assert.ok(video.list.hidden && !sound.list.hidden);
+  sound.trigger.fire("keydown", { key: "Tab" });
+  assert.equal(sound.trigger.lastEvent.defaultPrevented, false);
+  assert.ok(sound.list.hidden && sound.trigger.getAttribute("aria-expanded") === "false");
+
+  video.trigger.click();
+  assert.ok(!video.list.hidden);
+  doc.fire("pointerdown", { target: box });
+  assert.ok(video.list.hidden && video.trigger.getAttribute("aria-expanded") === "false");
+  sound.trigger.click();
+  assert.ok(!sound.list.hidden);
+  doc.fire("pointerdown", { target: sound.trigger });
+  assert.ok(!sound.list.hidden);
+  doc.fire("pointerdown", { target: box });
+  assert.ok(sound.list.hidden);
+});
+
+test("a dropdown that is open closes when the list is built anew", async () => {
+  const { doc, shown, video, list } = await pickerShown(FILM);
+  video.trigger.click();
+  assert.ok(!video.list.hidden);
+  showEntries(doc, shown, [{ url: "u", kind: "page", size: null, name: "n" }], actions({ qualities: async () => FILM }));
+  await settle();
+  assert.ok(video.list.hidden && video.trigger.getAttribute("aria-expanded") === "false");
+  assert.equal(list.find("pick").length, 2);
 });
 
 test("unchecking merge makes two files, and None hides or disables what no longer applies", async () => {
-  const { list, selects, box, button, calls } = await pickerShown(FILM);
-  const [video, sound] = selects;
+  const { list, video, sound, box, button, calls } = await pickerShown(FILM);
   box.checked = false;
   box.fire("change");
   await button.click();
   assert.deepEqual(calls.download, [{ video: "v-2160", sound: "a-251", merge: false }]);
 
   // A change after Started resets the button.
-  sound.value = "";
-  sound.fire("change");
+  await choose(sound, "None");
+  assert.deepEqual(triggerWords(sound), ["None", ""]);
   assert.equal(button.textContent, "Download");
   assert.equal(button.getAttribute("aria-disabled"), "false");
   assert.ok(list.find("merge")[0].hidden);
   await button.click();
   assert.deepEqual(calls.download[1], { video: "v-2160", sound: "", merge: false });
 
-  video.value = "";
-  video.fire("change");
+  await choose(video, "None");
+  assert.deepEqual(triggerWords(video), ["None", ""]);
   assert.equal(button.getAttribute("aria-disabled"), "true");
   await button.click();
   assert.equal(calls.download.length, 2);
 
-  sound.value = "a-140";
-  sound.fire("change");
+  await choose(sound, "English · M4A · 129 kbps · ~5 MB");
+  assert.deepEqual(triggerWords(sound), ["English · M4A · 129 kbps · ~5 MB", ""]);
   assert.equal(button.getAttribute("aria-disabled"), "false");
   assert.ok(list.find("merge")[0].hidden);
   await button.click();
@@ -377,36 +603,53 @@ test("unchecking merge makes two files, and None hides or disables what no longe
 });
 
 test("a muxed video disables Sound with Included in video and hides merge, and switching back restores the sound", async () => {
-  const { list, selects, box, button, calls } = await pickerShown(FILM);
-  const [video, sound] = selects;
+  const { list, video, sound, box, button, calls } = await pickerShown(FILM);
   box.checked = false;
   box.fire("change");
-  sound.value = "a-140";
-  sound.fire("change");
-  video.value = "v-360";
-  video.fire("change");
-  assert.equal(sound.disabled, true);
-  assert.deepEqual([sound.value, sound.children[0].textContent], ["", "Included in video"]);
+  await choose(sound, "English · M4A · 129 kbps · ~5 MB");
+  await choose(video, "360p · MP4 (H.264) · ~15 MB");
+  assert.equal(sound.trigger.getAttribute("aria-disabled"), "true");
+  assert.ok(!sound.trigger.disabled);
+  assert.deepEqual(triggerWords(sound), ["Included in video", ""]);
+  assert.equal(sound.trigger.getAttribute("aria-label"), "Sound: Included in video");
+  assert.ok(sound.trigger.find("pick-tag")[0].hidden);
+  // A disabled Sound field does not open, by click or keyboard.
+  sound.trigger.click();
+  assert.ok(sound.list.hidden && sound.trigger.getAttribute("aria-expanded") === "false");
+  sound.trigger.fire("keydown", { key: "ArrowDown" });
+  assert.ok(sound.list.hidden);
   assert.ok(list.find("merge")[0].hidden);
   await button.click();
   assert.deepEqual(calls.download, [{ video: "v-360", sound: "", merge: false }]);
 
-  video.value = "v-2160";
-  video.fire("change");
-  assert.equal(sound.disabled, false);
-  assert.deepEqual(sound.children.map((one) => one.value), ["", "a-251", "a-140"]);
-  assert.equal(sound.value, "a-140");
+  await choose(video, "2160p60 · MP4 (AV1) · ~1.2 GB");
+  assert.equal(sound.trigger.getAttribute("aria-disabled"), "false");
+  assert.deepEqual(triggerWords(sound), ["English · M4A · 129 kbps · ~5 MB", ""]);
+  assert.equal(chosen(sound), sound.options[2]);
+  assert.equal(sound.options.length, 4);
+  assert.equal(sound.groups.length, 2);
   assert.ok(!list.find("merge")[0].hidden);
   // Shown again after it was hidden, the checkbox comes back checked.
   assert.equal(box.checked, true);
   await button.click();
   assert.deepEqual(calls.download[1], { video: "v-2160", sound: "a-140", merge: true });
+
+  // Opening the restored dropdown starts on the remembered sound.
+  sound.trigger.click();
+  assert.ok(!sound.list.hidden);
+  assert.equal(active(sound), sound.options[2]);
+  assert.equal(sound.trigger.getAttribute("aria-activedescendant"), sound.options[2].id);
+  sound.trigger.fire("keydown", { key: "Escape" });
+  assert.ok(sound.list.hidden);
 });
 
 test("a picker with only videos or only sounds hides the other half", async () => {
-  const onlyVideos = { ...FILM, picker: { videos: PICKER.videos, sounds: [], canMerge: true } };
+  const plain = PICKER.videos.map(({ id, text, sound, group }) => ({ id, label: text, text, tag: "", sound, group }));
+  const onlyVideos = { ...FILM, picker: { videos: plain, sounds: [], canMerge: true } };
   const v = await pickerShown(onlyVideos);
-  assert.ok(!v.list.find("pick")[0].hidden && v.list.find("pick")[1].hidden);
+  assert.ok(!v.video.field.hidden && v.sound.field.hidden);
+  assert.deepEqual(triggerWords(v.video), ["2160p60 · MP4 (AV1) · ~1.2 GB", ""]);
+  assert.ok(v.video.trigger.find("pick-tag")[0].hidden);
   assert.ok(v.list.find("merge")[0].hidden && v.list.find("notice")[0].hidden && v.list.find("install")[0].hidden);
   assert.equal(v.box.checked, false);
   await v.button.click();
@@ -414,16 +657,18 @@ test("a picker with only videos or only sounds hides the other half", async () =
 
   const onlySounds = { ...FILM, picker: { videos: [], sounds: PICKER.sounds, canMerge: true } };
   const s = await pickerShown(onlySounds);
-  assert.ok(s.list.find("pick")[0].hidden && !s.list.find("pick")[1].hidden);
+  assert.ok(s.video.field.hidden && !s.sound.field.hidden);
   assert.ok(s.list.find("merge")[0].hidden);
   await s.button.click();
   assert.deepEqual(s.calls.download, [{ video: "", sound: "a-251", merge: false }]);
 });
 
 test("without ffmpeg the picker shows a banner, disables merge, and still downloads two files", async () => {
-  const { row, list, box, button, calls } = await pickerShown({ ...FILM, picker: { ...PICKER, canMerge: false } });
+  const { row, list, picks, video, sound, box, button, calls } = await pickerShown({ ...FILM, picker: { ...PICKER, canMerge: false } });
   const notice = list.find("notice")[0];
   const install = list.find("install")[0];
+  assert.equal(picks.length, 2);
+  assert.ok(!video.field.hidden && !sound.field.hidden);
   assert.ok(!notice.hidden && notice.textContent === "ffmpeg is not installed. Video and sound download as two files.");
   assert.ok(!install.hidden && install.textContent === "Install ffmpeg in blood-dm");
   assert.deepEqual([box.checked, box.disabled], [false, true]);
@@ -454,7 +699,13 @@ test("labels of formats and their codecs", () => {
   assert.equal(formatVideoWords({ height: 720, frame_rate: 24, ext: "webm", codecs: "vp9", size_bytes: 48 * 1024 * 1024, sound: false }), "720p · WEBM (VP9) · ~48 MB");
   assert.equal(formatVideoWords({ height: 0, frame_rate: 0, ext: "", codecs: "", size_bytes: null, sound: false }), "Video");
   assert.equal(formatVideoWords({ height: 1080, frame_rate: 59.94, ext: "mp4", codecs: "weird", size_bytes: 0 }, { tag: true }), "1080p60 · MP4 · video only");
-  assert.equal(formatSoundWords({ ext: "m4a", size_bytes: 5 * 1024 * 1024, language: "English" }), "M4A · ~5 MB");
-  assert.equal(formatSoundWords({ ext: "m4a", size_bytes: 5 * 1024 * 1024, language: "English" }, { language: true }), "English · M4A · ~5 MB");
+  assert.deepEqual([videoTagWords({ sound: true }), videoTagWords({ sound: false }), videoTagWords({})], ["with sound", "video only", "video only"]);
+  assert.equal(formatSoundWords({ ext: "m4a", bandwidth: 128_930, size_bytes: 5 * 1024 * 1024, language: "English" }), "M4A · 129 kbps · ~5 MB");
+  assert.equal(formatSoundWords({ ext: "m4a", bandwidth: 128_930, size_bytes: 5 * 1024 * 1024, language: "English" }, { language: true }), "English · M4A · 129 kbps · ~5 MB");
   assert.equal(formatSoundWords({ ext: "", size_bytes: null, language: "" }), "Audio");
+  assert.equal(formatSoundWords({ ext: "m4a", bandwidth: 0, size_bytes: null, language: "" }), "M4A");
+  assert.equal(formatSoundWords({ ext: "m4a", bandwidth: "128930", size_bytes: null, language: "" }), "M4A");
+  assert.deepEqual([129_502, 128_000, 999_600, 4_500_000, 1_500, 0, null, NaN].map(bitrateWords), [
+    "130 kbps", "128 kbps", "1 Mbps", "4.5 Mbps", "1.5 kbps", "", "", "",
+  ]);
 });
