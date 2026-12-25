@@ -5,27 +5,31 @@ on:
     branches: [tmp/browser-check]
 permissions:
   contents: read
+concurrency:
+  group: browser-check
+  cancel-in-progress: true
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Which browsers
+      - name: Try the downloads
+        timeout-minutes: 9
         run: |
-          google-chrome --version; chromium --version || true; firefox --version; geckodriver --version | head -1; which chromium google-chrome firefox
-      - name: Chrome
-        if: always()
-        timeout-minutes: 12
-        run: xvfb-run -a node ui-check/browser/run.mjs chromium "$(which google-chrome)" extension lab-out/chrome
-      - name: Firefox
-        if: always()
-        timeout-minutes: 12
-        run: xvfb-run -a node ui-check/browser/run.mjs firefox "$(readlink -f "$(which firefox)")" extension lab-out/firefox
+          google-chrome --version; chromium --version || true; firefox --version
+          if [ ${{ matrix.browser }} = chrome ]; then
+            xvfb-run -a node ui-check/browser/run.mjs chromium "$(which google-chrome)" extension out
+          else
+            xvfb-run -a node ui-check/browser/run.mjs firefox "$(readlink -f "$(which firefox)")" extension out
+          fi
       - name: What happened
         if: always()
-        run: |
-          for one in chrome firefox; do echo "== $one"; cat lab-out/$one/log.txt || true; tail -40 lab-out/$one/browser.txt || true; done
+        run: cat out/results.txt || true; echo =====LOG; cat out/log.txt || true; echo =====BROWSER; tail -40 out/browser.txt || true

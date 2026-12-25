@@ -16,7 +16,13 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "lab-"));
 const [mine, theirs, profile, copy] = ["browser", "app", "profile", "extension"].map((name) => path.join(root, name));
 for (const folder of [mine, theirs, profile]) fs.mkdirSync(folder, { recursive: true });
 const lines = [];
-const log = (from, value) => lines.push(`${(performance.now() / 1000).toFixed(2)} ${from} ${JSON.stringify(value)}`);
+const log = (from, value) => {
+  const line = `${(performance.now() / 1000).toFixed(2)} ${from} ${JSON.stringify(value)}`;
+  lines.push(line);
+  fs.appendFileSync(path.join(out, "log.txt"), `${line}\n`);
+};
+process.on("unhandledRejection", (error) => { log("error", String(error?.stack)); console.log(error); process.exit(1); });
+setTimeout(() => { log("late", results.length); process.exit(1); }, 420_000).unref();
 
 const pages = site(log);
 pages.listen(0);
@@ -75,6 +81,7 @@ async function chromium() {
   });
   const call = (method, params = {}, sessionId) => new Promise((...both) => {
     waiting.set(++number, both);
+    setTimeout(() => both[1](new Error(`no answer to ${method}`)), 15_000).unref();
     child.stdio[3].write(JSON.stringify({ id: number, method, params, sessionId }) + "\0");
   });
   log("version", await call("Browser.getVersion"));
@@ -160,7 +167,7 @@ try {
     let got = "nothing";
     try {
       await browser.click(target, isInside);
-      const end = performance.now() + (one.big ? 20_000 : one.want === "page" ? 3000 : 9000);
+      const end = performance.now() + (one.big ? 20_000 : one.want === "page" ? 3000 : 5000);
       let fresh = [];
       while (performance.now() < end) {
         await wait(150);
@@ -192,7 +199,6 @@ try {
     console.log(results.at(-1));
   }
 } finally {
-  fs.writeFileSync(path.join(out, "log.txt"), lines.join("\n"));
   fs.writeFileSync(path.join(out, "results.txt"), results.join("\n") + "\n");
   await browser.stop();
 }
