@@ -17,11 +17,27 @@
   const LONGEST_ADDRESS = 8192;
   const SHORTEST_SOUND = 30;
   const GAP = 12;
+  const MOST_WAITING = 5;
   const MENU = { width: 256, height: 240, most: 420 };
   // Players that load late keep the address here until somebody presses Play.
   const LATE = ["data-src", "data-hls", "data-video-src", "data-file"];
   const FILM_TAGS = new Set(["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]);
   const FILE_PATH = /\.(m3u8|mpd|mp4|webm|mkv|mov|m4a|mp3|ogg|flac)\/*$/i;
+  // The same endings as in `rules.js`, without those that are mostly pages or parts of a site: ts, md and txt.
+  const FILE_ENDING = new RegExp(
+    `[^.]\\.(${[
+      "zip zipx rar 7z tar gz tgz bz2 tbz2 xz txz zst lz4 lzma cab iso img",
+      "exe msi msix msixbundle appx appxbundle apk xapk dmg pkg deb rpm appimage jar bat ps1",
+      "pdf epub mobi azw3 doc docx xls xlsx ppt pptx odt ods odp rtf csv tsv djvu srt vtt ass",
+      "jpg jpeg png gif webp avif bmp tif tiff svg ico heic mp3 m4a aac flac wav ogg oga opus wma",
+      "mp4 m4v mkv webm mov avi wmv flv mpg mpeg ogv 3gp bin torrent psd ttf otf",
+    ].join(" ").replaceAll(" ", "|")})$`,
+    "i",
+  );
+  const NAME_PARAMETERS = new Set(["filename", "file_name", "file", "fname", "download", "response-content-disposition", "rscd"]);
+  const MOST_FILES = 100;
+  const MOST_LINKS = 5000;
+  const LONGEST_LABEL = 200;
   const LONGEST_DATA = 256 * 1024;
   const MOST_VALUES = 2000;
   // `watcher.js` says these words, and any other script of the page can say them too.
@@ -100,12 +116,14 @@
   /** The players of the page. A look into open shadow roots visits each element, so it comes only when nothing else is there. */
   function findMedia() {
     const found = [...document.querySelectorAll("video, audio")];
+    roots = [];
     if (found.some(isPlayer)) return found;
     let left = MOST_ELEMENTS;
     const visit = (root) => {
       for (const element of root.querySelectorAll("*")) {
         if (left-- <= 0) return;
         if (!element.shadowRoot) continue;
+        roots.push(element.shadowRoot);
         found.push(...element.shadowRoot.querySelectorAll("video, audio"));
         visit(element.shadowRoot);
       }
@@ -132,6 +150,62 @@
     } catch {
       return "";
     }
+  }
+
+  function decoded(text) {
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      return text;
+    }
+  }
+
+  /** The name of the file in an address, or "". `nameInAddress` in `rules.js` says the same. */
+  function fileNameIn({ hostname, pathname, searchParams }) {
+    if (/\.html?$/i.test(pathname)) return "";
+    if (/(^|\.)git(hub|lab)\.com$/.test(hostname) && pathname.includes("/blob/") && !searchParams.has("raw")) return "";
+    const [last = "", before = ""] = pathname.split("/").filter(Boolean).map(decoded).reverse();
+    const inPath = /^download$/i.test(last) ? before : last;
+    if (FILE_ENDING.test(inPath) && !/^\w+:/.test(inPath)) return inPath.split(/[\\/]/).pop();
+    for (const [key, value] of searchParams) {
+      if (!NAME_PARAMETERS.has(key.toLowerCase())) continue;
+      const given = /^\s*(attachment|inline)\b/i.test(value) ? (/filename\*?\s*=\s*(?:[\w-]+'[\w-]*')?"?([^;"]+)/i.exec(value)?.[1] ?? "") : value;
+      const name = decoded(given).split(/[\\/]/).pop().trim();
+      if (FILE_ENDING.test(name)) return name;
+    }
+    return "";
+  }
+
+  function fileBehind(link, href, given) {
+    if (!href || href.startsWith("#")) return null;
+    const address = whole(href);
+    if (!isWeb(address)) return null;
+    const url = new URL(address);
+    url.hash = "";
+    const name = given || fileNameIn(url);
+    if (!name && given === null) return null;
+    return { url: url.href, name, label: link.textContent.slice(0, 1000).replace(/\s+/g, " ").trim().slice(0, LONGEST_LABEL) };
+  }
+
+  const readLinks = new WeakMap();
+
+  /** The links to files. Each link is read once, until its address changes. */
+  function findFiles() {
+    const files = new Map();
+    let left = MOST_LINKS;
+    for (const root of [document, ...roots]) {
+      for (const link of root.querySelectorAll("a[href]")) {
+        if (left-- <= 0 || files.size >= MOST_FILES) return [...files.values()];
+        const [href, given] = [link.getAttribute("href"), link.getAttribute("download")];
+        let known = readLinks.get(link);
+        if (!known || known.href !== href || known.given !== given || known.base !== document.baseURI) {
+          known = { href, given, base: document.baseURI, file: fileBehind(link, href, given) };
+          readLinks.set(link, known);
+        }
+        if (known.file && !files.has(known.file.url)) files.set(known.file.url, known.file);
+      }
+    }
+    return [...files.values()];
   }
 
   /** The addresses of the files in the structured data of a page. */
@@ -266,6 +340,8 @@
       this.#addStyle(root);
       root.append(this.#box);
 
+      // The app can look for the qualities already while the pointer is on its way.
+      on(this.#button, "pointerenter", () => void (this.#menu.hidden && ask({ type: "overlay-hover", ...this.subject() })));
       on(this.#button, "click", () => (this.#menu.hidden ? this.#open() : this.close()));
       on(close, "click", onDismiss);
       on(this.#box, "keydown", (event) => {
@@ -355,26 +431,32 @@
     /** Asks what the video under the button offers. The list of the page starts with that one. */
     async #open() {
       const opening = this.#wait();
-      const entries = (await ask({ type: "overlay-list", ...this.subject() })) ?? [];
+      const { entries = [], found } = (await ask({ type: "overlay-open", ...this.subject() })) ?? {};
       if (opening !== this.#opening) return;
-      await this.#show(entries.find(({ extra }) => !extra), entries);
+      await this.#show(entries.find(({ extra }) => !extra), entries, found);
     }
 
-    #wait() {
+    /** What is known already can be downloaded while the rest still loads. */
+    #wait(entry, entries = []) {
       const status = element("div", "status", "Finding qualities…");
       status.setAttribute("role", "status");
-      this.#menu.replaceChildren(status, this.#foot());
+      const others = entries.filter((one) => one !== entry && !one.extra).slice(0, MOST_WAITING);
+      const say = (text, isError = false) => {
+        status.className = isError ? "status error" : "status";
+        status.textContent = text || "Finding qualities…";
+      };
+      this.#menu.replaceChildren(status, ...others.map((one) => (one.direct ? this.#direct(one, say) : this.#other(one, entries))), this.#foot());
       this.#menu.hidden = false;
       this.#button.setAttribute("aria-expanded", "true");
       return ++this.#opening;
     }
 
     /** Without an entry it is about the page itself: the app can find a video that nobody sees here. */
-    async #show(entry, entries) {
-      const opening = this.#wait();
-      const found = await ask({ type: "overlay-qualities", url: entry?.url });
+    async #show(entry, entries, known = null) {
+      const opening = known ? ++this.#opening : this.#wait(entry, entries);
+      const found = known ?? (await ask({ type: "overlay-qualities", url: entry?.url }));
       if (opening !== this.#opening) return;
-      const { name = entry?.name ?? "", qualities = [], needsTool = "", error } = found ?? { error: "This did not work. Try again." };
+      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error } = found ?? { error: "This did not work. Try again." };
       const title = element("div", "name title", name);
       title.title = name;
       const status = element("div", "status");
@@ -384,12 +466,12 @@
         status.textContent = text;
       };
       if (error) say(error, true);
-      else if (qualities.length === 0) say(`This video needs ${needsTool}, free software.`);
+      else if (qualities.length + files.length === 0) say(needsTool ? `This video needs ${needsTool}, free software.` : "No downloadable files or media found here.");
 
-      const parts = [title, ...qualities.map((quality) => this.#row(entry, quality, say)), status];
+      const parts = [title, ...qualities.map((quality) => this.#row(entry, quality, say)), ...files.map((file) => this.#direct(file, say)), status];
       const choose = (className, text) => this.#send(element("button", className, text), { type: "overlay-choose", url: entry?.url }, say);
-      if (needsTool) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
-      if (qualities.length > 0 || (error && found)) parts.push(choose("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
+      if (needsTool) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
+      if (qualities.length > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
       const others = entries.filter((one) => one !== entry);
       if (others.length > 0) parts.push(this.#more(others, entries));
       this.#menu.replaceChildren(...parts, this.#foot());
@@ -411,21 +493,35 @@
     #more(others, entries) {
       const more = element("button", "more", others.length === 1 ? "Show 1 more video" : `Show ${others.length} more videos`);
       on(more, "click", () => {
-        const rows = others.map((entry) => {
-          const row = element("button", "row other");
-          const name = element("div", "name", entry.name);
-          name.title = entry.name;
-          row.append(name, element("div", "words", entry.words));
-          on(row, "click", () => {
-            this.#button.focus();
-            void this.#show(entry, entries);
-          });
-          return row;
-        });
+        const rows = others.map((entry) => this.#other(entry, entries));
         more.replaceWith(...rows);
         rows[0].focus();
       });
       return more;
+    }
+
+    #named(className, { name: text, words }) {
+      const row = element("button", className);
+      const name = element("div", "name", text);
+      name.title = text;
+      row.append(name, element("div", "words", words));
+      return row;
+    }
+
+    #other(entry, entries) {
+      const row = this.#named("row other", entry);
+      on(row, "click", () => {
+        this.#button.focus();
+        void this.#show(entry, entries);
+      });
+      return row;
+    }
+
+    /** A file that needs no choice. */
+    #direct(entry, say) {
+      const row = this.#named("row other direct", entry);
+      const words = row.children[1];
+      return this.#send(row, { type: "overlay-download", url: entry.url, format: "" }, say, (text) => (words.textContent = text || entry.words));
     }
 
     #row(entry, { format, label, words }, say) {
@@ -464,6 +560,11 @@
   let allowed = false;
   let dismissedOn = null;
   let lastReport = "";
+  /** The open shadow roots of the last look at the page. */
+  let roots = [];
+  let hasNewLinks = true;
+  let lastFiles = "";
+  let lastFilesPage = "";
   let lastScan = -Infinity;
   let timer = 0;
   let frame = 0;
@@ -520,6 +621,20 @@
     if ((await ask({ type: "overlay-seen", sources, post })) === null && lastReport === key) lastReport = "";
   }
 
+  async function reportFiles() {
+    if (!hasNewLinks && roots.length === 0 && lastFilesPage === page()) return;
+    hasNewLinks = false;
+    lastFilesPage = page();
+    const files = findFiles();
+    const key = files.length > 0 ? JSON.stringify([lastFilesPage, files.map(({ url, name }) => [url, name])]) : "";
+    if (key === lastFiles) return;
+    lastFiles = key;
+    if ((await ask({ type: "overlay-files", files })) === null && lastFiles === key) {
+      lastFiles = "?";
+      hasNewLinks = true;
+    }
+  }
+
   function scan() {
     timer = 0;
     if (document.hidden) return;
@@ -536,6 +651,7 @@
     hasOthers = others.length > 0;
     // An open list stays with its video.
     const next = pill?.isOpen && videos.includes(target) ? target : choose(videos, hasOthers);
+    void reportFiles();
     void report([...videos, ...media.filter(isSoundPlayer)], others, postOf(next));
     aim(next);
   }
@@ -604,9 +720,21 @@
     pill?.remove();
   }
 
+  /** The browser can show a page again as it was. The worker forgot it when somebody left. */
+  function shownAgain({ persisted }) {
+    if (!persisted) return;
+    lastReport = "";
+    lastFiles = "";
+    hasNewLinks = true;
+    scanSoon();
+  }
+
   const resized = new ResizeObserver(placeSoon);
-  const changed = new MutationObserver(scanSoon);
-  changed.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", ...LATE] });
+  const changed = new MutationObserver(() => {
+    hasNewLinks = true;
+    scanSoon();
+  });
+  changed.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "href", "download", ...LATE] });
   // Shadow roots and moves of the layout tell nobody. Frames without a player do not need this.
   const looking = setInterval(() => (target || window === window.top) && scanSoon(), LOOK_EVERY);
 
@@ -618,6 +746,7 @@
   window.addEventListener("scroll", placeSoon, { capture: true, passive: true });
   window.addEventListener("resize", placeSoon, { passive: true });
   window.addEventListener("focus", readStateAgain);
+  window.addEventListener("pageshow", shownAgain);
   api.storage.onChanged.addListener(settingsChanged);
 
   globalThis[NAME] = { isAlive: () => Boolean(api.runtime?.id), stop };

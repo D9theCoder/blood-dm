@@ -1,9 +1,13 @@
 import { AppError } from "./app.js";
+import { pauses } from "./poll.js";
+import { FILE_KINDS, isWeb, kindOfName, nameInAddress, plainName, withoutFragment } from "./rules.js";
 import { sizeWords } from "./words.js";
 
 const KEEP = 5 * 60_000;
+/** So that a page without a video is not asked about again and again. */
+const KEEP_NOTHING = 15_000;
 const MOST_KEPT = 20;
-const ASK_EVERY = 400;
+const MOST_FILES = 40;
 /** yt-dlp needs some seconds for a page, and a page can have several players. */
 const ANSWER_WITHIN = 90_000;
 const TOOL = /^[\w &.-]{1,40}$/;
@@ -13,18 +17,42 @@ function shown({ label, ext, size_bytes: size, format_id: format }) {
   return { format, label: ext ? `${label} ${ext.toUpperCase()}` : label, words: size > 0 ? `~${sizeWords(size)}` : "" };
 }
 
-function read({ status, title, qualities, needs_tool: tool, error }) {
+/** The files that the app found in a page, in the form of the sniffer. */
+function filesIn(files) {
+  if (!Array.isArray(files)) return [];
+  return files
+    .filter((one) => typeof one?.url === "string" && isWeb(one.url))
+    .slice(0, MOST_FILES)
+    .map(({ url, name, ext, kind, size_bytes: size }) => {
+      const own = typeof name === "string" ? plainName(name) : "";
+      const byName = kindOfName(own || nameInAddress(url));
+      return {
+        url: withoutFragment(url),
+        kind: "file",
+        fileKind: FILE_KINDS.has(kind) ? kind : byName.kind,
+        ext: typeof ext === "string" && /^[\w.]{1,12}$/.test(ext) ? ext.toLowerCase() : byName.ext,
+        type: "",
+        size: size > 0 ? size : null,
+        name: own,
+        headers: null,
+        extra: false,
+        frame: 0,
+      };
+    });
+}
+
+function read({ status, title, qualities, files, needs_tool: tool, error }) {
   const needsTool = typeof tool === "string" && TOOL.test(tool) ? tool : "";
-  if (status === "error") return { error: "none", words: typeof error === "string" ? error : "", qualities: [], needsTool };
+  if (status === "error") return { error: "none", words: typeof error === "string" ? error : "", qualities: [], files: [], needsTool };
   if (!Array.isArray(qualities)) throw new AppError("failed");
-  return { title: typeof title === "string" ? title : "", qualities: qualities.map(shown), needsTool };
+  return { title: typeof title === "string" ? title : "", qualities: qualities.map(shown), files: filesIn(files), needsTool };
 }
 
 /** Asks the app what a video offers. The answers are kept for some minutes, in memory only. */
 export class Qualities {
   #browser;
   #app;
-  /** By address. An entry without a time still waits for its answer. */
+  /** By address, the last used at the end. An entry without `until` still waits for its answer. */
   #known = new Map();
 
   constructor(browser, app) {
@@ -32,34 +60,73 @@ export class Qualities {
     this.#app = app;
   }
 
-  /** `about` gives what the app needs for the question. It is called only when the answer is not known. */
-  async find(url, about, { start = false, again = false } = {}) {
-    const known = this.#known.get(url);
-    if (known && !again && (known.until === undefined || known.until > this.#browser.now())) return known.answer;
-    const entry = { answer: this.#ask(about, start) };
-    this.#known.delete(url);
-    this.#known.set(url, entry);
+  /** A good answer that is here already, or null. */
+  async cached(key) {
+    const known = this.#known.get(key);
+    return known?.isGood && known.until > this.#browser.now() ? this.#used(key, known).answer : null;
+  }
+
+  /**
+   * `about` gives what the app needs for the question. It is called only when the answer is not known.
+   * With `background` nobody clicked: an answer without anything counts too, for a short time.
+   */
+  async find(key, about, { start = false, again = false, background = false, tabId } = {}) {
+    const known = this.#known.get(key);
+    if (known && known.until === undefined) {
+      known.isWanted ||= !background;
+      try {
+        return await known.answer;
+      } catch (error) {
+        // That question could not start the app, but a click may.
+        if (background || known.start || !start) throw error;
+        return this.find(key, about, { start, again, tabId });
+      }
+    }
+    if (known && !again && known.until > this.#browser.now() && (known.isGood || background)) return this.#used(key, known).answer;
+
+    const entry = { start, tabId, isWanted: !background, isGood: false, isStopped: false };
+    entry.answer = this.#ask(about, entry, background);
+    this.#used(key, entry);
     if (this.#known.size > MOST_KEPT) this.#known.delete(this.#known.keys().next().value);
     try {
       const answer = await entry.answer;
       // A program can be there a minute later, and a page can show its video then.
-      const isGood = answer.qualities.length > 0 && !answer.needsTool;
-      entry.until = isGood ? this.#browser.now() + KEEP : 0;
+      entry.isGood = answer.qualities.length + answer.files.length > 0 && !answer.needsTool;
+      entry.until = this.#browser.now() + (entry.isGood ? KEEP : KEEP_NOTHING);
       return answer;
     } catch (error) {
-      if (this.#known.get(url) === entry) this.#known.delete(url);
+      entry.until = background ? this.#browser.now() + KEEP_NOTHING : 0;
       throw error;
     }
   }
 
-  async #ask(about, start) {
-    const question = await about();
+  /** The page of this tab is another one now. A question that nobody waits for ends. */
+  forget(tabId) {
+    for (const [key, entry] of this.#known) {
+      if (entry.tabId !== tabId) continue;
+      entry.isStopped = true;
+      this.#known.delete(key);
+    }
+  }
+
+  drop(key) {
+    this.#known.delete(key);
+  }
+
+  #used(key, entry) {
+    this.#known.delete(key);
+    this.#known.set(key, entry);
+    return entry;
+  }
+
+  async #ask(about, entry, background) {
+    const question = { ...(await about()), ...(background && { background: true }) };
     const end = this.#browser.now() + ANSWER_WITHIN;
-    for (;;) {
-      const answer = await this.#app.probe(question, start);
+    for (const pause = pauses(this.#browser); ; await pause()) {
+      if (entry.isStopped && !entry.isWanted) throw new AppError("gone");
+      const answer = await this.#app.probe(question, entry.start);
       if (answer?.status !== "working") return read(answer ?? {});
       if (this.#browser.now() >= end) throw new AppError("slow");
-      await this.#browser.wait(ASK_EVERY);
     }
   }
 }

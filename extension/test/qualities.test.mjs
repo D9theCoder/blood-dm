@@ -65,7 +65,7 @@ test("a quality starts at once in the app, and an answer that the app forgot is 
   assert.deepEqual(await start("v-1080"), {});
   assert.deepEqual([app.added.size, app.probed.length], [2, 1]);
   app.forgets = 2;
-  assert.deepEqual(await start("v-1080"), { error: "The page changed. Play the video again." });
+  assert.deepEqual(await start("v-1080"), { error: "The page changed. Load it again, then try once more." });
   assert.equal(app.added.size, 2);
 
   // Without a quality, or with something strange, the user decides in the app.
@@ -86,7 +86,7 @@ test("a missing program, an old app, a busy app and a problem each have their wo
   assert.deepEqual(await ask(404), ["Update blood-dm, then try again.", "", 0]);
   assert.deepEqual(await ask(503), ["blood-dm is busy. Try again soon.", "", 0]);
   assert.deepEqual(await ask({ ...WORKING, status: "error", error: "This is a live stream." }), ["This is a live stream.", "", 0]);
-  assert.deepEqual(await ask({ ...WORKING, status: "error" }), ["There is no video here that blood-dm can download.", "", 0]);
+  assert.deepEqual(await ask({ ...WORKING, status: "error" }), ["No downloadable files or media found here.", "", 0]);
   // None of these is kept, so the next question gets the qualities.
   assert.deepEqual(await ask({ ...READY, needs_tool: "ffmpeg" }), [undefined, "ffmpeg", 2]);
   assert.deepEqual(await ask(READY), [undefined, "", 2]);
@@ -114,7 +114,7 @@ test("a file needs no question, and a playlist is asked about with its live head
   app.probes = [READY];
   assert.equal((await ask(list)).name, "(3) Film - YouTube");
   assert.deepEqual([app.probed[0].stream, app.probed[0].headers], [true, [{ name: "Cookie", value: "a=1" }]]);
-  assert.equal((await ask("https://a.test/unknown")).error, "The page changed. Play the video again.");
+  assert.equal((await ask("https://a.test/unknown")).error, "The page changed. Load it again, then try once more.");
 });
 
 test("a question wakes the app without its window, and an open popup does not start it", async (t) => {

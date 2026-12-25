@@ -385,7 +385,7 @@ test("on a timeline of X the post with the video in view comes first, and its pl
   const playlists = [2, 1].map((id) => [master(id), "playlist", true]);
   assert.deepEqual(await list(sniffer), [[second, "page", false], [first, "page", false], ...playlists]);
   await see(first);
-  const shown = await requests.answer({ type: "overlay-list" }, from);
+  const { entries: shown } = await requests.answer({ type: "overlay-open" }, from);
   assert.deepEqual(shown.filter(({ extra }) => !extra).map(({ name }) => name), ["Post by @SpaceX", "Post by @NASA"]);
 
   for (const bad of ["https://evil.test/a/status/1", "javascript:1", "https://x.com/settings", "", undefined, 5]) await see(bad);

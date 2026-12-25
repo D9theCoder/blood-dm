@@ -2,13 +2,18 @@ import { AppError } from "./app.js";
 import { headersFor } from "./headers.js";
 import { Qualities } from "./qualities.js";
 import { OFTEN } from "./refresh.js";
-import { isWeb, postOnX, wholeAddress, withoutFragment } from "./rules.js";
+import { isWeb, plainName, postOnX, wholeAddress, withoutFragment } from "./rules.js";
 import { isHidden, readSettings, saveSettings, withSite } from "./settings.js";
-import { endingOf, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "./words.js";
+import { badgeWords, endingOf, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "./words.js";
 
 const MOST_SOURCES = 20;
 const LONGEST_ADDRESS = 8192;
 const LONGEST_FORMAT = 1000;
+const MOST_FILES = 100;
+const LONGEST_LABEL = 200;
+/** People scroll past videos and leave pages at once. */
+const SEEN_FOR = 400;
+const DIRECT_WORDS = { audio: "Audio", video: "Video" };
 /** Only the app knows what is behind these. */
 const LISTED = ["page", "playlist"];
 
@@ -19,6 +24,19 @@ function sourcesIn(sources) {
     .slice(0, MOST_SOURCES)
     .filter((one) => typeof one?.url === "string" && one.url.length <= LONGEST_ADDRESS && isWeb(one.url))
     .map(({ url, isAudio, isPlaylist }) => ({ url, isAudio: isAudio === true, isPlaylist: isPlaylist === true }));
+}
+
+/** The links to files in a message from a page. */
+function filesIn(files) {
+  if (!Array.isArray(files)) return [];
+  return files
+    .slice(0, MOST_FILES)
+    .filter((one) => typeof one?.url === "string" && one.url.length <= LONGEST_ADDRESS && isWeb(one.url))
+    .map(({ url, name, label }) => ({
+      url,
+      name: typeof name === "string" ? plainName(name) : "",
+      label: typeof label === "string" ? label.trim().slice(0, LONGEST_LABEL) : "",
+    }));
 }
 
 /** The entries with those of the video under the button first, and only behind the page that is about that video. */
@@ -41,6 +59,9 @@ export class Requests {
   #refresh;
   #sync;
   #qualities;
+  /** What nobody clicked for yet. Only the newest wish waits, and one question runs. */
+  #wish = null;
+  #isWishing = false;
 
   constructor(browser, app, sniffer, refresh, sync) {
     this.#browser = browser;
@@ -49,6 +70,10 @@ export class Requests {
     this.#refresh = refresh;
     this.#sync = sync;
     this.#qualities = new Qualities(browser, app);
+    sniffer.onLeft = (tabId) => {
+      this.#qualities.forget(tabId);
+      if (this.#wish?.sender.tab.id === tabId) this.#wish = null;
+    };
   }
 
   answer(message, sender) {
@@ -77,18 +102,18 @@ export class Requests {
     }
     if (type === "overlay-seen") {
       await this.#sniffer.reported(sender, sourcesIn(message.sources), typeof message.post === "string" ? message.post : "");
+      void this.#wishFor({ focus: message.sources, post: message.post }, sender, SEEN_FOR);
       return {};
     }
-    if (type === "overlay-list") {
-      const { title } = await this.#tab(tabId);
-      return focusOn(await this.#sniffer.entries(tabId), message, sender).map((entry) => ({
-        url: entry.url,
-        isPage: entry.kind === "page",
-        extra: entry.extra,
-        name: nameWords(entry, title),
-        words: kindWords(entry),
-      }));
+    if (type === "overlay-files") {
+      await this.#sniffer.linked(sender, filesIn(message.files));
+      return {};
     }
+    if (type === "overlay-hover") {
+      void this.#wishFor(message, sender, 0);
+      return {};
+    }
+    if (type === "overlay-open") return this.#open(message, sender);
     if (type === "overlay-qualities") return this.#find(tabId, url, true);
     if (type === "overlay-download" || type === "overlay-choose") {
       const { error } = await (type === "overlay-choose" ? this.#choose(tabId, url) : this.#download(tabId, url, message.format));
@@ -100,6 +125,65 @@ export class Requests {
       return {};
     }
     return null;
+  }
+
+  /** The list for the menu, and at once what the first one offers when nobody has to be asked for that. */
+  async #open(message, sender) {
+    const tabId = sender.tab.id;
+    const [tab, entries] = await Promise.all([this.#tab(tabId), this.#videos(message, sender)]);
+    const first = entries.find(({ extra }) => !extra) ?? (await this.#entry(tabId, tab));
+    const found = first && (await this.#known(first, tabId, tab));
+    return {
+      entries: entries.map((entry) => ({
+        url: entry.url,
+        direct: !LISTED.includes(entry.kind),
+        extra: entry.extra,
+        name: nameWords(entry, tab.title),
+        words: kindWords(entry),
+      })),
+      found: found ?? null,
+    };
+  }
+
+  /** The button is about videos. The other files are in the popup. */
+  async #videos(message, sender) {
+    const entries = await this.#sniffer.entries(sender.tab.id);
+    return focusOn(entries.filter(({ kind }) => kind !== "file"), message, sender);
+  }
+
+  /** Asks the app before somebody clicks, for what a click would show first. Never fails. */
+  async #wishFor(message, sender, after) {
+    const { tab } = sender;
+    // In a private window only a click asks.
+    if (tab.incognito || !tab.active) return;
+    const wish = { message, sender };
+    this.#wish = wish;
+    if (after > 0) await this.#browser.wait(after);
+    if (this.#wish !== wish || this.#isWishing) return;
+    this.#isWishing = true;
+    try {
+      while (this.#wish) {
+        const next = this.#wish;
+        this.#wish = null;
+        await this.#askFor(next).catch(() => {});
+      }
+    } finally {
+      this.#isWishing = false;
+    }
+  }
+
+  async #askFor({ message, sender }) {
+    const tabId = sender.tab.id;
+    const tab = await this.#tab(tabId);
+    if (!tab.active || tab.incognito || !(await this.#showsButton(sender))) return;
+    const entry = (await this.#videos(message, sender)).find(({ extra }) => !extra);
+    if (!entry || !LISTED.includes(entry.kind) || !(await this.#app.isOpen())) return;
+    await this.#qualities.find(this.#key(entry, tab), () => this.#question(entry, tabId, tab), { background: true, tabId });
+  }
+
+  /** A private window can see something else at the same address. */
+  #key({ url }, { incognito }) {
+    return incognito ? `private ${url}` : url;
   }
 
   /** People know the site in the address bar, not the one that a frame comes from. */
@@ -124,18 +208,26 @@ export class Requests {
   async #list(tabId) {
     const { title } = await this.#tab(tabId);
     const entries = await this.#sniffer.entries(tabId);
+    return this.#rows(entries, title);
+  }
+
+  #rows(entries, title) {
     return entries.map((entry) => ({
       url: entry.url,
       kind: entry.kind,
       size: entry.size,
       extra: entry.extra,
       name: nameWords(entry, title),
+      ...(entry.kind === "file" && { fileKind: entry.fileKind, badge: badgeWords(entry) }),
     }));
   }
 
   /** The found video with this address. Without an address it is the page itself, where the app looks with its own means and with yt-dlp. */
   async #entry(tabId, tab, url) {
-    if (url !== undefined) return (await this.#sniffer.entries(tabId)).find((one) => one.url === url);
+    if (url !== undefined) {
+      const isIt = (one) => one.url === url;
+      return (await this.#sniffer.entries(tabId)).find(isIt) ?? (await this.#sniffer.offered(tabId)).find(isIt);
+    }
     return isWeb(tab.url ?? "") ? { kind: "page", url: withoutFragment(tab.url), frame: 0 } : undefined;
   }
 
@@ -154,18 +246,36 @@ export class Requests {
     const tab = await this.#tab(tabId);
     const entry = await this.#entry(tabId, tab, url);
     if (!entry) return this.#refused("gone");
-    const name = nameWords(entry, tab.title);
-    if (!LISTED.includes(entry.kind)) {
-      const label = [entry.kind === "audio" ? "Audio" : "Video", endingOf(entry)].filter(Boolean).join(" ");
-      return { name, qualities: [{ format: "", label, words: entry.size ? sizeWords(entry.size) : "" }], needsTool: "" };
-    }
+    const known = await this.#known(entry, tabId, tab);
+    if (known) return known;
     try {
-      const { title, error, words, ...found } = await this.#qualities.find(entry.url, () => this.#question(entry, tabId, tab), { start });
-      if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, name };
-      return { name: entry.kind === "page" && title ? title : name, ...found };
+      const answer = await this.#qualities.find(this.#key(entry, tab), () => this.#question(entry, tabId, tab), { start, tabId });
+      return this.#answer(entry, tabId, tab, answer);
     } catch (error) {
-      return { ...this.#refused(error.reason), name };
+      return { ...this.#refused(error.reason), name: nameWords(entry, tab.title) };
     }
+  }
+
+  /** What a menu shows without a question to the app, or null. */
+  async #known(entry, tabId, tab) {
+    if (!LISTED.includes(entry.kind)) {
+      const label = [DIRECT_WORDS[entry.kind] ?? kindWords({ ...entry, size: null }), endingOf(entry)].filter(Boolean).join(" ");
+      const quality = { format: "", label, words: entry.size ? sizeWords(entry.size) : "" };
+      return { name: nameWords(entry, tab.title), qualities: [quality], needsTool: "" };
+    }
+    const answer = await this.#qualities.cached(this.#key(entry, tab));
+    return answer && this.#answer(entry, tabId, tab, answer);
+  }
+
+  #answer(entry, tabId, tab, { title, error, words, files, ...found }) {
+    const name = nameWords(entry, tab.title);
+    if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, name };
+    if (files.length > 0) this.#sniffer.offer(tabId, files);
+    return {
+      name: entry.kind === "page" && title ? title : name,
+      ...found,
+      ...(files.length > 0 && { files: this.#rows(files, "").map((row, i) => ({ ...row, words: kindWords(files[i]) })) }),
+    };
   }
 
   #refused(reason) {
@@ -192,8 +302,13 @@ export class Requests {
       } catch (error) {
         if (error.reason !== "gone") throw error;
         // The app forgets its answers after some minutes, and when it closes.
-        await this.#qualities.find(entry.url, () => this.#question(entry, tabId, tab), { start: true, again: true });
-        return this.#app.add(chosen);
+        const key = this.#key(entry, tab);
+        await this.#qualities.find(key, () => this.#question(entry, tabId, tab), { start: true, again: true, tabId });
+        return this.#app.add(chosen).catch((again) => {
+          // The app has other qualities now, so the next menu must not show the old ones.
+          this.#qualities.drop(key);
+          throw again;
+        });
       }
     }, tab.url ?? "");
   }

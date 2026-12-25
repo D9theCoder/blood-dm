@@ -57,6 +57,22 @@ ul { max-height: 320px; overflow-y: auto; list-style: none; }
 .row + .row { border-top: 1px solid var(--raised); }
 .texts { flex: 1; min-width: 0; }
 .name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.badge {
+  flex: none;
+  width: 54px;
+  overflow: hidden;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .kind { color: var(--quiet); font-size: 12px; line-height: 16px; }
 .reason { color: var(--quiet); font-size: 12px; line-height: 16px; }
 .reason.error { color: var(--amber); }

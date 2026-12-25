@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import { DEFAULTS, isHidden, readSettings, withoutSite, withSite } from "../src/settings.js";
+import { nameInAddress } from "../src/rules.js";
 import { connected, fakeApp, fakeBrowser, load, wake } from "./fake.mjs";
 
 const CODE = readFileSync(new URL("../src/overlay.js", import.meta.url), "utf8");
@@ -120,7 +121,7 @@ async function run(media, { answers = {}, hidden = false, isTop = true, href = P
   Object.assign(document, { documentElement: html, hidden, baseURI: href, fullscreenElement: null, createElement: (name) => new Node(name), createElementNS: (_, name) => new Node(name) });
   const timers = [];
   const page = { document, html, messages: [], now: 1000, storageListeners: [], timers };
-  page.answers = { "overlay-state": { show: true }, "overlay-list": [], "overlay-seen": {}, "overlay-download": {}, "overlay-choose": {}, "overlay-hide": {}, ...answers };
+  page.answers = { "overlay-state": { show: true }, "overlay-open": { entries: [], found: null }, "overlay-hover": {}, "overlay-files": {}, "overlay-seen": {}, "overlay-download": {}, "overlay-choose": {}, "overlay-hide": {}, ...answers };
   page.answers["overlay-qualities"] ??= { name: "Film", qualities: [{ format: "v-1", label: "1080p MP4", words: "~48 MB" }], needsTool: "" };
   const window = Object.assign(new Node("window"), { innerWidth: 1280, innerHeight: 720 });
   window.top = isTop ? window : {};
@@ -270,7 +271,7 @@ test("the button follows the pointer from video to video, and its list is about 
   await page.pass(3000);
   assert.equal(page.host().styles.top, "332px");
   await page.click(page.part("pill"));
-  assert.deepEqual(page.of("overlay-list"), [{ type: "overlay-list", focus: [{ url: "https://a.test/b.mp4", isAudio: false }], post: "" }]);
+  assert.deepEqual(page.of("overlay-open"), [{ type: "overlay-open", focus: [{ url: "https://a.test/b.mp4", isAudio: false }], post: "" }]);
   await move(50, 50);
   assert.ok(page.host().styles.top === "332px" && !page.part("menu").hidden);
   page.document.fire("pointerdown", { target: first });
@@ -413,7 +414,7 @@ test("a hidden document does nothing, a busy page is looked at twice a second at
 const lines = (page, className) => page.host().closedRoot.find(className).map((node) => node.children.map(({ textContent }) => textContent).join(" ").trim());
 
 test("only a person can press the button", async () => {
-  const page = await run([player()], { answers: { "overlay-list": [{ url: "u", extra: false, name: "n", words: "Video" }] } });
+  const page = await run([player()], { answers: { "overlay-open": { entries: [{ url: "u", extra: false, name: "n", words: "Video" }], found: null } } });
   await page.click(page.part("pill"), false);
   assert.ok(page.part("menu").hidden);
   await page.click(page.part("pill"));
@@ -431,7 +432,7 @@ test("the menu lists the qualities, and a click downloads one without the window
   let answer;
   const page = await run([player()], {
     answers: {
-      "overlay-list": [{ url: "page", extra: false, name: "Page", words: "Video page" }],
+      "overlay-open": { entries: [{ url: "page", extra: false, name: "Page", words: "Video page" }], found: null },
       "overlay-qualities": () => new Promise((resolve) => (answer = resolve)),
       "overlay-download": { error: "Update blood-dm, then try again." },
     },
@@ -474,7 +475,7 @@ test("the other videos of the page wait behind one line and open their own menu"
   const entry = (url, extra = false) => ({ url, extra, name: url, words: "Video" });
   const page = await run([player()], {
     answers: {
-      "overlay-list": [entry("part", true), entry("a"), entry("b")],
+      "overlay-open": { entries: [entry("part", true), entry("a"), entry("b")], found: null },
       "overlay-qualities": ({ url }) => ({ name: url, qualities: [{ format: "f", label: url, words: "" }], needsTool: "" }),
     },
   });
@@ -580,10 +581,10 @@ test("a page can only speak for its own tab, and gets no headers", async (t) => 
   await load(sniffer, "https://bank.test/a.mp4", { tab: 2, headers: { "Content-Type": "video/mp4", "Content-Length": 9e6 } });
   const url = "https://a.test/a.mp4";
   await load(sniffer, url, { sent: { Cookie: "very-secret" }, headers: { "Content-Type": "video/mp4", "Content-Length": 9e6 } });
-  const answer = await requests.answer({ type: "overlay-list", tabId: 2 }, sender());
-  assert.deepEqual(answer, [{ url, isPage: false, extra: false, name: "a.mp4", words: "Video, 8.5 MB" }]);
+  const answer = (await requests.answer({ type: "overlay-open", tabId: 2 }, sender())).entries;
+  assert.deepEqual(answer, [{ url, direct: true, extra: false, name: "a.mp4", words: "Video, 8.5 MB" }]);
   assert.deepEqual(await requests.answer({ type: "overlay-download", tabId: 2, url: "https://bank.test/a.mp4" }, sender()), {
-    error: "The page changed. Play the video again.",
+    error: "The page changed. Load it again, then try once more.",
   });
   for (const type of ["list", "download", "state", "other", undefined]) {
     assert.equal(await requests.answer({ type, tabId: 2, url }, sender()), null);
@@ -627,7 +628,7 @@ test("the list starts with the video under the button, and the popup keeps its o
   const seen = (urls, from) => requests.answer({ type: "overlay-seen", sources: urls.map((url) => ({ url })) }, from);
   await seen([file("a"), file("b"), file("c")], sender());
   await seen(["https://b.test/embedded.mp4"], sender({ frameId: 7, url: "https://b.test/embed" }));
-  const list = async (more, from = sender()) => (await requests.answer({ type: "overlay-list", ...more }, from)).map(({ url }) => url.split("/").at(-1));
+  const list = async (more, from = sender()) => (await requests.answer({ type: "overlay-open", ...more }, from)).entries.map(({ url }) => url.split("/").at(-1));
   assert.deepEqual(await list(), ["embedded.mp4", "c.mp4", "b.mp4", "a.mp4"]);
   assert.deepEqual(await list({ focus: [{ url: `${file("a")}#t=5` }] }), ["a.mp4", "embedded.mp4", "c.mp4", "b.mp4"]);
   await seen([file("d")], sender());
@@ -651,4 +652,151 @@ test("a cached embed is known by its player alone", async () => {
   const url = "https://www.youtube.com/embed/dQw4w9WgXcQ";
   await requests.answer({ type: "overlay-seen", sources: [] }, sender({ frameId: 3, url }));
   assert.deepEqual((await sniffer.entries(1)).map(({ url: found, kind }) => [found, kind]), [["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "page"]]);
+});
+
+function link(href, more = {}, text = "") {
+  return tag("a", { href, ...more }, text);
+}
+
+test("the links to files are reported once, and again when they change", async () => {
+  const late = link("/later");
+  const shadow = new Node("x-list");
+  shadow.shadowRoot = new Node("root");
+  shadow.shadowRoot.append(link("https://a.test/in-shadow.iso"));
+  const page = await run([
+    link("/files/setup.exe#top", {}, "  Get\n it "),
+    link("https://a.test/files/setup.exe"),
+    link("https://sf.test/projects/x/files/x.tar.gz/download"),
+    link("/get?filename=a.zip"),
+    link("/export", { download: "" }, "Export"),
+    link("/notes.txt", { download: "my notes.txt" }),
+    link("/photo.jpg"),
+    link("/notes.txt"),
+    link("/README.md"),
+    link("/index.html"),
+    link("/part.ts"),
+    link("/page"),
+    link("#a.zip"),
+    link("blob:https://a.test/1", { download: "a.zip" }),
+    link("javascript:a.zip"),
+    link("https://github.com/a/b/blob/main/a.zip"),
+    link("https://wiki.test/wiki/File:A.jpg"),
+    late,
+    shadow,
+  ]);
+  const files = () => page.of("overlay-files").at(-1).files;
+  assert.deepEqual(files(), [
+    { url: "https://a.test/files/setup.exe", name: "setup.exe", label: "Get it" },
+    { url: "https://sf.test/projects/x/files/x.tar.gz/download", name: "x.tar.gz", label: "" },
+    { url: "https://a.test/get?filename=a.zip", name: "a.zip", label: "" },
+    { url: "https://a.test/export", name: "", label: "Export" },
+    { url: "https://a.test/notes.txt", name: "my notes.txt", label: "" },
+    { url: "https://a.test/photo.jpg", name: "photo.jpg", label: "" },
+    { url: "https://a.test/in-shadow.iso", name: "in-shadow.iso", label: "" },
+  ]);
+  await page.pass(5000);
+  assert.equal(page.of("overlay-files").length, 1);
+  late.attributes.href = "/later.zip";
+  page.mutate();
+  await page.pass(1000);
+  assert.equal(page.of("overlay-files").length, 2);
+  assert.ok(files().some(({ url }) => url === "https://a.test/later.zip"));
+  page.html.replaceChildren();
+  page.mutate();
+  await page.pass(1000);
+  assert.deepEqual(files(), []);
+});
+
+test("a page without files says nothing, frames report too, and big pages have limits", async () => {
+  const quiet = await run([link("/page")]);
+  await quiet.pass(3000);
+  assert.equal(quiet.of("overlay-files").length, 0);
+  const frame = await run([link("/a.zip")], { isTop: false });
+  assert.equal(frame.of("overlay-files").length, 1);
+  const many = await run(Array.from({ length: 300 }, (_, i) => link(`/${i}.zip`)));
+  assert.equal(many.of("overlay-files")[0].files.length, 100);
+
+  let read = 0;
+  const pages = Array.from({ length: 6000 }, (_, i) => Object.assign(link(`/${i}`), { getAttribute(name) { read += name === "href"; return this.attributes[name] ?? null; } }));
+  const big = await run([...pages, link("/last.zip")]);
+  assert.equal(read, 5000);
+  assert.equal(big.of("overlay-files").length, 0);
+  // Without a change nobody looks at the links again.
+  await big.pass(5000);
+  assert.equal(read, 5000);
+});
+
+test("the page script and the worker agree on what a file is", async () => {
+  const names = "a.zip A.ZIP a.tar.gz a.tar.zst a.exe a.msixbundle a.ps1 a.pdf a.djvu a.csv a.ass a.heic a.svg a.opus a.3gp a.mkv a.bin a.otf a.php a.aspx a .zip a.zipp a.zip.html a%20b.zip File:a.zip".split(" ");
+  const addresses = [
+    ...names.map((name) => `https://a.test/x/${name}`),
+    ...["download?file=a.zip", "x/a.exe/download", "x/a.zip/", "viewer.html?file=a.pdf", "get?response-content-disposition=attachment%3B%20filename%3D%22b.zip%22", "get?rscd=attachment%3B+filename%3Dc.msi", "get?q=a.zip", "get?file=dir%2Fa.zip"].map((path) => `https://a.test/${path}`),
+    "https://github.com/a/b/blob/main/a.zip?raw=true",
+    "https://github.com/a/b/blob/main/a.zip",
+  ];
+  const page = await run(addresses.map((url) => link(url)));
+  const found = new Map(page.of("overlay-files")[0].files.map(({ url, name }) => [url, name]));
+  for (const address of addresses) assert.equal(found.get(new URL(address).href) ?? "", nameInAddress(address), address);
+});
+
+test("the pointer on the button lets the app look before the click", async () => {
+  const page = await run([player({ currentSrc: "https://a.test/a.m3u8" })]);
+  page.part("pill").fire("pointerenter", { isTrusted: false });
+  await tick();
+  assert.equal(page.of("overlay-hover").length, 0);
+  page.part("pill").fire("pointerenter");
+  await tick();
+  assert.deepEqual(page.of("overlay-hover"), [{ type: "overlay-hover", focus: [{ url: "https://a.test/a.m3u8", isAudio: false }], post: "" }]);
+  await page.click(page.part("pill"));
+  page.part("pill").fire("pointerenter");
+  await tick();
+  assert.equal(page.of("overlay-hover").length, 1);
+});
+
+test("what is known already shows with one message", async () => {
+  const found = { name: "Film", qualities: [{ format: "v", label: "720p MP4", words: "" }], needsTool: "" };
+  const page = await run([player()], { answers: { "overlay-open": { entries: [{ url: "a", extra: false, name: "a", words: "Video" }], found } } });
+  await page.click(page.part("pill"));
+  assert.deepEqual(lines(page, "row"), ["720p MP4"]);
+  assert.equal(page.of("overlay-qualities").length, 0);
+});
+
+test("while a page still loads, the known files can be downloaded at once", async () => {
+  const entry = (url, more) => ({ url, extra: false, name: url, words: "Video, 9 MB", ...more });
+  let answer;
+  const page = await run([player()], {
+    answers: {
+      "overlay-open": { entries: [entry("page"), entry("a.mp4", { direct: true }), entry("list"), entry("part", { extra: true })], found: null },
+      "overlay-qualities": () => new Promise((resolve) => (answer = resolve)),
+    },
+  });
+  await page.click(page.part("pill"));
+  assert.deepEqual(lines(page, "other"), ["a.mp4 Video, 9 MB", "list Video, 9 MB"]);
+  assert.equal(page.part("status").textContent, "Finding qualities…");
+  await page.click(page.part("direct"));
+  assert.deepEqual(page.of("overlay-download"), [{ type: "overlay-download", url: "a.mp4", format: "" }]);
+  assert.deepEqual(lines(page, "direct"), ["a.mp4 Started"]);
+  answer({ name: "Page", qualities: [], files: [{ url: "b.zip", name: "b.zip", words: "Archive" }], needsTool: "yt-dlp" });
+  await tick();
+  assert.deepEqual(lines(page, "direct"), ["b.zip Archive"]);
+  assert.equal(page.part("install").textContent, "Install yt-dlp for videos on this page");
+  assert.ok(!page.part("error"));
+});
+
+test("a page with nothing has neutral words", async () => {
+  const page = await run([player()], { answers: { "overlay-qualities": { name: "Page", qualities: [], needsTool: "" } } });
+  await page.click(page.part("pill"));
+  assert.equal(page.part("status").textContent, "No downloadable files or media found here.");
+  assert.ok(!page.part("error") && page.part("choose").textContent === "Open in blood-dm");
+});
+
+test("a page that comes back as it was reports its videos and files again", async () => {
+  const page = await run([player({ currentSrc: "https://a.test/a.mp4" }), link("/a.zip")]);
+  const counts = () => [page.of("overlay-seen").length, page.of("overlay-files").length];
+  page.window.fire("pageshow", { persisted: false });
+  await page.pass(2000);
+  assert.deepEqual(counts(), [1, 1]);
+  page.window.fire("pageshow", { persisted: true });
+  await page.pass(2000);
+  assert.deepEqual(counts(), [2, 2]);
 });

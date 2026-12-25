@@ -44,7 +44,7 @@ class Element {
 }
 
 const page = { createElement: (name) => new Element(name) };
-const parts = () => ({ list: new Element("ul"), more: new Element("button"), empty: new Element("p") });
+const parts = () => ({ title: new Element("h2"), list: new Element("ul"), more: new Element("button"), empty: new Element("p") });
 const actions = (more = {}) => ({ download: async () => ({}), choose: async () => ({}), qualities: async () => null, ...more });
 const NASTY = "<img src=x onerror=alert(1)>";
 
@@ -158,9 +158,9 @@ test("a page without a known video can be checked by the app", async (t) => {
   const headers = [{ name: "User-Agent", value: "Fake/1.0" }, { name: "Referer", value: url }, { name: "Cookie", value: "s=1" }];
   const handoff = { url, page_url: url, file_name: "Film", headers, stream: false };
   assert.deepEqual(app.pages, [handoff]);
-  app.probes = [{ status: "error", title: "", qualities: [], needs_tool: "", error: "There is no video on this page." }];
+  app.probes = [{ status: "error", title: "", qualities: [], needs_tool: "", error: "This is a live stream." }];
   assert.deepEqual(await requests.answer({ type: "qualities", tabId: 1 }), {
-    error: "There is no video on this page.", reason: "none", name: "Film", qualities: [], needsTool: "",
+    error: "This is a live stream.", reason: "none", name: "Film", qualities: [], needsTool: "",
   });
   assert.deepEqual(app.probed, [{ ...handoff, title: "Film" }]);
   browser.openTabs.set(2, { url: "chrome://settings/" });
@@ -221,4 +221,58 @@ test("the state of the app", async () => {
   browser.native = () => ({ error: "not_running" });
   assert.equal(await requests.answer({ type: "state" }), "closed");
   assert.deepEqual(browser.nativeCalls.map(({ start }) => start), [false, false]);
+});
+
+const zip = (i, more = {}) => ({ url: `https://a.test/${i}.zip`, kind: "file", fileKind: "archive", badge: "ZIP", size: null, extra: false, name: `${i}.zip`, ...more });
+const NOTHING = "No downloadable files or media found yet.";
+
+test("the heading counts files, and an empty page has neutral words", () => {
+  const shown = parts();
+  const say = (entries) => (showEntries(page, shown, entries, actions()), shown.title.textContent);
+  assert.equal(say([zip(1)]), "Found 1 file on this page");
+  assert.equal(say([zip(1), zip(2), { ...zip(3), extra: true }]), "Found 2 files on this page");
+  assert.equal(say([]), "Files on this page");
+  assert.ok(!shown.empty.hidden && shown.empty.textContent === NOTHING);
+});
+
+test("a file has its badge, its size and one click", async () => {
+  const shown = parts();
+  const clicked = [];
+  showEntries(page, shown, [zip(1, { size: 24 * 1024 * 1024 }), zip(2, { badge: "FILE", fileKind: "file" })], actions({ download: async ({ url }) => (clicked.push(url), {}) }));
+  assert.deepEqual(shown.list.find("badge").map(({ textContent }) => textContent), ["ZIP", "FILE"]);
+  assert.deepEqual(shown.list.find("kind").map(({ textContent }) => textContent), ["Archive, 24 MB", "File"]);
+  await shown.list.querySelector("button").click();
+  assert.deepEqual(clicked, ["https://a.test/1.zip"]);
+});
+
+test("a long list shows 20 files, and videos do not count for that", () => {
+  const shown = parts();
+  const video = { url: "v", kind: "video", size: null, extra: false, name: "v" };
+  showEntries(page, shown, [video, ...Array.from({ length: 23 }, (_, i) => zip(i))], actions());
+  assert.deepEqual([shown.list.children.length, shown.more.textContent, shown.title.textContent], [21, "Show 3 more", "Found 24 files on this page"]);
+  shown.more.onclick();
+  assert.equal(shown.list.children.length, 24);
+  assert.ok(shown.more.hidden);
+});
+
+test("the files that the app finds take the place of the page, with a quiet offer for videos", async () => {
+  const shown = parts();
+  const calls = [];
+  const log = (name) => async ({ kind, url }) => (calls.push([name, kind, url]), {});
+  const check = (answer) => {
+    showEntries(page, shown, [{ kind: PAGE, name: "Page" }], actions({ qualities: async () => answer, download: log("download"), choose: log("choose") }), true);
+    return settle();
+  };
+  await check({ name: "Page", qualities: [], files: [zip(1), zip(2)], needsTool: "yt-dlp" });
+  assert.equal(shown.title.textContent, "Found 2 files on this page");
+  assert.deepEqual(shown.list.find("name").map(({ textContent }) => textContent).slice(0, 2), ["1.zip", "2.zip"]);
+  assert.deepEqual([shown.list.find("error").length, shown.list.find("choose")[0].textContent], [0, "Install yt-dlp for videos on this page"]);
+  await shown.list.querySelector("button").click();
+  await shown.list.find("choose")[0].click();
+  assert.deepEqual(calls, [["download", "file", "https://a.test/1.zip"], ["choose", PAGE, undefined]]);
+
+  await check({ name: "Page", qualities: [], needsTool: "" });
+  assert.deepEqual([shown.list.find("error").length, shown.list.find("reason")[0].textContent], [0, NOTHING]);
+  assert.equal(shown.title.textContent, "Files on this page");
+  assert.ok(!shown.list.find("download")[0].hidden);
 });

@@ -19,7 +19,7 @@ const activeTab = async () => (await browser.tabs.query({ active: true, currentW
 async function showFound() {
   const tab = await activeTab();
   const entries = tab ? await ask({ type: "list", tabId: tab.id }) : [];
-  const parts = { list: find("list"), more: find("more"), empty: find("empty") };
+  const parts = { title: find("found"), list: find("list"), more: find("more"), empty: find("empty") };
   const about = ({ kind, url }, message) => ask({ ...message, tabId: tab.id, url: kind === PAGE ? undefined : url });
   const actions = {
     download: (entry, format) => about(entry, { type: "download", format }),

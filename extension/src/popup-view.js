@@ -9,6 +9,8 @@ function element(document, name, className, text) {
 
 /** The page itself, when no video is known on it. */
 export const PAGE = "this-page";
+const EMPTY = "No downloadable files or media found yet.";
+const MOST_FILES = 20;
 /** Only the app knows what is behind these. */
 const LISTED = ["page", "playlist", PAGE];
 
@@ -46,6 +48,7 @@ function fileRow(document, entry, { download }) {
   const item = element(document, "li", "row");
   const { texts, name, reason, say } = textsOf(document, entry);
   texts.append(name, element(document, "div", "kind", kindWords(entry)), reason);
+  if (entry.badge) item.append(element(document, "span", "badge", entry.badge));
   const button = element(document, "button", "download", "Download");
   button.type = "button";
   button.setAttribute("aria-label", `Download ${entry.name}`);
@@ -59,7 +62,7 @@ function fileRow(document, entry, { download }) {
 }
 
 /** A page or a playlist with its qualities. With `now` they are looked for at once, else after a click. */
-function listedRow(document, entry, actions, now, isClick) {
+function listedRow(document, entry, actions, now, isClick, onFiles) {
   const item = element(document, "li", "row listed");
   const { texts, name, reason, say } = textsOf(document, entry);
   texts.append(name, reason);
@@ -74,10 +77,14 @@ function listedRow(document, entry, actions, now, isClick) {
     return made;
   };
 
-  const show = ({ name: title, qualities, needsTool, error }) => {
+  const show = ({ name: title, qualities, files = [], needsTool, error }) => {
+    if (files.length > 0 && qualities.length === 0) {
+      onFiles(entry, files, needsTool);
+      return;
+    }
     if (title) name.textContent = name.title = title;
     if (error) say(error, true);
-    else say(qualities.length > 0 ? "" : `This video needs ${needsTool}, free software.`);
+    else say(qualities.length > 0 ? "" : needsTool ? `This video needs ${needsTool}, free software.` : EMPTY);
     const rows = qualities.map(({ format, label, words }) => {
       const made = button("quality", "");
       const state = element(document, "span", "state");
@@ -89,7 +96,7 @@ function listedRow(document, entry, actions, now, isClick) {
     if (needsTool) rows.push(open("install", rows.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
     rows.push(open("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
     list.replaceChildren(...rows);
-    look.hidden = !error;
+    look.hidden = !error && (qualities.length > 0 || needsTool !== "");
     look.textContent = "Try again";
     look.setAttribute("aria-label", `Look for the qualities of ${entry.name} again`);
   };
@@ -106,6 +113,19 @@ function listedRow(document, entry, actions, now, isClick) {
   look.addEventListener("click", () => find(true));
   item.append(texts, look, list);
   if (now) void find(isClick);
+  return item;
+}
+
+/** Videos need a program that is not there yet, but the files above do not. */
+function offerRow(document, page, needsTool, { choose }) {
+  const item = element(document, "li", "row");
+  const { texts, reason, say } = textsOf(document, page);
+  const text = `Install ${needsTool} for videos on this page`;
+  const button = Object.assign(element(document, "button", "choose", text), { type: "button" });
+  const tell = (words) => (button.textContent = words || text);
+  once(button, () => choose(page), { tell, fail: (words) => say(words, true), during: "Opening blood-dm…", after: "Sent to blood-dm" });
+  texts.append(button, reason);
+  item.append(texts);
   return item;
 }
 
@@ -129,16 +149,34 @@ export function showCheck(check, isPossible, onCheck) {
   };
 }
 
-/** Shows the found videos in `list`. The first one gets its qualities at once. The parts of a playlist wait behind the button `more`. */
-export function showEntries(document, { list, more, empty }, entries, actions, isClick = false) {
-  const shown = entries.filter((entry) => !entry.extra);
-  const waiting = entries.filter((entry) => entry.extra);
-  const row = (entry) => (LISTED.includes(entry.kind) ? listedRow(document, entry, actions, entry === shown[0], isClick) : fileRow(document, entry, actions));
+function titleWords(count) {
+  if (count === 0) return "Files on this page";
+  return count === 1 ? "Found 1 file on this page" : `Found ${count} files on this page`;
+}
+
+/**
+ * Shows what was found in `list`. The first video gets its qualities at once. The parts of a playlist and a long rest of
+ * files wait behind the button `more`. `offer` is a page with files whose videos need another program.
+ */
+export function showEntries(document, { title, list, more, empty }, entries, actions, isClick = false, offer = null) {
+  const main = entries.filter((entry) => !entry.extra);
+  const late = new Set(main.filter(({ kind }) => kind === "file").slice(MOST_FILES));
+  const shown = main.filter((entry) => !late.has(entry));
+  const waiting = [...late, ...entries.filter((entry) => entry.extra)];
+  const showFiles = (page, files, needsTool) => {
+    const others = entries.filter((entry) => entry !== page && !files.some(({ url }) => url === entry.url));
+    showEntries(document, { title, list, more, empty }, [...others, ...files], actions, false, needsTool ? { page, needsTool } : null);
+  };
+  const row = (entry) =>
+    LISTED.includes(entry.kind) ? listedRow(document, entry, actions, entry === shown[0], isClick, showFiles) : fileRow(document, entry, actions);
+  title.textContent = titleWords(main.filter(({ kind }) => kind !== PAGE).length);
+  empty.textContent = EMPTY;
   empty.hidden = entries.length > 0;
   list.hidden = entries.length === 0;
-  list.replaceChildren(...shown.map(row));
   more.hidden = waiting.length === 0;
   more.textContent = `Show ${waiting.length} more`;
+  const last = offer ? [offerRow(document, offer.page, offer.needsTool, actions)] : [];
+  list.replaceChildren(...shown.map(row), ...last);
   more.onclick = () => {
     const rows = waiting.map(row);
     list.append(...rows);
