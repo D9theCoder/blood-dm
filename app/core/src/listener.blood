@@ -21,6 +21,7 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
         if no != 0 { ring(bells, .Worker) }
         no
     }
+    fn content(id: u64, at: u64, data: Vec<u8>) -> bool { ask(mail, bells, .Content { no: id, at, data: data.clone() }, ANSWER_NS) is .Done { .. } }
     fn handoff(id: u64) -> Option<ipc.HandoffState> { mail.with({ mut m => m.handoff(id) }) }
     fn drop_handoff(id: u64) -> bool { ask(mail, bells, .DropHandoff { no: id }, ANSWER_NS) is .Done { .. } }
     fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }

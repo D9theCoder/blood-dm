@@ -191,6 +191,31 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     id
 }
 
+/// Takes a whole file into the list and moves it from `path` to its folder. `a.name` is its name, and nothing is loaded.
+/// `.None`: the folder does not take it, so it stays where it is.
+pub fn Queue.add_file(mut q: Queue, mut s: store.Store, a: Addition, path: str) -> Option<i64> needs { Services } fails { bsqlite.Error } {
+    let dir = if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
+    let size = size_on_disk(path)
+    let target = (try disk.Disk.commit(path, dir, engine.sanitize_filename(a.name.clone() ?? ""))).ok()?
+    if q.mark { let _ = system.WebMark.mark(target, a.url, a.page_url) }
+    let now = now_ms()
+    let r = store.Record {
+        source_url: a.url.clone()
+        page_url: a.page_url.clone()
+        dir
+        name: std.path.file_name_in(.Windows, target) ?? ""
+        size
+        status: .Complete
+        created_ms: now
+        finished_ms: now
+    }
+    r.id = s.insert(r)?
+    let id = r.id
+    q.entries.push(Entry { record: move r, done: engine.SpanSet.new() })
+    q.changes += 1
+    .Some(id)
+}
+
 /// The headers and the page for a download from the answer to `question`.
 priv fn question_loan(question: Question, url: str) -> Option<(Vec<engine.Header>, str)> {
     if same_address(question.url, url) { return .Some((question.headers.clone(), question.page_url.clone())) }
@@ -230,18 +255,30 @@ priv fn offered_url(offer: Option<film.Offer>) -> str {
     }
 }
 
+/// What a question may find.
+@derive(Copy, Eq)
+priv enum AskWay {
+    /// Anything, also behind web pages.
+    Open
+    /// A file at this address, and never a web page in its place.
+    Strict
+    /// A file at this address, which can be a web page.
+    File
+}
+
 /// Asks what is behind an address. The answer comes in the snapshots, and a new question replaces it.
 pub fn Queue.ask(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) needs { Services } {
     q.forget_question()
-    q.questions.push(begin_question(mut q, now_ns, url, headers, page_url, false, .Click))
+    q.questions.push(begin_question(mut q, now_ns, url, headers, page_url, .Open, .Click))
 }
 
-priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, strict: bool, urgency: film.Urgency) -> Question needs { Services } {
+priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, way: AskWay, urgency: film.Urgency) -> Question needs { Services } {
     q.asked += 1
     q.lane += 1
     // The numbers of downloads are positive `i64`, so these are free.
     let job = ASK_JOB | q.asked
-    let look = if strict { film.Film.check(job, url, with_defaults(q, headers), q.lane) } else { film.Film.look(job, url, with_defaults(q, headers), q.lane) }
+    let own = with_defaults(q, headers)
+    let look = if way == .Open { film.Film.look(job, url, own, q.lane) } else { film.Film.check(job, url, own, q.lane, way == .File) }
     look.wait_as(urgency)
     look.begin(now_ns)
     Question { no: q.asked, url: url.clone(), headers: headers.clone(), page_url: page_url.clone(), film: move look }

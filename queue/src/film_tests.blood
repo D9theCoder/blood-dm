@@ -422,13 +422,13 @@ test "a link of the browser is checked without yt-dlp, and its answer is no menu
         let q = Queue.load(mut s)?
         let found: Option<film.Offer> = .None
         for _ in 0..100 {
-            found = q.verify(q.now_ns, "https://site.example/get", [], "")
+            found = q.verify(q.now_ns, "https://site.example/get", [], "", false)
             if found.is_some() { break }
             assert q.probed("https://site.example/get").is_none()
             test_step(mut q, mut s, 50)?
         }
         assert found == .Some(.File { url: "https://site.example/get", name: "get.zip", size: .Some(3) }) && q.probes.is_empty()
-        assert q.verify(q.now_ns, "https://site.example/get", [], "").is_none() && q.probes.len() == 1
+        assert q.verify(q.now_ns, "https://site.example/get", [], "", false).is_none() && q.probes.len() == 1
         q.forget_verify("https://site.example/get")
         assert q.probes.is_empty()
 
