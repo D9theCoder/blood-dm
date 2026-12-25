@@ -288,6 +288,8 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     let opened = false
     let due: u64 = 0
     let turned: u64 = 0
+    // Only a control that is drawn takes the focus, so a dialog that opened in the last turn has to wait for this one.
+    let drawn = true
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(.Main, TITLE, ui.app.WindowSpec {
@@ -314,7 +316,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             dress(mut r, .Main, fonts)
             let _ = system.Look.show_icon(TITLE)
         }
-        if desktop.refocus { let _ = r.send(mut desktop, .Main, .Settle, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) }
+        if desktop.refocus && drawn { let _ = r.send(mut desktop, .Main, .Settle, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) }
         if popup_turn(mut r, mut desktop, fonts) {
             let _ = r.send(mut desktop, .Prompt, .SettlePrompt, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) })
         }
@@ -361,6 +363,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(.Main) }
         send_orders(mut desktop, mail, bells)
         if desktop.quits { break }
+        drawn = desktop.refocus
         r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now - turned, due - now) })
         turned = now
     }
@@ -415,6 +418,8 @@ priv fn popup_turn(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, fonts: str) 
         d.popup.raise = true
         d.popup.refocus = true
         r.invalidate(.Prompt)
+        // It is drawn in the next turn.
+        return false
     }
     let h = popup_height(mut r)
     if h > 0.0 && h != d.popup.h {
