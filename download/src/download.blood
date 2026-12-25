@@ -40,6 +40,10 @@ pub struct Download<P> {
     priv pinned: bool = false
     /// The server refuses a request for a part of the file, so the first one asks for all of it.
     priv plain: bool = false
+    /// That was tried once.
+    priv asked_plain: bool = false
+    /// The server calls this text a web page. Its first bytes tell the truth.
+    priv suspect: bool = false
     /// Bytes arrived since the last `Begin`.
     priv progress: bool = false
     priv begin_due: bool = false
@@ -326,9 +330,19 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     }
     if !empty && engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
         d.last_error = "the server answered HTTP ${head.status}"
+        // A server that is only broken for a moment can still send parts later.
+        if d.plain && !d.pinned && head.status >= 500 { d.plain = false }
         // With more requests on the way, fewer connections are enough, and those are faster.
         if d.pinned && cause is .Busy && others(d, i) <= 1 { d.crowded = true }
         fail_slot(mut d, i, now_ns, cause)
+        return
+    }
+
+    let is_page = !empty && engine.is_web_page(header(head, "content-type") ?? "", header(head, "content-disposition") ?? "") && !wants_page(d)
+    if is_page && head.status != 206 && !wants_text(d) && (d.pinned || d.done.total() > 0) {
+        // The login is too old, and the file itself did not change. The parts stay for a fresh link.
+        d.last_error = NOT_THE_FILE.clone()
+        fail_slot(mut d, i, now_ns, .Expired)
         return
     }
 
@@ -360,6 +374,14 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
         d.slots[i].natural_end = size ?? engine.UNKNOWN_END
     }
 
+    if is_page && !d.pinned && d.done.total() == 0 {
+        if !wants_text(d) {
+            stop(mut d, .Failed { reason: NOT_THE_FILE.clone() })
+            return
+        }
+        d.suspect = true
+    }
+
     let validator = engine.Validator { etag: header(head, "etag"), last_modified: header(head, "last-modified") }
     if !d.validator.matches(validator) {
         fail_slot(mut d, i, now_ns, .Changed)
@@ -374,7 +396,7 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
         if size.is_some() { d.size = size }
         if d.name.is_none() {
             let chosen = if d.job.name is .Some(name) { engine.sanitize_filename(name) } else {
-                engine.choose_filename(header(head, "content-disposition"), d.url)
+                engine.answer_filename(header(head, "content-disposition"), d.job.url, d.url, header(head, "content-type") ?? "")
             }
             d.part_path = std.path.join(d.job.dir, "${engine.numbered_filename(chosen, d.job.id)}.bloodpart")
             d.name = .Some(chosen)
@@ -390,14 +412,27 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     }
 }
 
+/// A login page or an advertisement in the place of the file.
+priv const NOT_THE_FILE: str = "the server sent a web page instead of the file"
+
+/// What the job calls the file, or else its address.
+priv fn wanted_name<P>(d: Download<P>) -> str {
+    if d.job.name is .Some(name) && !engine.file_ending(name).is_empty() { name.clone() } else { d.job.url.clone() }
+}
+
+priv fn wants_page<P>(d: Download<P>) -> bool { engine.is_page_name(wanted_name(d)) }
+
+priv fn wants_text<P>(d: Download<P>) -> bool { engine.is_text_name(wanted_name(d)) }
+
 /// Asks a server once more that refused the first request, in a way that it may like better. Returns whether it did.
 priv fn ask_differently<P: engine.Policy>(mut d: Download<P>, i: u64, status: u16) -> bool needs { transport.Transport } {
     if d.pinned { return false }
     let lent: Option<Vec<engine.Header>> = if status == 403 { engine.with_referer(d.headers, d.url, d.job.page_url) } else { .None }
     if lent is .Some(headers) {
         d.headers = headers
-    } else if !d.plain && d.done.total() == 0 && (status == 400 || status == 403 || status == 416 || status == 501) {
+    } else if !d.asked_plain && d.done.total() == 0 && (status == 400 || status == 403 || status == 405 || status == 406 || status == 416 || status == 500 || status == 501) {
         d.plain = true
+        d.asked_plain = true
     } else {
         return false
     }
@@ -454,6 +489,17 @@ priv fn on_body<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, data:
     let at = d.slots[i].pos
     let len = std.num.min(data.len(), d.slots[i].end - at)
     if len > 0 {
+        if d.suspect && at == 0 {
+            d.suspect = false
+            if engine.begins_like_page(data) {
+                stop(mut d, .Failed { reason: NOT_THE_FILE.clone() })
+                // Nothing of a web page helps the next try.
+                d.done.clear()
+                d.saved = .None
+                let _ = (try disk.Disk.remove(d.part_path)).is_ok()
+                return
+            }
+        }
         if !store(mut d, i, at, data[..len]) { return }
         d.slots[i].pos = at + len
         d.progress = true

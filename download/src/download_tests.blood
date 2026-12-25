@@ -180,7 +180,7 @@ test "an expired address is resolved again and no byte is lost" {
 }
 
 test "a server that refuses parts of a file gets one request for all of it" {
-    for status in [400u16, 403, 416, 501] {
+    for status in [400u16, 403, 405, 406, 416, 500, 501] {
         provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
             std.sys.Fs.make_dir_all(DIR)?
             let p = page(CDN, 9 * MIB)
@@ -550,5 +550,161 @@ test "random cuts, refusals and speeds never damage the file" {
         let result = provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } { story(t.draw<u64>()) }
         t.show("result", result)
         result == ""
+    }
+}
+
+/// A small answer with these headers.
+priv fn answer(url: str, kind: str, disposition: str, text: str) -> transport.scripted.Page {
+    let p = transport.scripted.Page { url: url.clone(), body: std.bytes.of_str(text), headers: [engine.Header { name: "Content-Type", value: kind.clone() }] }
+    if !disposition.is_empty() { p.headers.push(engine.Header { name: "Content-Disposition", value: disposition.clone() }) }
+    p
+}
+
+priv const HTML: str = "<!DOCTYPE html><title>Sign in</title>"
+priv const BYTES: str = "application/octet-stream"
+
+test "every kind of link gives a file with the right name" {
+    let s3 = "https://b.s3.example/9f86d0?X-Amz-Expires=300&response-content-disposition=attachment%3B%20filename%3D%22report%202.pdf%22&X-Amz-Signature=a"
+    for (url, kind, disposition, name) in [
+        ("https://h.example/a.zip", "application/zip", "", "a.zip"), ("https://h.example/a.7z", BYTES, "", "a.7z"), ("https://h.example/a.exe", "application/x-msdownload", "", "a.exe")
+        ("https://h.example/a.iso", BYTES, "", "a.iso"), ("https://h.example/a.pdf", "application/pdf", "", "a.pdf"), ("https://h.example/a.tar.gz", "application/x-gzip", "", "a.tar.gz")
+        ("https://h.example/get", "application/zip", "", "get.zip"), ("https://h.example/get", BYTES, "attachment; filename=\"a.7z\"", "a.7z"), ("https://h.example/get?id=5", "application/pdf", "", "get.pdf")
+        ("https://h.example/get", "text/html", "attachment; filename=setup.exe", "setup.exe"), ("https://h.example/get", "text/html", "attachment; filename=a.html", "a.html")
+        ("https://h.example/dl.php?file=files%2Fa.rar", BYTES, "", "a.rar"), (s3, BYTES, "", "report 2.pdf")
+    ] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            transport.scripted.Script.page(answer(url, kind, disposition, "content"))
+            std.test.assert_eq(url, run(job(url), fast()), End.Complete { path: "/dl/$name" })
+            assert std.sys.Fs.read_text("/dl/$name")? == "content"
+        }
+    }
+}
+
+test "a release leads to a signed address on another host, which gets no login and gives no wrong name" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let from = "https://github.com/a/b/releases/download/v1/tool.zip"
+        let to = "https://objects.example/blob/9f86d0?sig=1"
+        transport.scripted.Script.page(redirect(from, to))
+        transport.scripted.Script.page(answer(to, BYTES, "", "content"))
+        let j = job(from)
+        j.headers.push(engine.Header { name: "Cookie", value: "a=b" })
+        assert run(move j, fast()) == .Complete { path: "/dl/tool.zip" }
+        let seen = transport.scripted.Script.seen()
+        assert seen_header(seen[0], "Cookie") && !seen_header(seen[1], "Cookie")
+    }
+}
+
+test "a web page in the place of the file is no file, and nothing of it stays" {
+    for (url, name, page_there) in [
+        ("https://h.example/a.zip", Option<str>.None, false), ("https://h.example/get?id=5", .None, false), ("https://h.example/a.html", .Some("a.zip"), false)
+        ("https://h.example/a.html", .None, true), ("https://h.example/watch", .Some("watch.html"), true), ("https://h.example/a.csv", .None, false)
+    ] {
+        for ranges in [false, true] {
+            provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+                std.sys.Fs.make_dir_all(DIR)?
+                let p = answer(url, "text/html; charset=utf-8", "", HTML)
+                p.ranges = ranges
+                transport.scripted.Script.page(p)
+                let j = job(url)
+                j.name = name.clone()
+                let end = run(move j, fast())
+                if page_there { assert end is .Complete { .. } } else {
+                    std.test.assert_eq(url, end, End.Failed { reason: "the server sent a web page instead of the file" })
+                    assert std.sys.Fs.list(DIR)?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a login page in the place of the rest keeps every byte that is here" {
+    provide { std.sys.MemFs, disk.Disk.Portable } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let kept: Option<Saved> = .None
+        provide { transport.scripted.Net } {
+            transport.scripted.Script.page(page(CDN, 24 * MIB))
+            kept = interrupted_run(500)
+        }
+        let .Some(saved) = kept else { fail std.NotFound {} }
+        assert saved.done.total() > MIB
+        provide { transport.scripted.Net } {
+            let login = answer(CDN, "text/html", "", HTML)
+            login.ranges = false
+            transport.scripted.Script.page(login)
+            assert resumed(saved) is .NeedsRefresh
+        }
+        let part = std.sys.Fs.read(saved.part_path)?
+        for span in saved.done.spans() {
+            for i in [span.start, span.end - 1] { assert part[i] == transport.scripted.body_byte(1, i) }
+        }
+        // A fresh link brings the rest.
+        provide { transport.scripted.Net } {
+            transport.scripted.Script.page(page(CDN, 24 * MIB))
+            assert resumed(saved) == .Complete { path: "/dl/f.bin" }
+        }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+    }
+}
+
+test "a pinned address that turns into a login page is resolved again" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let first = redirect("https://site.example/get", "https://cdn.example/f.bin?sig=1")
+        first.uses = 1
+        transport.scripted.Script.page(first)
+        transport.scripted.Script.page(redirect("https://site.example/get", "https://cdn.example/f.bin?sig=2"))
+        let old = page("https://cdn.example/f.bin?sig=1", 24 * MIB)
+        old.uses = 4
+        old.cut_after = 2 * MIB
+        transport.scripted.Script.page(old)
+        let login = answer("https://cdn.example/f.bin?sig=1", "text/html", "", HTML)
+        login.ranges = false
+        transport.scripted.Script.page(login)
+        transport.scripted.Script.page(page("https://cdn.example/f.bin?sig=2", 24 * MIB))
+        assert run(job("https://site.example/get"), fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        let asked: u64 = 0
+        for s in transport.scripted.Script.seen() { if s.request.url.ends_with("sig=2") && s.request.range is .Some(r) && r.start == 0 { asked += 1 } }
+        assert asked == 0
+    }
+}
+
+test "a login page behind a redirect is no file either" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(redirect("https://h.example/a.zip", "https://h.example/login.html"))
+        transport.scripted.Script.page(answer("https://h.example/login.html", "text/html", "", HTML))
+        assert run(job("https://h.example/a.zip"), fast()) is .Failed { reason } && reason == NOT_THE_FILE
+    }
+}
+
+test "a text that its server calls a web page is a file when it does not begin like a page" {
+    for (name, text) in [("a.csv", "name,size\na,5\n"), ("a.txt", "Read me"), ("a.srt", "1\n00:00:01")] {
+        provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+            std.sys.Fs.make_dir_all(DIR)?
+            transport.scripted.Script.page(answer("https://h.example/$name", "text/html", "", text))
+            assert run(job("https://h.example/$name"), fast()) == .Complete { path: "/dl/$name" }
+            assert std.sys.Fs.read_text("/dl/$name")? == text
+        }
+    }
+}
+
+test "a server that is broken for a moment is tried again, and still sends parts later" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(transport.scripted.Page { url: CDN, status: 500, uses: 2 })
+        transport.scripted.Script.page(page(CDN, 24 * MIB))
+        assert run(job(CDN), fast()) == .Complete { path: "/dl/f.bin" }
+        assert holds("/dl/f.bin", 1, 24 * MIB)
+        let seen = transport.scripted.Script.seen()
+        assert seen[0].request.range.is_some() && seen[1].request.range.is_none() && seen[2].request.range.is_some() && seen.len() > 4
+    }
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        transport.scripted.Script.page(transport.scripted.Page { url: CDN, status: 500 })
+        assert run(job(CDN), fast()) is .Failed { reason } && reason.ends_with("HTTP 500")
+        // Exactly one more request than the retries.
+        assert transport.scripted.Script.seen().count({ s => s.request.range.is_none() }) == 1
     }
 }
