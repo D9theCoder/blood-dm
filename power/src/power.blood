@@ -5,11 +5,11 @@ pub service Power {
     /// Keeps the system (not the display) awake until as many `release` calls. Calls count.
     fn hold() -> ();
     fn release() -> ();
-    /// Whether Windows announced a suspend that `suspend_done` has not answered yet.
+    /// Whether the system announced a suspend that `suspend_done` has not answered yet.
     fn suspending() -> bool;
-    /// The checkpoints are on disk: Windows may go on.
+    /// The checkpoints are on disk: the system may go on.
     fn suspend_done() -> ();
-    /// Whether the PC runs on battery now. `false` when Windows does not know.
+    /// Whether the PC runs on battery now. `false` when the system does not know.
     fn on_battery() -> bool;
 }
 

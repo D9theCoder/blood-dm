@@ -7,7 +7,10 @@
 BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 
 # Packages whose tests need Win32. Every other workspace member is tested, so a new package is picked up by itself.
-WINDOWS_ONLY="app cli disk/win32 host ipc/win32 power remux smoke/ffi system/win32 transport/curl"
+WINDOWS_ONLY="app cli disk/win32 host ipc/win32 remux smoke/ffi system/win32 transport/curl"
+
+# What the C code of the Linux packages and their tests need. `tools` installs it.
+LINUX_PACKAGES="libdbus-1-dev dbus python3-dbus python3-gi"
 
 # The test targets. `<dir>/src` selects one package only: a bare `system` would also select `system.win32`.
 test_targets() {
@@ -22,8 +25,14 @@ test_targets() {
   echo remux/src/remux_tests.blood
 }
 
+# A cloud session is root, and a job on GitHub is not.
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+
 tools() {
   command -v clang > /dev/null || apt-get install -y -qq --no-install-recommends clang || return 1
+  # shellcheck disable=SC2086 # One word for each package.
+  dpkg -s $LINUX_PACKAGES > /dev/null 2>&1 ||
+    { as_root apt-get update -qq && as_root apt-get install -y -qq --no-install-recommends $LINUX_PACKAGES; } || return 1
   if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -q "^blood $BLOOD_VERSION "; then
     local dir
     dir="$(mktemp -d)"
