@@ -37,6 +37,9 @@ typedef struct {
 /* The Wayland display that we do not use ourselves, as "WAYLAND_DISPLAY=...", or an empty text. */
 static char bdm_other_screen[300];
 
+/* The desktop puts a window on a layer above all others when the window asks for it. */
+static atomic_int bdm_has_layers;
+
 const char *bdm_linux_desktop_screen(void) { return bdm_other_screen; }
 
 /* Whether a value of the portal asks for less motion. Older portals pack it into one variant more. */
@@ -124,11 +127,14 @@ static void *bdm_look_run(void *context) {
     return NULL;
 }
 
+enum { BDM_TITLES = 1, BDM_LAYERS = 2 };
+
 static void bdm_global(void *found, struct wl_registry *registry, uint32_t name, const char *what, uint32_t version) {
     (void)registry;
     (void)name;
     (void)version;
-    if (strcmp(what, "zxdg_decoration_manager_v1") == 0) *(int *)found = 1;
+    if (strcmp(what, "zxdg_decoration_manager_v1") == 0) *(int *)found |= BDM_TITLES;
+    if (strcmp(what, "zwlr_layer_shell_v1") == 0) *(int *)found |= BDM_LAYERS;
 }
 
 static void bdm_global_gone(void *found, struct wl_registry *registry, uint32_t name) {
@@ -137,16 +143,16 @@ static void bdm_global_gone(void *found, struct wl_registry *registry, uint32_t 
     (void)name;
 }
 
-/* Whether the desktop draws the title bars of Wayland windows. GNOME leaves that to each program. */
-static int bdm_draws_titles(void) {
+/* What the desktop does for Wayland windows: draws their title bars, which GNOME leaves to each program, and has layers. */
+static int bdm_offers(void) {
     static const struct wl_registry_listener listener = {bdm_global, bdm_global_gone};
     struct wl_display *display = wl_display_connect(NULL);
-    if (display == NULL) return 1;
+    if (display == NULL) return BDM_TITLES;
     int found = 0;
     struct wl_registry *registry = wl_display_get_registry(display);
     if (registry == NULL || wl_registry_add_listener(registry, &listener, &found) != 0 ||
         wl_display_roundtrip(display) < 0) {
-        found = 1;
+        found = BDM_TITLES;
     }
     if (registry != NULL) wl_registry_destroy(registry);
     wl_display_disconnect(display);
@@ -160,7 +166,12 @@ static void bdm_choose_screen(void) {
     const char *x11 = getenv("DISPLAY");
     /* A socket that somebody hands over works only once. */
     if (getenv("WAYLAND_SOCKET") != NULL) return;
-    if (wayland == NULL || wayland[0] == 0 || x11 == NULL || x11[0] == 0 || bdm_draws_titles()) return;
+    if (wayland == NULL || wayland[0] == 0) return;
+    int offers = bdm_offers();
+    if ((offers & BDM_TITLES) != 0 || x11 == NULL || x11[0] == 0) {
+        atomic_store(&bdm_has_layers, (offers & BDM_LAYERS) != 0);
+        return;
+    }
     if (snprintf(bdm_other_screen, sizeof(bdm_other_screen), "WAYLAND_DISPLAY=%s", wayland) >= (int)sizeof(bdm_other_screen)) {
         bdm_other_screen[0] = 0;
         return;
@@ -187,6 +198,8 @@ uint32_t bdm_linux_desktop_look_reduced(uint64_t look) {
     bdm_look *l = (bdm_look *)(uintptr_t)look;
     return l != NULL && atomic_load(&l->reduced) != 0;
 }
+
+uint32_t bdm_linux_desktop_look_layers(void) { return atomic_load(&bdm_has_layers) != 0; }
 
 /* Must come last. */
 void bdm_linux_desktop_look_close(uint64_t look) {
@@ -276,6 +289,65 @@ uint32_t bdm_linux_desktop_x11_window(const char *title) {
     return window;
 }
 
+/* Asks the window manager to put `window` in front, with the keyboard. */
+static void bdm_to_front(xcb_connection_t *x, xcb_window_t root, xcb_window_t window) {
+    xcb_client_message_event_t ask = {0};
+    ask.response_type = XCB_CLIENT_MESSAGE;
+    ask.format = 32;
+    ask.window = window;
+    ask.type = bdm_atom(x, "_NET_ACTIVE_WINDOW");
+    /* 2 is a request of the user, who has just clicked in the browser, on the tray or in a menu. With 1, the
+       window manager would compare times that we do not know and only let the window blink. */
+    ask.data.data32[0] = 2;
+    xcb_send_event(x, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, (const char *)&ask);
+    /* The answer to any question shows that the server has the request. */
+    free(xcb_get_input_focus_reply(x, xcb_get_input_focus(x), NULL));
+}
+
+/* The window with the keyboard, of any program. */
+static xcb_window_t bdm_front(xcb_connection_t *x, xcb_window_t root) {
+    xcb_get_property_reply_t *got = xcb_get_property_reply(
+        x, xcb_get_property(x, 0, root, bdm_atom(x, "_NET_ACTIVE_WINDOW"), XCB_ATOM_WINDOW, 0, 1), NULL);
+    xcb_window_t window = got != NULL && xcb_get_property_value_length(got) == 4
+                              ? *(const xcb_window_t *)xcb_get_property_value(got) : XCB_WINDOW_NONE;
+    free(got);
+    return window;
+}
+
+/* Answers 0 when it is the one with this title. */
+uint64_t bdm_linux_desktop_front(const uint8_t *title, size_t len) {
+    char *text = NULL;
+    xcb_window_t root = XCB_WINDOW_NONE;
+    if (!bdm_text(title, len, &text)) return 0;
+    xcb_connection_t *x = bdm_screen(&root);
+    xcb_window_t front = x == NULL ? XCB_WINDOW_NONE : bdm_front(x, root);
+    if (front != XCB_WINDOW_NONE && front == bdm_find(x, root, text)) front = XCB_WINDOW_NONE;
+    free(text);
+    if (x != NULL) xcb_disconnect(x);
+    return front;
+}
+
+/* Most window managers do this by themselves when a window closes, but some take the next one of the same program. */
+uint32_t bdm_linux_desktop_give_front(const uint8_t *title, size_t len, uint64_t window) {
+    char *text = NULL;
+    xcb_window_t root = XCB_WINDOW_NONE;
+    if (window == 0 || window > UINT32_MAX || !bdm_text(title, len, &text)) return 0;
+    xcb_connection_t *x = bdm_screen(&root);
+    xcb_window_t ours = x == NULL ? XCB_WINDOW_NONE : bdm_find(x, root, text);
+    free(text);
+    uint32_t given = 0;
+    if (ours != XCB_WINDOW_NONE && bdm_front(x, root) == ours) {
+        /* The other program can be gone by now. */
+        xcb_get_window_attributes_reply_t *there =
+            xcb_get_window_attributes_reply(x, xcb_get_window_attributes(x, (xcb_window_t)window), NULL);
+        given = there != NULL && there->map_state != XCB_MAP_STATE_UNMAPPED;
+        free(there);
+    }
+    if (given) bdm_to_front(x, root, (xcb_window_t)window);
+    if (x != NULL) xcb_disconnect(x);
+    return given;
+}
+
 /* Restores our window when it is minimized and puts it in front. A hidden one has to be shown by `ui` first. */
 uint32_t bdm_linux_desktop_show_window(const uint8_t *title, size_t len) {
     char *text = NULL;
@@ -284,20 +356,7 @@ uint32_t bdm_linux_desktop_show_window(const uint8_t *title, size_t len) {
     xcb_connection_t *x = bdm_screen(&root);
     xcb_window_t window = x == NULL ? XCB_WINDOW_NONE : bdm_find(x, root, text);
     free(text);
-    if (window != XCB_WINDOW_NONE) {
-        xcb_client_message_event_t ask = {0};
-        ask.response_type = XCB_CLIENT_MESSAGE;
-        ask.format = 32;
-        ask.window = window;
-        ask.type = bdm_atom(x, "_NET_ACTIVE_WINDOW");
-        /* 2 is a request of the user, who has just clicked in the browser, on the tray or in a menu. With 1, the
-           window manager would compare times that we do not know and only let the window blink. */
-        ask.data.data32[0] = 2;
-        xcb_send_event(x, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT,
-                       (const char *)&ask);
-        /* The answer to any question shows that the server has the request. */
-        free(xcb_get_input_focus_reply(x, xcb_get_input_focus(x), NULL));
-    }
+    if (window != XCB_WINDOW_NONE) bdm_to_front(x, root, window);
     if (x != NULL) xcb_disconnect(x);
     return window != XCB_WINDOW_NONE;
 }

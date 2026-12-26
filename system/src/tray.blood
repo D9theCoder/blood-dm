@@ -1,7 +1,16 @@
 namespace system
 
 @derive(Copy, Eq, Show)
-pub enum TrayEvent { Open, PauseAll, ResumeAll, Quit }
+pub enum TrayEvent {
+    Open
+    PauseAll
+    ResumeAll
+    Quit
+    /// The user said yes to the question of `ask`.
+    Yes
+    /// The user wants to see the window of that question.
+    Look
+}
 
 /// The icon of the app near the clock, with its menu. It works on a thread of its own, so no function blocks.
 pub service Tray {
@@ -11,6 +20,11 @@ pub service Tray {
     /// Shows a notification of the system with its sound. A click on it gives `.Open`. On Windows there is none
     /// without the icon.
     fn say(title: str, text: str) -> ();
+    /// Asks in a notification with the button `yes`, or without it when `yes` is empty, and the button "Open". It stays
+    /// until the user answers with `.Yes` or `.Look`, or until `unask`. There is one question at a time. Only for a
+    /// desktop that lets no window come to the front. Windows does, so there this does nothing.
+    fn ask(title: str, text: str, yes: str) -> ();
+    fn unask() -> ();
     /// Whether the icon is there now, so that the user can get back to a hidden window.
     fn is_there() -> bool;
     /// The next choice of the user, oldest first. On Windows the calling thread of `show` gets a message when there
@@ -25,14 +39,18 @@ pub struct TrayFace {
     pub can_resume: bool = false
     /// The last notification, as "title: text".
     pub said: str = ""
+    /// The open question, as "title: text / yes".
+    pub asked: str = ""
 }
 
 /// `Tray` for tests: keeps what it shows in `face` and answers with `events`, oldest first.
 pub layer Tray.Memory(there: bool, face: view std.sync.Mutex<TrayFace>, events: view std.sync.Mutex<Vec<TrayEvent>>): Tray {
     fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
-        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume, said: f.said.clone() } }
+        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume, said: f.said.clone(), asked: f.asked.clone() } }
     }
     fn say(title: str, text: str) -> () { face.with { mut f => f.said = "$title: $text" } }
+    fn ask(title: str, text: str, yes: str) -> () { face.with { mut f => f.asked = "$title: $text / $yes" } }
+    fn unask() -> () { face.with { mut f => f.asked = "" } }
     fn is_there() -> bool { there }
     fn event() -> Option<TrayEvent> {
         events.with { mut e => try { .Some(e.remove(0)?) } catch { std.NotFound { .. } => .None } }

@@ -108,6 +108,57 @@ test "the window opens in the middle of the free part of the screen and stays on
     assert prompt_kept(free, -2000.0, -5.0, 520.0, 2000.0) == (-1920.0, 0.0)
 }
 
+test "a prompt that stays behind other windows asks in a notification, once, until it is seen" {
+    let d = Desktop {}
+    let _ = send(mut d.model, .Intercept(Arrival { no: 1, url: "https://h/a.zip", name: "a.zip", size: .Some(2048) }))
+    d.popup.no = d.model.prompt_no
+    d.popup.behind = 1
+    let said: [str] = ["", "", "", "Download file: a.zip, Archive, 2.0 KB / Start download", ""]
+    for words in said { assert ask_turn(mut d, "") == words }
+    assert d.popup.asked == d.model.prompt_no
+    // The user looks at the window.
+    d.model.prompt_active = true
+    assert ask_turn(mut d, "open").is_empty() && d.popup.asked == 0 && d.popup.behind == 0
+}
+
+test "the buttons of the notification start the download and show the window, but only for the prompt they came with" {
+    for (event, starts) in [(system.TrayEvent.Yes, true), (.Look, false)] {
+        for fits in [true, false] {
+            let d = Desktop { hidden: true }
+            let _ = send(mut d.model, .Intercept(Arrival { no: 1, url: "https://h/a.zip", name: "a.zip" }))
+            d.popup.asked = if fits { d.model.prompt_no } else { d.model.prompt_no + 1 }
+            let _ = turn_with(mut d, true, [event], false)
+            assert (d.model.prompt == .None) == (starts && fits) && d.popup.raise == (!starts && fits) && d.hidden
+            if starts && fits { assert d.model.decisions == [Decision { no: 1, choice: .Start, name: "a.zip" }] }
+        }
+    }
+    // A link has no button to start it, because only the window has the choices.
+    let m = Model {}
+    let _ = send(mut m, .Offer("https://h/a"))
+    assert prompt_words(m) == ("Add download", "https://h/a", "")
+}
+
+test "without a title bar the prompt has a title of its own" {
+    let m = Model { prompt_bare: true }
+    let _ = send(mut m, .Intercept(Arrival { no: 1, url: "https://h/a.zip", name: "a.zip" }))
+    let b = open_popup(move m, PROMPT_ROOM)
+    assert shows(b, "Download file") && shows(b, "Start Download")
+    let bare = rect(b, prompt_id()).h
+    let framed = Model {}
+    let _ = send(mut framed, .Intercept(Arrival { no: 1, url: "https://h/a.zip", name: "a.zip" }))
+    let c = open_popup(move framed, PROMPT_ROOM)
+    assert !shows(c, "Download file") && rect(c, prompt_id()).h < bare
+}
+
+/// One `popup_ask` after `asked`. Answers the question that is open then.
+priv fn ask_turn(mut d: Desktop, asked: str) -> str {
+    let face = std.sync.Mutex.new(system.TrayFace { asked: asked.clone() })
+    let waiting: std.sync.Mutex<Vec<system.TrayEvent>> = std.sync.Mutex.new([])
+    provide { system.Tray.Memory(true, face, waiting) } { popup_ask(mut d) }
+    let _ = std.sync.Mutex.into_inner(move waiting)
+    std.sync.Mutex.into_inner(move face).asked
+}
+
 test "a new prompt asks for the front and the keyboard, one more that waits only for the front" {
     let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(["https://h/a"])
     let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])

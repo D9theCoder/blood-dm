@@ -124,6 +124,7 @@ pub layer Look.Memory(reduced: bool): Look {
     fn show_icon(_title: str) -> bool { false }
     fn is_minimized(_title: str) -> bool { false }
     fn withdraw(_title: str) {}
+    fn has_layers() -> bool { false }
 }
 
 /// What `Program.Memory` was asked to run.
