@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # The app finds its fonts from here.
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RED = (200, 28, 58)  # "Add Download"
 
 
@@ -47,7 +47,9 @@ def main():
         try:
             started.append(subprocess.Popen(["openbox"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             wait_for("no window manager", lambda: "window id" in run("xprop", "-root", "_NET_SUPPORTING_WM_CHECK"))
-            app = subprocess.Popen([program], env=env, cwd=REPO)
+            # An installed app has its fonts beside it, and one from the source tree finds them from there.
+            folder = home if os.path.isdir(os.path.join(os.path.dirname(program), "fonts")) else REPO
+            app = subprocess.Popen([program], env=env, cwd=folder)
             started.append(app)
 
             def window():
