@@ -102,10 +102,58 @@ static uint32_t bdm_shell_open_page(const bdm_job *job) {
     return ShellExecuteExW(&info) ? 0 : GetLastError();
 }
 
+static size_t bdm_shell_wlen(const wchar_t *text) {
+    size_t len = 0;
+    while (text[len] != L'\0') len++;
+    return len;
+}
+
+static int bdm_shell_wstarts(const wchar_t *text, const wchar_t *prefix) {
+    size_t at = 0;
+    while (prefix[at] != L'\0') {
+        wchar_t c = text[at];
+        wchar_t p = prefix[at];
+        if (c == L'\0') return 0;
+        if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+        if (p >= L'a' && p <= L'z') p = (wchar_t)(p - L'a' + L'A');
+        if (c != p) return 0;
+        at++;
+    }
+    return 1;
+}
+
+/* The path as `SHParseDisplayName` takes it: backslashes only, and no `\\?\` or `\\.\` prefix.
+   Blood paths join with '/', which the file APIs accept but the shell namespace parser refuses
+   (E_INVALIDARG), and a long-path prefix is refused the same way. `\\?\UNC\share` becomes
+   `\\share`. The caller frees the result. */
+static wchar_t *bdm_shell_display_path(const wchar_t *path) {
+    const wchar_t *use = path;
+    size_t lead = 0;
+    if (bdm_shell_wstarts(path, L"\\\\?\\UNC\\") || bdm_shell_wstarts(path, L"\\\\.\\UNC\\")) {
+        use = path + 8;
+        lead = 2;
+    } else if (bdm_shell_wstarts(path, L"\\\\?\\") || bdm_shell_wstarts(path, L"\\\\.\\")) {
+        use = path + 4;
+    }
+    size_t len = bdm_shell_wlen(use);
+    wchar_t *out = calloc(len + lead + 1, sizeof(wchar_t));
+    if (out == NULL) return NULL;
+    size_t at = 0;
+    while (at < lead) out[at++] = L'\\';
+    for (size_t i = 0; i < len; i++) {
+        wchar_t c = use[i];
+        out[at++] = c == L'/' ? L'\\' : c;
+    }
+    return out;
+}
+
 static uint32_t bdm_shell_show(const bdm_job *job) {
     if (GetFileAttributesW(job->path) == INVALID_FILE_ATTRIBUTES) return GetLastError();
+    wchar_t *display = bdm_shell_display_path(job->path);
+    if (display == NULL) return ERROR_NOT_ENOUGH_MEMORY;
     PIDLIST_ABSOLUTE item = NULL;
-    HRESULT hr = SHParseDisplayName(job->path, NULL, &item, 0, NULL);
+    HRESULT hr = SHParseDisplayName(display, NULL, &item, 0, NULL);
+    free(display);
     if (SUCCEEDED(hr)) hr = SHOpenFolderAndSelectItems(item, 0, NULL, 0);
     ILFree(item);
     return SUCCEEDED(hr) ? 0 : ERROR_GEN_FAILURE;
@@ -126,8 +174,12 @@ static bdm_event *bdm_shell_choose(const bdm_job *job) {
         FAILED(IFileOpenDialog_SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)))
         goto done;
     IFileOpenDialog_SetTitle(dialog, job->title);
-    if (job->path != NULL && SUCCEEDED(SHCreateItemFromParsingName(job->path, NULL, &IID_IShellItem, (void **)&start)))
-        IFileOpenDialog_SetFolder(dialog, start);
+    if (job->path != NULL) {
+        wchar_t *display = bdm_shell_display_path(job->path);
+        if (display != NULL && SUCCEEDED(SHCreateItemFromParsingName(display, NULL, &IID_IShellItem, (void **)&start)))
+            IFileOpenDialog_SetFolder(dialog, start);
+        free(display);
+    }
     if (FAILED(IFileOpenDialog_Show(dialog, job->owner)) || FAILED(IFileOpenDialog_GetResult(dialog, &result)) ||
         FAILED(IShellItem_GetDisplayName(result, SIGDN_FILESYSPATH, &path)))
         goto done;
@@ -286,4 +338,25 @@ uint32_t bdm_system_shell_event(uint64_t handle, uint8_t *text, size_t room, uin
 uint32_t bdm_system_reduced_motion(void) {
     BOOL animations = TRUE;
     return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0) && !animations;
+}
+
+/* For tests: exposes `bdm_shell_display_path` normalization without opening Explorer windows. */
+uint32_t bdm_system_test_shell_display_path(const uint8_t *path, size_t len, uint8_t *out, size_t room, uint64_t *used) {
+    *used = 0;
+    wchar_t *wide = NULL;
+    uint32_t code = bdm_wide(path, len, &wide);
+    if (code != 0) return code;
+    wchar_t *display = bdm_shell_display_path(wide);
+    free(wide);
+    if (display == NULL) return ERROR_NOT_ENOUGH_MEMORY;
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, display, -1, NULL, 0, NULL, NULL);
+    if (bytes <= 1 || (size_t)(bytes - 1) > room) {
+        free(display);
+        return bytes <= 1 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+    }
+    int wrote = WideCharToMultiByte(CP_UTF8, 0, display, -1, (char *)out, (int)room, NULL, NULL);
+    free(display);
+    if (wrote <= 0) return GetLastError();
+    *used = (uint64_t)(bytes - 1);
+    return 0;
 }
