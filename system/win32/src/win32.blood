@@ -77,6 +77,7 @@ pub shareable extern service Native {
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
     fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
     fn test_hide(window: u64) -> u32 = "bdm_system_test_hide";
+    fn test_shell_display_path(path: [u8], mut out: [u8], mut len: u64) -> u32 = "bdm_system_test_shell_display_path";
     /// 0 is a click on the icon, 1 a new taskbar, and 10 and more a choice in the menu.
     fn test_tray(tray: u64, what: u32) -> () = "bdm_system_test_tray";
     fn test_handles() -> u32 = "bdm_system_test_handles";

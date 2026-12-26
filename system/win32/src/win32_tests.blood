@@ -547,21 +547,24 @@ test "a file opens with the program for its type" {
     }
 }
 
-test "a file is shown in its folder, also when its path joins with slashes" {
-    provide { std.sys.Host, Native, Shell } {
-        let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
-        defer dir.close_quiet()
-        // The backslash form is the control: if even it fails, this session has no shell desktop
-        // to show a folder in, and the slash form cannot be judged here.
-        let plain = "${dir.path().replace("/", "\\")}\\plain.txt"
-        std.sys.write_text(plain, "abc")?
-        assert system.Shell.show_in_folder(plain)
-        if test_shell_event_or_none() is .Some(_) { return }
-        // `std.path.join` joins with '/', as the app builds the path for "Open folder".
-        let joined = std.path.join(dir.path(), "joined.txt")
-        std.sys.write_text(joined, "abc")?
-        assert system.Shell.show_in_folder(joined)
-        assert test_shell_event_or_none() == .None
+test "shell display paths normalize slashes and verbatim prefixes without opening Explorer" {
+    provide { std.sys.Host, Native } {
+        let cases: Vec<(str, str)> = [
+            ("C:/Users/me/Downloads/file.zip", "C:\\Users\\me\\Downloads\\file.zip")
+            ("C:\\Users/me\\Downloads/joined.txt", "C:\\Users\\me\\Downloads\\joined.txt")
+            ("\\\\?\\C:\\Users/me\\file.zip", "C:\\Users\\me\\file.zip")
+            ("\\\\.\\D:/a/b.txt", "D:\\a\\b.txt")
+            ("\\\\?\\UNC\\server/share/dir/a.zip", "\\\\server\\share\\dir\\a.zip")
+            ("\\\\.\\unc\\server\\share/a.zip", "\\\\server\\share\\a.zip")
+        ]
+        for (raw, want) in cases {
+            let buf: Vec<u8> = Vec.with_capacity(512)
+            for _ in 0..512 { buf.push(0u8) }
+            let used: u64 = 0
+            assert Native.test_shell_display_path(raw, mut buf, mut used) == 0
+            let got = std.text.from_utf8_slice(buf.view_of()[..used])?
+            std.test.assert_eq(raw, got, want)
+        }
     }
 }
 
@@ -579,16 +582,6 @@ test "a file that is gone gives an event for opening and for showing" {
         assert !system.Shell.open_file("")
         assert !system.Shell.open_page("file:///C:/Windows/System32/calc.exe") && !system.Shell.open_page("https://a\0b")
     }
-}
-
-/// Waits up to a second for an event. A shown file answers with none, so the wait is the proof.
-priv fn test_shell_event_or_none() -> Option<system.ShellEvent> needs { system.Shell, std.sys.Clock } {
-    for _ in 0..100 {
-        let event = system.Shell.event()
-        if event.is_some() { return event }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    system.Shell.event()
 }
 
 /// Waits up to 10 s for an event.
