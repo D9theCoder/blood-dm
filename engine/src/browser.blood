@@ -1,14 +1,18 @@
 namespace engine
 
-/// Many servers refuse a request that names no browser.
-const BROWSER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+/// Many servers refuse a request that names no browser. It names the real system, because some pages choose their file
+/// for it.
+priv fn browser_agent() -> str {
+    let system = if std.os.target() is .Windows { "Windows NT 10.0; Win64; x64" } else { "X11; Linux x86_64" }
+    "Mozilla/5.0 ($system) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+}
 
 priv fn browser_has(headers: Vec<Header>, name: str) -> bool { headers.any({ h => std.text.eq_ignore_ascii_case(h.name, name) }) }
 
 /// The headers, and what every browser sends beside them. A header that is there stays as it is.
 pub fn with_browser_defaults(headers: Vec<Header>) -> Vec<Header> {
     let out = headers.clone()
-    for (name, value) in [("User-Agent", BROWSER_AGENT), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9")] {
+    for (name, value) in [("User-Agent", browser_agent()), ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.9")] {
         if !browser_has(headers, name) { out.push(Header { name: name.clone(), value: value.clone() }) }
     }
     out
