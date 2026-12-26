@@ -32,7 +32,7 @@ pub struct Probed {
 pub fn Queue.probe(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, background: bool) -> Option<film.Offer> needs { Services } {
     let at = probe_of(q, url, false) ?? {
         if !make_room(mut q) { return .None }
-        let look = begin_question(mut q, now_ns, url, headers, page_url, false, if background { .Background } else { .Click })
+        let look = begin_question(mut q, now_ns, url, headers, page_url, .Open, if background { .Background } else { .Click })
         q.probes.push(Probe { question: move look, background, begun_ns: now_ns, asked_ns: now_ns })
         q.probes.len() - 1
     }
@@ -47,11 +47,11 @@ pub fn Queue.probe(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Head
 }
 
 /// Whether an address gives a file by itself, for a download that the browser has begun. `.None` while nobody knows. The
-/// answer counts once.
-pub fn Queue.verify(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str) -> Option<film.Offer> needs { Services } {
+/// answer counts once. `page`: a web page is the file.
+pub fn Queue.verify(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.Header>, page_url: str, page: bool) -> Option<film.Offer> needs { Services } {
     let at = probe_of(q, url, true) ?? {
         if !make_room(mut q) { return .None }
-        let look = begin_question(mut q, now_ns, url, headers, page_url, true, .Click)
+        let look = begin_question(mut q, now_ns, url, headers, page_url, if page { .File } else { .Strict }, .Click)
         q.probes.push(Probe { question: move look, strict: true, begun_ns: now_ns, asked_ns: now_ns })
         q.probes.len() - 1
     }

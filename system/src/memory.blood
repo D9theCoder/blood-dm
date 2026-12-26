@@ -12,6 +12,8 @@ pub layer Instance.Memory(first: bool, messages: view std.sync.Mutex<Vec<str>>):
     }
     fn received() -> Vec<str> { messages.with { mut m => std.mem.take(mut m) } }
     fn show_window(_title: str) -> bool { false }
+    fn front(_title: str) -> u64 { 0 }
+    fn give_front(_title: str, _window: u64) -> bool { false }
 }
 
 /// `Folders` for tests, with fixed answers.
@@ -120,6 +122,9 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
 pub layer Look.Memory(reduced: bool): Look {
     fn reduced_motion() -> bool { reduced }
     fn show_icon(_title: str) -> bool { false }
+    fn is_minimized(_title: str) -> bool { false }
+    fn withdraw(_title: str) {}
+    fn has_layers() -> bool { false }
 }
 
 /// What `Program.Memory` was asked to run.

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Host lookups on the Windows thread pool. Only bdm_dns_close must not run together with another
+/* Host lookups on threads of their own. Only bdm_dns_close must not run together with another
  * call for the same handle. */
 
 uint64_t bdm_dns_open(void);

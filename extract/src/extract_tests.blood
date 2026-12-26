@@ -185,6 +185,19 @@ test "cookies go through a file that is gone afterwards, and nowhere else" {
     }
 }
 
+@target(os: "linux")
+test "only the user can read the cookie file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-extract")?
+        defer dir.close_quiet()
+        let jar = jar_write(dir.path(), "https://a.b/c", "a=b") ?? ""
+        assert std.sys.Fs.read_text(jar)?.ends_with("\ta\tb\n")
+        assert std.sys.Fs.stat(jar)?.mode & 0o777 == 0o600
+        jar_remove(jar)
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
 test "a cookie file that cannot be written, or a stop, leaves nothing behind" {
     let seen = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move seen)

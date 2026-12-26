@@ -1,0 +1,157 @@
+namespace system.linux
+
+@target(os: "linux")
+test "a program gets every argument unchanged" {
+    provide { std.sys.Host, Native, Program } {
+        let hard: Vec<str> = [
+            "plain", "two words", "", "a\"b", "\"", "\\", "/dir with space/", "tab\there", "line\nbreak", "日本 🎬", "$$PATH", "`id`", "^&|<>", "'single'",
+            "a=b;c", "*.txt", "--", "-n",
+        ]
+        let args: Vec<str> = ["-c", "import base64, sys\nfor a in sys.argv[1:]: print(base64.b64encode(a.encode()).decode())"]
+        for a in hard { args.push(a.clone()) }
+        let stop = std.sync.Atomic.new(false)
+        let got: Vec<str> = []
+        let ran = system.run_lines(test_python(), args, stop, { line =>
+            got.push(std.bytes.to_str(std.enc.base64_decode_vec(line, .Standard) ?? []) ?? "not UTF-8")
+        })?
+        assert ran == system.Ran {} && got == hard
+    }
+}
+
+priv fn test_python() -> str needs { system.Program } { system.Program.find("python3") ?? "" }
+
+@target(os: "linux")
+test "both outputs are read at once, and only the end of stderr is kept" {
+    provide { std.sys.Host, Native, Program } {
+        let script = "import os, sys\nfor i in range(20):\n  os.write(2, b'A' * 100000)\n  sys.stdout.write('A' * 100000)\n  sys.stdout.flush()\nos.write(2, b'last words')\nsys.exit(7)"
+        let stop = std.sync.Atomic.new(false)
+        let out = system.run_text(test_python(), ["-c", script.clone()], stop, 2_000_000)?
+        assert out.text.len() == 2_000_000 && out.ran.code == 7
+        assert out.ran.errors.len() == system.MAX_ERRORS && out.ran.errors.ends_with("AAlast words")
+        assert (try system.run_text(test_python(), ["-c", script], stop, 1_999_999)) == .Err(system.ProgramError.TooMuchOutput)
+    }
+}
+
+@target(os: "linux")
+test "a program has no input, no other descriptor, no terminal and plain signals" {
+    provide { std.sys.Host, Native, Program } {
+        let script = "cat; ls /proc/self/fd | wc -l; grep -E 'Sig(Blk|Ign)' /proc/self/status | cut -f 2 | tr '\\n' ' '; pwd; tty"
+        let stop = std.sync.Atomic.new(false)
+        // `ls` has one more descriptor for the folder.
+        let out = system.run_text("/bin/sh", ["-c", script], stop, 1000)?
+        assert out.text.lines() == ["4", "0000000000000000 0000000000000000 /", "not a tty"]
+    }
+}
+
+/// Whether the process still runs. A zombie does not.
+priv fn test_runs(pid: str) -> bool needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/$pid/stat") ?? return false
+    let end = status.find(") ") ?? return false
+    !status[end..].starts_with(") Z")
+}
+
+/// Starts itself, a child, and a grandchild that leaves the session and loses its parent. Then it does `after`.
+priv const TEST_FAMILY: str = r#"
+import os, subprocess, sys, time
+child = subprocess.Popen(["sleep", "60"])
+escaped = subprocess.run(["setsid", "sh", "-c", "sleep 60 > /dev/null 2>&1 & echo $!"], stdout=subprocess.PIPE, text=True).stdout.strip()
+print(os.getpid(), child.pid, escaped, flush=True)
+"#
+
+/// Gives the ids of the family, whether it was stopped, and the time since then.
+priv fn test_family(after: str, with_stop: bool) -> (Vec<str>, bool, u64)
+    needs { system.Program, std.sys.Clock } fails { system.ProgramError } {
+    let stop = std.sync.Atomic.new(false)
+    let ids: Vec<str> = []
+    let from: u64 = 0
+    let stopped = false
+    try {
+        let _ = system.run_lines(test_python(), ["-c", "$TEST_FAMILY$after"], stop, { line =>
+            ids = line.split(" ")
+            from = std.sys.Clock.now()
+            if with_stop { stop.store(true, .Release) }
+        })?
+    } catch {
+        system.ProgramError.Stopped => stopped = true,
+        _ => ?,
+    }
+    (ids, stopped, std.sys.Clock.now() - from)
+}
+
+@target(os: "linux")
+test "a stop ends the program and all that it started" {
+    provide { std.sys.Host, Native, Program } {
+        let (ids, stopped, spent) = test_family("time.sleep(60)", true)?
+        assert stopped && spent < 500 * TEST_MS && ids.len() == 3
+        for id in ids { assert !test_runs(id) }
+    }
+}
+
+@target(os: "linux")
+test "a child that lives on does not keep the program open" {
+    provide { std.sys.Host, Native, Program } {
+        let (ids, stopped, spent) = test_family("", false)?
+        assert !stopped && spent < 3000 * TEST_MS && ids.len() == 3
+        for id in ids { assert !test_runs(id) }
+    }
+}
+
+@target(os: "linux")
+test "a program that nobody closed dies with us" {
+    provide { std.sys.Host, Native, Program } {
+        // The other side of this: our own process is killed while a program runs. A fork of this test does that.
+        let ids = Native.test_orphan(test_python(), "-c\0${TEST_FAMILY}time.sleep(60)\0")
+        assert ids != 0
+        let ours = "$ids"
+        for _ in 0..200 { if test_runs(ours) { test_rest(10) } }
+        assert !test_runs(ours)
+    }
+}
+
+@target(os: "linux")
+test "stdout can close long before the end, and the code of a signal is 128 and more" {
+    provide { std.sys.Host, Native, Program } {
+        let stop = std.sync.Atomic.new(false)
+        let from = std.sys.Clock.now()
+        let out = system.run_text("/bin/sh", ["-c", "echo x; exec >&-; sleep 0.3; echo why >&2; kill -9 $$$$"], stop, 100)?
+        assert out == system.Output { ran: system.Ran { code: 137, errors: "why\n" }, text: "x\n" }
+        assert std.sys.Clock.now() - from >= 290 * TEST_MS
+    }
+}
+
+@target(os: "linux")
+test "only the full path of a program starts" {
+    provide { std.sys.Host, Native, Program } {
+        let stop = std.sync.Atomic.new(false)
+        for path in ["", "true", "./true", "bin/true", "/bin", "/bin/none", "/etc/passwd"] {
+            assert (try system.run_text(path, [], stop, 100)) is .Err(.NotStarted { .. })
+        }
+        assert (try system.run_text("/bin/true", ["a\0b"], stop, 100)) is .Err(.NotStarted { .. })
+        assert (try system.run_text("/bin/none", [], stop, 100)) == .Err(.NotStarted { detail: "No such file or directory (system error 2)" })
+        // Linux takes at most 128 KiB for one argument.
+        assert (try system.run_text("/bin/true", ["x".repeat(200_000)], stop, 100)) == .Err(.NotStarted { detail: "Argument list too long (system error 7)" })
+    }
+}
+
+@target(os: "linux")
+test "a program is found in the PATH, and only by a plain name" {
+    provide { std.sys.Host, Native, Program } {
+        let found = system.Program.find("sh") ?? ""
+        assert found.starts_with("/") && found.ends_with("/sh") && std.sys.Fs.exists(found)?
+        for name in ["", "blood-dm-no-such-program", "../sh", "/bin/sh", "sh.", "a b", "ü"] {
+            assert system.Program.find(name) is .None
+        }
+    }
+}
+
+@target(os: "linux")
+test "programs leave no descriptor behind" {
+    provide { std.sys.Host, Native, Program } {
+        let stop = std.sync.Atomic.new(false)
+        for _ in 0u64..3 { let _ = system.run_text("/bin/true", [], stop, 10_000)? }
+        let before = Native.test_fds()
+        for _ in 0u64..30 { assert system.run_text("/bin/echo", ["where"], stop, 10_000)?.text == "where\n" }
+        // Other tests of this process may run at the same time.
+        assert Native.test_fds() < before + 30
+    }
+}

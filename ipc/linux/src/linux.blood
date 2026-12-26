@@ -1,0 +1,40 @@
+namespace ipc.linux
+
+/// Every call answers 0 or an error number of Linux.
+pub shareable extern service Native {
+    /// `exposed` is 1, and nothing is read, when somebody else has access to the file or can replace it.
+    fn read(path: [u8], mut data: [u8], mut got: u64, mut exposed: u32) -> u32 = "bdm_linux_vault_read";
+    fn write(path: [u8], data: [u8]) -> u32 = "bdm_linux_vault_write";
+}
+
+priv const LNX_ENOENT: u32 = 2
+priv const LNX_EACCES: u32 = 13
+priv const LNX_ENOTDIR: u32 = 20
+priv const LNX_MAX_BYTES: u64 = 65_536
+
+/// `Vault` on Linux.
+pub layer Live: ipc.Vault needs { Native } {
+    fn read_private(path: str) -> Vec<u8> fails { ipc.VaultError } { lnx_read(path)? }
+    fn write_private(path: str, bytes: [u8]) -> () fails { ipc.VaultError } {
+        let code = Native.write(path, bytes)
+        if code != 0 { fail lnx_error(code, path) }
+    }
+}
+
+priv fn lnx_error(code: u32, path: str) -> ipc.VaultError {
+    ipc.VaultError.Io { detail: "$path: system error $code" }
+}
+
+priv fn lnx_read(path: str) -> Vec<u8> needs { Native } fails { ipc.VaultError } {
+    let data = std.bytes.Bytes.zeroed(LNX_MAX_BYTES)
+    let got: u64 = 0
+    let exposed: u32 = 0
+    let code = Native.read(path, mut data.slice_mut(0, LNX_MAX_BYTES), mut got, mut exposed)
+    if exposed != 0 { fail ipc.VaultError.Exposed }
+    if code == LNX_ENOENT || code == LNX_ENOTDIR { fail ipc.VaultError.Missing }
+    // Access rights that lock out the user are not the ones this package writes.
+    if code == LNX_EACCES { fail ipc.VaultError.Exposed }
+    if code != 0 { fail lnx_error(code, path) }
+    data.truncate(got)
+    std.bytes.Bytes.into_vec(move data)
+}

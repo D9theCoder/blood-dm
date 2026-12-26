@@ -14,7 +14,7 @@ pub struct Input {
 
 @derive(Eq, Show)
 pub struct Order {
-    /// The full path of ffmpeg.exe.
+    /// The full path of ffmpeg.
     pub ffmpeg: str
     pub inputs: Vec<Input>
     /// The full path of the new file. A file with this name is replaced, and deleted when the work fails.
@@ -50,8 +50,9 @@ priv const RMX_DETAIL_LINES: u64 = 8
 priv const RMX_DETAIL_BYTES: u64 = 2_000
 /// The share of the progress that measuring the parts gets, when there are several.
 priv const RMX_MEASURE_SHARE: u64 = 300
-/// `ENOSPC` as an exit code of ffmpeg.
+/// `ENOSPC` as an exit code of ffmpeg. Linux keeps only its lowest byte.
 priv const RMX_NO_SPACE: u32 = 0xffff_ffe4
+priv const RMX_NO_SPACE_BYTE: u32 = 0xe4
 
 /// What ffmpeg says about one part file.
 priv struct RmxPart {
@@ -96,17 +97,15 @@ priv fn rmx_delete(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.rem
 
 priv fn rmx_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
 
-/// Where the name in a path starts. `std.path` only knows `/`.
-priv fn rmx_name_at(path: str) -> u64 {
-    let at = path.len()
-    while at > 0 && path.byte(at - 1) != '\\' && path.byte(at - 1) != '/' { at -= 1 }
-    at
+priv fn rmx_name(path: str) -> str { std.path.file_name_in(.Windows, path) ?? "" }
+
+/// The folder of a file, with the separator at its end.
+priv fn rmx_folder(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let trimmed: str = path[..end]
+    trimmed[..trimmed.len() - rmx_name(trimmed).len()].clone()
 }
-
-priv fn rmx_name(path: str) -> str { path[rmx_name_at(path)..].clone() }
-
-/// With the separator at its end.
-priv fn rmx_folder(path: str) -> str { path[..rmx_name_at(path)].clone() }
 
 priv fn rmx_io(e: std.sys.IoError) -> Error {
     if e.kind is .Other { code } {
@@ -445,7 +444,7 @@ priv fn rmx_run(
 
 /// Why ffmpeg failed.
 priv fn rmx_ended(order: Order, ran: system.Ran) -> Error {
-    if ran.code == RMX_NO_SPACE || ran.errors.contains("No space left on device") { return .DiskFull }
+    if ran.code == RMX_NO_SPACE || ran.code == RMX_NO_SPACE_BYTE || ran.errors.contains("No space left on device") { return .DiskFull }
     let folders: Vec<str> = ["${order.work}/", "${order.work}\\", rmx_folder(order.out), rmx_folder(order.ffmpeg)]
     for input in order.inputs {
         for path in input.parts { folders.push(rmx_folder(path)) }

@@ -1,0 +1,114 @@
+namespace app.core
+
+/// Files that a page made itself, such as an export or the button of a site that saves one text. They have no address that
+/// the app could load, so the browser gives their bytes. They wait in this folder until the user has decided: a file of an
+/// app that broke down in the meantime is still there at the next start.
+priv const CONTENTS: str = "incoming"
+/// The name of a file that has not all of its bytes ends like this.
+priv const UNFINISHED: str = ".bloodpart"
+/// The browser gives up long before this.
+priv const CONTENT_NS: u64 = 60_000_000_000
+
+/// The bytes of a handoff.
+priv struct Content {
+    /// Where they are now.
+    path: str
+    /// How many come, and how many are there.
+    size: u64
+    got: u64 = 0
+    /// The open file, while bytes are missing.
+    file: Option<u64> = .None
+}
+
+priv fn contents_dir(w: Worker) -> str { std.path.join(w.places.data, CONTENTS) }
+
+/// `.None` when the disk has no place for them.
+priv fn open_content(w: Worker, no: u64, size: u64) -> Option<Content> needs { queue.Services } {
+    let dir = contents_dir(w)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .None }
+    if disk.Disk.free_space(dir) is .Some(free) && free < size { return .None }
+    let path = std.path.join(dir, "$no$UNFINISHED")
+    let _ = (try disk.Disk.remove(path)).is_ok()
+    let file = (try disk.Disk.open(path)).ok()?
+    .Some(Content { path, size, file: .Some(file) })
+}
+
+/// Takes the next bytes of a handoff, and goes on with it after the last ones. `false`: these are not the next ones, or the
+/// disk refuses them.
+priv fn take_content(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64, at: u64, data: Vec<u8>) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let i = w.handed.find_index({ h => h.no == no && h.content.is_some() }) ?? return false
+    let c = w.handed[i].content.clone() ?? return false
+    let file = c.file ?? return false
+    if at != c.got || data.len() > c.size - c.got || (try disk.Disk.write(file, at, data)).is_err() {
+        refuse_content(mut w, mail, i)
+        return false
+    }
+    c.got += data.len()
+    let whole = c.got == c.size
+    w.handed[i].content = .Some(c)
+    if whole { finish_content(mut w, mut s, mail, i)? } else { true }
+}
+
+/// All bytes are here. The file gets its own name, so that the next start of the app knows it.
+priv fn finish_content(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let c = w.handed[i].content.clone() ?? return false
+    let named = try {
+        if c.file is .Some(file) {
+            defer disk.Disk.close(file)
+            disk.Disk.flush(file)?
+        }
+        disk.Disk.commit(c.path, contents_dir(w), arrival_of(w.handed[i], .None).name)?
+    }
+    c.file = .None
+    if named is .Ok(path) { c.path = path.clone() }
+    w.handed[i].content = .Some(c)
+    if named.is_err() {
+        refuse_content(mut w, mail, i)
+        return false
+    }
+    w.handed[i].looking = false
+    let _ = accept_handoff(mut w, mut s, mail, i, .None)?
+    true
+}
+
+priv fn refuse_content(mut w: Worker, mail: std.sync.Mutex<Mailbox>, i: u64) needs { queue.Services } {
+    drop_content(mut w, i)
+    end_handoff(mut w, i)
+    let no = w.handed[i].no
+    mail.with({ mut m => m.refuse_handoff(no) })
+}
+
+/// Nobody needs the bytes of this handoff any more.
+priv fn drop_content(mut w: Worker, i: u64) needs { queue.Services } {
+    let c = w.handed[i].content.clone() ?? return
+    w.handed[i].content = .None
+    if c.file is .Some(file) { disk.Disk.close(file) }
+    let _ = (try disk.Disk.remove(c.path)).is_ok()
+}
+
+/// Moves the file of a handoff to its folder, or to the usual one when that does not take it. `.None`: neither does.
+priv fn place_content(mut w: Worker, mut s: store.Store, move what: queue.Addition, path: str) -> Option<i64> needs { queue.Services } fails { bsqlite.Error } {
+    let usual = place("", w.folder)
+    what.dir = place(what.dir, w.folder)
+    what.own_folder = !same_folder(what.dir, usual)
+    let id = w.q.add_file(mut s, what, path)?
+    if id.is_some() || !what.own_folder { return id }
+    what.dir = usual
+    what.own_folder = false
+    w.q.add_file(mut s, what, path)?
+}
+
+/// The files of an app that broke down before the user had decided go to the usual folder.
+priv fn adopt_contents(mut w: Worker, mut s: store.Store) needs { queue.Services } fails { bsqlite.Error } {
+    let dir = contents_dir(w)
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.name.ends_with(UNFINISHED) {
+            let _ = (try disk.Disk.remove(path)).is_ok()
+        } else {
+            // One that no folder takes waits for the next start.
+            let _ = place_content(mut w, mut s, queue.Addition { url: "", dir: "", name: .Some(entry.name.clone()) }, path)?
+        }
+    }
+}

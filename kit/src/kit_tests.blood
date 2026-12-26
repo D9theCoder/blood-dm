@@ -16,8 +16,8 @@ priv fn serve_yt_dlp(program: str) needs { transport.scripted.Script } {
         status: 302
         headers: [engine.Header { name: "Location", value: "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12" }]
     })
-    serve("${BASE}SHA2-256SUMS", "bad line\n$SUM  yt-dlp.exe\n$SUM  yt-dlp_x86.exe\n")
-    serve("${BASE}yt-dlp.exe", program)
+    serve("${BASE}SHA2-256SUMS", "bad line\n$SUM  ${yt_dlp_asset()}\n$SUM  yt-dlp_x86.exe\n")
+    serve("$BASE${yt_dlp_asset()}", program)
 }
 
 /// Runs to the end. `hash` is the answer for every file.
@@ -65,6 +65,21 @@ test "yt-dlp is installed with its version, and nothing else stays" {
     }
 }
 
+@target(os: "linux")
+test "an installed program has the right to run" {
+    provide { std.sys.Host, disk.Disk.Portable, transport.scripted.Net } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-kit")?
+        defer dir.close_quiet()
+        serve_yt_dlp("program")
+        let i = Installer.new(dir.path(), [.YtDlp], 5)
+        let _ = drive(mut i, SUM)
+        assert i.status().error == ""
+        let program = tool_path(dir.path(), .YtDlp)
+        assert std.path.file_name(program)? == "yt-dlp"
+        assert std.sys.Fs.stat(program)?.mode & 0o777 == 0o755
+    }
+}
+
 test "the newest version is not loaded again" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         serve_yt_dlp("program")
@@ -73,7 +88,7 @@ test "the newest version is not loaded again" {
         let again = Installer.new(DIR, [.YtDlp], 6)
         assert drive(mut again, SUM) == []
         assert again.status().error == ""
-        assert transport.scripted.Script.seen().filter({ s => s.request.url.ends_with("yt-dlp.exe") }).len() == 1
+        assert transport.scripted.Script.seen().filter({ s => s.request.url.ends_with("/${yt_dlp_asset()}") }).len() == 1
     }
 }
 
@@ -83,7 +98,7 @@ test "a file with another hash is refused, and the old tool stays" {
         std.sys.write_text(tool_path(DIR, .YtDlp), "old")?
         serve_yt_dlp("evil")
         let i = Installer.new(DIR, [.YtDlp], 5)
-        let _ = drive(mut i, FFMPEG_SHA256)
+        let _ = drive(mut i, ffmpeg_build().sha256)
         assert i.ended()
         assert i.status().error.contains("does not match its published checksum")
         assert std.sys.Fs.read_text(tool_path(DIR, .YtDlp))? == "old"
@@ -95,25 +110,25 @@ test "a file with another hash is refused, and the old tool stays" {
 test "ffmpeg comes out of its archive" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         let archive = zip.Archive.new()
-        archive.put("ffmpeg-9.1-essentials_build/README.txt", bytes_of("read me"), .Stored)?
-        archive.put("ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", bytes_of("joins films"), .Deflated)?
-        transport.scripted.Script.page(transport.scripted.Page { url: FFMPEG_URL, body: archive.to_bytes() })
+        archive.put("build/README.txt", bytes_of("read me"), .Stored)?
+        archive.put("build${ffmpeg_build().member}", bytes_of("joins films"), .Deflated)?
+        transport.scripted.Script.page(transport.scripted.Page { url: ffmpeg_build().url, body: archive.to_bytes() })
         let i = Installer.new(DIR, [.Ffmpeg], 5)
-        let chores = drive(mut i, FFMPEG_SHA256)
+        let chores = drive(mut i, ffmpeg_build().sha256)
         assert i.status().error == ""
         assert chores.len() == 2
         assert std.sys.Fs.read_text(tool_path(DIR, .Ffmpeg))? == "joins films"
-        assert installed(DIR) == Installed { ffmpeg: FFMPEG_VERSION }
+        assert installed(DIR) == Installed { ffmpeg: ffmpeg_build().version }
         assert !there("$DIR/new")
     }
 }
 
 test "an archive without the program is an error" {
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
-        transport.scripted.Script.page(transport.scripted.Page { url: FFMPEG_URL, body: zip.Archive.new().to_bytes() })
+        transport.scripted.Script.page(transport.scripted.Page { url: ffmpeg_build().url, body: zip.Archive.new().to_bytes() })
         let i = Installer.new(DIR, [.Ffmpeg], 5)
-        let _ = drive(mut i, FFMPEG_SHA256)
-        assert i.status().error.contains("no /bin/ffmpeg.exe")
+        let _ = drive(mut i, ffmpeg_build().sha256)
+        assert i.status().error.contains("no ${ffmpeg_build().member}")
     }
 }
 

@@ -3,54 +3,122 @@ namespace app
 pub fn main() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let flags = app.core.parse_flags(std.os.args())
+    // Blood takes foreign layers only here, so the worker and the listener borrow theirs.
+    if std.os.target() is .Windows {
+        provide { system.win32.Native, system.win32.Terminal, system.win32.Instance } {
+            if flags.version {
+                let _ = system.Terminal.say("blood-dm ${engine.VERSION}")
+                return 0
+            }
+            if flags.data.is_empty() && !system.Instance.claim() {
+                if !flags.tray || !flags.link.is_empty() { let _ = system.Instance.forward(flags.link) }
+                return 0
+            }
+            provide {
+                std.tasks.PoolTasks
+                ui.WindowHost
+                system.win32.Folders
+                system.win32.Shell
+                system.win32.Look
+                system.win32.Cipher
+                system.win32.Digest
+                system.win32.Program
+                system.win32.WebMark
+                disk.win32.Native
+                disk.win32.Live
+                transport.curl.Native
+                transport.curl.Client
+                transport.curl.NativeDns
+                transport.curl.Dns
+                power.Native
+                power.Win32
+                ipc.win32.Native
+                ipc.win32.Win32
+                system.win32.Tray
+                system.win32.Startup
+            } { run(flags) { false } }
+        }
+    } else {
+        provide { system.linux.Native, system.linux.Terminal, system.linux.Instance } {
+            if flags.version {
+                let _ = system.Terminal.say("blood-dm ${engine.VERSION}")
+                return 0
+            }
+            if flags.data.is_empty() && !system.Instance.claim() {
+                if !flags.tray || !flags.link.is_empty() { let _ = system.Instance.forward(flags.link) }
+                return 0
+            }
+            // `system.linux.desktop.Look` adjusts `WAYLAND_DISPLAY` before any worker threads or `ui.WindowHost` start.
+            provide {
+                system.linux.desktop.Native
+                system.linux.desktop.Look
+            } {
+                provide {
+                    std.tasks.PoolTasks
+                    ui.WindowHost
+                    system.linux.Folders
+                    system.linux.Cipher
+                    system.linux.Digest
+                    system.linux.Program
+                    system.linux.WebMark
+                    system.linux.Startup
+                    system.linux.desktop.Raise
+                    system.linux.desktop.Shell
+                    system.linux.desktop.Tray
+                    disk.linux.Native
+                    disk.linux.Live
+                    transport.curl.Native
+                    transport.curl.Client
+                    transport.curl.NativeDns
+                    transport.curl.Dns
+                    power.LinuxNative
+                    power.Linux
+                    ipc.linux.Native
+                    ipc.linux.Live
+                } {
+                    // The end of the desktop is such a signal, and then the queue has to save where it is.
+                    system.linux.Native.listen_for_end()
+                    run(flags) { system.linux.Native.asked_to_end() != 0 }
+                }
+            }
+        }
+    }
+}
+
+/// A positive start below JavaScript's `MAX_SAFE_INTEGER`, independent of system clock jumps.
+priv fn initial_handoff_no() -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(6)).ok() ?? []
+    let no: u64 = 0
+    for b in bytes { no = (no << 8) | b.to_u64() }
+    if no != 0 { return no }
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    if ms > 0 { ms.to_u64() } else { 1 }
+}
+
+/// Runs the app until the user quits or the system asks for its end.
+priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> u8
+    needs {
+        transport.Transport, transport.Resolver, disk.Disk, power.Power, ipc.Vault, ui.WindowHost
+        system.Instance, system.Folders, system.Shell, system.Look, system.Cipher, system.Digest, system.Program, system.WebMark
+        system.Tray, system.Startup
+        std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    } {
     let ids: Vec<str> = [ipc.EXTENSION_ID.clone()]
     let stop = std.sync.Atomic.new<bool>(false)
     let mail = std.sync.Mutex.new(app.core.Mailbox.new())
+    mail.with({ mut m => m.count_from(initial_handoff_no()) })
     let bells = app.core.Bells.new()
+    let places = app.core.places_of(flags.data)
     let status: u8 = 0
-    // Blood takes foreign layers only here, so the worker and the listener borrow theirs.
-    provide {
-        std.tasks.PoolTasks
-        system.win32.Native
-        system.win32.Instance
-        system.win32.Folders
-        system.win32.Shell
-        system.win32.Look
-        system.win32.Cipher
-        system.win32.Digest
-        system.win32.Program
-        system.win32.WebMark
-        disk.win32.Native
-        disk.win32.Live
-        transport.curl.Native
-        transport.curl.Client
-        transport.curl.NativeDns
-        transport.curl.Dns
-        power.Native
-        power.Win32
-        ipc.win32.Native
-        ipc.win32.Win32
-        system.win32.Terminal
-        system.win32.Tray
-        system.win32.Startup
-    } {
-        if flags.version {
-            let _ = system.Terminal.say("blood-dm ${engine.VERSION}")
-        } else if !flags.data.is_empty() || system.Instance.claim() {
-            let places = app.core.places_of(flags.data)
-            scope {
-                let worker = fork { app.core.work(mail, bells, stop, places) }
-                let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
-                app.core.give_way()
-                provide { ui.WindowHost } { status = app.core.show(mail, bells, flags) }
-                stop.store(true, .Release)
-                app.core.ring(bells, .Worker)
-                std.tasks.Task.cancel(move listener)
-                std.tasks.Task.join_ok(move worker)
-            }
-        } else if !flags.tray || !flags.link.is_empty() {
-            let _ = system.Instance.forward(flags.link)
-        }
+    scope {
+        let worker = fork { app.core.work(mail, bells, stop, places) }
+        let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
+        app.core.give_way()
+        status = app.core.show(mail, bells, flags, asked_to_end)
+        stop.store(true, .Release)
+        app.core.ring(bells, .Worker)
+        std.tasks.Task.cancel(move listener)
+        std.tasks.Task.join_ok(move worker)
     }
     app.core.close_bells(move bells)
     let _ = std.sync.Mutex.into_inner(move mail)

@@ -51,6 +51,7 @@ priv layer TestInbox: ipc.Inbox {
     fn settings() -> Option<ipc.BrowserSettings> { .None }
     fn sync_settings(_theirs: ipc.BrowserSettings) -> Option<ipc.BrowserSettings> { .None }
     fn take_over(_t: ipc.Takeover) -> u64 { 0 }
+    fn content(_id: u64, _at: u64, _data: Vec<u8>) -> bool { false }
     fn handoff(_id: u64) -> Option<ipc.HandoffState> { .None }
     fn drop_handoff(_id: u64) -> bool { false }
 }
@@ -90,6 +91,22 @@ test "frames come out whole, whatever way the bytes arrive" {
         data.push_bytes(head)
         assert frame_take(mut data) == .TooLong
     }
+}
+
+test "the app is beside the host" {
+    let windows: Vec<(str, str)> = [
+        ("C:\\Users\\me\\blood-dm\\blood-dm-host.exe", "C:\\Users\\me\\blood-dm\\blood-dm.exe")
+        ("C:\\blood-dm-host.exe", "C:\\blood-dm.exe")
+        ("\\\\nas\\apps\\blood-dm-host.exe", "\\\\nas\\apps\\blood-dm.exe")
+        ("blood-dm-host.exe", "blood-dm.exe")
+    ]
+    let linux: Vec<(str, str)> = [
+        ("/home/me/.local/lib/blood-dm/blood-dm-host", "/home/me/.local/lib/blood-dm/blood-dm")
+        ("/blood-dm-host", "/blood-dm")
+        ("/home/me/a\\b/blood-dm-host (deleted)", "/home/me/a\\b/blood-dm")
+        ("blood-dm-host", "blood-dm")
+    ]
+    for (own, app) in if std.os.target() is .Windows { windows } else { linux } { assert host_app(own) == app }
 }
 
 test "only our extension may call" {

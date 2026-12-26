@@ -1,6 +1,5 @@
 namespace host
 
-priv const HOST_APP: str = "blood-dm.exe"
 priv const HOST_START_NS: u64 = 15_000_000_000
 priv const HOST_AGAIN_MS: i64 = 100
 priv const HOST_BROKEN: u8 = 1
@@ -12,13 +11,24 @@ pub fn main() -> u8
     let args = std.os.args()
     let caller = host_caller(args) ?? return HOST_BROKEN
     let own = (try std.sys.Process.self_path()).ok() ?? return HOST_BROKEN
-    provide {
-        system.win32.Native
-        system.win32.Folders
-        system.win32.Launcher
-        ipc.win32.Native
-        ipc.win32.Win32
-    } { host_serve(caller, host_data(args), "${own[..host_name_at(own)]}$HOST_APP") }
+    // Blood drops the branch of the other system when it builds.
+    if std.os.target() is .Windows {
+        provide {
+            system.win32.Native
+            system.win32.Folders
+            system.win32.Launcher
+            ipc.win32.Native
+            ipc.win32.Win32
+        } { host_serve(caller, host_data(args), host_app(own)) }
+    } else {
+        provide {
+            system.linux.Native
+            system.linux.Folders
+            system.linux.Launcher
+            ipc.linux.Native
+            ipc.linux.Live
+        } { host_serve(caller, host_data(args), host_app(own)) }
+    }
 }
 
 /// The browsers name the caller in different ways.
@@ -49,11 +59,11 @@ priv fn host_data(args: Vec<str>) -> str needs { system.Folders } {
     if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }
 }
 
-/// Where the file name starts.
-priv fn host_name_at(path: str) -> u64 {
-    let at = path.len()
-    while at > 0 && path.byte(at - 1) != '\\' && path.byte(at - 1) != '/' { at -= 1 }
-    at
+/// The app beside this program.
+priv fn host_app(own: str) -> str {
+    let name = if std.os.target() is .Windows { "blood-dm.exe" } else { "blood-dm" }
+    let here = std.path.host_flavor()
+    std.path.join_in(here, std.path.parent_in(here, own) ?? "", name)
 }
 
 /// Answers every message until the browser closes stdin. Gives the exit code.

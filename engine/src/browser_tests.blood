@@ -7,7 +7,8 @@ priv fn lent(url: str, page_url: str) -> str {
 
 test "a request without browser headers gets them, and what is there stays" {
     let plain = with_browser_defaults([])
-    assert plain.len() == 3 && plain[0].value.starts_with("Mozilla/5.0 (Windows NT 10.0") && plain[1].value == "*/*"
+    let system = if std.os.target() is .Windows { "Windows NT 10.0;" } else { "X11; Linux x86_64)" }
+    assert plain.len() == 3 && plain[0].value.starts_with("Mozilla/5.0 ($system") && plain[1].value == "*/*"
     let own: Vec<Header> = [
         Header { name: "user-agent", value: "Mine/1" }
         Header { name: "ACCEPT", value: "video/*" }

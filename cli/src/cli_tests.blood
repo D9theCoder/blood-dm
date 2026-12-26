@@ -11,7 +11,8 @@ priv struct TestRun {
 priv fn test_options(url: str, dir: str) -> Options { Options { url: url.clone(), dir: dir.clone() } }
 
 /// One `fetch` with its own server run and store. The caller provides a new disk and client each
-/// time, so that nothing survives from one run to the next.
+/// time, so that nothing survives from one run to the next. Only a test itself can provide the disk of
+/// the system.
 priv fn test_fetch(listener: std.os.Fd, server: loopback.ServerOptions, o: Options, db: str) -> TestRun
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks,
@@ -102,7 +103,7 @@ priv fn test_record(db: str) -> (store.Record, u64) needs { std.sys.Fs } fails {
 priv fn test_paced() -> loopback.ServerOptions { loopback.ServerOptions { size: SIZE, link_bps: 40_000_000 } }
 
 test "a file arrives unchanged and the store says complete" {
-    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
@@ -111,8 +112,10 @@ test "a file arrives unchanged and the store says complete" {
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
         o.name = .Some("a.bin")
-        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_fetch(listener, loopback.ServerOptions { size: SIZE }, o, db)?
+        let run = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size: SIZE }, o, db)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size: SIZE }, o, db)? }
         }
         let path = std.path.join(dir.path(), "a.bin")
         assert run.end == .Complete { path: path.clone() }
@@ -126,7 +129,7 @@ test "a file arrives unchanged and the store says complete" {
 }
 
 test "a crashed download continues and fetches only the missing bytes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
@@ -134,16 +137,20 @@ test "a crashed download continues and fetches only the missing bytes" {
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
-        let saved = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_crash(listener, test_paced(), o, db, SIZE / 2)?
+        let saved = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_crash(listener, test_paced(), o, db, SIZE / 2)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_crash(listener, test_paced(), o, db, SIZE / 2)? }
         }
         assert saved >= SIZE / 2 && saved < SIZE
         let (before, ranges) = test_record(db)?
         assert before.status == .Active && ranges == saved
         assert test_part_files(dir.path())? == 1
 
-        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_fetch(listener, test_paced(), o, db)?
+        let run = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, test_paced(), o, db)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, test_paced(), o, db)? }
         }
         let path = std.path.join(dir.path(), "file")
         assert run.end == .Complete { path: path.clone() }
@@ -158,7 +165,7 @@ test "a crashed download continues and fetches only the missing bytes" {
 }
 
 test "a file that changed after the crash arrives complete in its new version" {
-    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
@@ -166,8 +173,10 @@ test "a file that changed after the crash arrives complete in its new version" {
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/file", dir.path())
-        let saved = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_crash(listener, test_paced(), o, db, SIZE / 4)?
+        let saved = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_crash(listener, test_paced(), o, db, SIZE / 4)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_crash(listener, test_paced(), o, db, SIZE / 4)? }
         }
         assert saved >= SIZE / 4
         let (before, _) = test_record(db)?
@@ -177,8 +186,10 @@ test "a file that changed after the crash arrives complete in its new version" {
         std.sys.Fs.write(before.part_path, std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(SIZE)))?
 
         let size = SIZE - 5 * MIB - 3
-        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_fetch(listener, loopback.ServerOptions { size, etag: "\"v2\"" }, o, db)?
+        let run = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size, etag: "\"v2\"" }, o, db)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size, etag: "\"v2\"" }, o, db)? }
         }
         let path = std.path.join(dir.path(), "file")
         assert run.end == .Complete { path: path.clone() }
@@ -191,7 +202,7 @@ test "a file that changed after the crash arrives complete in its new version" {
 }
 
 test "a missing page fails and the store keeps the reason" {
-    provide { std.sys.Host, std.tasks.PoolTasks, disk.win32.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let hosts: Vec<str> = []
         let dir = std.r#test.TempDir.with_prefix("blood-dm-cli")?
         defer dir.close_quiet()
@@ -199,8 +210,10 @@ test "a missing page fails and the store keeps the reason" {
         let (listener, port) = loopback.listen()?
         defer std.sys.Net.close_quiet(move listener)
         let o = test_options("http://127.0.0.1:$port/nothing", dir.path())
-        let run = provide { disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } {
-            test_fetch(listener, loopback.ServerOptions { size: MIB }, o, db)?
+        let run = if std.os.target() is .Windows {
+            provide { disk.win32.Native, disk.win32.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size: MIB }, o, db)? }
+        } else {
+            provide { disk.linux.Native, disk.linux.Live, loopback.Client, transport.Resolver.Fixed(hosts) } { test_fetch(listener, loopback.ServerOptions { size: MIB }, o, db)? }
         }
         let reason = "the server answered HTTP 404"
         assert run.end == .Failed { reason: reason.clone() }
