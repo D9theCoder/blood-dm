@@ -4,8 +4,8 @@
     python3 tools/linux/check-window.py PROGRAM [PICTURE.png]
 
 It starts Xvfb and openbox, draws with lavapipe, Vulkan without a graphics card, and gives the app a home folder of its
-own. Then it looks at the pixels, minimizes the window, brings it back with a second start of the program and ends the
-app with SIGTERM. Needs the packages of tools/linux/setup.sh.
+own. Then it looks at the pixels, minimizes the window, brings it back with a second start of the program, opens the
+prompt for a link and ends the app with SIGTERM. Needs the packages of tools/linux/setup.sh.
 """
 
 import os
@@ -77,6 +77,15 @@ def main():
             wait_for("a second start does not bring the window back", window)
             wait_for("the window comes back empty", red_pixels)
 
+            # A link asks in a small window of its own, which stays above the others.
+            subprocess.run([program, "http://127.0.0.1:9/file.zip"], env=env, timeout=30, check=True)
+            prompt = wait_for("a link opens no prompt", lambda: run("xdotool", "search", "--onlyvisible", "--name", "^Add download$"))
+            wait_for("the prompt does not stay on top", lambda: "_NET_WM_STATE_ABOVE" in run("xprop", "-id", prompt, "_NET_WM_STATE"))
+            wait_for("the prompt has no keyboard", lambda: run("xdotool", "getactivewindow") == prompt)
+            run("xdotool", "key", "Escape")
+            wait_for("Esc does not close the prompt", lambda: not run("xdotool", "search", "--onlyvisible", "--name", "^Add download$"))
+            wait_for("the window does not get the front back", lambda: run("xdotool", "getactivewindow") == ours)
+
             app.send_signal(signal.SIGTERM)
             if app.wait(timeout=20) != 0:
                 sys.exit(f"FAILED: SIGTERM ended the app with {app.returncode}")
@@ -85,7 +94,7 @@ def main():
                 if one.poll() is None:
                     one.terminate()
                     one.wait()
-    print("OK: the app opens, draws, minimizes, comes back and ends")
+    print("OK: the app opens, draws, minimizes, comes back, asks about a link on top and ends")
 
 
 if __name__ == "__main__":

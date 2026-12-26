@@ -81,6 +81,16 @@ priv fn decide(mut m: Model, choice: Choice) {
 /// The title of the window. Other parts of the app find the window by it, so no other window has it.
 pub fn prompt_title(prompt: Prompt) -> str { if prompt == .Add { "Add download" } else { "Download file" } }
 
+/// The title, the text and the first button of a notification that asks the same as the prompt.
+priv fn prompt_words(m: Model) -> (str, str, str) {
+    if m.prompt is .Intercept { .. } {
+        ("Download file", "${finished_name(m.hand)}, ${kind_line(m.hand.what)}", "Start download")
+    } else {
+        // Only the window has what a link needs before it can start.
+        ("Add download", m.add_url.clone(), "")
+    }
+}
+
 pub fn prompt_id() -> ui.Id { ui.key("prompt").child("panel") }
 
 /// The field that gets the keyboard when a prompt opens.
@@ -93,10 +103,13 @@ pub fn draw_prompt(m: Model, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(m.eclipse.h * 0.5)
     // The Blood Moon shines through its panels, but there is nothing behind this one.
     let ground = v.style(ui.Style { bg: .Some(p.panel.with_alpha(1.0)) })
-    v.col("prompt", ui.Box { w: .Fill, h: .Fill, align: .Center, style: ground }) { mut v =>
+    // Without the frame of the desktop the prompt draws its own edge and title.
+    let edged = v.style(ui.Style { bg: .Some(p.panel.with_alpha(1.0)), border_w: 1.0, border: .Some(p.lit) })
+    v.col("prompt", ui.Box { w: .Fill, h: .Fill, align: .Center, style: if m.prompt_bare { edged } else { ground } }) { mut v =>
         if p.inked() { corners(mut v) }
         v.key(.Escape, ui.Mods {}, .ClosePrompt)
         v.col("panel", ui.Box { w: .Fixed { pt: DIALOG_W }, h: .Hug, gap: 6.0, pad: ui.Insets.all(PROMPT_PAD) }) { mut v =>
+            if m.prompt_bare { line(mut v, "title", prompt_title(m.prompt), DIALOG_IN, font(p, STRONG, 16.0), p.text) }
             match m.prompt {
                 .None => {}
                 .Add => add_form(m, p, prompt_form_most(m), .ClosePrompt, mut v)
