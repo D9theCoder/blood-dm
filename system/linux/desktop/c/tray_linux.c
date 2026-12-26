@@ -22,7 +22,7 @@
 #define BDM_PROPERTIES "org.freedesktop.DBus.Properties"
 
 /* The same numbers as in desktop.blood. They are also the ids in the menu, and 5 and 6 are its lines. */
-enum { BDM_OPEN = 1, BDM_PAUSE = 2, BDM_RESUME = 3, BDM_QUIT = 4, BDM_LINE = 5, BDM_LINE_2 = 6 };
+enum { BDM_OPEN = 1, BDM_PAUSE = 2, BDM_RESUME = 3, BDM_QUIT = 4, BDM_LINE = 5, BDM_LINE_2 = 6, BDM_YES = 7, BDM_LOOK = 8 };
 enum { BDM_CAN_PAUSE = 1, BDM_CAN_RESUME = 2 };
 
 typedef struct {
@@ -40,6 +40,11 @@ typedef struct {
     /* The next notification. */
     char *title;
     char *text;
+    /* The question that `ask` left for the thread, and whether `unask` took the last one back. */
+    char *ask_title;
+    char *ask_text;
+    char *ask_yes;
+    int unasked;
     const char *address;
     /* For the thread only. */
     DBusConnection *bus;
@@ -49,6 +54,7 @@ typedef struct {
     int marks;     /* whether notifications take markup: -1 when nobody has asked yet */
     uint32_t said[BDM_SAID];
     uint32_t said_count;
+    uint32_t asked; /* the notification with the question */
 } bdm_tray;
 
 static bdm_tray *bdm_tray_of(uint64_t tray) { return (bdm_tray *)(uintptr_t)tray; }
@@ -477,14 +483,20 @@ static void bdm_add_image(DBusMessageIter *hints) {
     free(bytes);
 }
 
-/* Shows one notification. The desktop decides about its sound and stays quiet while the user wants no disturbance. */
-static void bdm_tell(bdm_tray *t, const char *title, const char *text) {
+static void bdm_add_action(DBusMessageIter *list, const char *key, const char *words) {
+    dbus_message_iter_append_basic(list, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_append_basic(list, DBUS_TYPE_STRING, &words);
+}
+
+/* Shows one notification and answers its number, or 0. The desktop decides about its sound and stays quiet while the
+   user wants no disturbance. `yes` is NULL for one that only tells something. A question takes the place of the
+   notification `replaces`, and stays until somebody answers it. */
+static uint32_t bdm_tell(bdm_tray *t, const char *title, const char *text, const char *yes, dbus_uint32_t replaces) {
     if (t->marks < 0) t->marks = bdm_takes_marks(t);
     char *safe = t->marks ? bdm_escaped(text) : NULL;
     const char *body = safe != NULL ? safe : text;
-    const char *app = "blood-dm", *icon = "", *key = "default", *words = "Open", *sound = "complete-download";
-    dbus_uint32_t replaces = 0;
-    dbus_int32_t wait = -1;
+    const char *app = "blood-dm", *icon = "", *sound = yes == NULL ? "complete-download" : "dialog-question";
+    dbus_int32_t wait = yes == NULL ? -1 : 0;
     DBusMessage *call = dbus_message_new_method_call(BDM_NOTES, BDM_NOTES_PATH, BDM_NOTES, "Notify");
     if (call != NULL) {
         DBusMessageIter out, list;
@@ -496,8 +508,10 @@ static void bdm_tell(bdm_tray *t, const char *title, const char *text) {
         dbus_message_iter_append_basic(&out, DBUS_TYPE_STRING, &body);
         dbus_message_iter_open_container(&out, DBUS_TYPE_ARRAY, "s", &list);
         /* A click on the notification itself is this one. */
-        dbus_message_iter_append_basic(&list, DBUS_TYPE_STRING, &key);
-        dbus_message_iter_append_basic(&list, DBUS_TYPE_STRING, &words);
+        bdm_add_action(&list, "default", "Open");
+        /* Some desktops, GNOME among them, show no button for a click on the whole. */
+        if (yes != NULL && yes[0] != 0) bdm_add_action(&list, "yes", yes);
+        if (yes != NULL) bdm_add_action(&list, "look", "Open");
         dbus_message_iter_close_container(&out, &list);
         dbus_message_iter_open_container(&out, DBUS_TYPE_ARRAY, "{sv}", &list);
         bdm_add_entry(&list, "desktop-entry", DBUS_TYPE_STRING, &app);
@@ -508,11 +522,21 @@ static void bdm_tell(bdm_tray *t, const char *title, const char *text) {
     }
     DBusMessage *reply = bdm_linux_desktop_ask(t->bus, call, BDM_ASK_MS, NULL, 0);
     dbus_uint32_t id = 0;
-    if (reply != NULL && dbus_message_get_args(reply, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID)) {
-        t->said[t->said_count++ % BDM_SAID] = id;
-    }
+    if (reply != NULL && !dbus_message_get_args(reply, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID)) id = 0;
     if (reply != NULL) dbus_message_unref(reply);
     free(safe);
+    return id;
+}
+
+static void bdm_take_back(bdm_tray *t) {
+    if (t->asked == 0) return;
+    DBusMessage *call = dbus_message_new_method_call(BDM_NOTES, BDM_NOTES_PATH, BDM_NOTES, "CloseNotification");
+    if (call != NULL) {
+        dbus_message_set_no_reply(call, TRUE);
+        dbus_message_append_args(call, DBUS_TYPE_UINT32, &t->asked, DBUS_TYPE_INVALID);
+    }
+    bdm_send(t, call);
+    t->asked = 0;
 }
 
 static void bdm_heard(bdm_tray *t, DBusMessage *signal) {
@@ -521,6 +545,10 @@ static void bdm_heard(bdm_tray *t, DBusMessage *signal) {
     if (dbus_message_is_signal(signal, BDM_NOTES, "ActionInvoked") &&
         dbus_message_get_args(signal, NULL, DBUS_TYPE_UINT32, &id, DBUS_TYPE_STRING, &a, DBUS_TYPE_INVALID)) {
         /* Every program gets this signal for the notifications of all. */
+        if (id != 0 && t->asked == id) {
+            t->asked = 0;
+            bdm_tray_push(t, strcmp(a, "yes") == 0 ? BDM_YES : BDM_LOOK);
+        }
         for (uint32_t i = 0; i < BDM_SAID; i++) {
             if (id != 0 && t->said[i] == id) {
                 t->said[i] = 0;
@@ -530,7 +558,10 @@ static void bdm_heard(bdm_tray *t, DBusMessage *signal) {
     } else if (dbus_message_is_signal(signal, "org.freedesktop.DBus", "NameOwnerChanged") &&
                dbus_message_get_args(signal, NULL, DBUS_TYPE_STRING, &a, DBUS_TYPE_STRING, &b, DBUS_TYPE_STRING, &c,
                                      DBUS_TYPE_INVALID)) {
-        if (strcmp(a, BDM_NOTES) == 0) t->marks = -1;
+        if (strcmp(a, BDM_NOTES) == 0) {
+            t->marks = -1;
+            t->asked = 0;
+        }
         if (strcmp(a, BDM_WATCHER) == 0) {
             /* A new panel knows none of the old icons. */
             bdm_set_there(t, 0);
@@ -550,6 +581,12 @@ static void bdm_update(bdm_tray *t) {
     char *title = t->title;
     char *text = t->text;
     t->title = t->text = NULL;
+    char *ask_title = t->ask_title;
+    char *ask_text = t->ask_text;
+    char *ask_yes = t->ask_yes;
+    int unasked = t->unasked;
+    t->ask_title = t->ask_text = t->ask_yes = NULL;
+    t->unasked = 0;
     pthread_mutex_unlock(&t->lock);
     uint32_t offers = bdm_tray_offers(t);
     if (changed) bdm_send(t, dbus_message_new_signal(BDM_ITEM_PATH, BDM_ITEM, "NewToolTip"));
@@ -563,9 +600,14 @@ static void bdm_update(bdm_tray *t) {
         }
         bdm_send(t, signal);
     }
-    if (title != NULL && text != NULL) bdm_tell(t, title, text);
+    if (title != NULL && text != NULL) t->said[t->said_count++ % BDM_SAID] = bdm_tell(t, title, text, NULL, 0);
     free(title);
     free(text);
+    if (ask_title != NULL) t->asked = bdm_tell(t, ask_title, ask_text, ask_yes, t->asked);
+    else if (unasked) bdm_take_back(t);
+    free(ask_title);
+    free(ask_text);
+    free(ask_yes);
 }
 
 static void bdm_begin(bdm_tray *t) {
@@ -688,6 +730,49 @@ void bdm_linux_desktop_tray_say(uint64_t tray, const uint8_t *title, size_t titl
     free(body);
 }
 
+/* The last call wins. The caller holds the lock. */
+static void bdm_question(bdm_tray *t, char *title, char *text, char *yes) {
+    free(t->ask_title);
+    free(t->ask_text);
+    free(t->ask_yes);
+    t->ask_title = title;
+    t->ask_text = text;
+    t->ask_yes = yes;
+    t->unasked = title == NULL;
+    /* An answer to the question before is none to this one. */
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < t->count; i++) {
+        if (t->events[i] != BDM_YES && t->events[i] != BDM_LOOK) t->events[kept++] = t->events[i];
+    }
+    t->count = kept;
+}
+
+void bdm_linux_desktop_tray_ask(uint64_t tray, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len,
+                                const uint8_t *yes, size_t yes_len) {
+    bdm_tray *t = bdm_tray_of(tray);
+    char *parts[3] = {NULL, NULL, NULL};
+    if (t == NULL || !t->started) return;
+    if (bdm_text(title, title_len, &parts[0]) && bdm_text(text, text_len, &parts[1]) &&
+        (yes_len == 0 ? (parts[2] = calloc(1, 1)) != NULL : bdm_text(yes, yes_len, &parts[2])) &&
+        dbus_validate_utf8(parts[0], NULL) && dbus_validate_utf8(parts[1], NULL) && dbus_validate_utf8(parts[2], NULL)) {
+        pthread_mutex_lock(&t->lock);
+        bdm_question(t, parts[0], parts[1], parts[2]);
+        pthread_mutex_unlock(&t->lock);
+        bdm_wake(t->wake);
+        return;
+    }
+    for (int i = 0; i < 3; i++) free(parts[i]);
+}
+
+void bdm_linux_desktop_tray_unask(uint64_t tray) {
+    bdm_tray *t = bdm_tray_of(tray);
+    if (t == NULL || !t->started) return;
+    pthread_mutex_lock(&t->lock);
+    bdm_question(t, NULL, NULL, NULL);
+    pthread_mutex_unlock(&t->lock);
+    bdm_wake(t->wake);
+}
+
 uint32_t bdm_linux_desktop_tray_there(uint64_t tray) {
     bdm_tray *t = bdm_tray_of(tray);
     if (t == NULL) return 0;
@@ -730,5 +815,8 @@ void bdm_linux_desktop_tray_close(uint64_t tray) {
     free(t->tip);
     free(t->title);
     free(t->text);
+    free(t->ask_title);
+    free(t->ask_text);
+    free(t->ask_yes);
     free(t);
 }

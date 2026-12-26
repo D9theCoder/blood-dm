@@ -47,4 +47,7 @@ pub service Look {
     fn is_minimized(title: str) -> bool;
     /// The app hides this window now. X11 has to be told when the window is minimized, or it stays in the taskbar.
     fn withdraw(title: str);
+    /// The desktop has layers above all windows, as most of those with Wayland do. Then a small window can go there, and
+    /// it has no title bar. Always `false` on Windows and X11, where any window can stay on top.
+    fn has_layers() -> bool;
 }
