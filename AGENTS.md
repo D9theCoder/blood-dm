@@ -71,7 +71,28 @@ These guidelines apply to every coding agent working in this repository.
 - **Windows paths, NTFS & power:** Sanitize filenames against Windows reserved device names, illegal characters, and `\\?\` long paths. Handle non-NTFS volumes (where `FSCTL_SET_SPARSE` returns `ERROR_INVALID_FUNCTION`) gracefully, coalesce aligned write buffers with `CURL_WRITEFUNC_PAUSE` RAM backpressure, prevent system sleep via handle-based `PowerCreateRequest`/`PowerSetRequest` (not thread-affine `SetThreadExecutionState`) with `PBT_APMSUSPEND` checkpoint flushes, and guard desktop app instances with a single-instance named mutex.
 - **Phase discipline:** Follow the phased plan in [PRODUCT.md](PRODUCT.md). Verify Phase 0 (`pkg/ui` D3D12 window + minimal C FFI on Windows x86-64) before building higher layers.
 
-## 5. Keeping Blood & the Blood Skill Updated
+## 5. Anti-Paranoia & Engineering Discipline
+
+Avoid both over-paranoid blanket restrictions (that break real-world OS/browser workflows) and self-sabotaging shortcuts:
+
+1. **Targeted checks over blanket deny-lists:**
+   - Never blanket-ban a broad OS prefix, file-extension group, symlink, or error code to mitigate one narrow threat (e.g., never block all of `/run/` when `/run/media/` mounts removable drives; never block opening non-executable source scripts like `.py`/`.sh` in Linux editors; never use `lstat` on `XDG_RUNTIME_DIR` when `/var/run/user/...` may be a symlink; never treat HTTP `404` on a redundant cleanup call as proof the app still holds a handoff).
+   - Pair every negative security test (what gets refused) with a positive real-world edge test (what still works: `/run/media/`, symlinked `XDG_RUNTIME_DIR` / `Downloads`, non-executable source files, already-refused/404 cleanup).
+2. **Hard resource budgets & explicit release in browser scripts:**
+   - Every script injected into web pages (especially `world: "MAIN"` on `<all_urls>`) must cap all `Map`s/caches by **both entry count and total bytes**, and explicitly release blobs/buffers on completion or abort rather than relying solely on timers.
+   - Cross-world page/extension bridges must handle Firefox Xray (`cloneInto`) and test all supported schemes (`blob:`, `data:`, `filesystem:`).
+3. **MV3 wakeup & SQLite retry invariants:**
+   - Every Manifest V3 entry point that reads or mutates `storage.session` must `await this.ready` first so worker wakeups never overwrite persisted state.
+   - Never persist crash-recovery markers or spin tight retry loops against `bsqlite` before opening the target resource; fail fast on permanent errors and rate-limit transient retries.
+4. **C/FFI thread-init & portability rules:**
+   - Process environment mutations (`setenv`/`unsetenv`) must run strictly **before** `std.tasks.PoolTasks` or any worker thread spawns.
+   - Guard all shared C state (including lazy-start flags) under a mutex, retry `EINTR` on syscalls such as `getrandom`, bound all blocking D-Bus/portal waits with finite timeouts (never `dbus_connection_read_write(..., -1)`), and cast `char` to `unsigned char` for byte-range checks.
+5. **Zero silent test-flips or doc/CI drift:**
+   - Never weaken, delete, or flip an existing safety test assertion to make a new change pass without an explicit user decision.
+   - Never make CI or release gates depend on live external third-party URLs.
+   - Keep [PRODUCT.md](PRODUCT.md), [docs/install.md](docs/install.md), and actual code behavior strictly aligned in the same commit.
+
+## 6. Keeping Blood & the Blood Skill Updated
 
 Follow the project-scoped [update-blood-lang](.agents/skills/update-blood-lang/SKILL.md) skill when upgrading the Blood compiler on Windows. It runs the official `install.ps1` installer, reads bundled `UPGRADE.md` / `api-diff.txt` migration notes, refreshes `.agents/skills/blood/` via:
 

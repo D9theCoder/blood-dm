@@ -123,7 +123,11 @@ def main() -> int:
             if "SetThreadExecutionState" in code:
                 errors.append(f"Disallowed SetThreadExecutionState in {path}; use PowerCreateRequest/PowerSetRequest")
 
-        # 4. No Electron / Tauri / WebView2 wrappers.
+        # 4. Linux D-Bus guardrail: never block indefinitely on dbus_connection_read_write(..., -1).
+        if ext in (".c", ".h") and re.search(r"\bdbus_connection_read_write(?:_dispatch)?\s*\([^,]+,\s*-1\s*\)", text):
+            errors.append(f"Unbounded D-Bus wait (-1) in {path}; use a finite timeout")
+
+        # 5. No Electron / Tauri / WebView2 wrappers.
         if os.path.basename(path) in ("package.json", "Cargo.toml"):
             if re.search(r"\b(electron|tauri|webview2)\b", text, re.IGNORECASE):
                 errors.append(f"Disallowed web-wrapper dependency in {path}")
