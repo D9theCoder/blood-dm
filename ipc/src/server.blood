@@ -7,7 +7,7 @@ priv const SRV_REQUEST_NS: u64 = 10_000_000_000
 priv const SRV_ANSWER_NS: u64 = 2_000_000_000
 /// The longest wait, and so the time until `stop` is seen when nobody cancels the task.
 priv const SRV_TICK_NS: u64 = 1_000_000_000
-/// Pause after Windows refused to accept a connection.
+/// Pause after the system refused to accept a connection.
 priv const SRV_REFUSED_NS: u64 = 100_000_000
 priv const SRV_READ_BYTES: u64 = 65_536
 /// Firefox and its relatives, with several profiles each.
@@ -39,7 +39,7 @@ priv struct SrvState {
     conns: Vec<SrvConn>
     next_token: u64 = 1
     listening: bool = false
-    /// No accepts before this time, after Windows refused one.
+    /// No accepts before this time, after the system refused one.
     accept_at_ns: u64 = 0
     /// What the native host registered, the oldest first.
     origins: Vec<str> = []
