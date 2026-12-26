@@ -176,11 +176,15 @@ class Notes(Role):
         return ["actions", "body", "body-markup", "sound"]
 
     @dbus.service.method("org.freedesktop.Notifications", in_signature="susssasa{sv}i", out_signature="u")
-    def Notify(self, app, _replaces, _icon, title, body, actions, hints, _wait):
+    def Notify(self, app, replaces, _icon, title, body, actions, hints, wait):
         self.count += 1
         image = hints.get("image-data", [0, 0])
-        note("note", app, title, body, "/".join(actions), hints.get("sound-name"), hints.get("desktop-entry"), f"{image[0]}x{image[1]}")
+        note("note", app, title, body, "/".join(actions), hints.get("sound-name"), hints.get("desktop-entry"), f"{image[0]}x{image[1]}", *([f"replaces {replaces}"] if replaces else []), *(["stays"] if wait == 0 else []))
         return self.count
+
+    @dbus.service.method("org.freedesktop.Notifications", in_signature="u")
+    def CloseNotification(self, number):
+        note("note closed", number)
 
     @dbus.service.signal("org.freedesktop.Notifications", signature="us")
     def ActionInvoked(self, note_id, action):
@@ -314,7 +318,7 @@ def answer(roles, words):
     elif verb == "choose":
         roles["watcher"].ask("/MenuBar", "com.canonical.dbusmenu", "Event", int(rest[0]), "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
     elif verb == "action":
-        roles["notes"].ActionInvoked(int(rest[0]), "default")
+        roles["notes"].ActionInvoked(int(rest[0]), rest[1] if rest[1:] else "default")
     elif verb == "folder":
         roles["portal"].folder = rest[0]
     elif verb == "setting":

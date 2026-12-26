@@ -155,6 +155,37 @@ test "a click on a notification opens the window, also without a tray" {
 }
 
 @target(os: "linux")
+test "a question stays until somebody answers it, and an old answer is none to the next one" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["notes"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            system.Tray.show("x", false, false)
+            system.Tray.ask("Download file", "a.zip", "Start download")
+            assert test_until(mut desk, "log", "note blood-dm Download file a.zip default/Open/yes/Start download/look/Open dialog-question blood-dm 64x64 stays")
+            test_rest(100)
+            // The next one takes its place, and has no button for yes.
+            system.Tray.ask("Add download", "https://h/<b>", "")
+            assert test_until(mut desk, "log", "note blood-dm Add download https://h/&lt;b&gt; default/Open/look/Open dialog-question blood-dm 64x64 replaces 1 stays")
+            test_rest(100)
+            assert test_ask(mut desk, "action 1 yes") == "ok" && test_ask(mut desk, "action 2 look") == "ok"
+            assert test_choice() == .Some(system.TrayEvent.Look)
+            system.Tray.ask("Download file", "b.zip", "Start download")
+            assert test_until(mut desk, "log", "note blood-dm Download file b.zip default/Open/yes/Start download/look/Open dialog-question blood-dm 64x64 stays")
+            test_rest(100)
+            assert test_ask(mut desk, "action 3 yes") == "ok" && test_choice() == .Some(system.TrayEvent.Yes)
+            system.Tray.ask("Download file", "c.zip", "Start download")
+            test_rest(200)
+            system.Tray.unask()
+            assert test_until(mut desk, "log", "note closed 4")
+            assert test_ask(mut desk, "action 4 yes") == "ok"
+            test_rest(100)
+            assert system.Tray.event() == .None
+        }
+    }
+}
+
+@target(os: "linux")
 test "a tray of Linux that never showed anything closes" {
     provide { std.sys.Host, Native, Tray } {
         system.Tray.say("a", "b")
@@ -329,6 +360,7 @@ test "a program without a window cannot show one" {
         provide { Look, system.linux.Native, system.linux.Instance, Raise } {
             assert !system.Instance.show_window("blood-dm-no-such-window") && !system.Look.show_icon("blood-dm-no-such-window")
             assert !system.Look.is_minimized("blood-dm-no-such-window")
+            assert !system.Instance.give_front("blood-dm-no-such-window", 1) && !system.Instance.give_front("blood-dm-no-such-window", 0)
             system.Look.withdraw("blood-dm-no-such-window")
         }
     }
