@@ -39,6 +39,13 @@ test "the icon says what runs and brings the window back" {
     assert tray_tip(busy(.Queued, 0.0)) == "blood-dm ${engine.VERSION}"
 }
 
+test "a file that stays in the browser is told once" {
+    let d = Desktop {}
+    d.model.kept = ["a.zip"]
+    let _ = turn_with(mut d, true, [], false)
+    assert d.model.kept.is_empty()
+}
+
 test "the menu pauses and resumes everything that can, and quits for real" {
     let d = Desktop { hidden: true }
     d.model.snapshot = busy(.Queued, 0.0)

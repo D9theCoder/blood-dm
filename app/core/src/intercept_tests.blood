@@ -99,6 +99,22 @@ test "the confirmation shows what comes and from where, is as high as its conten
     }
 }
 
+test "for a file that the browser has already the window says so and offers nothing for later" {
+    for (button, choice) in [("confirm", Choice.Start), ("cancel", .Cancel)] {
+        let b = asked([Arrival { here: true, ..arrival(1, "setup.zip") }], PROMPT_ROOM)
+        for text in ["Your browser has loaded this file. blood-dm only moves it.", "Move File", "Leave in Browser", "Off: files move at once.", "Save to"] { assert shows(b, text) }
+        for text in ["Start Download", "Download Later", "Off: downloads start at once."] { assert !shows(b, text) }
+        let (title, words, button_text) = prompt_words(b.rig.model)
+        std.test.assert_eq("title", title, "Move finished file")
+        std.test.assert_eq("words", words, "setup.zip, Archive, 3.0 MB")
+        std.test.assert_eq("button", button_text, "Move file")
+        let all = rect(b, prompt_id())
+        assert all.h < PROMPT_ROOM && rect(b, field("here")).right() <= all.right() - PROMPT_PAD + 0.5
+        click(mut b, choice_id(button))
+        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.prompt == .None
+    }
+}
+
 test "a confirmation with a very long address and name still fits, also on a low screen" {
     let what = Arrival { no: 1, url: "https://h.example/${"long".repeat(500)}", name: "${"name ".repeat(40)}.zip" }
     for room in [PROMPT_ROOM, 300.0] {

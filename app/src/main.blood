@@ -78,6 +78,7 @@ priv fn run(asked_to_end: () -> bool) -> u8
     let ids: Vec<str> = [ipc.EXTENSION_ID.clone()]
     let stop = std.sync.Atomic.new<bool>(false)
     let mail = std.sync.Mutex.new(app.core.Mailbox.new())
+    mail.with({ mut m => m.count_from((std.sys.Clock.wall().ns / 1_000_000).to_u64()) })
     let bells = app.core.Bells.new()
     let status: u8 = 0
     if flags.version {

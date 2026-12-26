@@ -8,13 +8,15 @@ priv const GATE_MAX_NAME: u64 = 1_000
 priv const GATE_MAX_MIME: u64 = 200
 /// The address of a `data:` file can hold the whole file, so the extension cuts it.
 priv const GATE_MAX_MADE: u64 = 2_048
+/// Linux allows no longer one. Windows would, but no browser makes one.
+priv const GATE_MAX_PATH: u64 = 4_095
 priv const GATE_MAX_SITES: u64 = 65_536
 /// The largest whole number that a script has exactly.
 priv const GATE_MAX_TIME: u64 = 9_007_199_254_740_991
 priv const GATE_MOZ: str = "moz-extension://"
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Origin, Add, Page, Probe, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, TakeOver, Handoff { id: u64 }, DropHandoff { id: u64 }, Content { id: u64, at: u64 }, Settings, NewSettings }
+priv enum Route { Ping, Origin, Add, Page, Probe, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, TakeOver, Handoff { id: u64 }, DropHandoff { id: u64 }, Content { id: u64, at: u64 }, Settings, NewSettings, TakeFile }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -117,7 +119,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
         else if download.is_some() || handoff.is_some() { "GET, DELETE" }
         else if target == "/v1/settings" { "GET, PUT" }
         else if content.is_some() { "PUT" }
-        else if target == "/v1/downloads" || target == "/v1/handoffs" || target == "/v1/pages" || target == "/v1/probe" || target == "/v1/origins" || refresh.is_some() { "POST" }
+        else if target == "/v1/downloads" || target == "/v1/handoffs" || target == "/v1/pages" || target == "/v1/probe" || target == "/v1/files" || target == "/v1/origins" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
     let has_body = head.method is .Post || head.method is .Put
     let may = match head.method {
@@ -140,13 +142,15 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     }
     // Only the native host may name an origin, never a page or an extension.
     if target == "/v1/origins" && !f.origin.is_empty() { return gate_refuse(403) }
+    // Only the extension knows what is in the list of the browser. Its requests always say where they come from.
+    if target == "/v1/files" && f.origin.is_empty() { return gate_refuse(403) }
     let kind = if content.is_some() { "application/octet-stream" } else { "application/json" }
     if f.content_type.len() != 1 || !gate_is_kind(f.content_type[0], kind) { return gate_refuse(415) }
     if f.content_length == 0 { return gate_refuse(411) }
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
     let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if content is .Some((id, at)) { .Content { id, at } } else if target == "/v1/origins" { .Origin }
-        else if target == "/v1/handoffs" { .TakeOver } else if target == "/v1/pages" { .Page } else if target == "/v1/probe" { .Probe } else if target == "/v1/settings" { .NewSettings } else { .Add }
+        else if target == "/v1/handoffs" { .TakeOver } else if target == "/v1/pages" { .Page } else if target == "/v1/probe" { .Probe } else if target == "/v1/settings" { .NewSettings } else if target == "/v1/files" { .TakeFile } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 
@@ -222,6 +226,16 @@ priv struct WireTakeover {
     content_bytes: Option<u64>
 }
 
+@derive(std.Json)
+priv struct WireFile {
+    path: str
+    url: str
+    page_url: str
+    file_name: Option<str>
+    mime: str = ""
+    size_bytes: u64
+}
+
 /// Without those that the engine sets itself. `.None` when one of them could break a request.
 priv fn gate_headers(wire: Vec<WireHeader>) -> Option<Vec<engine.Header>> {
     if wire.len() > GATE_MAX_HANDOFF_HEADERS { return .None }
@@ -256,11 +270,50 @@ priv fn gate_takeover(body: [u8]) -> Option<Takeover> {
     if !wire.final_url.is_empty() && engine.parse_origin(wire.final_url).is_none() { return .None }
     let headers = gate_headers(wire.headers)?
     let final_headers = gate_headers(wire.final_headers)?
-    let mime = wire.mime[..std.text.floor_char_boundary(wire.mime, std.num.min(wire.mime.len(), GATE_MAX_MIME))].trim()
+    let mime = gate_mime(wire.mime)
     .Some(Takeover {
         url: wire.url.clone(), page_url: gate_page(wire.page_url), file_name: gate_name(wire.file_name), headers
         final_url: wire.final_url.clone(), final_headers, mime, size_bytes: wire.size_bytes, content_bytes: wire.content_bytes
     })
+}
+
+priv fn gate_mime(mime: str) -> str { mime[..std.text.floor_char_boundary(mime, std.num.min(mime.len(), GATE_MAX_MIME))].trim() }
+
+/// A complete file from the list of the browser. `.None` when the body is not one that the app may act on.
+priv fn gate_file(body: [u8]) -> Option<Takeover> {
+    let wire = (try std.json.decode_bytes<WireFile>(body)).ok()?
+    if !gate_is_path(wire.path, std.os.target() is .Windows) { return .None }
+    if engine.parse_origin(wire.url).is_none() && !gate_is_made(wire.url) { return .None }
+    .Some(Takeover {
+        url: wire.url.clone(), page_url: gate_page(wire.page_url), file_name: gate_name(wire.file_name)
+        mime: gate_mime(wire.mime), size_bytes: .Some(wire.size_bytes), path: wire.path.clone()
+    })
+}
+
+/// Whether a browser can have a finished download here: a full path without detours, on a drive of this PC. Another computer
+/// (`\\server`) would hear the name and the password of the user as soon as the app looks there, and a device or a stream of a
+/// file is no download. Folders in `/run` are the windows of a sandbox into the real files.
+priv fn gate_is_path(path: str, windows: bool) -> bool {
+    if path.is_empty() || path.len() > GATE_MAX_PATH { return false }
+    for i in 0..path.len() { if path.byte(i) < 0x20 || path.byte(i) == 0x7F { return false } }
+    let from: u64 = if windows { 3 } else { 1 }
+    if windows {
+        let drive = path.byte(0)
+        if path.len() < 4 || !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) || !path[1..].starts_with(":\\") { return false }
+    } else {
+        if !path.starts_with("/") { return false }
+        for system in ["/run/", "/proc/", "/dev/", "/sys/"] { if path.starts_with(system) { return false } }
+    }
+    let stroke = if windows { "\\" } else { "/" }
+    let names = path[from..].clone()
+    for part in names.split(stroke) {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        // This also keeps the names of devices out, and `file:stream`.
+        if windows && (part.contains("/") || part.contains(":") || part.ends_with(".") || part.ends_with(" ")) { return false }
+    }
+    // `NUL` and the like are devices in every folder, also as `nul.zip`.
+    let name = std.path.file_name_in(.Windows, path) ?? ""
+    !windows || engine.sanitize_filename(name) != "_$name"
 }
 
 /// The handoff, and whether the user decides about it in the add dialog. `.None` when the body is not one that the app

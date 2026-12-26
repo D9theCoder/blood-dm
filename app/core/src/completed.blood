@@ -19,9 +19,17 @@ priv fn note_completed(mut m: Model, new: queue.Snapshot) {
 
 /// The title and the text of the notification. Many downloads that end together share one.
 pub fn completed_words(names: [str]) -> (str, str) {
-    if names.len() == 1 { return ("Download completed", names[0].clone()) }
+    if names.len() == 1 { ("Download completed", names[0].clone()) } else { ("${names.len()} downloads completed", some_names(names)) }
+}
+
+/// The same for files of the browser that could not be moved.
+pub fn kept_words(names: [str]) -> (str, str) {
+    (if names.len() == 1 { "File stays in your browser" } else { "${names.len()} files stay in your browser" }, "blood-dm could not move ${some_names(names)}. Nothing is lost.")
+}
+
+priv fn some_names(names: [str]) -> str {
     let shown: Vec<str> = []
     for i in 0..std.num.min(names.len(), 3u64) { shown.push(names[i].clone()) }
     let more = if names.len() > 3 { " and ${names.len() - 3} more" } else { "" }
-    ("${names.len()} downloads completed", "${std.text.join(shown, ", ")}$more")
+    "${std.text.join(shown, ", ")}$more"
 }

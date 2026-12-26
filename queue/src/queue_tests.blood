@@ -1017,3 +1017,31 @@ test "the end of the app stops a running check and an open question" {
         assert m.with({ mut l => l.stopped.len() }) == 1
     }
 }
+
+test "a whole file moves into its folder, or is listed where it is, and a list that refuses it gives it back" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        for dir in [DIR, "web"] { std.sys.Fs.make_dir_all(dir)? }
+        for name in ["a.zip", "b.zip", "c.zip"] { std.sys.write_text("web/$name", name)? }
+        let s = store.Store.open("whole.db")?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let what = Addition { url: "https://h/a", dir: DIR, name: .Some("mine.zip"), page_url: "https://h/" }
+        let id = q.add_file(mut s, what, "web/a.zip")?
+        assert id is .Some(moved) && test_item(q, moved)?.name == "mine.zip" && test_status(q, moved) == .Some(.Complete)
+        assert std.sys.Fs.read_text("$DIR/mine.zip")? == "a.zip" && !std.sys.Fs.exists("web/a.zip")?
+        assert q.add_file(mut s, Addition { dir: "nowhere", ..what.clone() }, "web/b.zip")?.is_none() && std.sys.Fs.exists("web/b.zip")?
+
+        // It keeps its name.
+        let kept = q.adopt_file(mut s, Addition { dir: "web", ..what.clone() }, "web/b.zip")?
+        let item = test_item(q, kept)?
+        assert item.name == "b.zip" && item.dir == "web" && item.size == .Some(5) && item.status == .Complete && std.sys.Fs.exists("web/b.zip")?
+
+        // Without its table the store takes no download, and a file that the list does not have must not be here.
+        let other = bsqlite.Database.open_rw("whole.db")?
+        defer bsqlite.Database.close(move other)
+        let _ = other.exec("DROP TABLE downloads")?
+        assert (try q.add_file(mut s, what, "web/c.zip")).is_err()
+        assert std.sys.Fs.read_text("web/c.zip")? == "c.zip" && std.sys.Fs.list(DIR)?.len() == 1 && q.snapshot(0).items.len() == 2
+    }
+}
