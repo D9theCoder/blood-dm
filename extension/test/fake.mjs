@@ -3,6 +3,7 @@ import http from "node:http";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { App } from "../src/app.js";
+import { Finished } from "../src/finished.js";
 import { Refresh } from "../src/refresh.js";
 import { Requests } from "../src/requests.js";
 import { Sniffer } from "../src/sniffer.js";
@@ -207,9 +208,10 @@ export function wake(browser) {
   const sniffer = new Sniffer(browser, app);
   const refresh = new Refresh(browser, app, sniffer);
   const sync = new Sync(browser, app);
-  const takeover = new Takeover(browser, app, sniffer, refresh, sync);
+  const finished = new Finished(browser, app);
+  const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished);
   const requests = new Requests(browser, app, sniffer, refresh, sync);
-  return { app, sniffer, refresh, sync, takeover, requests };
+  return { app, sniffer, refresh, sync, finished, takeover, requests };
 }
 
 export const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -250,7 +252,7 @@ export function determine({ browser, worker }, item) {
 
 /** The app behind a real local server. `states(id)` says what it does with an offered download. */
 export async function fakeApp(test, { token = "secret", states = () => "taken", status = 201 } = {}) {
-  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), contents: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
+  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), files: new Map(), fileStatus: 201, contents: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     const parts = [];
@@ -283,6 +285,12 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
     if (request.url.startsWith("/v1/refreshes/")) {
       app.refreshed.push({ id, ...JSON.parse(body) });
       return answer(204);
+    }
+    if (request.method === "POST" && request.url === "/v1/files") {
+      if (app.fileStatus !== 201) return answer(app.fileStatus);
+      app.files.set(++nextId, JSON.parse(body));
+      app.offered.set(nextId, app.files.get(nextId));
+      return answer(201, { id: nextId });
     }
     if (request.url.startsWith("/v1/handoffs")) {
       if (request.method === "POST") {
