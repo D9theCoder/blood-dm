@@ -161,6 +161,7 @@ pub layer Look: system.Look needs { Native } {
     fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
     fn is_minimized(_title: str) -> bool { false }
     fn withdraw(_title: str) {}
+    fn has_layers() -> bool { false }
 }
 
 /// `Program` over `CreateProcessW` and a job object.
@@ -187,6 +188,9 @@ pub layer Tray: system.Tray needs { Native } {
         Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
     }
     fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
+    // Windows lets our windows come to the front, so nobody has to ask here.
+    fn ask(_title: str, _text: str, _yes: str) -> () {}
+    fn unask() -> () {}
     fn is_there() -> bool { Native.tray_there(tray) != 0 }
     fn event() -> Option<system.TrayEvent> { w32_tray_event(tray) }
 }
