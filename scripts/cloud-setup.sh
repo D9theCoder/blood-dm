@@ -37,8 +37,9 @@ grep -qs gx-ready "$HOME/.claude/CLAUDE.md" || cat >> "$HOME/.claude/CLAUDE.md" 
 
 In the blood-dm repo on Linux, run `gx-ready` first. It installs nothing by hand: it gives the checkout a copy of the warm Blood store and prints any setup part that failed (details in /var/log/gx-setup.log).
 - Inner loop: run `blood test <pkg>/src` for the changed package, or `blood test --engine vm` for pure packages. Skip check and lint there.
-- `gx-build` runs the Linux gate once at the end of a task: guardrails, extension tests, `blood check`, `blood lint`, the tests that run on Linux, the command line program end to end, then a cache prune.
-- It is a partial gate. The app and the Win32 packages do not link on Linux, so say that they were not built or tested here and rely on Windows CI.
+- `gx-build` runs the Linux gate once at the end of a task: guardrails, extension tests, `blood check`, `blood lint`, the tests that run on Linux, the command line program, the browser host and the window end to end, then a cache prune.
+- It is a partial gate. The Win32 packages do not link on Linux, so say that they were not built or tested here and rely on Windows CI.
+- For a command of your own, set `BLOOD_CC="$PWD/tools/linux/blood-cc"` first. Without it the packages with a window do not build.
 - Never run two native Blood builds or test runs at the same time.
 NOTE
 

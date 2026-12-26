@@ -43,6 +43,8 @@ priv struct Desktop {
     wants_startup: Option<bool> = .None
     /// Only the icon near the clock is there.
     hidden: bool = false
+    /// The window goes away for so many turns and comes back in front. See `reveal`.
+    blinks: u8 = 0
     closing: bool = false
     /// The user quits, whatever the settings say about closing.
     quits: bool = false
@@ -132,15 +134,20 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
     }
     if taken { return }
     if ask is .ChooseFolder { .. } { d.model.picking = .None }
-    tell_user(mut d.model, "Windows is still busy. Try again in a moment.")
+    tell_user(mut d.model, busy_words())
 }
+
+priv fn busy_words() -> str { here("Windows is still busy. Try again in a moment.", "Your desktop is still busy. Try again in a moment.") }
 
 /// Brings the window back, from the icon near the clock or from the taskbar, and in front of the others.
 priv fn reveal(mut d: Desktop) needs { system.Instance } {
+    let was_hidden = d.hidden
     d.hidden = false
     d.model.away = false
     d.refocus = true
-    let _ = system.Instance.show_window(TITLE)
+    // On Wayland no program can raise its window, but one that has just opened comes in front.
+    let raised = system.Instance.show_window(TITLE)
+    if !raised && !was_hidden && !d.model.focused && std.os.target() is .Linux { d.blinks = 2 }
 }
 
 pub fn tray_tip(s: queue.Snapshot) -> str {
@@ -150,7 +157,7 @@ pub fn tray_tip(s: queue.Snapshot) -> str {
 }
 
 /// Keeps the icon near the clock up to date and does what the user chose there.
-priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Instance } {
+priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Instance, system.Look } {
     let items = d.model.snapshot.items
     if fresh {
         system.Tray.show(tray_tip(d.model.snapshot), items.any({ it => actions(it.status).pause }), items.any({ it => it.status == .Paused }))
@@ -178,6 +185,7 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
     if switch_on(d.model, TRAY_ROW) && system.Tray.is_there() {
         d.hidden = true
         d.model.away = true
+        system.Look.withdraw(TITLE)
     } else {
         d.quits = true
     }
@@ -187,7 +195,7 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
 priv fn startup_turn(mut d: Desktop, fresh: bool) -> bool needs { system.Startup } {
     if d.wants_startup is .Some(on) {
         d.wants_startup = .None
-        if !system.Startup.turn(on) { tell_user(mut d.model, "Windows did not allow this change.") }
+        if !system.Startup.turn(on) { tell_user(mut d.model, here("Windows did not allow this change.", "blood-dm could not write its entry for the start of the desktop.")) }
     } else if !fresh || d.model.page != .Settings {
         return false
     }
@@ -272,8 +280,8 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 }
 
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
-/// close, `2` when no window opened.
-pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags) -> u8
+/// close, `2` when no window opened. `asked_to_end` says each turn whether the system wants the program to end.
+pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags, asked_to_end: () -> bool) -> u8
     needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray || !flags.link.is_empty(), by_link: !flags.link.is_empty() && !flags.tray }
     desktop.model.startup = system.Startup.is_on()
@@ -284,7 +292,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     // `tray_turn` decides what a closed window means.
     r.set_quit_policy(.Explicit)
     let fonts = font_folder()
-    for (slot, file, family, weight) in FACES { r.font(slot, font_spec(fonts, file, family), weight) }
+    for (slot, file, family, weight) in faces() { r.font(slot, font_spec(fonts, file, family), weight) }
     let opened = false
     let due: u64 = 0
     let turned: u64 = 0
@@ -293,11 +301,11 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(.Main, TITLE, ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)), visible: !d.hidden }
+            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)), visible: !d.hidden && d.blinks == 0 }
             motion: if d.model.still { .Instant } else { .Full }
         })
         sh.on_close(.CloseWindow)
-        sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale } })
+        sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale, focused: info.focused } })
         if d.model.prompt != .None {
             sh.window_with(.Prompt, prompt_title(d.model.prompt), ui.app.WindowSpec {
                 kind: .Standard {
@@ -311,6 +319,10 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             sh.on_change({ info => .PromptActive(info.focused) })
         }
     }, { pane, d, mut v => if pane == .Prompt { draw_prompt(d.model, mut v) } else { draw(d.model, mut v) } }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
+        if desktop.blinks > 0 {
+            desktop.blinks -= 1
+            r.wake_now()
+        }
         if !opened && r.is_open(.Main) {
             opened = true
             dress(mut r, .Main, fonts)
@@ -334,7 +346,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             let _ = r.with_window(.Main, { mut w => written = w.clipboard_write(text) })
             if !written {
                 desktop.model.copied = ""
-                tell_user(mut desktop.model, "Windows is still busy. Try again in a moment.")
+                tell_user(mut desktop.model, busy_words())
                 r.invalidate(.Main)
             }
         }
@@ -347,7 +359,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             let was_away = desktop.model.away
             let corner: Option<(f32, f32)> = .None
             let _ = r.with_window(.Main, { mut w => corner = w.panel_origin() })
-            desktop.model.away = desktop.hidden || is_minimized(corner)
+            desktop.model.away = desktop.hidden || is_minimized(corner) || system.Look.is_minimized(TITLE)
             let fresh = desktop.ticks % 4 == 0
             // Drawing is most of what the window costs, and the model stays new without it.
             let changed = tick(mut desktop, mail)
@@ -362,7 +374,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         tray_turn(mut desktop, false)
         if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(.Main) }
         send_orders(mut desktop, mail, bells)
-        if desktop.quits { break }
+        if asked_to_end() || desktop.quits { break }
         drawn = desktop.refocus
         r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now - turned, due - now) })
         turned = now
@@ -373,11 +385,12 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
 /// Windows 10 has no Variable faces.
 priv fn dress(mut r: ui.app.Runner<Pane, Msg>, pane: Pane, fonts: str) needs { ui.WindowHost } {
     let _ = r.with_window(pane, { mut w =>
-        for (slot, file, family, weight) in FACES {
+        for (slot, file, family, weight) in faces() {
             for spec in [font_spec(fonts, file, family), family.clone(), "Segoe UI"] {
                 if w.font(slot, spec, weight) { break }
             }
         }
+        load_scripts(mut w)
     })
     r.invalidate(pane)
 }

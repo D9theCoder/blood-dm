@@ -251,7 +251,9 @@ pub struct Model {
     pub pixels: f32 = 1100.0
     /// The window is minimized, so nobody sees what moves.
     pub away: bool = false
-    /// Windows starts the app when the user signs in. Windows keeps this, not the store.
+    /// The window has the keyboard, so it is in front.
+    pub focused: bool = false
+    /// The system starts the app when the user signs in. The system keeps this, not the store.
     pub startup: bool = false
     /// Windows runs without animations.
     pub still: bool = false
@@ -269,7 +271,7 @@ pub enum Msg {
     /// Nothing but a turn of `update`, which moves the focus.
     Settle
     /// The window in points, and how many pixels of the screen a point has.
-    Sized { w: f32, h: f32, scale: f32 }
+    Sized { w: f32, h: f32, scale: f32, focused: bool = false }
     /// The left button went down on a logo, and up again.
     Hold(Seat)
     LetGo
@@ -735,7 +737,7 @@ priv fn happened(mut m: Model, event: system.ShellEvent, mut orders: Vec<queue.O
             tell_user(mut m, "This desktop has no folder dialog. Type the folder into the field.")
         }
         .Missing { .. } => tell_user(mut m, "The file is no longer there. It was moved or deleted.")
-        .Failed { .. } => tell_user(mut m, "Windows could not open this file.")
+        .Failed { .. } => tell_user(mut m, here("Windows could not open this file.", "Your desktop could not open this."))
     }
 }
 
@@ -831,7 +833,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             look_behind(mut m, mut orders)
         }
         .Settle => {}
-        .Sized { w, h, scale } => {
+        .Sized { w, h, scale, focused } => {
+            m.focused = focused
             m.pixels = w * scale
             m.eclipse.w = w
             m.eclipse.h = h

@@ -13,7 +13,7 @@ priv fn turn_with(mut d: Desktop, there: bool, move events: Vec<system.TrayEvent
     let face = std.sync.Mutex.new(system.TrayFace {})
     let waiting: std.sync.Mutex<Vec<system.TrayEvent>> = std.sync.Mutex.new(move events)
     let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-    provide { system.Tray.Memory(there, face, waiting), system.Instance.Memory(true, sent) } { tray_turn(mut d, fresh) }
+    provide { system.Tray.Memory(there, face, waiting), system.Instance.Memory(true, sent), system.Look.Memory(false) } { tray_turn(mut d, fresh) }
     let _ = std.sync.Mutex.into_inner(move waiting)
     let _ = std.sync.Mutex.into_inner(move sent)
     std.sync.Mutex.into_inner(move face)
