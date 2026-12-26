@@ -13,9 +13,12 @@ TEXT_EXTS = {
 }
 
 FFI_ALLOWED_PKGS = {
+    "disk/linux",
     "disk/win32",
+    "ipc/linux",
     "ipc/win32",
     "power",
+    "system/linux",
     "system/win32",
     "transport/curl",
     "smoke/ffi",
@@ -50,7 +53,7 @@ def strip_blood_comments(text: str) -> str:
 
 def pkg_of(path: str) -> str:
     parts = path.split("/")
-    if len(parts) >= 3 and parts[1] in ("win32", "curl", "scripted", "core", "ffi", "ui"):
+    if len(parts) >= 3 and parts[1] in ("linux", "win32", "curl", "scripted", "core", "ffi", "ui"):
         return f"{parts[0]}/{parts[1]}"
     return parts[0]
 

@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # Also for a pull request on top of another one.
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +35,48 @@ jobs:
 
       - name: Run browser extension tests (Chromium & Firefox)
         run: node --test "extension/test/*.test.mjs"
+
+  linux-build-and-test:
+    name: Linux x64 Build & Test (Blood)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} & Clang
+        run: |
+          . scripts/cloud-config.sh
+          tools
+          blood --version
+
+      # The default store belongs to one clone, and every run makes a new clone. BLOOD_DB has to be outside the checkout.
+      - name: Choose the Blood workspace store
+        run: echo "BLOOD_DB=$HOME/.cache/blood/store" >> "$GITHUB_ENV"
+
+      - name: Cache Blood workspace store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood/store
+            ~/.cache/blood/v1/pkgs
+          key: blood-store-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h', 'blood-lint.json') }}
+          restore-keys: |
+            blood-store-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-store-linux-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch Blood packages, check, lint & test
+        run: |
+          . scripts/cloud-config.sh
+          packages
+          blood check
+          blood lint
+          blood test --all-reaching $(test_targets)
 
   windows-build-and-test:
     name: Windows x64 Build & Test (Blood)
