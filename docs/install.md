@@ -40,7 +40,7 @@ Firefox removes the extension when it closes, so do these steps again after each
 
 ### Downloads that only the browser can load
 
-blood-dm cannot load some downloads again, such as the answer to a form that you sent or a link that works once. Your browser loads those by itself, so they are no faster and cannot be resumed by blood-dm. When such a file is complete, blood-dm moves it into its own folder and lists it, and the entry in the browser goes away. With "Ask before downloading files from the browser" turned on, a window asks first, and **Leave in Browser** keeps the file where it is. If blood-dm is closed or cannot move the file, it also stays in the browser.
+blood-dm cannot load some downloads again, such as the answer to a form that you sent or a link that works once. Your browser loads those by itself, so they are no faster and cannot be resumed by blood-dm. When such a file is complete, blood-dm moves it into its own folder and lists it, and the entry in the browser goes away. With "Ask before downloading files from the browser" turned on, a window asks first, and **Leave in Browser** keeps the file where it is. If blood-dm is closed or cannot move the file, it also stays in the browser. If your browser asks whether to keep a file that could harm your PC, answer there first.
 
 ## Linux
 

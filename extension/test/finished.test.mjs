@@ -151,6 +151,27 @@ test("a download that failed and goes on later still counts", async (t) => {
   assert.equal(all.browser.log.at(-1), "erase 1");
 });
 
+test("a file about which the browser itself asks waits for Keep, and Discard ends it", async (t) => {
+  for (const isKept of [true, false]) {
+    const all = await setup(t);
+    await begin(all);
+    // Chrome on Windows asks about some types. All bytes are here, but the download is not complete.
+    Object.assign(all.browser.items.get(1), { ...DONE, state: "in_progress", danger: "file" });
+    await all.worker.finished.changed({ id: 1, danger: { previous: "safe", current: "file" } });
+    all.worker = wake(all.browser);
+    await all.worker.finished.check();
+    await settle();
+    assert.deepEqual([all.app.files.size, Object.keys(await kept(all))], [0, ["1"]]);
+    if (isKept) await complete(all, 1, { danger: "accepted" });
+    else {
+      Object.assign(all.browser.items.get(1), { state: "interrupted", exists: false });
+      await all.worker.finished.changed({ id: 1, state: { previous: "in_progress", current: "interrupted" } });
+      await settle();
+    }
+    assert.deepEqual([all.app.files.size, all.browser.log.includes("erase 1")], isKept ? [1, true] : [0, false]);
+  }
+});
+
 test("a worker that stopped finds the file and the answer of the user again", async (t) => {
   let state = "waiting";
   const all = await setup(t, { states: () => state });
