@@ -5,6 +5,8 @@ pub enum ShellEvent {
     FolderChosen { path: str }
     /// The user closed the folder dialog, or Windows could not show it.
     FolderNotChosen
+    /// A desktop of Linux without a folder dialog. The user has to type the folder.
+    NoFolderDialog
     /// The file to open or to show is no longer there.
     Missing { path: str }
     /// Windows could not open or show the file.
@@ -40,4 +42,9 @@ pub service Look {
     fn reduced_motion() -> bool;
     /// Gives the window with this title the icon of the program. Answers `false` without one.
     fn show_icon(title: str) -> bool;
+    /// The window with this title is minimized. Always `false` where `ui` tells it by the place of the window, as on
+    /// Windows, and on Wayland, which slows such a window down by itself.
+    fn is_minimized(title: str) -> bool;
+    /// The app hides this window now. X11 has to be told when the window is minimized, or it stays in the taskbar.
+    fn withdraw(title: str);
 }
