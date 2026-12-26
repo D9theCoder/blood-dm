@@ -1,0 +1,12 @@
+/// The `Disk` service over Linux system calls: sparse files, positioned I/O and renames that replace nothing.
+Package {
+    name: "disk.linux"
+    deps: [Dep { name: "disk" }, Dep { name: "engine" }]
+    ffi: Ffi {
+        symbols: ["bdm_linux_disk_*"]
+        linux: Link {
+            c_sources: ["c/disk_linux.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}
