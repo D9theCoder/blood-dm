@@ -208,6 +208,8 @@ pub struct Model {
     pub prompt_room: f32 = PROMPT_ROOM
     /// The keyboard writes into the prompt.
     pub prompt_active: bool = false
+    /// The desktop draws no title bar around the prompt. See `system.Look.has_layers`.
+    pub prompt_bare: bool = false
     /// The add dialog of the main window, while a prompt needs its form.
     pub parked: Option<Draft> = .None
     pub scroll: f32 = 0.0

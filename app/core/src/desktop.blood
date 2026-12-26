@@ -26,6 +26,14 @@ priv struct Popup {
     kind: Prompt = .None
     /// What the user worked in before, from `Instance.front`.
     back: u64 = 0
+    /// The window goes away for so many turns and comes back in front, as in `reveal`.
+    blinks: u8 = 0
+    /// The user has seen the window, or could have.
+    met: bool = false
+    /// Ticks since the desktop did not let the window come to the front, until it has the keyboard. 0: it did.
+    behind: u64 = 0
+    /// The prompt that a notification asks about, by `Model.prompt_no`. 0: none.
+    asked: u64 = 0
 }
 
 /// The window's state.
@@ -173,6 +181,12 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
             .PauseAll => on(mut d.model, .PauseAll, mut d.orders)
             .ResumeAll => on(mut d.model, .ResumeAll, mut d.orders)
             .Quit => { d.quits = true }
+            // A notification can stay longer than its prompt.
+            .Yes => if d.popup.asked == d.model.prompt_no && d.model.prompt is .Intercept { .. } { on(mut d.model, .Decide(.Start), mut d.orders) }
+            .Look => if d.popup.asked == d.model.prompt_no {
+                d.popup.asked = 0
+                d.popup.raise = true
+            }
         }
     }
     if fresh && d.by_link && d.model.prompt == .None {
@@ -286,6 +300,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray || !flags.link.is_empty(), by_link: !flags.link.is_empty() && !flags.tray }
     desktop.model.startup = system.Startup.is_on()
     desktop.model.still = system.Look.reduced_motion()
+    desktop.model.prompt_bare = system.Look.has_layers()
     if !flags.link.is_empty() { on(mut desktop.model, .Offer(flags.link.clone()), mut desktop.orders) }
     let r = ui.app.Runner.open<Pane, Msg>()
     defer r.close()
@@ -308,19 +323,16 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         sh.on_change({ info => .Sized { w: info.w, h: info.h, scale: info.scale, focused: info.focused } })
         if d.model.prompt != .None {
             sh.window_with(.Prompt, prompt_title(d.model.prompt), ui.app.WindowSpec {
-                kind: .Standard {
-                    initial_size: ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, POPUP_H))
-                    min: .Some(ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, 120.0)))
-                    visible: d.popup.shown
-                }
+                kind: popup_kind(d)
                 motion: if d.model.still { .Instant } else { .Full }
             })
             sh.on_close(.ClosePrompt)
             sh.on_change({ info => .PromptActive(info.focused) })
         }
     }, { pane, d, mut v => if pane == .Prompt { draw_prompt(d.model, mut v) } else { draw(d.model, mut v) } }, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) {
-        if desktop.blinks > 0 {
-            desktop.blinks -= 1
+        if desktop.blinks > 0 || desktop.popup.blinks > 0 {
+            if desktop.blinks > 0 { desktop.blinks -= 1 }
+            if desktop.popup.blinks > 0 { desktop.popup.blinks -= 1 }
             r.wake_now()
         }
         if !opened && r.is_open(.Main) {
@@ -365,6 +377,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             let changed = tick(mut desktop, mail)
             let new = changed && (!desktop.model.away || desktop.refocus)
             if changed { r.invalidate(.Prompt) }
+            popup_ask(mut desktop)
             tray_turn(mut desktop, fresh)
             let turned_on = startup_turn(mut desktop, fresh)
             if new || turned_on || (was_away && !desktop.model.away) { r.invalidate(.Main) }
@@ -395,6 +408,39 @@ priv fn dress(mut r: ui.app.Runner<Pane, Msg>, pane: Pane, fonts: str) needs { u
     r.invalidate(pane)
 }
 
+/// On a desktop with layers the window goes there, above all others, as only a panel can.
+priv fn popup_kind(d: Desktop) -> ui.app.WindowKind {
+    let min = ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, 120.0))
+    let visible = d.popup.shown && d.popup.blinks == 0
+    let high = std.num.max(d.popup.h, POPUP_H)
+    if d.model.prompt_bare {
+        .FloatingPanel { size: ui.app.Size.new(DIALOG_W, if d.popup.h > 0.0 { d.popup.h } else { high }), min: .Some(min), focus: .Activating, close: .Ask, visible }
+    } else {
+        .Standard { initial_size: ui.app.Size.new(DIALOG_W, high), min: .Some(min), visible }
+    }
+}
+
+/// Where no window may come to the front by itself, a prompt that stays behind the others asks in a notification too.
+priv fn popup_ask(mut d: Desktop) needs { system.Tray } {
+    if d.model.prompt_active || d.model.prompt == .None { d.popup.behind = 0 }
+    if d.popup.behind == 0 {
+        popup_unask(mut d)
+        return
+    }
+    d.popup.behind += 1
+    // A window that has just opened needs a moment to get the keyboard.
+    if d.popup.behind < 5 || d.popup.asked == d.model.prompt_no { return }
+    d.popup.asked = d.model.prompt_no
+    let (title, text, yes) = prompt_words(d.model)
+    system.Tray.ask(title, text, yes)
+}
+
+priv fn popup_unask(mut d: Desktop) needs { system.Tray } {
+    if d.popup.asked == 0 { return }
+    d.popup.asked = 0
+    system.Tray.unask()
+}
+
 /// Whether the window of the prompt still has a step to go before the user can type there.
 priv fn popup_waits(d: Desktop) -> bool {
     if d.model.prompt == .None { return false }
@@ -403,8 +449,9 @@ priv fn popup_waits(d: Desktop) -> bool {
 
 /// Opens the window of the prompt, fits it to its content and brings it in front, a step each turn: it is drawn once
 /// before anybody knows how high it is. Returns whether its first field can get the focus now.
-priv fn popup_turn(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, fonts: str) -> bool needs { ui.WindowHost, system.Instance, system.Look } {
+priv fn popup_turn(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, fonts: str) -> bool needs { ui.WindowHost, system.Instance, system.Look, system.Tray } {
     if d.model.prompt == .None {
+        popup_unask(mut d)
         // The window closes in the next turn.
         if d.popup.back != 0 { let _ = system.Instance.give_front(prompt_title(d.popup.kind), d.popup.back) }
         d.popup = Popup {}
@@ -448,9 +495,22 @@ priv fn popup_turn(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, fonts: str) 
         d.popup.raise = false
         let front = system.Instance.front(prompt_title(d.model.prompt))
         if front != 0 { d.popup.back = front }
-        let _ = system.Instance.show_window(prompt_title(d.model.prompt))
+        let raised = system.Instance.show_window(prompt_title(d.model.prompt))
+        if std.os.target() is .Linux { popup_linux(mut r, mut d, raised) }
     }
     std.mem.replace(mut d.popup.refocus, false)
+}
+
+/// X11 forgets the level of a window that was not on the screen yet. Wayland lets no program raise its window, so there
+/// one that is behind others closes and opens again.
+priv fn popup_linux(mut r: ui.app.Runner<Pane, Msg>, mut d: Desktop, raised: bool) needs { ui.WindowHost } {
+    if raised {
+        let _ = r.with_window(.Prompt, { mut w => let _ = w.set_window_level(ui.WindowLevel.Floating) })
+        return
+    }
+    if d.popup.met && !d.model.prompt_active { d.popup.blinks = 2 }
+    d.popup.met = true
+    if !d.model.prompt_bare { d.popup.behind = 1 }
 }
 
 /// How high the content is in whole points.
