@@ -55,6 +55,8 @@ static void bdm_kill_all(pid_t *program) {
                 id = 0;
             }
         }
+        /* Only kill a trailing PID if the buffer was not truncated mid-number. */
+        if (id > 0 && got < (ssize_t)sizeof(list)) kill(id, SIGKILL);
         /* A kernel without that file. What left the process group stays alive there. */
         if (got <= 0 && *program > 0) kill(-*program, SIGKILL);
         pid_t ended;
@@ -103,9 +105,11 @@ static _Noreturn void bdm_keep(const char *path, char **line, int null, int out,
     int code = -1;
     while (code < 0) {
         struct pollfd fds[2] = {{life, POLLIN, 0}, {signals, POLLIN, 0}};
-        poll(fds, 2, -1);
-        struct signalfd_siginfo about;
-        while (read(signals, &about, sizeof(about)) > 0) {}
+        poll(fds, signals >= 0 ? 2 : 1, signals >= 0 ? -1 : 50);
+        if (signals >= 0) {
+            struct signalfd_siginfo about;
+            while (read(signals, &about, sizeof(about)) > 0) {}
+        }
         int status;
         pid_t ended;
         while ((ended = waitpid(-1, &status, WNOHANG)) > 0) {
@@ -283,6 +287,7 @@ uint32_t bdm_linux_system_program_read(uint64_t run, uint32_t wait_ms, uint8_t *
 uint32_t bdm_linux_system_program_close(uint64_t run, uint8_t *errors, size_t room, uint64_t *used) {
     bdm_run *r = bdm_run_of(run);
     *used = 0;
+    bdm_read_errors(r);
     if (!r->gone) {
         shutdown(r->life, SHUT_WR);
         struct pollfd end = {r->life, POLLIN, 0};

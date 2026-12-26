@@ -19,6 +19,7 @@ FFI_ALLOWED_PKGS = {
     "ipc/win32",
     "power",
     "system/linux",
+    "system/linux/desktop",
     "system/win32",
     "transport/curl",
     "smoke/ffi",
@@ -53,6 +54,8 @@ def strip_blood_comments(text: str) -> str:
 
 def pkg_of(path: str) -> str:
     parts = path.split("/")
+    if len(parts) >= 4 and parts[0] == "system" and parts[1] == "linux" and parts[2] == "desktop":
+        return "system/linux/desktop"
     if len(parts) >= 3 and parts[1] in ("linux", "win32", "curl", "scripted", "core", "ffi", "ui"):
         return f"{parts[0]}/{parts[1]}"
     return parts[0]
@@ -81,8 +84,8 @@ def main() -> int:
         ext = os.path.splitext(path)[1].lower()
         raw = open(path, "rb").read()
 
-        # 1. Enforce LF line endings on all text/code files.
-        if ext in TEXT_EXTS and b"\r\n" in raw:
+        # 1. Enforce LF line endings on all text/code files (including extensionless Linux helper scripts).
+        if (ext in TEXT_EXTS or (ext == "" and path.startswith("tools/linux/"))) and b"\r\n" in raw:
             errors.append(f"CRLF line ending found in {path}")
 
         if path.startswith((".agents/", ".claude/")):

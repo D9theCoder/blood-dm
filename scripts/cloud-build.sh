@@ -27,6 +27,7 @@ warm_store() {
   # Any command that reads the code makes the folder. This is a cheap one.
   blood show --sig engine.VERSION > /dev/null 2>&1
   to="$(store_of "$(pwd -P)")" || return 0
+  compgen -G "$from/f*" > /dev/null || return 0
   rm -rf "$to"/f* && cp -a "$from"/f* "$to"/
 }
 

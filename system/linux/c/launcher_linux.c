@@ -51,7 +51,12 @@ static uint32_t bdm_detach(const uint8_t *path, size_t path_len, const uint8_t *
         if (wait_ms > 0) {
             signal(SIGCHLD, SIG_DFL);
             pid_t third = _Fork();
-            if (third < 0) _exit(1);
+            if (third < 0) {
+                int err = errno;
+                ssize_t told = write(failed[1], &err, sizeof(err));
+                (void)told;
+                _exit(1);
+            }
             if (third > 0) bdm_watch(third, ended[1]);
         }
         bdm_exec(program, line, home, null, null, null, failed[1]);

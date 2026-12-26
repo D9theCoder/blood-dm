@@ -702,9 +702,9 @@ void bdm_linux_desktop_tray_show(uint64_t tray, const uint8_t *tip, size_t len, 
     }
     new |= t->offers != offers;
     t->offers = offers;
+    if (!t->started) t->started = bdm_thread(&t->thread, bdm_tray_run, t) == 0;
     pthread_mutex_unlock(&t->lock);
     free(text);
-    if (!t->started) t->started = bdm_thread(&t->thread, bdm_tray_run, t) == 0;
     if (new) bdm_wake(t->wake);
 }
 
@@ -713,18 +713,21 @@ void bdm_linux_desktop_tray_say(uint64_t tray, const uint8_t *title, size_t titl
     bdm_tray *t = bdm_tray_of(tray);
     char *head = NULL;
     char *body = NULL;
-    if (t == NULL || !t->started) return;
+    if (t == NULL) return;
     if (bdm_text(title, title_len, &head) && bdm_text(text, text_len, &body) && dbus_validate_utf8(head, NULL) &&
         dbus_validate_utf8(body, NULL)) {
         pthread_mutex_lock(&t->lock);
-        char *old_head = t->title;
-        char *old_body = t->text;
-        t->title = head;
-        t->text = body;
+        int started = t->started;
+        if (started) {
+            char *old_head = t->title;
+            char *old_body = t->text;
+            t->title = head;
+            t->text = body;
+            head = old_head;
+            body = old_body;
+        }
         pthread_mutex_unlock(&t->lock);
-        head = old_head;
-        body = old_body;
-        bdm_wake(t->wake);
+        if (started) bdm_wake(t->wake);
     }
     free(head);
     free(body);
@@ -751,26 +754,30 @@ void bdm_linux_desktop_tray_ask(uint64_t tray, const uint8_t *title, size_t titl
                                 const uint8_t *yes, size_t yes_len) {
     bdm_tray *t = bdm_tray_of(tray);
     char *parts[3] = {NULL, NULL, NULL};
-    if (t == NULL || !t->started) return;
+    if (t == NULL) return;
     if (bdm_text(title, title_len, &parts[0]) && bdm_text(text, text_len, &parts[1]) &&
         (yes_len == 0 ? (parts[2] = calloc(1, 1)) != NULL : bdm_text(yes, yes_len, &parts[2])) &&
         dbus_validate_utf8(parts[0], NULL) && dbus_validate_utf8(parts[1], NULL) && dbus_validate_utf8(parts[2], NULL)) {
         pthread_mutex_lock(&t->lock);
-        bdm_question(t, parts[0], parts[1], parts[2]);
+        int started = t->started;
+        if (started) bdm_question(t, parts[0], parts[1], parts[2]);
         pthread_mutex_unlock(&t->lock);
-        bdm_wake(t->wake);
-        return;
+        if (started) {
+            bdm_wake(t->wake);
+            return;
+        }
     }
     for (int i = 0; i < 3; i++) free(parts[i]);
 }
 
 void bdm_linux_desktop_tray_unask(uint64_t tray) {
     bdm_tray *t = bdm_tray_of(tray);
-    if (t == NULL || !t->started) return;
+    if (t == NULL) return;
     pthread_mutex_lock(&t->lock);
-    bdm_question(t, NULL, NULL, NULL);
+    int started = t->started;
+    if (started) bdm_question(t, NULL, NULL, NULL);
     pthread_mutex_unlock(&t->lock);
-    bdm_wake(t->wake);
+    if (started) bdm_wake(t->wake);
 }
 
 uint32_t bdm_linux_desktop_tray_there(uint64_t tray) {

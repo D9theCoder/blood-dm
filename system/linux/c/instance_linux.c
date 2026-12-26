@@ -39,24 +39,24 @@ typedef struct {
 static bdm_instance *bdm_instance_of(uint64_t instance) { return (bdm_instance *)(uintptr_t)instance; }
 
 /* Whether only this user can change what is in the folder. */
-static int bdm_is_ours(const char *folder) {
+static int bdm_is_ours(const char *folder, int follow) {
     struct stat about;
-    return lstat(folder, &about) == 0 && S_ISDIR(about.st_mode) && about.st_uid == geteuid() &&
-           (about.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+    int ok = follow ? stat(folder, &about) == 0 : lstat(folder, &about) == 0;
+    return ok && S_ISDIR(about.st_mode) && about.st_uid == geteuid() && (about.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
 /* The folder for sockets of this user. Without the one of the login a private folder in /tmp has to do.
    `spare` is what the names in it need. */
 static int bdm_runtime(char *folder, size_t room, size_t spare) {
     const char *usual = getenv("XDG_RUNTIME_DIR");
-    if (usual != NULL && usual[0] == '/' && strlen(usual) + spare < room && bdm_is_ours(usual)) {
+    if (usual != NULL && usual[0] == '/' && strlen(usual) + spare < room && bdm_is_ours(usual, 1)) {
         strcpy(folder, usual);
         return 1;
     }
     int len = snprintf(folder, room, "/tmp/blood-dm-%u", (unsigned)geteuid());
     if (len < 0 || (size_t)len + spare >= room) return 0;
     /* Somebody else can have made it first, and then it does not count. */
-    return (mkdir(folder, 0700) == 0 || errno == EEXIST) && bdm_is_ours(folder);
+    return (mkdir(folder, 0700) == 0 || errno == EEXIST) && bdm_is_ours(folder, 0);
 }
 
 static int bdm_left(int64_t deadline) {

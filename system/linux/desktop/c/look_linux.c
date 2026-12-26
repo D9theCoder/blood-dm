@@ -404,6 +404,7 @@ uint32_t bdm_linux_desktop_is_minimized(const uint8_t *title, size_t len) {
     static xcb_connection_t *x;
     static xcb_window_t window;
     static xcb_window_t root;
+    static char *cached_title;
     pthread_mutex_lock(&lock);
     if (x != NULL && xcb_connection_has_error(x)) {
         xcb_disconnect(x);
@@ -414,7 +415,14 @@ uint32_t bdm_linux_desktop_is_minimized(const uint8_t *title, size_t len) {
         x = bdm_screen(&root);
     }
     char *text = NULL;
-    if (x != NULL && window == XCB_WINDOW_NONE && bdm_text(title, len, &text)) window = bdm_find(x, root, text);
+    if (bdm_text(title, len, &text)) {
+        if (cached_title == NULL || strcmp(cached_title, text) != 0) {
+            free(cached_title);
+            cached_title = strdup(text);
+            window = XCB_WINDOW_NONE;
+        }
+        if (x != NULL && window == XCB_WINDOW_NONE) window = bdm_find(x, root, text);
+    }
     free(text);
     uint32_t minimized = 0;
     if (window != XCB_WINDOW_NONE) {

@@ -107,7 +107,10 @@ uint32_t bdm_linux_vault_write(const uint8_t *path, size_t path_len, const uint8
 
     uint64_t mark = 0;
     char temp[40];
-    if (getrandom(&mark, sizeof(mark), 0) != (ssize_t)sizeof(mark)) code = EIO;
+    ssize_t rnd;
+    do rnd = getrandom(&mark, sizeof(mark), 0);
+    while (rnd < 0 && errno == EINTR);
+    if (rnd != (ssize_t)sizeof(mark)) code = EIO;
     snprintf(temp, sizeof(temp), ".%016llx.tmp", (unsigned long long)mark);
     /* O_EXCL: a file that somebody put there first would keep its own access rights. */
     int file = code == 0 ? openat(folder, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
