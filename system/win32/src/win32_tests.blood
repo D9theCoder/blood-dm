@@ -449,11 +449,6 @@ test "the mark has no name and password from the URLs" {
         assert std.sys.Fs.read_text("$path:Zone.Identifier")? ==
             "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=http://b.example\r\nHostUrl=https://a.example:8443/f?mail=x@y#z\r\n"
     }
-    let same: Vec<str> = ["", "https://a", "https://a/x@y", "https://a?x@y", "https://a#x@y", "https://a\\x@y", "about:x@y", "https://ä/日本"]
-    for url in same { assert w32_without_login(url) == url }
-    assert w32_without_login("https://u:p@w@a/x") == "https://a/x"
-    assert w32_without_login("https://ü:p@ä/x") == "https://ä/x"
-    assert w32_without_login("https://u:p@") == "https://"
 }
 
 // The key and IV of NIST SP 800-38A. The messages below are from OpenSSL.

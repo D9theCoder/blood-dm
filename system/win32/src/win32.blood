@@ -316,26 +316,13 @@ priv fn w32_sha256(path: str, stop: std.sync.Atomic<bool>) -> str needs { Native
 /// The text of the stream, where zone 3 is the internet.
 priv fn w32_zone(url: str, referrer: str) -> str {
     let text = "[ZoneTransfer]\r\nZoneId=3\r\n"
-    if w32_one_line(referrer) { text.push("ReferrerUrl=${w32_without_login(referrer)}\r\n") }
-    if w32_one_line(url) { text.push("HostUrl=${w32_without_login(url)}\r\n") }
+    if w32_one_line(referrer) { text.push("ReferrerUrl=${system.without_login(referrer)}\r\n") }
+    if w32_one_line(url) { text.push("HostUrl=${system.without_login(url)}\r\n") }
     text
 }
 
 /// A line break in a URL could add a second `ZoneId` line.
 priv fn w32_one_line(url: str) -> bool { !url.is_empty() && !url.contains("\r") && !url.contains("\n") && !url.contains("\0") }
-
-/// Cuts `user:password@` out of a URL.
-priv fn w32_without_login(url: str) -> str {
-    let from = (url.find("://") ?? return url.clone()) + 3
-    let host = from
-    for at in from..url.len() {
-        let b = url.byte(at)
-        // Browsers take a backslash for a slash.
-        if b == '/' || b == '\\' || b == '?' || b == '#' { break }
-        if b == '@' { host = at + 1 }
-    }
-    "${url[..from]}${url[host..]}"
-}
 
 priv fn w32_decrypt(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool needs { Native } {
     let len = data.len()

@@ -1,0 +1,300 @@
+namespace system.linux
+
+/// The C code locks what it shares, so calls may come from any thread; only `close` and `digest_close` must
+/// come last. Most calls answer 0 or an error number of Linux.
+pub shareable extern service Native {
+    /// `name` is the base of the names of the lock file and the socket. Answers 0 when Linux is out of resources.
+    fn open(name: [u8]) -> u64 = "bdm_linux_system_open";
+    fn claim(instance: u64) -> u32 = "bdm_linux_system_claim";
+    fn forward(instance: u64, message: [u8]) -> u32 = "bdm_linux_system_forward";
+    /// `text` needs room for `system.MAX_MESSAGE` bytes. Answers 0 when no message waits.
+    fn take(instance: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_linux_system_take";
+    fn close(instance: u64) -> () = "bdm_linux_system_close";
+
+    /// The home folder in the user database.
+    fn home(mut text: [u8], mut len: u64) -> u32 = "bdm_linux_system_home";
+    /// The file of this program.
+    fn own(mut text: [u8], mut len: u64) -> u32 = "bdm_linux_system_own";
+    /// What Linux says about an error number. Answers the length of the text, or 0 without one.
+    fn message(code: u32, mut text: [u8]) -> u64 = "bdm_linux_system_message";
+
+    fn digest_open(path: [u8], mut digest: u64) -> u32 = "bdm_linux_system_digest_open";
+    fn digest_step(digest: u64, mut got: u64) -> u32 = "bdm_linux_system_digest_step";
+    fn digest_finish(digest: u64, mut hash: [u8]) -> u32 = "bdm_linux_system_digest_finish";
+    fn digest_close(digest: u64) -> () = "bdm_linux_system_digest_close";
+
+    /// AES-128-CBC in place. `len` is the length without the padding.
+    fn decrypt(key: [u8], iv: [u8], mut data: [u8], mut len: u64) -> u32 = "bdm_linux_system_decrypt";
+
+    /// Sets the extended attributes of an existing file. An empty text takes the attribute away.
+    fn mark(path: [u8], url: [u8], referrer: [u8]) -> u32 = "bdm_linux_system_mark";
+
+    /// Answers 0 when it found a program with this name.
+    fn program_find(name: [u8], mut path: [u8], mut len: u64) -> u32 = "bdm_linux_system_program_find";
+    /// `args` holds one argument after the other, each with a NUL at its end.
+    fn program_start(path: [u8], args: [u8], mut run: u64) -> u32 = "bdm_linux_system_program_start";
+    /// Moves waiting output to `data`. Answers 0 when the program has ended and there is no more.
+    fn program_read(run: u64, wait_ms: u32, mut data: [u8], mut len: u64) -> u32 = "bdm_linux_system_program_read";
+    /// Ends the program and everything that it started. `errors` gets the end of stderr. Must come last.
+    fn program_close(run: u64, mut errors: [u8], mut len: u64) -> u32 = "bdm_linux_system_program_close";
+
+    /// `args` as for `program_start`.
+    fn launch(path: [u8], args: [u8]) -> u32 = "bdm_linux_system_launch";
+
+    fn say(text: [u8]) -> u32 = "bdm_linux_system_say";
+
+    fn test_attribute(path: [u8], name: [u8], mut text: [u8], mut len: u64) -> u32 = "bdm_linux_system_test_attribute";
+    /// Starts a program from a process that then dies. Answers the id of the last child of the program.
+    fn test_orphan(path: [u8], args: [u8]) -> u32 = "bdm_linux_system_test_orphan";
+    fn test_fds() -> u32 = "bdm_linux_system_test_fds";
+}
+
+priv const LNX_INSTANCE: str = "blood-dm-instance"
+/// The longest path that Linux takes.
+priv const LNX_MAX_PATH: u64 = 4096
+priv const LNX_SHA_BYTES: u64 = 32
+priv const LNX_READ_BYTES: u64 = 65_536
+
+priv const LNX_EPERM: u32 = 1
+priv const LNX_ENOENT: u32 = 2
+priv const LNX_EACCES: u32 = 13
+priv const LNX_ENOTDIR: u32 = 20
+priv const LNX_EISDIR: u32 = 21
+
+/// `Instance` over a locked file and a socket in `$XDG_RUNTIME_DIR`, both for the current user only.
+pub layer Instance: system.Instance needs { Native } {
+    let instance: u64 = lnx_open(LNX_INSTANCE)
+    defer lnx_close(instance)
+
+    fn claim() -> bool { Native.claim(instance) != 0 }
+    fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
+    fn received() -> Vec<str> { lnx_received(instance) }
+    fn show_window(_title: str) -> bool { false }
+    fn front(_title: str) -> u64 { 0 }
+    fn give_front(_title: str, _window: u64) -> bool { false }
+}
+
+/// `Folders` as freedesktop.org names them.
+pub layer Folders: system.Folders needs { Native, std.sys.Env, std.sys.Fs } {
+    fn downloads() -> Option<str> { lnx_downloads() }
+    fn local_app_data() -> Option<str> { lnx_base("XDG_DATA_HOME", ".local/share") }
+    fn program() -> Option<str> { (try std.path.parent(lnx_own()?)).ok() }
+}
+
+/// `Digest` over libcrypto.
+pub layer Digest: system.Digest needs { Native } {
+    fn sha256(path: str, stop: std.sync.Atomic<bool>) -> str fails { system.DigestError } { lnx_sha256(path, stop)? }
+}
+
+/// `WebMark` over the extended attributes of freedesktop.org. They tell where a file is from. No program on Linux
+/// warns because of them.
+pub layer WebMark: system.WebMark needs { Native } {
+    fn mark(path: str, url: str, referrer: str) -> bool { Native.mark(path, lnx_address(url), lnx_address(referrer)) == 0 }
+}
+
+/// `Cipher` over libcrypto.
+pub layer Cipher: system.Cipher needs { Native } {
+    fn decrypt_cbc(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool { lnx_decrypt(key, iv, mut data) }
+}
+
+/// `Program` over a process that watches the program and all that it starts.
+pub layer Program: system.Program needs { Native } {
+    fn find(name: str) -> Option<str> { lnx_program_find(name) }
+    fn start(path: str, args: Vec<str>) -> u64 fails { system.ProgramError } { lnx_program_start(path, args)? }
+    fn read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool { lnx_program_read(run, wait_ms, mut out) }
+    fn close(run: u64) -> system.Ran { lnx_program_close(run) }
+}
+
+/// `Launcher` over a process without a parent, in a session of its own.
+pub layer Launcher: system.Launcher needs { Native } {
+    fn start(path: str, args: Vec<str>) -> bool { lnx_args(args) is .Some(line) && Native.launch(path, line) == 0 }
+}
+
+/// `Terminal` over the standard output.
+pub layer Terminal: system.Terminal needs { Native } {
+    fn say(text: str) -> bool { Native.say("$text\n") != 0 }
+}
+
+priv fn lnx_message(code: u32) -> str needs { Native } {
+    let text = std.bytes.Bytes.zeroed(512)
+    let len = Native.message(code, mut text.slice_mut(0, 512))
+    text.truncate(len)
+    let said = std.bytes.Bytes.into_str_lossy(move text)
+    if said.is_empty() { "system error $code" } else { "$said (system error $code)" }
+}
+
+priv fn lnx_open(name: str) -> u64 needs { Native } { Native.open(name) }
+
+priv fn lnx_close(instance: u64) needs { Native } { Native.close(instance) }
+
+priv fn lnx_received(instance: u64) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    let text = std.bytes.Bytes.zeroed(system.MAX_MESSAGE)
+    // A bound, or a sender that never stops could keep the caller here.
+    while out.len() < system.MAX_WAITING {
+        let len: u64 = 0
+        if Native.take(instance, mut text.slice_mut(0, system.MAX_MESSAGE), mut len) == 0 { break }
+        out.push(std.text.from_utf8_lossy(text.view_of()[0..len]))
+    }
+    out
+}
+
+/// The file of this program.
+priv fn lnx_own() -> Option<str> needs { Native } {
+    let text = std.bytes.Bytes.zeroed(LNX_MAX_PATH)
+    let len: u64 = 0
+    if Native.own(mut text.slice_mut(0, LNX_MAX_PATH), mut len) != 0 { return .None }
+    text.truncate(len)
+    .Some(std.bytes.Bytes.into_str_lossy(move text))
+}
+
+priv fn lnx_home() -> Option<str> needs { Native, std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { return .Some(home) }
+    let text = std.bytes.Bytes.zeroed(LNX_MAX_PATH)
+    let len: u64 = 0
+    if Native.home(mut text.slice_mut(0, LNX_MAX_PATH), mut len) != 0 { return .None }
+    text.truncate(len)
+    .Some(std.bytes.Bytes.into_str_lossy(move text))
+}
+
+/// One of the base folders. freedesktop.org says that a relative one does not count.
+priv fn lnx_base(name: str, usual: str) -> Option<str> needs { Native, std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(dir) && dir.starts_with("/") { return .Some(dir) }
+    .Some(std.path.join(lnx_home()?, usual))
+}
+
+priv fn lnx_downloads() -> Option<str> needs { Native, std.sys.Env, std.sys.Fs } {
+    let home = lnx_home()?
+    let list = std.sys.Fs.read_text(std.path.join(lnx_base("XDG_CONFIG_HOME", ".config")?, "user-dirs.dirs")) ?? ""
+    let dir = lnx_user_dir(list, "XDG_DOWNLOAD_DIR", home) ?? std.path.join(home, "Downloads")
+    // A new user of a small system has none, and a download needs it.
+    let there = (std.sys.Fs.exists(dir) ?? true) || (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    .Some(if there { dir } else { home })
+}
+
+/// A folder from the text of `user-dirs.dirs`, which holds lines such as `XDG_DOWNLOAD_DIR="$HOME/Downloads"`. As
+/// `xdg-user-dir` reads it, the last line for a name counts, and nothing but `$HOME` stands for something else.
+priv fn lnx_user_dir(list: str, name: str, home: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in list.lines() {
+        let at = line.find("=") ?? continue
+        if line[..at].trim() != name { continue }
+        let value = line[at + 1..].trim()
+        if value.len() < 2 || !value.starts_with("\"") { continue }
+        let text = ""
+        let from: u64 = 1
+        if value[1..].starts_with("$$HOME") && (value.len() == 6 || value.byte(6) == '/' || value.byte(6) == '"') {
+            text = home.clone()
+            from = 6
+        }
+        text.push(lnx_quoted(value, from) ?? continue)
+        while text.len() > 1 && text.ends_with("/") { text = text[..text.len() - 1].clone() }
+        if text.starts_with("/") { found = .Some(text) }
+    }
+    found
+}
+
+/// The text from `from` to the next quote that has no backslash. `.None` without one.
+priv fn lnx_quoted(value: str, from: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    for i in from..value.len() {
+        let b = value.byte(i)
+        if b == '"' && !escaped { return .Some(std.bytes.Bytes.into_str_lossy(move out)) }
+        escaped = b == '\\' && !escaped
+        if !escaped { out.push_byte(b) }
+    }
+    .None
+}
+
+priv fn lnx_digest_error(code: u32, path: str) -> system.DigestError needs { Native } {
+    match code {
+        LNX_ENOENT | LNX_ENOTDIR => system.DigestError.NotFound { path: path.clone() }
+        LNX_EACCES | LNX_EPERM | LNX_EISDIR => system.DigestError.Denied { path: path.clone() }
+        _ => system.DigestError.Io { detail: "$path: ${lnx_message(code)}" }
+    }
+}
+
+priv fn lnx_sha256(path: str, stop: std.sync.Atomic<bool>) -> str needs { Native } fails { system.DigestError } {
+    if stop.load(.Acquire) { fail system.DigestError.Stopped }
+    let digest: u64 = 0
+    let opened = Native.digest_open(path, mut digest)
+    if opened != 0 { fail lnx_digest_error(opened, path) }
+    defer Native.digest_close(digest)
+    while true {
+        if stop.load(.Acquire) { fail system.DigestError.Stopped }
+        let got: u64 = 0
+        let code = Native.digest_step(digest, mut got)
+        if code != 0 { fail lnx_digest_error(code, path) }
+        if got == 0 { break }
+    }
+    let hash = std.bytes.Bytes.zeroed(LNX_SHA_BYTES)
+    let code = Native.digest_finish(digest, mut hash.slice_mut(0, LNX_SHA_BYTES))
+    if code != 0 { fail lnx_digest_error(code, path) }
+    std.enc.hex_str(hash.view_of())
+}
+
+/// An address without its name and password. Empty when it cannot be a line of text.
+priv fn lnx_address(url: str) -> str {
+    if url.contains("\r") || url.contains("\n") || url.contains("\0") { "" } else { system.without_login(url) }
+}
+
+priv fn lnx_decrypt(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool needs { Native } {
+    let all = data.len()
+    let len: u64 = 0
+    if Native.decrypt(key, iv, mut data.slice_mut(0, all), mut len) != 0 { return false }
+    data.truncate(len)
+    true
+}
+
+priv fn lnx_program_find(name: str) -> Option<str> needs { Native } {
+    // A name with a folder in it would leave the folders that are searched.
+    if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !plain { return .None }
+    }
+    let path = std.bytes.Bytes.zeroed(LNX_MAX_PATH)
+    let len: u64 = 0
+    if Native.program_find(name, mut path.slice_mut(0, LNX_MAX_PATH), mut len) != 0 { return .None }
+    path.truncate(len)
+    .Some(std.bytes.Bytes.into_str_lossy(move path))
+}
+
+/// The arguments as the C code wants them. `.None` when one of them has a NUL in it.
+priv fn lnx_args(args: Vec<str>) -> Option<str> {
+    let line = ""
+    for arg in args {
+        if arg.contains("\0") { return .None }
+        line.push(arg)
+        line.push("\0")
+    }
+    .Some(line)
+}
+
+priv fn lnx_program_start(path: str, args: Vec<str>) -> u64 needs { Native } fails { system.ProgramError } {
+    if !path.starts_with("/") { fail .NotStarted { detail: "not the full path of a program" } }
+    let .Some(line) = lnx_args(args) else { fail .NotStarted { detail: "a NUL in an argument" } }
+    let run: u64 = 0
+    let code = Native.program_start(path, line, mut run)
+    if code != 0 { fail .NotStarted { detail: lnx_message(code) } }
+    run
+}
+
+priv fn lnx_program_read(run: u64, wait_ms: u32, mut out: std.bytes.Bytes) -> bool needs { Native } {
+    let from = out.len()
+    out.resize(from + LNX_READ_BYTES, 0)
+    let got: u64 = 0
+    let more = Native.program_read(run, wait_ms, mut out.slice_mut(from, from + LNX_READ_BYTES), mut got)
+    out.truncate(from + got)
+    more != 0
+}
+
+priv fn lnx_program_close(run: u64) -> system.Ran needs { Native } {
+    let errors = std.bytes.Bytes.zeroed(system.MAX_ERRORS)
+    let len: u64 = 0
+    let code = Native.program_close(run, mut errors.slice_mut(0, system.MAX_ERRORS), mut len)
+    errors.truncate(len)
+    system.Ran { code, errors: std.bytes.Bytes.into_str_lossy(move errors) }
+}
