@@ -43,7 +43,7 @@ pub enum Urgency {
     Click
 }
 
-/// Work that takes too long for the loop of the queue: `ffmpeg.exe`, `yt-dlp.exe`, the hashes of files
+/// Work that takes too long for the loop of the queue: ffmpeg, yt-dlp, the hashes of files
 /// and archives.
 /// `job` is a number that the caller chooses. Each job ends with one `answer` or with `stop`.
 pub service Helper {

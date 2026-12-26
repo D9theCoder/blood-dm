@@ -68,7 +68,7 @@ test "a dialog takes the logo out of the hand" {
     let orders: Vec<queue.Order> = []
     on(mut m, .Hold(.Header), mut orders)
     play(mut m, mut orders, 60, 2.0)
-    on(mut m, .Offer("https://example.com/a.bin"), mut orders)
+    on(mut m, .Pasted("https://example.com/a.bin"), mut orders)
     assert m.dialog == .Add && m.eclipse.phase == .Idle && !m.eclipse.pressed
 }
 

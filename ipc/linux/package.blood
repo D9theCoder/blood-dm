@@ -1,0 +1,13 @@
+/// The `Vault` service over Linux system calls: files with access for the current user only.
+Package {
+    name: "ipc.linux"
+    // The access is what `http` inside `ipc` asks for.
+    deps: [Dep { name: "ipc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["bdm_linux_vault_*"]
+        linux: Link {
+            c_sources: ["c/vault_linux.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

@@ -87,7 +87,7 @@ test "Instance.Memory hands messages from a second process to the first" {
         for _ in 0..MAX_WAITING { assert Instance.forward("x") }
         assert !Instance.forward("x")
         assert Instance.received().len() == MAX_WAITING
-        assert !Instance.show_window("blood-dm")
+        assert !Instance.show_window("blood-dm") && Instance.front("blood-dm") == 0 && !Instance.give_front("blood-dm", 1)
     }
 }
 
@@ -195,4 +195,12 @@ test "the tray and the start with Windows in memory do what the test says" {
     assert std.sync.Mutex.into_inner(move face) == TrayFace { tip: "a", can_pause: true }
     let _ = std.sync.Mutex.into_inner(move events)
     let _ = std.sync.Mutex.into_inner(move state)
+}
+
+test "a URL without its name and password" {
+    let same: Vec<str> = ["", "https://a", "https://a/x@y", "https://a?x@y", "https://a#x@y", "https://a\\x@y", "about:x@y", "https://ä/日本"]
+    for url in same { assert without_login(url) == url }
+    assert without_login("https://u:p@w@a/x") == "https://a/x"
+    assert without_login("https://ü:p@ä/x") == "https://ä/x"
+    assert without_login("https://u:p@") == "https://"
 }

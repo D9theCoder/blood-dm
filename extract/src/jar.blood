@@ -3,6 +3,8 @@ namespace extract
 priv const JAR_NAME_BYTES: u64 = 16
 /// 2100-01-01. The file lives for seconds, but yt-dlp drops cookies that are over.
 priv const JAR_EXPIRY: u64 = 4_102_444_800
+/// `rw-------`, for Linux. On Windows, the rights of the folder count.
+priv const JAR_MODE: u32 = 0o600
 
 /// Deletes what a crash left in the folder of the cookie files. Call it before the first `look_up`.
 pub fn clear_jars(private_dir: str) needs { std.sys.Fs } {
@@ -25,7 +27,10 @@ priv fn jar_write(private_dir: str, page: str, cookies: str) -> Option<str> need
     let path = std.path.join(private_dir, "${std.text.from_utf8_lossy(name.view_of())}.txt")
     let written = try {
         std.sys.Fs.make_dir_all(private_dir)?
-        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        // The rights are there before the first byte is.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, JAR_MODE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
     }
     if written.is_ok() { return .Some(path) }
     // A part of it can be there.

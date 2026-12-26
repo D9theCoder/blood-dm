@@ -56,6 +56,8 @@ pub struct Track {
     pub height: u32 = 0
     pub frame_rate: f64 = 0.0
     pub codecs: str = ""
+    /// The container that the stream comes in, such as `mp4` or `webm`. Empty when nobody says.
+    pub ext: str = ""
     /// What the manifest marks for players without a choice of their own.
     pub is_default: bool = false
     /// For a video track: the group of audio tracks that belongs to it. For an audio or subtitle

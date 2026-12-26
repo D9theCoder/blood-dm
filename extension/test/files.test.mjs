@@ -178,7 +178,7 @@ test("the files that the app finds can be downloaded, and no other address", asy
 
   app.probes = [{ status: "empty", title: "", kind: "page", qualities: [], files: [], needs_tool: "", error: "" }];
   const empty = await requests.answer({ type: "qualities", tabId: 2, start: true });
-  assert.deepEqual(empty, { name: "Other", qualities: [], needsTool: "" });
+  assert.deepEqual(empty, { name: "Other", qualities: [], needsTool: "", picker: null });
 });
 
 test("the words are about files", () => {

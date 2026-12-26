@@ -15,12 +15,83 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_VERSION: "0.0.23"
 
 jobs:
+  release-linux:
+    name: Build Linux x64 Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}, Clang & the libraries
+        run: |
+          . scripts/cloud-config.sh
+          tools
+          blood --version
+
+      # The default store belongs to one clone, and every run makes a new clone. BLOOD_DB has to be outside the checkout.
+      - name: Choose the Blood workspace store
+        run: echo "BLOOD_DB=$HOME/.cache/blood/store" >> "$GITHUB_ENV"
+
+      - name: Cache Blood workspace store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood/store
+            ~/.cache/blood/v1/pkgs
+          key: blood-store-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h', 'blood-lint.json') }}
+          restore-keys: |
+            blood-store-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-store-linux-${{ env.BLOOD_VERSION }}-
+
+      - name: Run the Linux gate
+        run: |
+          . scripts/cloud-config.sh
+          packages
+          build
+          end_to_end
+
+      - name: Package, install, check & uninstall the archive
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          . scripts/cloud-config.sh
+          archive "$TAG"
+          mv "target/ci-dist/$TAG" target/release
+
+      # The Windows job publishes everything together.
+      - name: Hand the archive over
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            target/release/*.tar.gz
+            target/release/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 1
+
   release-windows:
-    name: Build & Publish Windows x64 Release
+    name: Build Windows x64 Release
     runs-on: windows-latest
+    permissions:
+      contents: read
     defaults:
       run:
         shell: pwsh
@@ -109,10 +180,17 @@ jobs:
           ffmpeg -version | Select-Object -First 1
           ffmpeg -hide_banner -encoders | Select-String -Pattern "libx265|libsvtav1"
 
+      # The default store belongs to one clone, and every run makes a new clone. BLOOD_DB has to be outside the checkout.
+      - name: Choose the Blood workspace store
+        run: |
+          "BLOOD_DB=$env:LOCALAPPDATA\blood\store" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Cache Blood workspace store
         uses: actions/cache@v4
         with:
-          path: .blood
+          path: |
+            ~/AppData/Local/blood/store
+            ~/AppData/Local/blood/cache/v1/pkgs
           key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h', 'blood-lint.json') }}
           restore-keys: |
             blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
@@ -141,25 +219,65 @@ jobs:
         run: |
           pwsh -File tools/test-installer.ps1 -Setup "dist/${{ steps.meta.outputs.tag }}/blood-dm-setup-x64.exe"
 
+      - name: Hand Windows release artifacts over
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/${{ steps.meta.outputs.tag }}/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [release-linux, release-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "The release tag must look like v0.4.0 or v0.4.0-beta.1, got '$tag'." >&2
+            exit 1
+          fi
+          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+      - name: Take Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-dist
+
+      - name: Take Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: linux-release
+
+      - name: Merge Linux archive & checksum
+        run: |
+          mv linux-release/*.tar.gz release-dist/
+          line="$(tr -d '\r\n' < linux-release/SHA256SUMS-linux.txt)"
+          printf '%s\n' "$line" >> release-dist/SHA256SUMS.txt
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $dir = "dist/$tag"
-          $assets = Get-ChildItem -File $dir | ForEach-Object FullName
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) {
+          tag="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$tag" > /dev/null 2>&1; then
             # The links to the latest release must not see it before its files are there.
-            gh release create $tag --draft --verify-tag --title "blood-dm $tag" --generate-notes
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          gh release upload $tag @assets --clobber
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # A draft can also be left from a run that failed here.
-          if ((gh release view $tag --json isDraft --jq .isDraft) -eq "true") {
-            $kind = if ("${{ steps.meta.outputs.prerelease }}" -eq "true") { "--prerelease" } else { "--latest" }
-            gh release edit $tag --draft=false $kind
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release create "$tag" --draft --verify-tag --title "blood-dm $tag" --generate-notes
+          fi
+          gh release upload "$tag" release-dist/* --clobber
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
+            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+              gh release edit "$tag" --draft=false --prerelease
+            else
+              gh release edit "$tag" --draft=false --latest
+            fi
+          fi

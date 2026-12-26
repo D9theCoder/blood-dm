@@ -312,7 +312,8 @@ test("a closed app is started for a page", async (t) => {
   const app = await fakeApp(t);
   browser.native = () => ({ port: app.port, token: app.token });
   await wake(browser).app.openPage({ url: WATCH });
-  assert.deepEqual(browser.nativeCalls.map(({ start }) => start), [true]);
+  // The app asks in its own small window, so the main one stays away.
+  assert.deepEqual(browser.nativeCalls.map(({ start, quiet }) => [start, quiet]), [[true, true]]);
 });
 
 test("words for a page", () => {
@@ -363,7 +364,7 @@ test("the button comes to tabs that were open before the extension, once", async
   browser.openTabs.set(4, { url: "https://a.test/" });
   await placeInOpenTabs(browser);
   await placeInOpenTabs(browser);
-  const placed = (tabId) => [["src/watcher.js", "MAIN"], ["src/overlay.js", "ISOLATED"]].map(([file, world]) => [{ tabId, allFrames: true }, [file], world]);
+  const placed = (tabId) => [["src/watcher.js", "MAIN"], ["src/keeper.js", "MAIN"], ["src/overlay.js", "ISOLATED"]].map(([file, world]) => [{ tabId, allFrames: true }, [file], world]);
   assert.deepEqual(browser.placed, [...placed(1), ...placed(4)]);
 });
 

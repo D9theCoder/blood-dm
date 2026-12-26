@@ -1,0 +1,17 @@
+/// The `system` services over the desktop of Linux: the icon near the clock, notifications, file managers, dialogs and
+/// our own window. A package of its own, because only the app needs D-Bus, X11 and Wayland, and the other programs
+/// also run on a PC without them.
+Package {
+    name: "system.linux.desktop"
+    deps: [Dep { name: "system" }, Dep { name: "system.linux", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bdm_linux_desktop_*"]
+        linux: Link {
+            // `icons_linux.c` is the icon of the programs, written by `tools/make-icons.py`.
+            c_sources: ["c/bus_linux.c", "c/icons_linux.c", "c/look_linux.c", "c/shell_linux.c", "c/tray_linux.c"]
+            // Each distribution has the second header folder of libdbus somewhere else. `tools/linux/blood-cc` adds it.
+            c_flags: ["-Wall", "-Wextra", "-Werror", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include"]
+            libs: ["dbus-1", "wayland-client", "xcb"]
+        }
+    }
+}

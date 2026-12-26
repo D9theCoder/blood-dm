@@ -24,7 +24,7 @@ These guidelines apply to every coding agent working in this repository.
    - External HTTP/HTTPS/HTTP2/HTTP3 transfers must go behind a typed Blood service (`needs` / `provide`) backed by `libcurl` (`curl_multi`) over isolated FFI.
    - Use Blood's `pkg/http` **only** for the local `127.0.0.1` IPC server (browser extension handoff) and local test/benchmark mocks.
 3. **Strict FFI and `std.Unsafe` isolation:**
-   - Restrict `ffi: Ffi { ... }`, `extern service`, and `std.Unsafe` strictly to small, dedicated platform packages (e.g., `transport.curl`, `disk.win32`, `power`, `ipc.win32`).
+   - Restrict `ffi: Ffi { ... }`, `extern service`, and `std.Unsafe` strictly to small, dedicated platform packages (e.g., `transport.curl`, `disk.win32`, `disk.linux`, `power`, `ipc.win32`, `ipc.linux`, `system.win32`, `system.linux`, `system.linux.desktop`).
    - Entry binary packages (`cli`, desktop `app`) may declare `allow_ffi: true` **only** on `Dep` lines referencing our own isolated platform packages and `ui`/`ui.app` so `main()` can `provide` their layers, while keeping zero `ffi:` blocks, zero `extern service`, and zero `std.Unsafe`. All core logic packages must stay completely without `allow_ffi`.
    - Keep all scheduling, state machines, UI logic, filename sanitization, and persistence in safe Blood with zero `std.Unsafe`.
    - Prefer a small C polling shim (`c_sources`) around `curl_multi` instead of re-entrant Blood `@c_fn` callbacks, using two `CURLM` pools (`CURLPIPE_NOTHING` primary, `CURLPIPE_MULTIPLEX` fallback) and `CURL_WRITEFUNC_PAUSE` for backpressure.
@@ -43,8 +43,8 @@ These guidelines apply to every coding agent working in this repository.
   - Use `--dev` (default `-O0`) for quick local/UI iteration; reserve `--release` (`-O3`) and full-workspace `blood test` for the single finish gate.
   - Avoid running two heavy native LLVM builds simultaneously across parallel worktrees/agents (pair pure/VM or JS/extension work against one native build).
 - **Build & cache trimming (SSD hygiene):**
-  - Keep `.blood/store-*` trimmed by running `blood cache prune --max-gb 1` after heavy builds/sprints.
-  - Do not leave stray `.exe` build outputs in the repo root (build into `target/` with `-o target/...` or remove temporary binaries after local tests), and prune `.blood/` inside retired worktrees.
+  - Blood keeps the store of each checkout outside it, in `%LOCALAPPDATA%\blood\cache\v1\ws\` (Linux: `~/.cache/blood/v1/ws/`). Keep it trimmed by running `blood cache prune --max-gb 1` after heavy builds/sprints.
+  - Do not leave stray `.exe` build outputs in the repo root (build into `target/` with `-o target/...` or remove temporary binaries after local tests), and delete the stores of retired worktrees: the file `origin` in each `v1\ws\<key>\` names its checkout. Removing the worktree does not free them.
 - **Finish gate (run once at the end of every task):**
   ```powershell
   blood check
@@ -52,6 +52,7 @@ These guidelines apply to every coding agent working in this repository.
   blood test
   ```
   Plus `blood build` for binary targets (relying on GitHub CI when avoiding duplicate local heavy builds if agreed with the user).
+  On Linux, `scripts/cloud-config.sh` has the same as `build`, without the tests that need Windows, and Windows CI runs those. It sets `BLOOD_CC` to `tools/linux/blood-cc`, without which nothing with a window links there (`tools/linux/setup.sh` installs the rest).
 - **Deterministic testing first:**
   - Abstract transport, clock, disk I/O, and external processes behind Blood `service` / `layer` definitions (`needs` / `provide`).
   - Test all scheduler algorithms (EWMA work-stealing, adaptive concurrency backoff, `If-Range` / `ETag` mismatch recovery, endgame tail hedging, crash recovery) deterministically using `std.tasks.Tasks.Deterministic`, `std.sys.MemFs`, and `pkg/verify` before testing against live networks.

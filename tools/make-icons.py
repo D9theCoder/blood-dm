@@ -4,6 +4,8 @@
   assets/blood-dm.ico               the icon in Windows sizes
   system/win32/c/blood-dm-icon.lib  the same icon as a resource file (.res), which the linker puts into the programs
   extension/icons/*.png             the icons of the browser extension
+  assets/linux/hicolor/             the icon for the menus of Linux, as an icon theme has it
+  system/linux/desktop/c/icons_linux.c  the same pictures for the tray and the window on Linux, which need no theme
 
 `package.blood` takes no .res file. The linker looks at the content, not at the name, so .lib works.
 """
@@ -18,6 +20,8 @@ from PIL import Image, ImageChops, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 EXTENSION = [16, 32, 48, 128]
+LINUX = [16, 22, 24, 32, 48, 64, 128, 256]
+LINUX_BUILT_IN = [16, 22, 24, 32, 48, 64]
 FINE = 16
 
 
@@ -112,10 +116,31 @@ def resource(kind, name, data):
     return out + bytes(-len(out) % 4)
 
 
+def built_in(sizes):
+    """The pictures as C, one number 0xAARRGGBB for each pixel."""
+    lines = ["/* Written by tools/make-icons.py. */", "", '#include "bus_linux.h"', ""]
+    for n in sizes:
+        data = mark(n).tobytes()
+        pixels = [f"0x{data[i + 3]:02x}{data[i]:02x}{data[i + 1]:02x}{data[i + 2]:02x}," for i in range(0, len(data), 4)]
+        lines.append(f"static const uint32_t bdm_icon_{n}[] = {{")
+        lines += ["    " + " ".join(pixels[at:at + 10]) for at in range(0, len(pixels), 10)]
+        lines += ["};", ""]
+    lines.append("const bdm_picture bdm_linux_desktop_icons[] = {")
+    lines += [f"    {{{n}, bdm_icon_{n}}}," for n in sizes]
+    lines += ["};", "const size_t bdm_linux_desktop_icon_count = sizeof(bdm_linux_desktop_icons) / sizeof(bdm_linux_desktop_icons[0]);", ""]
+    return "\n".join(lines)
+
+
 def main():
-    pictures = {n: png(mark(n)) for n in sorted({*WINDOWS, *EXTENSION})}
+    pictures = {n: png(mark(n)) for n in sorted({*WINDOWS, *EXTENSION, *LINUX})}
     for n in EXTENSION:
         (ROOT / "extension" / "icons" / f"{n}.png").write_bytes(pictures[n])
+
+    for n in LINUX:
+        folder = ROOT / "assets" / "linux" / "hicolor" / f"{n}x{n}" / "apps"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "blood-dm.png").write_bytes(pictures[n])
+    (ROOT / "system" / "linux" / "desktop" / "c" / "icons_linux.c").write_text(built_in(LINUX_BUILT_IN), encoding="utf-8", newline="\n")
 
     head = struct.pack("<HHH", 0, 1, len(WINDOWS))
     at = len(head) + 16 * len(WINDOWS)

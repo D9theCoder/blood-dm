@@ -11,7 +11,7 @@ function listeners(isFirefox) {
     globalThis.${isFirefox ? "browser" : "chrome"} = {
       storage: { local: storage, session: storage, onChanged: event("storage") },
       tabs: { onUpdated: event("tabs"), onRemoved: event("tabs"), query: async () => [] },
-      downloads: { onCreated: event("created"), ${isFirefox ? "" : 'onDeterminingFilename: event("determining")'} },
+      downloads: { onCreated: event("created"), onChanged: event("changed"), onErased: event("erased"), ${isFirefox ? "" : 'onDeterminingFilename: event("determining")'} },
       alarms: { onAlarm: event("alarm"), get: async () => null, create: async () => {}, clear: async () => {} },
       action: { setBadgeBackgroundColor() {}, setBadgeTextColor() {} },
       runtime: { onMessage: event("message"), onStartup: event("startup"), getURL: (path) => "${isFirefox ? "moz" : "chrome"}-extension://x/" + path },
@@ -29,6 +29,8 @@ test("each browser gets its own way to hold a download, at the start of the work
   const chromium = listeners(false);
   assert.ok(names(chromium).includes("determining") && !names(chromium).includes("created"));
   assert.ok(!JSON.stringify(chromium).includes("blocking"));
+  // A download can be complete long after this worker has stopped.
+  for (const name of ["changed", "erased"]) assert.ok(names(chromium).includes(name) && names(listeners(true)).includes(name));
   const firefox = listeners(true);
   assert.ok(names(firefox).includes("created") && !names(firefox).includes("determining"));
   assert.deepEqual(firefox.filter(([name]) => name === "received").map(([, more]) => more), [["responseHeaders"], ["blocking", "responseHeaders"]]);

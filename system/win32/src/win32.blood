@@ -11,6 +11,8 @@ pub shareable extern service Native {
     fn take(instance: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_take";
     fn close(instance: u64) -> () = "bdm_system_close";
     fn show_window(title: [u8]) -> u32 = "bdm_system_show_window";
+    fn front(title: [u8]) -> u64 = "bdm_system_front";
+    fn give_front(title: [u8], window: u64) -> u32 = "bdm_system_give_front";
     fn show_icon(title: [u8]) -> u32 = "bdm_system_show_icon";
     /// 1 only when it is certain that this process id belongs to the current user.
     fn same_user(pid: u32) -> u32 = "bdm_system_same_user";
@@ -75,6 +77,7 @@ pub shareable extern service Native {
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
     fn test_minimized(window: u64) -> u32 = "bdm_system_test_minimized";
     fn test_hide(window: u64) -> u32 = "bdm_system_test_hide";
+    fn test_shell_display_path(path: [u8], mut out: [u8], mut len: u64) -> u32 = "bdm_system_test_shell_display_path";
     /// 0 is a click on the icon, 1 a new taskbar, and 10 and more a choice in the menu.
     fn test_tray(tray: u64, what: u32) -> () = "bdm_system_test_tray";
     fn test_handles() -> u32 = "bdm_system_test_handles";
@@ -115,6 +118,8 @@ pub layer Instance: system.Instance needs { Native } {
     fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
     fn received() -> Vec<str> { w32_received(instance) }
     fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+    fn front(title: str) -> u64 { Native.front(title) }
+    fn give_front(title: str, window: u64) -> bool { Native.give_front(title, window) != 0 }
 }
 
 /// `Folders` over the Known Folder API.
@@ -155,6 +160,9 @@ pub layer Shell: system.Shell needs { Native } {
 pub layer Look: system.Look needs { Native } {
     fn reduced_motion() -> bool { Native.reduced_motion() != 0 }
     fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
+    fn is_minimized(_title: str) -> bool { false }
+    fn withdraw(_title: str) {}
+    fn has_layers() -> bool { false }
 }
 
 /// `Program` over `CreateProcessW` and a job object.
@@ -181,6 +189,9 @@ pub layer Tray: system.Tray needs { Native } {
         Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
     }
     fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
+    // Windows lets our windows come to the front, so nobody has to ask here.
+    fn ask(_title: str, _text: str, _yes: str) -> () {}
+    fn unask() -> () {}
     fn is_there() -> bool { Native.tray_there(tray) != 0 }
     fn event() -> Option<system.TrayEvent> { w32_tray_event(tray) }
 }
@@ -312,26 +323,13 @@ priv fn w32_sha256(path: str, stop: std.sync.Atomic<bool>) -> str needs { Native
 /// The text of the stream, where zone 3 is the internet.
 priv fn w32_zone(url: str, referrer: str) -> str {
     let text = "[ZoneTransfer]\r\nZoneId=3\r\n"
-    if w32_one_line(referrer) { text.push("ReferrerUrl=${w32_without_login(referrer)}\r\n") }
-    if w32_one_line(url) { text.push("HostUrl=${w32_without_login(url)}\r\n") }
+    if w32_one_line(referrer) { text.push("ReferrerUrl=${system.without_login(referrer)}\r\n") }
+    if w32_one_line(url) { text.push("HostUrl=${system.without_login(url)}\r\n") }
     text
 }
 
 /// A line break in a URL could add a second `ZoneId` line.
 priv fn w32_one_line(url: str) -> bool { !url.is_empty() && !url.contains("\r") && !url.contains("\n") && !url.contains("\0") }
-
-/// Cuts `user:password@` out of a URL.
-priv fn w32_without_login(url: str) -> str {
-    let from = (url.find("://") ?? return url.clone()) + 3
-    let host = from
-    for at in from..url.len() {
-        let b = url.byte(at)
-        // Browsers take a backslash for a slash.
-        if b == '/' || b == '\\' || b == '?' || b == '#' { break }
-        if b == '@' { host = at + 1 }
-    }
-    "${url[..from]}${url[host..]}"
-}
 
 priv fn w32_decrypt(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool needs { Native } {
     let len = data.len()

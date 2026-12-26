@@ -40,6 +40,8 @@ pub struct Film {
     priv look: bool
     /// A look at one address only, without the pages around it.
     priv strict: bool = false
+    /// With `strict`: a web page is the file.
+    priv page_is_file: bool = false
     priv urgency: Urgency = .Normal
     priv hunt: Hunt = Hunt {}
     priv workers: engine.ConcurrencyOptions
@@ -83,11 +85,12 @@ pub fn Film.look(id: u64, url: str, headers: Vec<engine.Header>, lane: u32) -> F
 }
 
 /// Finds out whether an address gives a file by itself, and never asks yt-dlp. A web page is offered as one that shows
-/// nothing.
-pub fn Film.check(id: u64, url: str, headers: Vec<engine.Header>, lane: u32) -> Film {
+/// nothing, but with `page` it is the file itself.
+pub fn Film.check(id: u64, url: str, headers: Vec<engine.Header>, lane: u32, page: bool) -> Film {
     let f = Film.new(Job { id, url: url.clone(), headers: headers.clone(), dir: "", plan: Plan {} }, engine.ConcurrencyOptions {}, lane)
     f.look = true
     f.strict = true
+    f.page_is_file = page
     f
 }
 
@@ -287,7 +290,7 @@ priv fn give_up(mut f: Film, now_ns: u64, move end: download.End) needs { transp
 
 priv fn ask_page(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if !Helper.has_yt_dlp() {
-        give_up(mut f, now_ns, .Failed { reason: "yt-dlp.exe is needed for this page and was not found" })
+        give_up(mut f, now_ns, .Failed { reason: "${kit.tool_file(.YtDlp)} is needed for this page and was not found" })
         return
     }
     f.stage = .Asking
@@ -412,7 +415,7 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
 priv fn on_other(mut f: Film, now_ns: u64, url: str, head: transport.Head)
     needs { transport.Transport, disk.Disk, Helper } {
     let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "").trim()
-    if f.strict && fetch_is_page(head) && !engine.is_text_name(f.job.url) {
+    if f.strict && !f.page_is_file && fetch_is_page(head) && !engine.is_text_name(f.job.url) {
         f.offer = .Some(.Page { title: "", links: [], no_yt_dlp: false, note: "" })
         return
     }
@@ -505,7 +508,7 @@ priv fn needs_ffmpeg(f: Film) -> bool { f.tracks.len() > 1 }
 
 priv fn start_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if needs_ffmpeg(f) && !Helper.has_ffmpeg() {
-        stop(mut f, .Failed { reason: "ffmpeg.exe is needed to join picture and sound and was not found" })
+        stop(mut f, .Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join picture and sound and was not found" })
         return
     }
     let counts: Vec<u64> = []
@@ -570,7 +573,7 @@ priv fn new_addresses(mut f: Film, now_ns: u64) -> bool needs { transport.Transp
 priv fn join(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if !Helper.has_ffmpeg() {
         if f.parts.len() == 1 { finish_raw(mut f) } else {
-            stop(mut f, .Failed { reason: "ffmpeg.exe is needed to join the parts and was not found" })
+            stop(mut f, .Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join the parts and was not found" })
         }
         return
     }
@@ -611,8 +614,17 @@ priv fn finish(mut f: Film, container: remux.Container) needs { transport.Transp
 /// Without ffmpeg, the only part becomes the film as it is.
 priv fn finish_raw(mut f: Film) needs { transport.Transport, disk.Disk, Helper } {
     let url = if f.tracks[0].segments.is_empty() { "" } else { f.tracks[0].segments[0].data.url.clone() }
-    let extension = if !f.tracks[0].inits.is_empty() { "mp4" } else { raw_extension(url) }
+    let from_track = known_raw_extension(f.tracks[0].ext)
+    let extension = if !from_track.is_empty() { from_track } else if !f.tracks[0].inits.is_empty() { "mp4" } else { raw_extension(url) }
     commit(mut f, f.parts[0].path.clone(), extension)
+}
+
+priv fn known_raw_extension(ext: str) -> str {
+    let lower = std.text.ascii_lower_str(ext.trim())
+    for known in ["mp4", "m4a", "webm", "aac", "mp3", "mkv", "mov", "ogg", "opus", "ts"] {
+        if lower == known { return known.clone() }
+    }
+    ""
 }
 
 priv fn raw_extension(url: str) -> str {

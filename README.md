@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner.png" alt="blood-dm — a fast, native download manager for Windows" width="100%">
+  <img src="docs/images/banner.png" alt="blood-dm — a fast, native download manager for Windows and Linux" width="100%">
 </p>
 
 <p align="center">
@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-crimson.svg" alt="License: MIT"></a>
 </p>
 
-A native, D3D12-rendered download manager for Windows 10/11 (x64), written in [Blood](https://github.com/anomalyco/blood). Paste a link or let your browser hand it over: it gets the most from your connection, resumes cleanly after a crash, and stays out of your way.
+A native, GPU-accelerated download manager for **Windows 10/11 (D3D12)** and **Linux (Vulkan, x64)**, written in [Blood](https://github.com/anomalyco/blood). Paste a link or let your browser hand it over: it gets the most from your connection, resumes cleanly after a crash, and stays out of your way.
 
 <p align="center">
   <img src="docs/images/main.png" alt="blood-dm main window showing an active download at 92 MB/s" width="100%">
@@ -16,20 +16,25 @@ A native, D3D12-rendered download manager for Windows 10/11 (x64), written in [B
 
 ## Install
 
-Requires 64-bit Windows 10/11 with an AVX2-capable CPU.
+### Windows (x64, AVX2)
 
-1. [Download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it.
+1. [Download the setup program](https://github.com/D9theCoder/blood-dm/releases/latest/download/blood-dm-setup-x64.exe) and run it (no admin rights needed).
 2. Add the browser extension once: [Chrome / Edge / Brave](docs/install.md#chrome-edge-and-brave) · [Firefox](docs/install.md#firefox)
 
-Portable build, SmartScreen info, updates and uninstalling: [install guide](docs/install.md).
+### Linux (x64, glibc 2.38+, Vulkan)
+
+1. Download `blood-dm-<version>-linux-x64.tar.gz` from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest) and extract it.
+2. Run `./install.sh` without `sudo`, then load the extension from `~/.local/lib/blood-dm/extension`.
+
+Portable builds, SmartScreen info, Linux details, updates and uninstalling: [install guide](docs/install.md).
 
 ## Highlights
 
-- **Adaptive scheduler:** starts without an extra round trip, balances connections by measured speed, and scales concurrency per host.
-- **Direct NTFS I/O:** `OVERLAPPED` writes into pre-sized sparse files — no temp chunks, no rebuild stall.
+- **Adaptive scheduler:** starts without an extra round trip, balances connections by measured speed, and scales concurrency per host over isolated `libcurl` (`HTTP/2` & `HTTP/3`).
+- **Zero-rebuild disk I/O:** `OVERLAPPED` / `pwrite` writes into pre-sized sparse files — no temp chunks, no 100% rebuild stall.
 - **Crash-safe resume:** `bsqlite` checkpoints and HTTP validators; restarts cleanly if the file changed.
-- **Native D3D12 UI:** GPU-accelerated window with tray, auto-start, single instance, battery-saver pause, and sleep prevention.
-- **Browser (MV3):** Chromium and Firefox extension with download interception, page-file discovery, live handoff, and video quality picker.
+- **Native GPU UI (`pkg/ui`):** D3D12 on Windows and Vulkan on Linux with tray, compact browser prompt window, auto-start, single instance, battery-saver pause, and sleep prevention.
+- **Browser (MV3):** Chromium and Firefox extension with interception for every file type (including page-made `blob:`/`data:`/`filesystem:` and browser-finished files), page-file discovery, live handoff, and a full Video & Sound format picker.
 - **Video:** non-DRM HLS/DASH, parallel segment fetching, lossless `ffmpeg` remuxing, and one-click setup for `ffmpeg` and `yt-dlp`.
 
 <details>
@@ -46,24 +51,43 @@ Portable build, SmartScreen info, updates and uninstalling: [install guide](docs
 [Full specification](PRODUCT.md) · [Install guide](docs/install.md) · [Architecture notes](DESIGN.md)
 
 <details>
-<summary><strong>Build from source</strong></summary>
+<summary><strong>Build from source (Windows & Linux)</strong></summary>
 
-**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.22`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
+### Windows
+
+**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.23`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
 
 ```powershell
 pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
 pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
-pwsh -File tools/setup-inno.ps1     # once, only to package a release
+pwsh -File tools/setup-inno.ps1     # once, only to package a release (pinned Inno Setup 6.7.4)
 . .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl
 blood pkg fetch                     # once per fresh clone
 
+python tools/check-guardrails.py
 blood check
 blood lint
 blood test                          # add --skip-tag slow to skip the slow build test
 node --test "extension/test/*.test.mjs"
 
 pwsh -File tools/install.ps1 -Build
-pwsh -File tools/package-release.ps1 -Version v0.1.0
+pwsh -File tools/package-release.ps1 -Version v0.7.0
+pwsh -File tools/test-installer.ps1 -Setup dist/v0.7.0/blood-dm-setup-x64.exe
+```
+
+### Linux (Debian / Ubuntu x64)
+
+`tools/linux/setup.sh` installs Clang 19, system libraries, and SHA-256-pinned `wgpu-native`. Install Blood `0.0.23` via `anomalyco/blood`'s `install.sh`.
+
+```bash
+tools/linux/setup.sh                        # once
+export BLOOD_CC="$PWD/tools/linux/blood-cc" # each session
+blood pkg fetch
+. scripts/cloud-config.sh
+build                                       # guardrails, extension tests, check, lint, Linux Blood tests
+end_to_end                                  # real CLI, browser host and window render check
+tools/linux/package.sh v0.7.0               # builds dist/v0.7.0/blood-dm-v0.7.0-linux-x64.tar.gz
+python3 tools/linux/test-install.py dist/v0.7.0/blood-dm-v0.7.0-linux-x64.tar.gz
 ```
 
 </details>

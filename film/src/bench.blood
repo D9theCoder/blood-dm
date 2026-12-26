@@ -252,7 +252,7 @@ pub fn hash_files(bench: std.sync.Mutex<Bench>, signals: Signals, end: std.sync.
 
 priv fn join_order(bench: std.sync.Mutex<Bench>, signals: Signals, order: remux.Order) -> Answer needs { system.Program, std.sys.Fs } {
     let .Some(ffmpeg) = ffmpeg_path(bench) else {
-        return .NotJoined { error: .Failed { detail: "ffmpeg.exe was not found" } }
+        return .NotJoined { error: .Failed { detail: "${kit.tool_file(.Ffmpeg)} was not found" } }
     }
     let named = order.clone()
     named.ffmpeg = ffmpeg
@@ -266,7 +266,7 @@ priv fn join_order(bench: std.sync.Mutex<Bench>, signals: Signals, order: remux.
 priv fn read_page(bench: std.sync.Mutex<Bench>, signals: Signals, url: str, headers: Vec<engine.Header>) -> Answer
     needs { system.Program, std.sys.Fs, std.sys.Random } {
     let .Some(program) = yt_dlp_path(bench) else {
-        return .NotFound { error: .Failed { detail: "yt-dlp.exe was not found" } }
+        return .NotFound { error: .Failed { detail: "${kit.tool_file(.YtDlp)} was not found" } }
     }
     let tools = bench.with({ mut j => j.tools.clone() })
     try {
