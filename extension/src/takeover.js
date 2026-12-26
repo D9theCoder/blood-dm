@@ -1,7 +1,8 @@
+import { madeAddress } from "./finished.js";
 import { headersFor } from "./headers.js";
 import { openMade } from "./made.js";
 import { pauses } from "./poll.js";
-import { describeAnswer, isFileAnswer, isFirefox, isForApp, isMade, isPageType, isWeb, plainName, realName, withoutFragment } from "./rules.js";
+import { describeAnswer, isFileAnswer, isFirefox, isForApp, isMade, isPageType, isWeb, parse, plainName, realName, withoutFragment } from "./rules.js";
 import { letsAppHave, readSettings } from "./settings.js";
 
 // Chromium goes on without this extension after 15 seconds.
@@ -15,7 +16,8 @@ const LEFT_FOR = 30_000;
 const LARGEST_MADE = 1024 * 1024 * 1024;
 /** After this time it is clear whether all bytes of a file from a page come soon enough. */
 const MEASURE_AFTER = 2000;
-const LONGEST_MADE_ADDRESS = 2000;
+/** The app said so before it had anything of the offer. After any other error it can have the file. */
+const NOT_OFFERED = new Set(["not_installed", "not_running", "not_started", "busy", "bad_address", "unknown"]);
 
 function isFileForApp(item, states = ["in_progress"]) {
   return states.includes(item.state) && !item.byExtensionId && isForApp(item.mime ?? "", [item.url, item.finalUrl || item.url]);
@@ -27,6 +29,9 @@ const sizeOf = ({ state, totalBytes, fileSize }) => [state === "complete" && fil
 /** Firefox reports a small file when it is already complete. */
 const FIREFOX_STATES = ["in_progress", "complete"];
 
+/** `rest`: what `Finished` needs when the browser has to load the file itself. Null when the app may not have it at all. */
+const newJob = () => ({ offered: null, handoff: null, dropped: null, isOver: false, page: "", file: null, rest: null });
+
 /** Moves downloads of the browser to the app. The browser gives a download up only when the app has it. */
 export class Takeover {
   #browser;
@@ -34,20 +39,22 @@ export class Takeover {
   #sniffer;
   #refresh;
   #sync;
+  #finished;
   #settings;
   /** By the id of the browser's download: the number of the handoff, or null before the app gave one. */
   #pending = new Map();
   /** The answers that Firefox holds, by request. */
   #held = new Map();
-  /** Addresses that the browser keeps, although it will report them once more as a download. */
+  /** Addresses that the browser keeps, although it will report them once more as a download: until when, and the job. */
   #left = new Map();
 
-  constructor(browser, app, sniffer, refresh, sync) {
+  constructor(browser, app, sniffer, refresh, sync, finished) {
     this.#browser = browser;
     this.#app = app;
     this.#sniffer = sniffer;
     this.#refresh = refresh;
     this.#sync = sync;
+    this.#finished = finished;
     // The decision must not wait, so the settings are always here.
     this.#settings = readSettings(browser);
     browser.storage.onChanged.addListener((_, area) => {
@@ -85,7 +92,11 @@ export class Takeover {
   /** What Firefox downloads without holding an answer, such as links with `download` and files that a page made. */
   async created(created) {
     if (this.#browser.downloads.onDeterminingFilename || !isFileForApp(created, FIREFOX_STATES) || this.#pending.has(created.id)) return;
-    if (this.#wasLeft(created.url)) return;
+    const left = this.#leftJob(created.url);
+    if (left) {
+      this.#letFinish(created.id, left);
+      return;
+    }
     this.#pending.set(created.id, null);
     try {
       // Firefox can report a download before its request, and before it knows the size.
@@ -104,7 +115,7 @@ export class Takeover {
 
   /** Never fails. Afterwards the item is gone, or the browser goes on with it. */
   async #take(item) {
-    const job = { handoff: null, isOver: false, page: "", file: null };
+    const job = newJob();
     const end = this.#browser.now() + HOLD;
     const isAlive = async () => !job.isOver && (await this.#isRunning(item.id));
     const work = async () => {
@@ -124,6 +135,8 @@ export class Takeover {
         return;
       }
       this.#drop(job);
+      // One that the app took, but that the browser cannot give up, could come twice.
+      if (!taken) this.#letFinish(item.id, job);
       await this.#resume(item.id);
       await this.#settled(item.id);
     } catch {
@@ -135,7 +148,7 @@ export class Takeover {
 
   async #takeAnswer(details) {
     const { url, requestId, tabId, originUrl, documentUrl } = details;
-    const job = { handoff: null, isOver: false, page: "", file: null };
+    const job = newJob();
     this.#held.set(requestId, job);
     let taken = false;
     try {
@@ -154,7 +167,7 @@ export class Takeover {
     void this.#sync.soon().catch(() => {});
     if (!taken) {
       this.#drop(job);
-      for (const address of new Set([url, (await this.#sniffer.chain(url)).first])) this.#left.set(withoutFragment(address), this.#browser.now() + LEFT_FOR);
+      for (const address of new Set([url, (await this.#sniffer.chain(url)).first])) this.#left.set(withoutFragment(address), { until: this.#browser.now() + LEFT_FOR, job });
       return {};
     }
     void this.#refresh.handedOver(job.page).catch(() => {});
@@ -174,24 +187,27 @@ export class Takeover {
     if (isMade(item.url)) return this.#offerMade(item, job);
     const [first, last] = await Promise.all([this.#sniffer.anyRequest(item.url), this.#sniffer.anyRequest(address)]);
     const known = last ?? first;
-    // Only the browser has the answer to a form. A worker of a site can answer without any request, and then only the size
-    // shows that the server gives the app the same file.
-    if (known ? known.method !== "GET" : sizeOf(item) === null) return null;
     if (await this.#isShownPage(item, address, known)) return null;
     // Behind a form, the address that it leads to can give the file by itself.
     const url = known?.isPosted ? address : item.url;
     const final = withoutFragment(address) === withoutFragment(url) ? "" : address;
     const { referrer } = item;
     const tabId = known?.tabId ?? -1;
+    const [settings, tab] = await Promise.all([this.#settings, tabId >= 0 ? this.#browser.tabs.get(tabId).catch(() => null) : null]);
+    const page = [tab?.url, referrer].find((one) => one && isWeb(one)) ?? "";
+    if (!letsAppHave(settings, sizeOf(item), [page, item.url, address])) return null;
+    // Without a type nobody knows whether the page of a tab is only saved, and then nobody looks at the answer again.
+    const isMaybePage = !item.mime && !known?.answer?.type && (await this.#isShown(item, address));
+    if (!isMaybePage) job.rest = { url, address, page, isNamed: Boolean(known?.answer?.name) };
+    // Only the browser has the answer to a form. A worker of a site can answer without any request, and then only the size
+    // shows that the server gives the app the same file.
+    if (known ? known.method !== "GET" : sizeOf(item) === null) return null;
     const headersOf = (request, of) => request?.headers ?? headersFor(this.#browser, of, tabId, referrer, item);
-    const [settings, tab, headers, finalHeaders] = await Promise.all([
-      this.#settings,
-      tabId >= 0 ? this.#browser.tabs.get(tabId).catch(() => null) : null,
+    const [headers, finalHeaders] = await Promise.all([
       headersOf(final ? first : last ?? first, url),
       final ? headersOf(last, final) : [],
     ]);
-    const page = [tab?.url, referrer].find((one) => one && isWeb(one)) ?? "";
-    if (!headers || !finalHeaders || !letsAppHave(settings, sizeOf(item), [page, item.url, address])) return null;
+    if (!headers || !finalHeaders) return null;
     job.page = page;
     const { mime = "" } = item;
     const name = plainName(item.filename ?? "");
@@ -211,14 +227,15 @@ export class Takeover {
   /** The same for a file that a page made itself. The app gets its bytes afterwards. */
   async #offerMade(item, job) {
     const file = await openMade(this.#browser, item.url, item.incognito);
+    const site = parse(item.url)?.origin ?? "";
+    const page = [file?.page, item.referrer, site].find((one) => one && isWeb(one)) ?? "";
+    if (!letsAppHave(await this.#settings, file?.size ?? sizeOf(item), [page, site])) return null;
+    job.rest = { url: madeAddress(item.url), address: "", page, isNamed: true };
     if (!file || file.size > LARGEST_MADE || (sizeOf(item) !== null && sizeOf(item) !== file.size)) return null;
-    const page = [file.page, item.referrer].find((one) => one && isWeb(one)) ?? "";
-    if (!letsAppHave(await this.#settings, file.size, [page])) return null;
     job.page = page;
     job.file = file;
     return {
-      // The address of a `data:` file is the file.
-      url: item.url.replace(/^(data:[^,]*,).*$/is, "$1").slice(0, LONGEST_MADE_ADDRESS),
+      url: madeAddress(item.url),
       page_url: page,
       file_name: plainName(item.filename ?? "") || null,
       headers: [],
@@ -232,14 +249,18 @@ export class Takeover {
 
   /** Whether somebody saves the page that a tab shows. That is no download of a file, and the server can give another page. */
   async #isShownPage(item, address, request) {
-    if (!isPageType(item.mime ?? "") || request?.answer?.isAttachment) return false;
+    return isPageType(item.mime ?? "") && !request?.answer?.isAttachment && this.#isShown(item, address);
+  }
+
+  async #isShown(item, address) {
     const shown = new Set((await this.#browser.tabs.query({})).map(({ url = "" }) => withoutFragment(url)));
     return [item.url, address].some((one) => shown.has(withoutFragment(one)));
   }
 
   /** Gives the offer to the app and waits for its word. A number that comes too late is taken back. */
   async #isTaken(offer, job, isAlive, onNumber = async () => {}) {
-    const id = await this.#app.handOff(offer);
+    job.offered = this.#app.handOff(offer);
+    const id = await job.offered;
     job.handoff = id;
     if (job.isOver) {
       this.#drop(job);
@@ -277,8 +298,23 @@ export class Takeover {
   /** The browser keeps the file, so the app must not have it too. */
   #drop(job) {
     job.isOver = true;
-    if (job.handoff !== null) void this.#app.dropHandoff(job.handoff).catch(() => {});
+    if (job.handoff !== null) job.dropped = this.#app.dropHandoff(job.handoff).then(() => true, () => false);
     job.handoff = null;
+  }
+
+  /** The browser loads this one. The app can still get the complete file. */
+  #letFinish(id, job) {
+    if (job.rest) this.#finished.follow(id, job.rest, this.#isFree(job));
+  }
+
+  /** Whether the app surely has nothing of this download. */
+  async #isFree(job) {
+    if (!job.offered) return true;
+    const error = await job.offered.then(() => null, (reason) => reason);
+    if (error) return NOT_OFFERED.has(error.reason);
+    // A number that came too late is given back right after it came.
+    await this.#browser.wait(0);
+    return (await job.dropped) === true;
   }
 
   /** Whether the browser still has the item. Firefox does not wait, so there it can be complete meanwhile. */
@@ -308,10 +344,12 @@ export class Takeover {
     if (now?.state === "in_progress" && now.paused) await downloads.resume(downloadId).catch(() => {});
   }
 
-  #wasLeft(address) {
+  #leftJob(address) {
     const now = this.#browser.now();
-    for (const [url, until] of this.#left) if (until <= now) this.#left.delete(url);
-    return this.#left.delete(withoutFragment(address));
+    for (const [url, { until }] of this.#left) if (until <= now) this.#left.delete(url);
+    const left = this.#left.get(withoutFragment(address));
+    this.#left.delete(withoutFragment(address));
+    return left?.job;
   }
 
   /** The browser can stop this worker in the middle of a handover. The paused download must not wait forever. */

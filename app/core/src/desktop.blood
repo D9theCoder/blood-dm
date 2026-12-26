@@ -175,6 +175,11 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
         system.Tray.say(title, text)
         d.model.completed.clear()
     }
+    if !d.model.kept.is_empty() {
+        let (title, text) = kept_words(d.model.kept)
+        system.Tray.say(title, text)
+        d.model.kept.clear()
+    }
     while system.Tray.event() is .Some(event) {
         match event {
             .Open => reveal(mut d)
@@ -249,7 +254,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             changed = true
         }
     }
-    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone, kept } = mail.with({ mut m => m.take_news() })
     for page in pages {
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
         changed = true
@@ -262,6 +267,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
         on(mut d.model, .InterceptGone(no), mut d.orders)
         changed = true
     }
+    for name in kept { d.model.kept.push(name.clone()) }
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)
         changed = true

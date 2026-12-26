@@ -1,5 +1,6 @@
 import { App } from "./src/app.js";
 import { browser } from "./src/browser.js";
+import { FINISHED_ALARM, Finished } from "./src/finished.js";
 import { placeInOpenTabs } from "./src/place.js";
 import { ALARM, Refresh } from "./src/refresh.js";
 import { Requests } from "./src/requests.js";
@@ -12,7 +13,8 @@ const app = new App(browser);
 const sniffer = new Sniffer(browser, app);
 const refresh = new Refresh(browser, app, sniffer);
 const sync = new Sync(browser, app);
-const takeover = new Takeover(browser, app, sniffer, refresh, sync);
+const finished = new Finished(browser, app);
+const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished);
 const requests = new Requests(browser, app, sniffer, refresh, sync);
 
 const watched = {
@@ -41,7 +43,10 @@ if (onDeterminingFilename) {
   webRequest.onHeadersReceived.addListener((details) => takeover.responded(details), pages, ["blocking", "responseHeaders"]);
   browser.downloads.onCreated.addListener((item) => void takeover.created(item));
 }
+browser.downloads.onChanged.addListener((change) => void finished.changed(change));
+browser.downloads.onErased.addListener((id) => void finished.erased(id));
 browser.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === FINISHED_ALARM) void finished.check();
   if (alarm.name === ALARM) void refresh.run().then(() => sync.soon());
 });
 

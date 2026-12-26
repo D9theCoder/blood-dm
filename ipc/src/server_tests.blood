@@ -129,6 +129,19 @@ priv fn test_post(path: str, port: u16, body: str) -> str {
     test_request("POST $path", lines, body)
 }
 
+/// With the lines of an origin.
+priv fn test_file(port: u16, origin: str, body: str) -> str {
+    let lines = "Host: 127.0.0.1:$port\r\n${test_auth()}${origin}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
+    test_request("POST /v1/files", lines, body)
+}
+
+/// A path that this system can have.
+priv fn test_path() -> str { if std.os.target() is .Windows { "C:\\Users\\u\\Downloads\\ä b.zip" } else { "/home/u/Downloads/ä b.zip" } }
+
+priv fn test_file_body() -> str {
+    "{\"path\":\"${test_path().replace("\\", "\\\\")}\",\"url\":\"https://a.example/get?once=1\",\"page_url\":\"https://a.example/\",\"file_name\":\"../b.zip\",\"mime\":\"application/zip\",\"size_bytes\":12}"
+}
+
 /// Sends `request`, the first `single` bytes one by one, and reads until the server closes.
 priv fn test_talk(port: u16, request: str, single: u64) -> str
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -210,6 +223,7 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
     let sized = "Content-Length: ${TEST_BODY.len()}\r\n"
     let get = "GET /v1/refreshes"
     let post = "POST /v1/downloads"
+    let own = "Origin: chrome-extension://$TEST_ID\r\n"
     let bad_headers = "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"headers\":[{\"name\":"
     let many = "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"headers\":["
     for i in 0..101 { many.push(if i == 0 { "{\"name\":\"A\",\"value\":\"b\"}" } else { ",{\"name\":\"A\",\"value\":\"b\"}" }) }
@@ -282,6 +296,22 @@ priv fn test_refusals(port: u16) -> Vec<TestCase> {
         test_case("content with a line break", "400", test_post("/v1/handoffs", port, "{\"url\":\"blob:a\\nb\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null,\"content_bytes\":1}")),
         test_case("content with a long address", "400", test_post("/v1/handoffs", port, "{\"url\":\"data:${"a".repeat(2050)}\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null,\"content_bytes\":1}")),
         test_case("too much content", "400", test_post("/v1/handoffs", port, "{\"url\":\"blob:a\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null,\"content_bytes\":${LARGEST_CONTENT + 1}}")),
+        test_case("file with a relative path", "400", test_file(port, own, "{\"path\":\"a.zip\",\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("file on another computer", "400", test_file(port, own, "{\"path\":\"//server/share/a.zip\",\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("file with a detour", "400", test_file(port, own, "{\"path\":\"/home/../etc/passwd\",\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("file without a path", "400", test_file(port, own, "{\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("file without a size", "400", test_file(port, own, "{\"path\":\"/home/u/a.zip\",\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":null}")),
+        test_case("file with a negative size", "400", test_file(port, own, "{\"path\":\"/home/u/a.zip\",\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":-1}")),
+        test_case("file with a file url", "400", test_file(port, own, "{\"path\":\"/home/u/a.zip\",\"url\":\"file:///home/u/a.zip\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("path that is no text", "400", test_file(port, own, "{\"path\":[\"/home/u/a.zip\"],\"url\":\"https://a.example/f\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
+        test_case("file without an origin", "403", test_post("/v1/files", port, test_file_body())),
+        test_case("file from a web page", "403", test_file(port, "Origin: https://evil.example\r\n", test_file_body())),
+        test_case("file from another extension", "403", test_file(port, "Origin: chrome-extension://zzz\r\n", test_file_body())),
+        test_case("file without token", "401", test_request("POST /v1/files", "$host$own$json$sized", TEST_BODY)),
+        test_case("file from another host", "421", test_request("POST /v1/files", "Host: evil.example\r\n$auth$own$json$sized", TEST_BODY)),
+        test_case("file as a form", "415", test_request("POST /v1/files", "$good${own}Content-Type: text/plain\r\n$sized", TEST_BODY)),
+        test_case("get on files", "405", test_request("GET /v1/files", "$good$own", "")),
+        test_case("path in an ordinary handoff has no meaning", "400", test_post("/v1/handoffs", port, "{\"url\":\"file:///a\",\"path\":\"/home/u/a.zip\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}")),
         test_case("bytes as json", "415", test_request("PUT /v1/handoffs/7/content/0", "$good$json$sized", TEST_BODY)),
         test_case("bytes without token", "401", test_request("PUT /v1/handoffs/7/content/0", "$host$sized", TEST_BODY)),
         test_case("bytes from a web page", "403", test_request("PUT /v1/handoffs/7/content/0", "${good}Origin: https://evil.example\r\n$sized", TEST_BODY)),
@@ -546,6 +576,45 @@ test "a browser download is taken over, asked about and dropped by its own numbe
             assert l.taken[1] == Takeover { url: "https://a.example/busy" } && l.added[0].background
         }
     }
+}
+
+test "a finished file of the browser arrives with its path, and an ordinary handoff never has one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestMemory, TestInbox } {
+        let stop = std.sync.Atomic.new(false)
+        let options = test_options()
+        let (listener, port) = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { serve(listener, port, options, stop)? }
+            let chromium = test_ask(port, test_file(port, "Origin: chrome-extension://$TEST_ID\r\n", test_file_body()))
+            let _ = test_ask(port, test_post("/v1/origins", port, "{\"origin\":\"$TEST_MOZ\"}"))
+            let firefox = test_ask(port, test_file(port, "Origin: $TEST_MOZ\r\n", test_file_body().replace("https://a.example/get?once=1", "blob:https://a.example/1")))
+            let sly = test_ask(port, test_post("/v1/handoffs", port, "{\"url\":\"https://a.example/f\",\"path\":\"/home/u/a.zip\",\"page_url\":\"\",\"file_name\":null,\"size_bytes\":1}"))
+            stop.store(true, .Release)
+            server.join()?
+            assert test_status(chromium) == "201" && chromium.ends_with("{\"id\":7}") && test_status(firefox) == "201"
+            let want = Takeover {
+                url: "https://a.example/get?once=1", page_url: "https://a.example/", file_name: .Some(engine.sanitize_filename("../b.zip"))
+                mime: "application/zip", size_bytes: .Some(12), path: test_path()
+            }
+            let l = TestProbe.log()
+            assert l.taken[0] == want && l.taken[1].url == "blob:https://a.example/1" && l.taken[1].path == test_path()
+            assert test_status(sly) == "400" || l.taken[2].path.is_empty()
+        }
+    }
+}
+
+test "only a full path without detours on this PC can be a finished file" {
+    for path in ["/home/u/a.zip", "/home/u/Downloads/a b: ä?.zip", "/tmp/a", "/home/u/snap/firefox/common/Downloads/a.zip", "/home/u/..a", "/running/a"] { assert gate_is_path(path, false) }
+    for path in [
+        "", "a", "/", "a/b", "./a", "~/a", "/a/", "//a", "/a//b", "/a/./b", "/a/../b", "/a/..", "/a\nb", "/a\u{0}b", "/a\u{7F}", "/run/user/1000/doc/5f/a.zip"
+        "/proc/self/fd/3", "/dev/null", "/sys/a", "C:\\a", "/${"a".repeat(4_095)}"
+    ] { if gate_is_path(path, false) { std.test.assert_eq("linux", path, "refused") } }
+    for path in ["C:\\a.zip", "d:\\Users\\u\\Downloads\\a b (1).zip", "C:\\a\\.config", "C:\\a\\console.zip", "C:\\a\\com10.txt", "C:\\a\\ä.zip"] { assert gate_is_path(path, true) }
+    for path in [
+        "", "C:", "C:\\", "C:a", "a.zip", "\\a", "\\\\server\\share\\a", "\\\\?\\C:\\a", "\\\\.\\C:\\a", "//server/a", "C:/a", "C:\\a/b", "C:\\a\\..\\b", "C:\\.\\a", "C:\\a\\\\b", "C:\\a\\"
+        "C:\\a:stream", "C:\\a.zip:x:$$DATA", "C:\\a.", "C:\\a ", "C:\\b \\a", "C:\\NUL", "C:\\a\\nul.zip", "C:\\a\\Com1", "C:\\a\\lpt9.txt", "C:\\a\\con .txt", "1:\\a", "é:\\a", "/home/a", "C:\\a\tb"
+    ] { if gate_is_path(path, true) { std.test.assert_eq("windows", path, "refused") } }
 }
 
 test "the bytes of a file that a page made arrive as they are" {

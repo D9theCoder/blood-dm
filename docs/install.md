@@ -38,6 +38,10 @@ You need Firefox 121 or later.
 
 Firefox removes the extension when it closes, so do these steps again after each start.
 
+### Downloads that only the browser can load
+
+blood-dm cannot load some downloads again, such as the answer to a form that you sent or a link that works once. Your browser loads those by itself, so they are no faster and cannot be resumed by blood-dm. When such a file is complete, blood-dm moves it into its own folder and lists it, and the entry in the browser goes away. With "Ask before downloading files from the browser" turned on, a window asks first, and **Leave in Browser** keeps the file where it is. If blood-dm is closed or cannot move the file, it also stays in the browser. If your browser asks whether to keep a file that could harm your PC, answer there first.
+
 ## Linux
 
 You need an x86-64 PC with glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or later), a graphics driver with Vulkan, and libcurl 7.85 or newer.
@@ -52,6 +56,7 @@ What differs from Windows:
 - **Icon near the clock:** GNOME shows none without the extension AppIndicator. blood-dm then quits when you close its window.
 - **Download prompt:** it stays on top on X11, on GNOME, and on KDE, Sway, Hyprland and other desktops with Wayland layers. On Wayland layers you click into it once before you type. Elsewhere it is a normal window, and a notification asks too when it opens behind others.
 - **Flatpak browsers** cannot start programs on your PC until you allow it. `install.sh` prints the command. The Flatpaks of Zen and Floorp cannot reach blood-dm.
+- **Files that only the browser can load** (after a sent form, or from a link that works once) are moved into the folder of blood-dm when they are complete. A Snap or Flatpak browser can keep them where blood-dm cannot read them. Then they stay in the browser.
 - **Snap browsers:** Firefox asks you once. Chromium as a Snap cannot reach blood-dm, so use another package.
 - **Moving the prompt:** on Wayland layers it has no title bar, so it stays in the middle of the screen.
 - **Text on GNOME** can look a little soft when the screen is scaled to 125 % or 150 %, because blood-dm runs through XWayland there.

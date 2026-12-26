@@ -1,0 +1,254 @@
+namespace app.core
+
+/// Files that only the browser could load. It has them complete, and the app moves them into its own folder. Until such a file
+/// is there, it belongs to the browser: whatever goes wrong, it stays where it is, and the browser hears `Refused`.
+/// `MOVE_CHUNK`: the bytes of one turn on the way to another drive.
+priv const MOVE_CHUNK: u64 = 4 * 1024 * 1024
+/// So many bytes at a time have to be safe, because the last flush would otherwise hold up the other downloads.
+priv const MOVE_FLUSH: u64 = 64 * 1024 * 1024
+/// How long a refusal can be one of a program that looks at the new file, such as a virus scanner.
+priv const LOCKED_NS: u64 = 5_000_000_000
+/// The setting with the path of a copy that is not whole. A crash leaves it behind.
+priv const HALF_MOVED: str = "half_moved"
+
+/// A file of the browser on its way.
+priv struct Move {
+    /// With the full path of the folder.
+    what: queue.Addition
+    /// The name that the window showed. A file that keeps it can stay in its folder as it is.
+    same_name: bool
+    /// The user chose this, so a failure needs a word.
+    asked: bool
+    /// Since when it waits for others.
+    since_ns: u64
+    /// The copy on another drive.
+    copy: Option<Copying> = .None
+    /// The copy is whole and in the list. Only the file of the browser has to go.
+    listed: Option<i64> = .None
+}
+
+priv struct Copying {
+    path: str
+    file: u64
+    got: u64 = 0
+    source: std.sys.Stat
+}
+
+priv fn on_the_way(w: Worker) -> bool { w.handed.any({ h => h.go.is_some() }) }
+
+priv fn copying(w: Worker) -> bool { w.handed.any({ h => h.go is .Some(go) && go.copy.is_some() }) }
+
+/// `.None`: this is not a file that the app may move. A link could lead anywhere, and the app's own files are no downloads.
+priv fn file_of_browser(w: Worker, what: ipc.Takeover) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.lstat(what.path)).ok()?
+    if stat.kind != .File || what.size_bytes != .Some(stat.len) { return .None }
+    let real = (try std.sys.Fs.resolve(what.path)).ok()?
+    let data = (try std.sys.Fs.resolve(w.places.data)).ok()?
+    if std.path.is_under_in(std.path.host_flavor(), real, data) { .None } else { .Some(stat) }
+}
+
+/// Nothing is left to load, so the only question is whether the file comes here, and where.
+priv fn begin_file(mut w: Worker, mail: std.sync.Mutex<Mailbox>, i: u64) needs { queue.Services } {
+    w.handed[i].looking = false
+    let path = w.handed[i].what.path.clone()
+    let twice = w.handed.count({ h => h.what.path == path }) > 1
+    if twice || file_of_browser(w, w.handed[i].what).is_none() {
+        end_move(mut w, mail, i, .None)
+        return
+    }
+    if w.confirm {
+        w.handed[i].open = true
+        let arrival = arrival_of_file(w.handed[i])
+        mail.with({ mut m => m.show_arrival(arrival) })
+    } else { start_move(mut w, i, "", "", false) }
+}
+
+priv fn arrival_of_file(h: Handed) -> Arrival {
+    let name = browser_name(h.what)
+    if name.is_empty() { name = std.path.file_name_in(std.path.host_flavor(), h.what.path) ?? "" }
+    // The address of a file that a page made says nothing to a person.
+    let url = if engine.parse_origin(h.what.url).is_some() { h.what.url.clone() } else { h.what.page_url.clone() }
+    Arrival { no: h.no, url, name: engine.sanitize_filename(name), size: h.what.size_bytes, here: true }
+}
+
+/// Empty: the name that the browser knows, and the folder in the settings.
+priv fn start_move(mut w: Worker, i: u64, name: str, dir: str, asked: bool) needs { std.sys.Fs } {
+    let known = arrival_of_file(w.handed[i]).name
+    let what = handed_addition(w.handed[i], if name.is_empty() { known.clone() } else { name.clone() }, place(dir, w.folder))
+    what.own_folder = !same_folder(what.dir, place("", w.folder))
+    w.handed[i].go = .Some(Move { same_name: name.is_empty() || name == known, what, asked, since_ns: w.now })
+}
+
+/// Goes on with every file. Only one is copied at a time. Returns whether the list of downloads changed.
+priv fn moves_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let changes = w.q.changes()
+    for i in 0..w.handed.len() {
+        if w.handed[i].go.is_none() { continue }
+        let stepped = try move_step(mut w, mut s, mail, i)
+        if stepped is .Err(e) {
+            // The list takes no more now. A file that is not in it stays in the browser.
+            if w.handed[i].go is .Some(go) && go.listed.is_none() {
+                drop_copy(mut w, mut s, i)
+                end_move(mut w, mail, i, .None)
+            }
+            fail e
+        }
+    }
+    w.q.changes() != changes
+}
+
+priv fn move_step(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64) needs { queue.Services } fails { bsqlite.Error } {
+    let go = w.handed[i].go.clone() ?? return
+    let path = w.handed[i].what.path.clone()
+    let late = w.now.saturating_sub(go.since_ns) >= LOCKED_NS
+    if go.listed is .Some(id) {
+        if (try disk.Disk.remove(path)).is_ok() || !((try std.sys.Fs.exists(path)).ok() ?? true) {
+            end_move(mut w, mail, i, .Some(id))
+        } else if late {
+            // Two of them would be one too many, and the browser does not let go of its own.
+            undo_move(mut w, mut s, i)?
+            end_move(mut w, mail, i, .None)
+        }
+        return
+    }
+    let stat = file_of_browser(w, w.handed[i].what) ?? {
+        drop_copy(mut w, mut s, i)
+        end_move(mut w, mail, i, .None)
+        return
+    }
+    if go.copy is .Some(copy) {
+        copy_step(mut w, mut s, mail, i, copy, stat)?
+        return
+    }
+    let dir = w.q.folder_for(go.what)
+    let real = (try std.sys.Fs.resolve(dir)).ok() ?? dir.clone()
+    let from = (try std.sys.Fs.resolve(std.path.parent_in(std.path.host_flavor(), path) ?? "")).ok() ?? ""
+    if go.same_name && same_folder(real, from) {
+        let id = w.q.adopt_file(mut s, go.what, path)?
+        end_move(mut w, mail, i, .Some(id))
+        return
+    }
+    let there = (try std.sys.Fs.stat(real)).ok()
+    if there is .Some(folder) {
+        if folder.dev == stat.dev && !w.apart {
+            if w.q.add_file(mut s, go.what, path)? is .Some(id) {
+                end_move(mut w, mail, i, .Some(id))
+                return
+            }
+        } else if copying(w) {
+            // Its time has not begun yet.
+            w.handed[i].go = .Some(Move { since_ns: w.now, ..go })
+            return
+        } else if disk.Disk.free_space(real) is .Some(free) && free < stat.len {
+            late = true
+        } else if begin_copy(mut w, mut s, i, real, stat)? { return }
+    }
+    if late { end_move(mut w, mail, i, .None) }
+}
+
+/// `false`: another program has the file, or the folder takes no new one.
+priv fn begin_copy(mut w: Worker, mut s: store.Store, i: u64, dir: str, stat: std.sys.Stat) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let go = w.handed[i].go.clone() ?? return false
+    if read_piece(w.handed[i].what.path, stat, 0, 1).is_none() { return false }
+    let path = std.path.join(dir, "${w.handed[i].no}$UNFINISHED")
+    s.set_setting(HALF_MOVED, path)?
+    let .Ok(file) = try disk.Disk.open(path) else { return false }
+    w.handed[i].go = .Some(Move { copy: .Some(Copying { path, file, source: stat }), ..go })
+    true
+}
+
+priv fn copy_step(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64, copy: Copying, stat: std.sys.Stat)
+    needs { queue.Services } fails { bsqlite.Error } {
+    let go = w.handed[i].go.clone() ?? return
+    let size = copy.source.len
+    let got = copy.got
+    let written = same_file(copy.source, stat) && (got == size || copy_piece(w.handed[i].what.path, copy, mut got))
+    if written && got < size {
+        w.handed[i].go = .Some(Move { copy: .Some(Copying { got, ..copy.clone() }), ..go })
+        return
+    }
+    if written && (try disk.Disk.flush(copy.file)).is_ok() {
+        disk.Disk.close(copy.file)
+        // Closed twice is no harm.
+        if w.q.add_file(mut s, go.what, copy.path)? is .Some(id) {
+            w.handed[i].go = .Some(Move { copy: .None, listed: .Some(id), since_ns: w.now, ..go })
+            s.set_setting(HALF_MOVED, "")?
+            return
+        }
+    }
+    drop_copy(mut w, mut s, i)
+    end_move(mut w, mail, i, .None)
+}
+
+priv fn copy_piece(path: str, copy: Copying, mut got: u64) -> bool needs { queue.Services } {
+    let data = read_piece(path, copy.source, got, MOVE_CHUNK) ?? return false
+    if data.is_empty() || (try disk.Disk.write(copy.file, got, data.view_of())).is_err() { return false }
+    let before = got / MOVE_FLUSH
+    got += data.len()
+    got / MOVE_FLUSH == before || (try disk.Disk.flush(copy.file)).is_ok()
+}
+
+/// `.None`: the file is not the same any more, or another program has it.
+priv fn read_piece(path: str, source: std.sys.Stat, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let read = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !same_file(std.sys.Fs.stat_fd(fd)?, source) { return .None }
+        while data.len() < len {
+            let more = std.sys.Fs.read_at(fd, at + data.len(), len - data.len(), mut data)?
+            if more == 0 { break }
+        }
+    }
+    if read.is_ok() { .Some(data) } else { .None }
+}
+
+priv fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.file_id() == b.file_id() && a.len == b.len && a.modified == b.modified }
+
+/// `.None`: the file stays in the browser.
+priv fn end_move(mut w: Worker, mail: std.sync.Mutex<Mailbox>, i: u64, id: Option<i64>) {
+    let no = w.handed[i].no
+    let name = if id.is_none() && w.handed[i].go is .Some(go) && go.asked { go.what.name.clone() ?? "" } else { "" }
+    w.handed[i].go = .None
+    w.handed[i].id = id
+    end_handoff(mut w, i)
+    mail.with({ mut m =>
+        if id.is_some() { m.settle_handoff(no) } else { m.refuse_handoff(no) }
+        if !name.is_empty() { m.tell_kept(name) }
+    })
+}
+
+/// Takes away what the app has of a file that still is in the browser.
+priv fn undo_move(mut w: Worker, mut s: store.Store, i: u64) needs { queue.Services } fails { bsqlite.Error } {
+    drop_copy(mut w, mut s, i)
+    if w.handed[i].go is .Some(go) && go.listed is .Some(id) { w.q.order(mut s, w.now, .Remove { id, delete_file: true })? }
+    w.handed[i].go = .None
+}
+
+priv fn drop_copy(mut w: Worker, mut s: store.Store, i: u64) needs { queue.Services } {
+    let go = w.handed[i].go.clone() ?? return
+    let copy = go.copy.clone() ?? return
+    disk.Disk.close(copy.file)
+    let gone = (try disk.Disk.remove(copy.path)).is_ok()
+    // The next start tries it again.
+    if gone { let _ = (try s.set_setting(HALF_MOVED, "")).is_ok() }
+    w.handed[i].go = .Some(Move { copy: .None, ..go })
+}
+
+/// The app ends. What takes no time still happens, and the browser keeps the others.
+priv fn end_moves(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) needs { queue.Services } fails { bsqlite.Error } {
+    for i in 0..w.handed.len() {
+        if w.handed[i].go is .Some(go) && go.copy.is_none() { move_step(mut w, mut s, mail, i)? }
+        if w.handed[i].go.is_none() { continue }
+        undo_move(mut w, mut s, i)?
+        end_move(mut w, mail, i, .None)
+    }
+}
+
+/// The copy of an app that broke down in the middle. The browser still has the file.
+priv fn forget_half(mut s: store.Store) needs { queue.Services } fails { bsqlite.Error } {
+    let path = s.get_setting(HALF_MOVED)? ?? ""
+    if path.is_empty() { return }
+    if path.ends_with(UNFINISHED) && (try disk.Disk.remove(path)).is_err() && ((try std.sys.Fs.exists(path)).ok() ?? false) { return }
+    s.set_setting(HALF_MOVED, "")?
+}

@@ -209,6 +209,8 @@ test "a completed download is told once, and only when the user wants that" {
     assert m.completed == ["b.zip", "tiny.txt"]
     assert completed_words(["b.zip"]) == ("Download completed", "b.zip")
     assert completed_words(["a", "b"]) == ("2 downloads completed", "a, b") && completed_words(["a", "b", "c", "d", "e"]).1 == "a, b, c and 2 more"
+    assert kept_words(["b.zip"]) == ("File stays in your browser", "blood-dm could not move b.zip. Nothing is lost.")
+    assert kept_words(["a", "b", "c", "d"]) == ("4 files stay in your browser", "blood-dm could not move a, b, c and 1 more. Nothing is lost.")
 
     let d = Desktop { model: move m }
     assert turn_with(mut d, true, [], false).said == "2 downloads completed: b.zip, tiny.txt" && d.model.completed.is_empty()

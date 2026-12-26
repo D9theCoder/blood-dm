@@ -1,0 +1,350 @@
+namespace app.core
+
+/// What the browser says about a finished file.
+priv fn finished(path: str, size: u64) -> ipc.Takeover {
+    let name = path[(path.rfind("/") ?? 0) + 1..].clone()
+    ipc.Takeover { url: "https://site.example/get?once=1", page_url: "https://site.example/", file_name: .Some(name), mime: "application/zip", size_bytes: .Some(size), path: path.clone() }
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "nothing" }
+
+priv fn no_question(mail: std.sync.Mutex<Mailbox>) { put(mail, .Setting { key: "confirm_browser", value: "off" }) }
+
+test "a finished file of the browser is asked about, moved and listed, and only then the app has it" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/own", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        for name in ["a", "b", "c"] { std.sys.write_text("/web/$name.zip", "$name$name")? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let a = hand_over(mail, finished("/web/a.zip", 2))
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, a) == .Some(.Waiting)
+        assert news(mail).arrivals == [Arrival { no: a, url: "https://site.example/get?once=1", name: "a.zip", size: .Some(2), here: true }]
+        // The window is open, and still the browser has the file.
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, a) == .Some(.Waiting) && text_of("/web/a.zip") == "aa" && items(w).is_empty()
+        decide_as(mail, a, .Start, "/own", "mine.zip")
+        assert way_of(mail, a) == .Some(.Waiting)
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, a) == .Some(.Taken) && names_in("/web") == ["b.zip", "c.zip"] && text_of("/own/mine.zip") == "aa"
+        let item = items(w)[0].clone()
+        assert item.status == .Complete && item.name == "mine.zip" && item.dir == "/own" && item.size == .Some(2) && item.page_url == "https://site.example/"
+        // The browser cannot have it back.
+        assert grant(mut w, mut s, mail, .DropHandoff { no: a })? == .Refused && text_of("/own/mine.zip") == "aa"
+
+        // Cancel leaves it in the browser, and nobody has to hear about it.
+        let b = hand_over(mail, finished("/web/b.zip", 2))
+        turns(mut w, mut s, mail, bells, 3)
+        assert news(mail).arrivals.len() == 1
+        decide_as(mail, b, .Cancel, "/own", "b.zip")
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, b) == .Some(.Refused) && text_of("/web/b.zip") == "bb" && news(mail).kept.is_empty() && items(w).len() == 1
+
+        // Nothing is left to load later, so this moves it too.
+        let c = hand_over(mail, finished("/web/c.zip", 2))
+        turns(mut w, mut s, mail, bells, 3)
+        assert news(mail).arrivals.len() == 1
+        decide_as(mail, c, .Later, "", "")
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, c) == .Some(.Taken) && text_of("/dl/c.zip") == "cc" && items(w)[1].status == .Complete
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "without the question a finished file moves at once, by the rules for names and folders" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        no_question(mail)
+        // The same name twice gets a number, and an empty file is one too.
+        for text in ["one", ""] {
+            std.sys.write_text("/web/a.zip", text)?
+            let no = hand_over(mail, finished("/web/a.zip", text.len()))
+            turns(mut w, mut s, mail, bells, 3)
+            assert way_of(mail, no) == .Some(.Taken) && news(mail).arrivals.is_empty()
+        }
+        assert text_of("/dl/a.zip") == "one" && text_of("/dl/a (1).zip") == "" && names_in("/web").is_empty()
+
+        // The browser had to give a number to a name that is free here, and the type knows an ending.
+        std.sys.write_text("/web/export (3)", "x")?
+        let what = finished("/web/export (3)", 1)
+        what.file_name = .Some("export")
+        what.url = "blob:https://site.example/5f"
+        what.mime = "application/json"
+        let named = hand_over(mail, what)
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, named) == .Some(.Taken) && text_of("/dl/export.json") == "x"
+
+        // Each kind has a folder of its own.
+        put(mail, .Setting { key: "auto_sort_folders", value: "on" })
+        std.sys.write_text("/web/song.mp3", "la")?
+        let sorted = hand_over(mail, finished("/web/song.mp3", 2))
+        turns(mut w, mut s, mail, bells, 3)
+        let last = items(w)[3].clone()
+        assert way_of(mail, sorted) == .Some(.Taken) && last.dir.starts_with("/dl/") && text_of("${last.dir}/song.mp3") == "la"
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a file that the browser saved into the right folder stays there and is only listed" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/dl/a.zip", "old")?
+        std.sys.write_text("/dl/a (1).zip", "new")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let what = finished("/dl/a (1).zip", 3)
+        what.file_name = .Some("a.zip")
+        let a = hand_over(mail, what)
+        turns(mut w, mut s, mail, bells, 3)
+        assert news(mail).arrivals[0].name == "a.zip"
+        decide_as(mail, a, .Start, "/dl/", "a.zip")
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, a) == .Some(.Taken) && names_in("/dl") == ["a (1).zip", "a.zip"] && text_of("/dl/a (1).zip") == "new" && text_of("/dl/a.zip") == "old"
+        assert items(w).len() == 1 && items(w)[0].name == "a (1).zip" && items(w)[0].dir == "/dl"
+
+        // Another name is a wish.
+        std.sys.write_text("/dl/b.zip", "b")?
+        let b = hand_over(mail, finished("/dl/b.zip", 1))
+        turns(mut w, mut s, mail, bells, 3)
+        let _ = news(mail)
+        decide_as(mail, b, .Start, "", "mine.zip")
+        turns(mut w, mut s, mail, bells, 3)
+        assert way_of(mail, b) == .Some(.Taken) && names_in("/dl") == ["a (1).zip", "a.zip", "mine.zip"]
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a file that is missing, a link, a folder, another one or the app's own is refused without a question" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data/incoming", "/web/folder"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/web/a.zip", "abc")?
+        std.sys.write_text("/data/secret", "abc")?
+        std.sys.Fs.symlink("/web/a.zip", "/web/link")?
+        std.sys.Fs.symlink("/data", "/web/data")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for (path, size) in [("/web/gone.zip", 3u64), ("/web/a.zip", 4), ("/web/a.zip", 0), ("/web/folder", 0), ("/web/link", 3), ("/data/secret", 3), ("/web/data/secret", 3), ("/data/incoming/x", 0)] {
+            let no = hand_over(mail, finished(path, size))
+            turns(mut w, mut s, mail, bells, 2)
+            std.test.assert_eq(path, way_of(mail, no), .Some(ipc.HandoffState.Refused))
+            let heard = news(mail)
+            assert heard.arrivals.is_empty() && heard.kept.is_empty()
+        }
+        assert text_of("/web/a.zip") == "abc" && text_of("/data/secret") == "abc" && items(w).is_empty() && names_in("/dl").is_empty()
+
+        // The same file twice is one question.
+        let first = hand_over(mail, finished("/web/a.zip", 3))
+        let second = hand_over(mail, finished("/web/a.zip", 3))
+        turns(mut w, mut s, mail, bells, 2)
+        assert news(mail).arrivals.len() == 1 && way_of(mail, first) == .Some(.Waiting) && way_of(mail, second) == .Some(.Refused)
+        // It changes while the window asks, so it is not the file that the user saw.
+        std.sys.write_text("/web/a.zip", "other")?
+        decide_as(mail, first, .Start, "", "a.zip")
+        turns(mut w, mut s, mail, bells, 2)
+        assert way_of(mail, first) == .Some(.Refused) && text_of("/web/a.zip") == "other" && news(mail).kept == ["a.zip"] && items(w).is_empty()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a folder that takes nothing leaves the file in the browser after some seconds, and the user hears it" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/web/a.zip", "abc")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for comes_back in [false, true] {
+            let no = hand_over(mail, finished("/web/a.zip", 3))
+            turns(mut w, mut s, mail, bells, 2)
+            let _ = news(mail)
+            decide_as(mail, no, .Start, "/gone", "")
+            turns(mut w, mut s, mail, bells, 2)
+            assert way_of(mail, no) == .Some(.Waiting) && on_the_way(w)
+            if comes_back { std.sys.Fs.make_dir_all("/gone")? } else { w.now += LOCKED_NS }
+            let _ = moves_turn(mut w, mut s, mail)?
+            assert !on_the_way(w)
+            if comes_back {
+                assert way_of(mail, no) == .Some(.Taken) && text_of("/gone/a.zip") == "abc" && names_in("/web").is_empty()
+            } else {
+                assert way_of(mail, no) == .Some(.Refused) && text_of("/web/a.zip") == "abc" && news(mail).kept == ["a.zip"] && names_in("/dl").is_empty()
+            }
+        }
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "to another drive the file is copied in pieces, and the browser's goes last" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        let size = 2 * MOVE_CHUNK + 5
+        let whole = "0123456789abcdef".repeat(size / 16 + 1)[..size].clone()
+        std.sys.write_text("/web/a.zip", whole)?
+        std.sys.write_text("/web/b.zip", "")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        w.apart = true
+        no_question(mail)
+        let a = hand_over(mail, finished("/web/a.zip", size))
+        let b = hand_over(mail, finished("/web/b.zip", 0))
+        turns(mut w, mut s, mail, bells, 2)
+        assert copying(w) && names_in("/dl") == ["$a$UNFINISHED"] && way_of(mail, a) == .Some(.Waiting) && items(w).is_empty()
+        assert PowerLog.held() == 1 && s.get_setting(HALF_MOVED)? == .Some("/dl/$a$UNFINISHED") && text_of("/web/b.zip") == ""
+        turns(mut w, mut s, mail, bells, 12)
+        assert way_of(mail, a) == .Some(.Taken) && way_of(mail, b) == .Some(.Taken) && !on_the_way(w) && PowerLog.held() == 0
+        assert names_in("/web").is_empty() && names_in("/dl") == ["a.zip", "b.zip"] && text_of("/dl/a.zip") == whole
+        assert items(w).len() == 2 && items(w)[0].size == .Some(size) && s.get_setting(HALF_MOVED)? == .Some("")
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "a copy that ends early leaves nothing here and everything in the browser" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        let size = 3 * MOVE_CHUNK
+        let whole = "0123456789abcdef".repeat(size / 16)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        for how in ["changed", "gone", "dropped", "end", "crash"] {
+            std.sys.write_text("/web/a.zip", whole)?
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            defer close_mail(move mail)
+            let w = worker_open(mail, mut s, test_places())?
+            w.apart = true
+            no_question(mail)
+            let a = hand_over(mail, finished("/web/a.zip", size))
+            turns(mut w, mut s, mail, bells, 2)
+            assert copying(w) && names_in("/dl").len() == 1
+            if how == "changed" { std.sys.write_text("/web/a.zip", "short")? }
+            if how == "gone" { std.sys.Fs.remove("/web/a.zip")? }
+            if how == "dropped" { assert grant(mut w, mut s, mail, .DropHandoff { no: a })? is .Done { .. } }
+            if how == "crash" {
+                let next = std.sync.Mutex.new(Mailbox.new())
+                defer close_mail(move next)
+                let again = worker_open(next, mut s, test_places())?
+                assert names_in("/dl").is_empty() && s.get_setting(HALF_MOVED)? == .Some("") && items(again).is_empty()
+                worker_end(mut again, mut s, next, bells)?
+                continue
+            }
+            if how != "end" { turns(mut w, mut s, mail, bells, 2) }
+            if how == "changed" || how == "gone" { assert way_of(mail, a) == .Some(.Refused) }
+            worker_end(mut w, mut s, mail, bells)?
+            std.test.assert_eq(how, names_in("/dl").len(), 0)
+            assert items(w).is_empty() && s.get_setting(HALF_MOVED)? == .Some("")
+            let left = text_of("/web/a.zip")
+            assert how == "gone" || (if how == "changed" { left == "short" } else { left == whole })
+        }
+    }
+}
+
+test "a file that the browser does not let go of is taken out of the list again, so nobody has two" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/web/a.zip", "abc")?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        w.apart = true
+        no_question(mail)
+        let a = hand_over(mail, finished("/web/a.zip", 3))
+        turns(mut w, mut s, mail, bells, 1)
+        for _ in 0..9 { if items(w).is_empty() { let _ = moves_turn(mut w, mut s, mail)? } }
+        assert text_of("/dl/a.zip") == "abc" && text_of("/web/a.zip") == "abc" && way_of(mail, a) == .Some(.Waiting)
+        // Nothing can delete a full folder like a file, just as nothing can delete a file that another program holds.
+        std.sys.Fs.remove("/web/a.zip")?
+        std.sys.Fs.make_dir_all("/web/a.zip/held")?
+        assert !moves_turn(mut w, mut s, mail)? && way_of(mail, a) == .Some(.Waiting)
+        w.now += LOCKED_NS
+        assert moves_turn(mut w, mut s, mail)? && way_of(mail, a) == .Some(.Refused) && !on_the_way(w)
+        assert items(w).is_empty() && names_in("/dl").is_empty() && names_in("/web") == ["a.zip"]
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "at the end of the app a decision still counts, and an open question leaves the file in the browser" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+        for name in ["a", "b", "c"] { std.sys.write_text("/web/$name.zip", name)? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let a = hand_over(mail, finished("/web/a.zip", 1))
+        let b = hand_over(mail, finished("/web/b.zip", 1))
+        let c = hand_over(mail, finished("/web/c.zip", 1))
+        turns(mut w, mut s, mail, bells, 2)
+        assert news(mail).arrivals.len() == 3 && way_of(mail, b) == .Some(.Waiting)
+        // Somebody took this one out of the list of the browser, so its question goes.
+        assert grant(mut w, mut s, mail, .DropHandoff { no: c })? is .Done { .. }
+        assert news(mail).gone == [c] && way_of(mail, c).is_none()
+        decide_as(mail, a, .Start, "", "a.zip")
+        worker_end(mut w, mut s, mail, bells)?
+        assert names_in("/dl") == ["a.zip"] && names_in("/web") == ["b.zip", "c.zip"] && items(w).len() == 1
+    }
+}
+
+test "the numbers of two starts of the app are never the same" {
+    let mail = Mailbox.new()
+    mail.count_from(1_000)
+    assert mail.take_over(finished("/web/a.zip", 1)) == 1_000 && mail.take_over(finished("/web/b.zip", 1)) == 1_001 && mail.handoff(1).is_none()
+    mail.count_from(5)
+    assert mail.take_over(finished("/web/c.zip", 1)) == 1_002
+    let _ = mail.close()
+    let _ = mail.take_news()
+    close_mail(std.sync.Mutex.new(move mail))
+}

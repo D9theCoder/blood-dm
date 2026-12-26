@@ -40,6 +40,8 @@ priv struct Worker {
     handed: Vec<Handed> = []
     /// Ask the user before a download of the browser starts.
     confirm: bool = true
+    /// Take every folder for one on another drive. Only tests can say so, because their files know no drives.
+    apart: bool = false
     /// Of the last call.
     called_ns: Option<u64> = .None
 }
@@ -97,7 +99,7 @@ priv fn work_on(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, sto
     let w = worker_open(mail, mut s, places)?
     while !stop.load(.Acquire) {
         worker_turn(mut w, mut s, mail, bells)
-        w.rested = w.q.idle()
+        w.rested = w.q.idle() && !on_the_way(w)
         if w.rested {
             shifts_end(shifts)
             let _ = await_ring(bells, .Worker, REST_NS)
@@ -125,6 +127,7 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     })
     let w = Worker { q: move q, places: places.clone(), folder, battery, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
     adopt_contents(mut w, mut s)?
+    forget_half(mut s)?
     w
 }
 
@@ -145,8 +148,13 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
         .Ok(added) => if added { changed = true }
         .Err(e) => failure = .Some("$e")
     }
-    if w.q.busy() != w.awake {
-        w.awake = w.q.busy()
+    match try moves_turn(mut w, mut s, mail) {
+        .Ok(listed) => if listed { changed = true }
+        .Err(e) => failure = .Some("$e")
+    }
+    let busy = w.q.busy() || copying(w)
+    if busy != w.awake {
+        w.awake = busy
         if w.awake { power.Power.hold() } else { power.Power.release() }
     }
     if power.Power.suspending() {
@@ -169,7 +177,8 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
 
 /// How long the transport may sleep. The CPU has rest while nobody asks.
 priv fn step_ms(w: Worker) -> u64 {
-    let quick = w.q.asking() || w.handed.any({ h => h.looking }) || (w.called_ns is .Some(at) && w.now.saturating_sub(at) < QUICK_NS)
+    if copying(w) { return 0 }
+    let quick = w.q.asking() || on_the_way(w) || w.handed.any({ h => h.looking }) || (w.called_ns is .Some(at) && w.now.saturating_sub(at) < QUICK_NS)
     if quick { QUICK_STEP_MS } else { STEP_MS }
 }
 
@@ -178,11 +187,13 @@ priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailb
     needs { queue.Services, power.Power } fails { bsqlite.Error } {
     let last = mail.with({ mut m => m.close() })
     let _ = carry_out(mut w, mut s, mail, bells, last)
+    let moved = try end_moves(mut w, mut s, mail)
     let kept = try keep_undecided(mut w, mut s, mail)
     let ended = try w.q.shutdown(mut s)
     if w.awake { power.Power.release() }
     w.awake = false
     publish(mut w, mail)
+    moved?
     kept?
     ended?
 }
@@ -223,7 +234,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
         }
         if trouble is .Some(e) { failure = .Some("$e") }
     }
-    for d in work.decisions { if (try carry_decision(mut w, mut s, d)) is .Err(e) { failure = .Some("$e") } }
+    for d in work.decisions { if (try carry_decision(mut w, mut s, mail, d)) is .Err(e) { failure = .Some("$e") } }
     for c in work.calls {
         let done = try grant(mut w, mut s, mail, c.wish)
         if done is .Err(e) { failure = .Some("$e") }
