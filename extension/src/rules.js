@@ -98,15 +98,18 @@ const NAME_PARAMETERS = new Set(["filename", "file_name", "file", "fname", "down
 const NO_NAMES = /^(f|json|response|api|data)\.(txt|bin|json)$/i;
 const SCRIPT_TYPE = /json|javascript|^text\/(plain|css|xml)$|^application\/(xml|x-protobuf|grpc)/;
 const LONGEST_NAME = 255;
-/** The endings that a browser puts in the place of the real one, because the server called the file by a common type. */
+/**
+ * The endings that a browser puts in the place of the real one, because the server called the file by a common type.
+ * Firefox on Linux takes the first one that the system lists for a type, and for JavaScript that is `es`.
+ */
 const ENDINGS_OF_BROWSER = new Map(Object.entries({
   "text/plain": ["txt"],
   "text/html": ["html", "htm"],
   "text/xml": ["xml"],
   "application/xml": ["xml"],
   "application/json": ["json"],
-  "text/javascript": ["js"],
-  "application/javascript": ["js"],
+  "text/javascript": ["js", "es"],
+  "application/javascript": ["js", "es"],
   "text/css": ["css"],
 }));
 /** Programs that send a file. Their own ending says nothing about it. */
