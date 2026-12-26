@@ -12,7 +12,7 @@ pub shareable extern service NativeDns {
     fn alive() -> u32 = "bdm_dns_alive";
 }
 
-/// The DNS of Windows, on worker threads. An answer, also an empty one, is known for 60 seconds;
+/// The DNS of the system, on worker threads. An answer, also an empty one, is known for 60 seconds;
 /// then `addresses` gives `.None` until the next `lookup`. Provide it together with `NativeDns`.
 pub layer Dns: transport.Resolver needs { NativeDns } {
     let ctx: u64 = dns_open()

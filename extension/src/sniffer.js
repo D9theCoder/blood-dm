@@ -2,6 +2,7 @@ import {
   belongsToPage,
   classify,
   classifySource,
+  describeAnswer,
   headersToPass,
   isWeb,
   opensPage,
@@ -78,7 +79,7 @@ export class Sniffer {
     const earlier = this.#requests.get(url);
     // A form that is sent and then redirected keeps its request id: the last address alone does not give the file.
     const before = [...this.#requests.values()].filter((request) => request.id === details.requestId);
-    const plain = details.method === "GET" && before.every((request) => request.plain);
+    const isPosted = details.method !== "GET" || before.some((request) => request.isPosted);
     this.#requests.delete(url);
     this.#requests.set(url, {
       url,
@@ -86,7 +87,9 @@ export class Sniffer {
       // What the browser asked for before all redirects.
       start: before[0]?.start ?? url,
       tabId: details.tabId,
-      plain,
+      method: details.method,
+      plain: !isPosted,
+      isPosted,
       // Chromium reports links with a `download` attribute without any headers: null says that nobody knows them.
       headers: details.requestHeaders?.length > 0 ? headersToPass(details.requestHeaders) : null,
       first: earlier?.first ?? this.#browser.now(),
@@ -107,6 +110,8 @@ export class Sniffer {
 
   async received(details) {
     await this.ready;
+    const answered = this.#requests.get(withoutFragment(details.url));
+    if (answered?.id === details.requestId) answered.answer = describeAnswer(details);
     const { tabId, frameId, type } = details;
     if (tabId < 0 || details.documentLifecycle === "prerender") return;
     if (isExtension(details) || this.#isToApp(details.url)) return;
@@ -217,6 +222,15 @@ export class Sniffer {
     const { id, start } = this.#requests.get(url) ?? {};
     if (start === undefined) return { first: url, last: url };
     return { first: start, last: [...this.#requests.values()].findLast((request) => request.id === id).url };
+  }
+
+  /**
+   * The last request for this address with any method, or null: `answer` is what the server said, and with `isPosted` a form
+   * was sent before it.
+   */
+  async anyRequest(address) {
+    await this.ready;
+    return this.#requests.get(withoutFragment(address)) ?? null;
   }
 
   /** The last request for this address, when it was a plain GET. Its `headers` are null when unknown. */

@@ -10,9 +10,11 @@ priv struct Bench {
 priv struct Rig {
     model: Model = Model {}
     orders: Vec<queue.Order> = []
+    /// The window of the prompt, not the main one.
+    popup: bool = false
 }
 
-priv fn paint(r: Rig, mut v: ui.View<Msg>) { draw(r.model, mut v) }
+priv fn paint(r: Rig, mut v: ui.View<Msg>) { if r.popup { draw_prompt(r.model, mut v) } else { draw(r.model, mut v) } }
 
 priv fn redraw(mut b: Bench) {
     b.scene.invalidate()
@@ -25,6 +27,17 @@ priv fn open_bench(w: f32, h: f32, move snapshot: queue.Snapshot) -> Bench {
     redraw(mut b)
     b
 }
+
+/// The window of the prompt on a screen that is `room` points high, as big as its content.
+priv fn open_popup(move m: Model, room: f32) -> Bench {
+    let b = Bench { scene: ui.Scene.open<Msg>(256, DIALOG_W, 400.0), rig: Rig { model: m, popup: true } }
+    b.rig.model.prompt_room = room
+    redraw(mut b)
+    fit_popup(mut b)
+    b
+}
+
+priv fn fit_popup(mut b: Bench) { input(mut b, .Resize { width: DIALOG_W, height: std.f32.ceil(rect(b, prompt_id()).h) }) }
 
 priv fn input(mut b: Bench, ev: ui.Input) {
     b.scene.input_with(mut b.rig, ev, paint, { mut r, move msg, move cmds =>
@@ -295,7 +308,7 @@ test "a switch works with the mouse and the keyboard, and a screen reader hears 
     on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
     redraw(mut b)
     let mark = b.scene.a11y.speak(switch_id("mark"))
-    assert mark.contains("Warn before opening files from the internet") && mark.contains("checked")
+    assert mark.contains(here("Warn before opening files from the internet", "Note in each file where it is from")) && mark.contains("checked")
     click(mut b, switch_id("mark"))
     assert b.rig.orders == [.Setting { key: "mark", value: "off" }]
     assert !b.scene.a11y.speak(switch_id("mark")).contains(", checked")

@@ -240,6 +240,8 @@ test "a web page is one to read, not one that comes as a file" {
     assert !is_web_page("text/html", " Attachment; filename=a.html") && !is_web_page("text/plain", "") && !is_web_page("", "")
     assert is_page_name("https://h.example/a.HTML?x=1") && is_page_name("page.htm") && !is_page_name("a.zip") && !is_page_name("html")
     assert is_text_name("a.csv") && !is_text_name("a.zip")
+    for name in ["a.ini", "a.TOML", "a.py", "a.rs", "a.c", "a.reg", "app.config", ".gitignore", "https://a.example/x/a.ipynb?key=1"] { assert is_text_name(name) }
+    for name in ["Makefile", "a.html", "a.bin", "https://a.example/ini"] { assert !is_text_name(name) }
     assert begins_like_page(std.bytes.of_str("\n <!DOCTYPE HTML><html>")) && begins_like_page(std.bytes.of_str("<HTML lang=en>"))
     assert !begins_like_page(std.bytes.of_str("name,size\n<html>,5")) && !begins_like_page([])
 }

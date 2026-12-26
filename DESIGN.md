@@ -151,6 +151,7 @@ While Blood Moon mode is active (`t == 1.0`):
      - Chunk map uses dark-slate hatched empty cells, `#DC1F3A` completed spans, `#F46876` active worker frontiers, and tiny 4-point star flares where live strands touch down onto the map!
      - The speed graph is a halftone: the dots under the curve get thinner toward the floor, and the curve is a wet `#F46876` line.
    - **Sharp Editorial Controls & Dialogs:**
+     - The prompt window (a browser download or a link from outside) has the frame of Windows, the panel color to its edges, and the same crimson corner ticks.
      - Crisp `1 px` borders, `2 px` corners (`ref-04`, `ref-06`), crimson corner ticks on modal dialogs, and crimson play-triangle cues (`▸`) on interactive hints.
      - Switches (in both themes): a slim track of `40 × 18 pt` with a soft shade, and a wide knob of `24 × 16 pt` that fills the track up to its `1 px` edge.
 

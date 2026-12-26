@@ -1,0 +1,102 @@
+namespace app.core
+
+const SCRIPT_FACE: u8 = ui.FACE_USER + 5
+
+/// The characters that Inter does not have, as the first one, the last one and the number of the writing. A Linux PC has
+/// fonts for what its user reads, but nothing there picks one for each character as Windows does: `ui` only tries
+/// DejaVu Sans. That one has Arabic too, but its letters are joined only when it is the font of the whole text.
+priv const WRITINGS: [(u32, u32, u8); 19] = [
+    // Chinese, Japanese and Korean
+    (0x1100, 0x11FF, 0), (0x2E80, 0xA4CF, 0), (0xAC00, 0xD7FF, 0), (0xF900, 0xFAFF, 0), (0xFE30, 0xFE4F, 0), (0xFF00, 0xFFEF, 0), (0x20000, 0x3FFFF, 0)
+    // Arabic
+    (0x0600, 0x06FF, 1), (0x0750, 0x077F, 1), (0xFB50, 0xFDFF, 1), (0xFE70, 0xFEFF, 1)
+    // Thai, Devanagari, Bengali, Gujarati, Tamil, Telugu, Kannada, Malayalam
+    (0x0E00, 0x0E7F, 2), (0x0900, 0x097F, 3), (0x0980, 0x09FF, 4), (0x0A80, 0x0AFF, 5), (0x0B80, 0x0BFF, 6), (0x0C00, 0x0C7F, 7), (0x0C80, 0x0CFF, 8), (0x0D00, 0x0D7F, 9)
+]
+
+/// The fonts for each number, best first.
+priv const WRITING_FONTS: [(u8, str); 36] = [
+    (0, "Noto Sans CJK SC"), (0, "Noto Sans CJK JP"), (0, "Source Han Sans SC"), (0, "WenQuanYi Zen Hei"), (0, "WenQuanYi Micro Hei")
+    (0, "Droid Sans Fallback"), (0, "NanumGothic"), (0, "IPAPGothic"), (0, "Unifont")
+    (1, "Noto Sans Arabic"), (1, "DejaVu Sans")
+    (2, "Noto Sans Thai"), (2, "Loma"), (2, "Garuda"), (2, "FreeSerif")
+    (3, "Noto Sans Devanagari"), (3, "Lohit Devanagari"), (3, "FreeSans")
+    (4, "Noto Sans Bengali"), (4, "Lohit Bengali"), (4, "FreeSans")
+    (5, "Noto Sans Gujarati"), (5, "Lohit Gujarati"), (5, "FreeSans")
+    (6, "Noto Sans Tamil"), (6, "Lohit Tamil"), (6, "FreeSerif")
+    (7, "Noto Sans Telugu"), (7, "Lohit Telugu"), (7, "FreeSerif")
+    (8, "Noto Sans Kannada"), (8, "Lohit Kannada"), (8, "FreeSerif")
+    (9, "Noto Sans Malayalam"), (9, "Lohit Malayalam"), (9, "FreeSerif")
+]
+
+/// The number of the writing of the first character that needs another font.
+priv fn script_of(text: str) -> Option<u8> {
+    // Nearly all texts have none of the bytes that such a character starts with, and this runs for each in each frame.
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) < 0xD8 { at += 1 }
+    if at == text.len() { return .None }
+    for code in text.chars() {
+        if code < 0x0600 { continue }
+        for (first, last, writing) in WRITINGS { if code >= first && code <= last { return .Some(writing) } }
+    }
+    .None
+}
+
+/// The font `f`, or on Linux the one that has the letters of `text`.
+priv fn spelled(f: ui.Font, text: str) -> ui.Font {
+    if std.os.target() is .Linux && script_of(text) is .Some(i) { ui.Font { face: SCRIPT_FACE + i, ..f } } else { f }
+}
+
+/// Tells the window the best font for each writing that this PC has.
+priv fn load_scripts(mut w: ui.Window) needs { ui.WindowHost } {
+    if !(std.os.target() is .Linux) { return }
+    // The first writing that has no font yet.
+    let next: u8 = 0
+    for (writing, family) in WRITING_FONTS {
+        next = std.num.max(next, writing)
+        if writing == next && w.font(SCRIPT_FACE + writing, family, ui.FACE_REGULAR) { next += 1 }
+    }
+}
+
+priv fn right_to_left(code: u32) -> bool { (code >= 0x0590 && code <= 0x08FF) || (code >= 0xFB1D && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFF) }
+
+/// Latin letters and digits, and the letters of other writings from left to right.
+priv fn left_to_right(code: u32) -> bool {
+    (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A) || (code >= 0xC0 && code < 0x0590) || (code >= 0x0900 && code < 0x2000) || (code >= 0x2E80 && code < 0xFB1D)
+}
+
+/// `ui` on Linux draws a whole text in the direction of its first letter, so a name in Arabic or Hebrew would end in
+/// "fdp" and not in "pdf". This turns the parts around that go the other way.
+priv fn drawn_order(text: str) -> str {
+    if !(std.os.target() is .Linux) { return text.clone() }
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let codes: Vec<u32> = []
+    let started = false
+    for char in text.chars() {
+        let code: u32 = char
+        if !started && left_to_right(code) && code > 0x39 { return text.clone() }
+        // HarfBuzz mirrors brackets, so they stay where they are.
+        let ends = right_to_left(code) || code == 0x28 || code == 0x29 || code == 0x5B || code == 0x5D
+        if ends {
+            started = started || right_to_left(code)
+            if from is .Some(a) { turn(mut codes, a, to) }
+            from = .None
+        } else if left_to_right(code) {
+            if from is .None { from = .Some(codes.len()) }
+            to = codes.len() + 1
+        }
+        codes.push(code)
+    }
+    if !started { return text.clone() }
+    if from is .Some(a) { turn(mut codes, a, to) }
+    let out = ""
+    for code in codes { std.text.push_scalar(mut out, code) }
+    out
+}
+
+/// Turns the characters from `a` to before `b` around.
+priv fn turn(mut codes: Vec<u32>, a: u64, b: u64) {
+    let part = codes[a..b].to_vec()
+    for i in 0..part.len() { codes[a + i] = part[part.len() - 1 - i] }
+}

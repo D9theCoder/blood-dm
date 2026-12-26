@@ -85,18 +85,11 @@ test("without a certain store the download stays in the browser, untouched", asy
   }
 });
 
-test("a request that nobody reported stays, and so does a form that leads to the file", async (t) => {
+test("without a size, a request that nobody reported stays in the browser and asks for no cookies", async (t) => {
   const unreported = await setup(t);
   await download(unreported, { reported: false });
   assert.deepEqual(unreported.browser.log, ["suggest 1"]);
-
-  const form = await setup(t);
-  const common = { requestId: "form", tabId: 1, frameId: 0, type: "other", requestHeaders: [] };
-  await form.worker.sniffer.sent({ ...common, url: "https://a.test/form", method: "POST" });
-  await form.worker.sniffer.sent({ ...common, url: FILE, method: "GET" });
-  await download(form, { reported: false });
-  assert.deepEqual(form.browser.log, ["suggest 1"]);
-  assert.deepEqual([...unreported.browser.cookiesAsked, ...form.browser.cookiesAsked], []);
+  assert.deepEqual(unreported.browser.cookiesAsked, []);
 });
 
 test("known headers need no cookies, and built ones are never stored", async (t) => {

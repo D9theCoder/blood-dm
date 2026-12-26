@@ -13,7 +13,7 @@ priv fn turn_with(mut d: Desktop, there: bool, move events: Vec<system.TrayEvent
     let face = std.sync.Mutex.new(system.TrayFace {})
     let waiting: std.sync.Mutex<Vec<system.TrayEvent>> = std.sync.Mutex.new(move events)
     let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-    provide { system.Tray.Memory(there, face, waiting), system.Instance.Memory(true, sent) } { tray_turn(mut d, fresh) }
+    provide { system.Tray.Memory(there, face, waiting), system.Instance.Memory(true, sent), system.Look.Memory(false) } { tray_turn(mut d, fresh) }
     let _ = std.sync.Mutex.into_inner(move waiting)
     let _ = std.sync.Mutex.into_inner(move sent)
     std.sync.Mutex.into_inner(move face)
@@ -37,6 +37,13 @@ test "the icon says what runs and brings the window back" {
     assert !d.hidden && !d.model.away && d.refocus && !d.quits
     assert tray_tip(busy(.Active, 0.0)) == "blood-dm ${engine.VERSION} — 1 active"
     assert tray_tip(busy(.Queued, 0.0)) == "blood-dm ${engine.VERSION}"
+}
+
+test "a file that stays in the browser is told once" {
+    let d = Desktop {}
+    d.model.kept = ["a.zip"]
+    let _ = turn_with(mut d, true, [], false)
+    assert d.model.kept.is_empty()
 }
 
 test "the menu pauses and resumes everything that can, and quits for real" {

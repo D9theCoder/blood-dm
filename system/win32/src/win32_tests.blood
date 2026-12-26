@@ -12,6 +12,8 @@ priv layer TestInstance(move name: str): system.Instance needs { Native } {
     fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
     fn received() -> Vec<str> { w32_received(instance) }
     fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+    fn front(title: str) -> u64 { Native.front(title) }
+    fn give_front(title: str, window: u64) -> bool { Native.give_front(title, window) != 0 }
 }
 
 priv fn test_name(label: str) -> str needs { std.sys.Process } {
@@ -237,6 +239,27 @@ test "show_window also brings back a hidden window" {
     }
 }
 
+test "the front goes back only from the window that has it" {
+    provide { std.sys.Host, Native } {
+        let (title, other) = (test_name("asks"), test_name("other"))
+        let (window, back) = (Native.test_window(title), Native.test_window(other))
+        defer Native.test_window_close(window)
+        defer Native.test_window_close(back)
+        // Nothing is in front with this title, and a window that is minimized or gone never gets the front.
+        assert Native.front(title) != window
+        assert Native.give_front(title, back) == 0 && Native.give_front(title, 0) == 0 && Native.give_front("$title 2", back) == 0
+        if Native.show_window(title) == 1 && Native.front(other) == window {
+            assert Native.front(title) == 0 && Native.give_front(title, back) == 0
+            // Also as the machine's desktop allows it.
+            assert Native.show_window(other) == 1
+            if Native.front(title) == back {
+                assert Native.show_window(title) == 1
+                if Native.front(other) == window { assert Native.give_front(title, back) == 1 && Native.front(title) == back }
+            }
+        }
+    }
+}
+
 test "the tray gives each choice once and in order" {
     provide { std.sys.Host, Native } {
         let tray = w32_tray()
@@ -426,11 +449,6 @@ test "the mark has no name and password from the URLs" {
         assert std.sys.Fs.read_text("$path:Zone.Identifier")? ==
             "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=http://b.example\r\nHostUrl=https://a.example:8443/f?mail=x@y#z\r\n"
     }
-    let same: Vec<str> = ["", "https://a", "https://a/x@y", "https://a?x@y", "https://a#x@y", "https://a\\x@y", "about:x@y", "https://ä/日本"]
-    for url in same { assert w32_without_login(url) == url }
-    assert w32_without_login("https://u:p@w@a/x") == "https://a/x"
-    assert w32_without_login("https://ü:p@ä/x") == "https://ä/x"
-    assert w32_without_login("https://u:p@") == "https://"
 }
 
 // The key and IV of NIST SP 800-38A. The messages below are from OpenSSL.

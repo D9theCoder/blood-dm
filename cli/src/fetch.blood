@@ -116,7 +116,7 @@ priv fn prepare(o: Options, mut s: store.Store, mut r: store.Record) -> download
         name: o.name.clone()
     }
     let options = engine.SchedulerOptions {}
-    if done.total() == 0 { return download.Download.new(move job, engine.Scheduler.new(options), 0) }
+    if done.total() == 0 { return download.Download.new(move job, engine.Scheduler.new(move options), 0) }
     job.resume = .Some(download.Saved {
         name: r.name.clone()
         part_path: r.part_path.clone()
@@ -124,7 +124,7 @@ priv fn prepare(o: Options, mut s: store.Store, mut r: store.Record) -> download
         validator: engine.Validator { etag: r.etag.clone(), last_modified: r.last_modified.clone() }
         done: done.clone()
     })
-    download.Download.new(move job, engine.Scheduler.resume(options, r.size, move done), 0)
+    download.Download.new(move job, engine.Scheduler.resume(move options, r.size, move done), 0)
 }
 
 /// Flushes the file first, so the store never claims bytes that are not on disk.

@@ -7,7 +7,7 @@ priv const SRV_REQUEST_NS: u64 = 10_000_000_000
 priv const SRV_ANSWER_NS: u64 = 2_000_000_000
 /// The longest wait, and so the time until `stop` is seen when nobody cancels the task.
 priv const SRV_TICK_NS: u64 = 1_000_000_000
-/// Pause after Windows refused to accept a connection.
+/// Pause after the system refused to accept a connection.
 priv const SRV_REFUSED_NS: u64 = 100_000_000
 priv const SRV_READ_BYTES: u64 = 65_536
 /// Firefox and its relatives, with several profiles each.
@@ -39,7 +39,7 @@ priv struct SrvState {
     conns: Vec<SrvConn>
     next_token: u64 = 1
     listening: bool = false
-    /// No accepts before this time, after Windows refused one.
+    /// No accepts before this time, after the system refused one.
     accept_at_ns: u64 = 0
     /// What the native host registered, the oldest first.
     origins: Vec<str> = []
@@ -275,13 +275,19 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if Inbox.drop_handoff(id) { 204 } else { 404 }, "", "", now)
         return
     }
-    if c.route is .TakeOver {
-        let .Some(wanted) = gate_takeover(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+    if c.route is .TakeOver || c.route is .TakeFile {
+        let body = c.rx.view_range(c.body_at, c.body_at + c.body_len)
+        let .Some(wanted) = if c.route is .TakeFile { gate_file(body) } else { gate_takeover(body) } else {
             srv_answer(mut c, 400, "", "", now)
             return
         }
         let id = Inbox.take_over(wanted)
         if id == 0 { srv_answer(mut c, 503, "", "", now) } else { srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now) }
+        return
+    }
+    if c.route is .Content { id, at } {
+        let data = c.rx.view_range(c.body_at, c.body_at + c.body_len).to_vec()
+        srv_answer(mut c, if Inbox.content(id, at, data) { 204 } else { 404 }, "", "", now)
         return
     }
     if c.route is .Origin {

@@ -28,6 +28,7 @@ priv fn test_cycle() needs { Native } {
     }
 }
 
+@target(os: "windows")
 test "nested holds set the request once and clear it once" {
     provide { Native, Win32 } {
         let power = Native.latest()
@@ -51,6 +52,7 @@ test "nested holds set the request once and clear it once" {
     }
 }
 
+@target(os: "windows")
 test "a suspend waits for the answer and no longer" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native, Win32 } {
         let power = Native.latest()
@@ -72,6 +74,7 @@ test "a suspend waits for the answer and no longer" {
     }
 }
 
+@target(os: "windows")
 test "a suspend without an answer goes on before two seconds" {
     provide { std.sys.Host, Native, Win32 } {
         let power = Native.latest()
@@ -88,6 +91,7 @@ test "a suspend without an answer goes on before two seconds" {
     }
 }
 
+@target(os: "windows")
 test "a suspend without a hold is not delayed" {
     provide { std.sys.Host, Native, Win32 } {
         let power = Native.latest()
@@ -100,6 +104,7 @@ test "a suspend without a hold is not delayed" {
     }
 }
 
+@target(os: "windows")
 test "a resume clears the flag and frees the callback" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native, Win32 } {
         let power = Native.latest()
@@ -120,6 +125,7 @@ test "a resume clears the flag and frees the callback" {
     }
 }
 
+@target(os: "windows")
 test "closing with an active hold leaves no handle behind" {
     provide { std.sys.Host, Native } {
         // The first rounds let Windows load what it keeps for the whole process.
@@ -133,6 +139,7 @@ test "closing with an active hold leaves no handle behind" {
     }
 }
 
+@target(os: "windows")
 test "without a context every call does nothing" {
     provide { Native } {
         Native.hold(0)
@@ -145,6 +152,7 @@ test "without a context every call does nothing" {
     }
 }
 
+@target(os: "windows")
 test "the battery is what Windows says" {
     provide { std.sys.Host, Native, Win32 } {
         let command = std.sys.command("powershell.exe")
