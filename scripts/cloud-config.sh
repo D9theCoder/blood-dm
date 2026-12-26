@@ -56,3 +56,9 @@ end_to_end() {
     blood build app.main -o target/blood-dm &&
     python3 tools/linux/check-window.py target/blood-dm target/window.png
 }
+
+# The archive of a release, installed in a home folder of its own.
+archive() {
+  tools/linux/package.sh "$1" target/ci-dist &&
+    python3 tools/linux/test-install.py "target/ci-dist/$1/blood-dm-$1-linux-x64.tar.gz"
+}
