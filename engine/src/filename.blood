@@ -1,10 +1,11 @@
 namespace engine
 
+/// A name has up to 255 units, and the rest is for the endings of a part file.
 const FNAME_MAX_UNITS: u64 = 240
 const FNAME_MAX_EXTENSION_UNITS: u64 = 16
 const FNAME_FALLBACK: str = "download"
 
-/// Turns any server-supplied text into one safe Windows path component. Idempotent.
+/// Turns any server-supplied text into one path component that is safe on Windows and on Linux. Idempotent.
 pub fn sanitize_filename(raw: str) -> str {
     let clean = std.text.Builder.with_capacity(raw.len())
     for c in raw.chars() {
@@ -282,19 +283,25 @@ priv fn fname_trim(s: str) -> str {
     s[start..end]
 }
 
+/// What a character takes of the longest name: Windows counts UTF-16 code units, and Linux counts bytes.
+priv fn fname_char_units(c: u32) -> u64 {
+    if std.os.target() is .Windows { return if c >= 0x10000 { 2 } else { 1 } }
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
 priv fn fname_units(s: str) -> u64 {
     let units: u64 = 0
-    for c in s.chars() { units += if c >= 0x10000 { 2 } else { 1 } }
+    for c in s.chars() { units += fname_char_units(c) }
     units
 }
 
-/// The longest prefix of whole characters within `max` UTF-16 code units.
+/// The longest prefix of whole characters within `max` units.
 priv fn fname_cut(s: str, max: u64) -> str {
     let units: u64 = 0
     let end: u64 = 0
     while end < s.len() {
         let d = std.text.decode_char(s, end)
-        units += if d.c >= 0x10000 { 2 } else { 1 }
+        units += fname_char_units(d.c)
         if units > max { break }
         end += d.len
     }
