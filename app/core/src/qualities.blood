@@ -143,7 +143,7 @@ priv fn quality_addition(what: queue.Addition, answer: queue.Probed, format: str
             let s_at: Option<u64> = if sound.is_empty() { .None } else { sounds.find_index({ s => format_name("a", s) == sound }) }
             if !sound.is_empty() && s_at.is_none() { return out }
             if v_at is .Some(v) {
-                if s_at is .Some(s) && videos[v].joins {
+                if s_at is .Some(s) && !videos[v].has_sound {
                     if merge {
                         let choice = film.Choice { video: .Some(videos[v].pick.clone()), audio: [sounds[s].pick.clone()], merge: true }
                         out.push(placed_addition(what, answer, url, base, .Some(film.Plan { source, choice: .Some(choice) })))

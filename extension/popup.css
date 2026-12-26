@@ -144,11 +144,7 @@ html { scrollbar-color: var(--line) transparent; }
 .pick-tag { flex: none; color: var(--tag); font-size: 13px; }
 .pick-tag::before { content: "·"; margin-right: 5px; color: var(--quiet); }
 .pick-list {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
-  z-index: 2;
+  margin-top: 4px;
   max-height: 240px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -267,7 +263,6 @@ input[role="switch"]::before {
   position: absolute;
   top: 3px;
   left: 3px;
-  /* unslop-anything-ignore status-dot */
   width: 16px;
   height: 16px;
   border-radius: 50%;

@@ -614,8 +614,17 @@ priv fn finish(mut f: Film, container: remux.Container) needs { transport.Transp
 /// Without ffmpeg, the only part becomes the film as it is.
 priv fn finish_raw(mut f: Film) needs { transport.Transport, disk.Disk, Helper } {
     let url = if f.tracks[0].segments.is_empty() { "" } else { f.tracks[0].segments[0].data.url.clone() }
-    let extension = if !f.tracks[0].inits.is_empty() { "mp4" } else { raw_extension(url) }
+    let from_track = known_raw_extension(f.tracks[0].ext)
+    let extension = if !from_track.is_empty() { from_track } else if !f.tracks[0].inits.is_empty() { "mp4" } else { raw_extension(url) }
     commit(mut f, f.parts[0].path.clone(), extension)
+}
+
+priv fn known_raw_extension(ext: str) -> str {
+    let lower = std.text.ascii_lower_str(ext.trim())
+    for known in ["mp4", "m4a", "webm", "aac", "mp3", "mkv", "mov", "ogg", "opus", "ts"] {
+        if lower == known { return known.clone() }
+    }
+    ""
 }
 
 priv fn raw_extension(url: str) -> str {

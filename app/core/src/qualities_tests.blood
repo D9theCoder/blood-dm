@@ -194,13 +194,13 @@ test "a picker choice makes one file, or two when merge is off" {
     let want_sound = sounds[0].pick.clone()
 
     // One file: the picture and the sound are joined by ffmpeg.
-    let merged = quality_addition(what, answer, "", picture_id.clone(), sound_id.clone(), true)
+    let merged = quality_addition(what, answer, "", picture_id, sound_id, true)
     assert merged.len() == 1 && merged[0].url == "https://site.example/watch" && merged[0].dir == "D:\\dl" && merged[0].name == .Some("The film")
     assert merged[0].page_url == "https://site.example/list" && merged[0].headers == own
     assert merged[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), audio: [want_sound.clone()], merge: true }) })
 
     // Two files: neither needs ffmpeg, and each gets the name of its part.
-    let split = quality_addition(what, answer, "", picture_id.clone(), sound_id.clone(), false)
+    let split = quality_addition(what, answer, "", picture_id, sound_id, false)
     assert split.len() == 2
     assert split[0].name == .Some("The film.video") && split[0].url == "https://site.example/watch"
     assert split[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
@@ -211,27 +211,27 @@ test "a picker choice makes one file, or two when merge is off" {
     let bare: film.Offer = .Film { url: "https://site.example/watch", name: "", source: .Manifest, videos: videos.clone(), sounds: sounds.clone(), subtitles: [] }
     let bare_answer = queue.Probed { offer: bare, headers: own.clone(), page_url: "" }
     let same = queue.Addition { url: "https://site.example/watch", dir: "", name: .Some("My copy"), headers: [] }
-    let named = quality_addition(same, bare_answer, "", picture_id.clone(), sound_id.clone(), false)
+    let named = quality_addition(same, bare_answer, "", picture_id, sound_id, false)
     assert named.len() == 2 && named[0].name == .Some("My copy.video") && named[1].name == .Some("My copy.audio")
     let plain = queue.Addition { url: "https://site.example/watch", dir: "", name: .None, headers: [] }
-    let auto = quality_addition(plain, bare_answer, "", picture_id.clone(), sound_id.clone(), false)
+    let auto = quality_addition(plain, bare_answer, "", picture_id, sound_id, false)
     assert auto.len() == 2 && auto[0].name.is_none() && auto[1].name.is_none()
 
     // A picture with its own sound ignores the sound choice and stays one file.
-    let muxed = quality_addition(what, answer, "", muxed_id.clone(), sound_id.clone(), true)
+    let muxed = quality_addition(what, answer, "", muxed_id, sound_id, true)
     assert muxed.len() == 1 && muxed[0].name == .Some("The film")
     assert muxed[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(videos[1].pick.clone()), merge: false }) })
 
     // Only one of the two: no automatic sound, and no suffix.
-    let alone = quality_addition(what, answer, "", picture_id.clone(), "", true)
+    let alone = quality_addition(what, answer, "", picture_id, "", true)
     assert alone.len() == 1 && alone[0].name == .Some("The film")
     assert alone[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
-    let only_sound = quality_addition(what, answer, "", "", sound_id.clone(), true)
+    let only_sound = quality_addition(what, answer, "", "", sound_id, true)
     assert only_sound.len() == 1 && only_sound[0].name == .Some("The film")
     assert only_sound[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { audio: [want_sound.clone()], merge: false }) })
 
     // Unknown streams and an empty pick become nothing.
-    assert quality_addition(what, answer, "", "v-1-1--v1", sound_id.clone(), true).is_empty()
+    assert quality_addition(what, answer, "", "v-1-1--v1", sound_id, true).is_empty()
     assert quality_addition(what, answer, "", picture_id, "a-1-1--a1", true).is_empty()
     assert quality_addition(what, answer, "", "", "", true).is_empty()
     assert quality_addition(what, answer, "file", "", "", true).is_empty()

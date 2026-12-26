@@ -554,6 +554,7 @@
         const field = element("div", "pick");
         field.append(element("span", "pick-name", label));
         const trigger = element("button", "pick-trigger");
+        trigger.type = "button";
         trigger.setAttribute("role", "combobox");
         trigger.setAttribute("aria-haspopup", "listbox");
         trigger.setAttribute("aria-expanded", "false");
