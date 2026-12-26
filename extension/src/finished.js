@@ -46,6 +46,7 @@ export class Finished {
   }
 
   async #begin(id, isFree) {
+    await this.ready;
     const job = this.#jobs.get(id);
     if (!isFree || !job) return this.#forget(id);
     job.isFree = true;
@@ -57,7 +58,12 @@ export class Finished {
 
   async changed({ id, state }) {
     await this.ready;
-    if (state?.current === "complete") await this.#finish(id);
+    if (state?.current === "complete") {
+      await this.#finish(id);
+    } else if (state?.current === "interrupted" && this.#jobs.has(id)) {
+      const [item] = await this.#browser.downloads.search({ id });
+      if (!item || (item.exists === false && !item.canResume)) await this.#forget(id);
+    }
   }
 
   /** Somebody took the entry out of the browser's list, so the app does not get the file any more. */
@@ -122,7 +128,11 @@ export class Finished {
 
   /** Null when the app may not have it. The settings can have changed, and only now the size is sure. */
   async #describe(item, { url, address, page, isNamed }) {
-    const size = [item.fileSize, item.totalBytes].find((one) => Number.isInteger(one) && one >= 0);
+    const size = Number.isInteger(item.fileSize) && item.fileSize >= 0
+      ? item.fileSize
+      : Number.isInteger(item.totalBytes) && item.totalBytes > 0
+        ? item.totalBytes
+        : undefined;
     if (size === undefined || !item.filename || item.exists === false || item.byExtensionId) return null;
     const site = isMade(url) ? (parse(url)?.origin ?? "") : url;
     if (!letsAppHave(await readSettings(this.#browser), size, [page, site, address])) return null;
@@ -168,7 +178,10 @@ export class Finished {
   }
 
   async #forget(id) {
-    if (this.#jobs.delete(id)) await this.#save();
+    if (this.#jobs.delete(id)) {
+      await this.#save();
+      if (this.#jobs.size === 0) await this.#setAlarm();
+    }
   }
 
   /** Pages can read `storage.local` through content scripts, so this is only in the memory of the browser. */

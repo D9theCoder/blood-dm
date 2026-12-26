@@ -87,17 +87,23 @@ test("a link that refuses the app goes to it after the browser has the file", as
 });
 
 test("a file that the app could also have by its link is not offered twice", async (t) => {
-  // The first offer has no answer, or cannot be taken back.
-  for (const breakIt of [
-    ({ worker }) => (worker.app.handOff = async () => { throw Object.assign(new Error(), { reason: "failed" }); }),
-    ({ worker }) => (worker.app.dropHandoff = async () => { throw new Error("late"); }),
+  // The first offer has no answer, or cannot be taken back while the app may still hold it.
+  for (const [options, breakIt] of [
+    [{ states: () => "refused" }, ({ worker }) => (worker.app.handOff = async () => { throw Object.assign(new Error(), { reason: "failed" }); })],
+    [{ states: () => "waiting" }, ({ worker }) => (worker.app.dropHandoff = async () => { throw new Error("late"); })],
   ]) {
-    const all = await setup(t, { states: () => "refused" });
+    const all = await setup(t, options);
     breakIt(all);
     await begin(all, { method: "GET", url: "https://a.test/a.zip" });
     await complete(all);
     assert.deepEqual([all.app.files.size, await kept(all)], [0, {}]);
   }
+  // When the app already refused the handoff, a failed redundant drop does not block moving the finished file.
+  const refused = await setup(t, { states: (_, { path }) => (path ? "taken" : "refused") });
+  refused.worker.app.dropHandoff = async () => { throw Object.assign(new Error("gone"), { reason: "unknown" }); };
+  await begin(refused, { method: "GET", url: "https://a.test/a.zip" });
+  await complete(refused);
+  assert.equal(refused.app.files.size, 1);
   // The app took it, but the browser did not give it up.
   const all = await setup(t);
   all.browser.downloads.cancel = async () => {};
@@ -133,7 +139,7 @@ test("what the settings, other extensions and the browser itself keep is never o
 });
 
 test("a file that is gone, unfinished or without a size is not offered", async (t) => {
-  for (const more of [{ exists: false }, { filename: "" }, { fileSize: -1, totalBytes: -1 }, { state: "interrupted" }]) {
+  for (const more of [{ exists: false }, { filename: "" }, { fileSize: -1, totalBytes: -1 }, { fileSize: -1, totalBytes: 0 }, { state: "interrupted" }]) {
     const all = await setup(t);
     await begin(all);
     await complete(all, 1, more);
@@ -167,9 +173,33 @@ test("a file about which the browser itself asks waits for Keep, and Discard end
       Object.assign(all.browser.items.get(1), { state: "interrupted", exists: false });
       await all.worker.finished.changed({ id: 1, state: { previous: "in_progress", current: "interrupted" } });
       await settle();
+      assert.deepEqual(await kept(all), {});
     }
     assert.deepEqual([all.app.files.size, all.browser.log.includes("erase 1")], isKept ? [1, true] : [0, false]);
   }
+});
+
+test("a new finished download on worker wakeup does not wipe earlier tracked jobs", async (t) => {
+  const all = await setup(t);
+  await begin(all, { id: 1 });
+  assert.deepEqual(Object.keys(await kept(all)), ["1"]);
+  // Simulate MV3 worker restart with delayed storage.session.get on restore.
+  let release;
+  let blocked = false;
+  const origGet = all.browser.storage.session.get.bind(all.browser.storage.session);
+  all.browser.storage.session.get = async (key) => {
+    if (key === "finishing" && !blocked) {
+      blocked = true;
+      await new Promise((resolve) => (release = resolve));
+    }
+    return origGet(key);
+  };
+  all.worker = wake(all.browser);
+  const second = begin(all, { id: 2, url: "https://a.test/export2" });
+  await until(() => Boolean(release));
+  release();
+  await second;
+  assert.deepEqual(Object.keys(await kept(all)).sort(), ["1", "2"]);
 });
 
 test("a worker that stopped finds the file and the answer of the user again", async (t) => {

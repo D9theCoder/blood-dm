@@ -197,7 +197,7 @@ export class Takeover {
     const page = [tab?.url, referrer].find((one) => one && isWeb(one)) ?? "";
     if (!letsAppHave(settings, sizeOf(item), [page, item.url, address])) return null;
     // Without a type nobody knows whether the page of a tab is only saved, and then nobody looks at the answer again.
-    const isMaybePage = !item.mime && !known?.answer?.type && (await this.#isShown(item, address));
+    const isMaybePage = !item.mime && !known?.answer?.type && !known?.answer?.isAttachment && (await this.#isShown(item, address));
     if (!isMaybePage) job.rest = { url, address, page, isNamed: Boolean(known?.answer?.name) };
     // Only the browser has the answer to a form. A worker of a site can answer without any request, and then only the size
     // shows that the server gives the app the same file.
@@ -272,7 +272,10 @@ export class Takeover {
       await pause();
       if (!(await isAlive())) return false;
       const state = await this.#app.handoffState(id);
-      if (state !== "waiting") return state === "taken";
+      if (state !== "waiting") {
+        if (state === "refused") job.refused = true;
+        return state === "taken";
+      }
     }
   }
 
@@ -280,25 +283,34 @@ export class Takeover {
   async #give(job, id) {
     const { file } = job;
     const start = this.#browser.now();
-    let coming = file.size > 0 ? file.read(0) : null;
-    for (let at = 0; coming; ) {
-      const bytes = await coming;
-      const next = at + bytes.length;
-      if (bytes.length === 0) throw new Error("the file is shorter");
-      // The page reads on while the app writes.
-      coming = next < file.size ? file.read(next) : null;
-      coming?.catch(() => {});
-      await this.#app.content(id, at, bytes);
-      at = next;
-      const time = this.#browser.now() - start;
-      if (job.isOver || (time > MEASURE_AFTER && (time * file.size) / at > HOLD - 2 * FOR_BROWSER)) throw new Error("too slow");
+    try {
+      let coming = file.size > 0 ? file.read(0) : null;
+      for (let at = 0; coming; ) {
+        const bytes = await coming;
+        const next = at + bytes.length;
+        if (bytes.length === 0) throw new Error("the file is shorter");
+        // The page reads on while the app writes.
+        coming = next < file.size ? file.read(next) : null;
+        coming?.catch(() => {});
+        await this.#app.content(id, at, bytes);
+        at = next;
+        const time = this.#browser.now() - start;
+        if (job.isOver || (time > MEASURE_AFTER && (time * file.size) / at > HOLD - 2 * FOR_BROWSER)) throw new Error("too slow");
+      }
+    } finally {
+      await file.close?.().catch(() => {});
     }
   }
 
   /** The browser keeps the file, so the app must not have it too. */
   #drop(job) {
     job.isOver = true;
-    if (job.handoff !== null) job.dropped = this.#app.dropHandoff(job.handoff).then(() => true, () => false);
+    if (job.handoff !== null) {
+      job.dropped = this.#app.dropHandoff(job.handoff).then(
+        () => true,
+        (error) => error?.reason === "unknown",
+      );
+    }
     job.handoff = null;
   }
 
@@ -314,7 +326,7 @@ export class Takeover {
     if (error) return NOT_OFFERED.has(error.reason);
     // A number that came too late is given back right after it came.
     await this.#browser.wait(0);
-    return (await job.dropped) === true;
+    return Boolean(job.refused) || (await job.dropped) === true;
   }
 
   /** Whether the browser still has the item. Firefox does not wait, so there it can be complete meanwhile. */

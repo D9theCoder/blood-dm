@@ -9,7 +9,9 @@ const TAB_ANSWERS_WITHIN = 3000;
 async function openInPage(address, key) {
   const KEEP = 30_000;
   const read = (from) => fetch(from).then((answer) => answer.blob()).catch(() => null);
-  if (new URL(address).origin !== globalThis.origin) return null;
+  const inner = address.replace(/^filesystem:/i, "");
+  const origin = new URL(inner).origin;
+  if (origin === "null" || origin !== globalThis.origin) return null;
   // `keeper.js` has the file when the page has already taken the address away. The page itself could answer too, but only
   // with a file of its own.
   let kept = "";
@@ -17,7 +19,9 @@ async function openInPage(address, key) {
     if (typeof detail === "string" && detail.startsWith("blob:")) kept = detail;
   };
   document.addEventListener("blood-dm-file", hear);
-  document.dispatchEvent(new CustomEvent("blood-dm-file-wanted", { detail: address }));
+  // Firefox isolates `CustomEvent.detail` between content scripts and the page world unless cloned.
+  const init = typeof cloneInto === "function" ? cloneInto({ detail: address }, document.defaultView) : { detail: address };
+  document.dispatchEvent(new CustomEvent("blood-dm-file-wanted", init));
   document.removeEventListener("blood-dm-file", hear);
   const file = (await read(address)) ?? (kept && (await read(kept)));
   if (!file) return null;
@@ -39,7 +43,12 @@ function readInPage(key, from, to) {
   });
 }
 
-const originOf = (address) => parse(address)?.origin;
+/** Drops the file reference in the frame once reading finishes or aborts. */
+function dropInPage(key) {
+  globalThis.__bloodDmFiles?.delete(key);
+}
+
+const originOf = (address) => parse(address.replace(/^filesystem:/i, ""))?.origin;
 
 async function openInTab(browser, { id, url }, address, key) {
   const run = (target, func, args) => browser.scripting.executeScript({ target: { tabId: id, ...target }, func, args, injectImmediately: true });
@@ -54,6 +63,9 @@ async function openInTab(browser, { id, url }, address, key) {
       const [{ result }] = await run({ frameIds: [frameId] }, readInPage, [key, from, from + PART]);
       if (typeof result !== "string") throw new Error("the page is gone");
       return bytesOf(await browser.fetch(`data:;base64,${result}`));
+    },
+    async close() {
+      await run({ frameIds: [frameId] }, dropInPage, [key]).catch(() => {});
     },
   };
 }
