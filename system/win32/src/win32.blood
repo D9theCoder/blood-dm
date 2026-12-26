@@ -11,6 +11,8 @@ pub shareable extern service Native {
     fn take(instance: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_take";
     fn close(instance: u64) -> () = "bdm_system_close";
     fn show_window(title: [u8]) -> u32 = "bdm_system_show_window";
+    fn front(title: [u8]) -> u64 = "bdm_system_front";
+    fn give_front(title: [u8], window: u64) -> u32 = "bdm_system_give_front";
     fn show_icon(title: [u8]) -> u32 = "bdm_system_show_icon";
     /// 1 only when it is certain that this process id belongs to the current user.
     fn same_user(pid: u32) -> u32 = "bdm_system_same_user";
@@ -115,6 +117,8 @@ pub layer Instance: system.Instance needs { Native } {
     fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
     fn received() -> Vec<str> { w32_received(instance) }
     fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+    fn front(title: str) -> u64 { Native.front(title) }
+    fn give_front(title: str, window: u64) -> bool { Native.give_front(title, window) != 0 }
 }
 
 /// `Folders` over the Known Folder API.

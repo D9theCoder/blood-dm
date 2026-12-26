@@ -12,6 +12,8 @@ priv layer TestInstance(move name: str): system.Instance needs { Native } {
     fn forward(message: str) -> bool { Native.forward(instance, message) != 0 }
     fn received() -> Vec<str> { w32_received(instance) }
     fn show_window(title: str) -> bool { Native.show_window(title) != 0 }
+    fn front(title: str) -> u64 { Native.front(title) }
+    fn give_front(title: str, window: u64) -> bool { Native.give_front(title, window) != 0 }
 }
 
 priv fn test_name(label: str) -> str needs { std.sys.Process } {
@@ -234,6 +236,27 @@ test "show_window also brings back a hidden window" {
         assert Native.show_window(title) == 1
         // It would still hide here, because it is shown again.
         assert Native.test_hide(window) == 1 && Native.show_window(title) == 1
+    }
+}
+
+test "the front goes back only from the window that has it" {
+    provide { std.sys.Host, Native } {
+        let (title, other) = (test_name("asks"), test_name("other"))
+        let (window, back) = (Native.test_window(title), Native.test_window(other))
+        defer Native.test_window_close(window)
+        defer Native.test_window_close(back)
+        // Nothing is in front with this title, and a window that is minimized or gone never gets the front.
+        assert Native.front(title) != window
+        assert Native.give_front(title, back) == 0 && Native.give_front(title, 0) == 0 && Native.give_front("$title 2", back) == 0
+        if Native.show_window(title) == 1 && Native.front(other) == window {
+            assert Native.front(title) == 0 && Native.give_front(title, back) == 0
+            // Also as the machine's desktop allows it.
+            assert Native.show_window(other) == 1
+            if Native.front(title) == back {
+                assert Native.show_window(title) == 1
+                if Native.front(other) == window { assert Native.give_front(title, back) == 1 && Native.front(title) == back }
+            }
+        }
     }
 }
 

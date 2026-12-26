@@ -61,12 +61,13 @@ priv fn remark(p: Palette, mut v: ui.View<Msg>, key: str, text: str, w: f32, ink
 }
 
 priv fn add_dialog(m: Model, p: Palette, mut v: ui.View<Msg>) {
-    dialog(p, mut v, "Add download") { mut v => add_form(m, p, mut v) }
-}
-
-priv fn add_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
     // The title, the buttons and some air around the panel stay out of the part that scrolls.
     let most = std.num.max(v.height() - 190.0, 200.0)
+    dialog(p, mut v, "Add download") { mut v => add_form(m, p, most, .CloseDialog, mut v) }
+}
+
+/// `most`: how high the part that scrolls may be.
+priv fn add_form(m: Model, p: Palette, most: f32, move close: Msg, mut v: ui.View<Msg>) {
     v.scroll("form", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Hug, max_h: most, gap: 6.0 }) { mut v =>
         let (note, wrong) = offer_line(m)
         let url_spec = field_spec(p, mut v, .Fill, m.add_url, !link_problem(m.add_url).is_empty())
@@ -94,7 +95,7 @@ priv fn add_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
         if can_add_anyway(m) {
             button(p, mut v, "anyway", if m.look.offer is .Some(.Page { .. }) { "Download HTML page anyway" } else { "Add anyway" }, .Plain, true, .AddAnyway)
         }
-        button(p, mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+        button(p, mut v, "cancel", "Cancel", .Plain, true, move close)
         button(p, mut v, "confirm", "Add Download", .Primary, can_add(m), .ConfirmAdd)
     }
 }

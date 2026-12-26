@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_VERSION: "0.0.23"
 
 jobs:
   guardrails-and-extension:
@@ -111,10 +111,17 @@ jobs:
           ffmpeg -version | Select-Object -First 1
           ffmpeg -hide_banner -encoders | Select-String -Pattern "libx265|libsvtav1"
 
+      # The default store belongs to one clone, and every run makes a new clone. BLOOD_DB has to be outside the checkout.
+      - name: Choose the Blood workspace store
+        run: |
+          "BLOOD_DB=$env:LOCALAPPDATA\blood\store" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Cache Blood workspace store
         uses: actions/cache@v4
         with:
-          path: .blood
+          path: |
+            ~/AppData/Local/blood/store
+            ~/AppData/Local/blood/cache/v1/pkgs
           key: blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('**/*.blood', '**/*.c', '**/*.h', 'blood-lint.json') }}
           restore-keys: |
             blood-store-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-

@@ -8,6 +8,8 @@ pub enum Wish {
     Probe { what: queue.Addition, title: str, background: bool }
     /// A download that the browser has begun. Nobody waits for the answer, see `Mailbox.handoff`.
     TakeOver { no: u64, what: ipc.Takeover }
+    /// The next bytes of a file that a page made. `at`: how many were there before them.
+    Content { no: u64, at: u64, data: Vec<u8> }
     /// The browser keeps the download of this handoff.
     DropHandoff { no: u64 }
     /// A fresh link for a download that waits for one.

@@ -43,8 +43,8 @@ These guidelines apply to every coding agent working in this repository.
   - Use `--dev` (default `-O0`) for quick local/UI iteration; reserve `--release` (`-O3`) and full-workspace `blood test` for the single finish gate.
   - Avoid running two heavy native LLVM builds simultaneously across parallel worktrees/agents (pair pure/VM or JS/extension work against one native build).
 - **Build & cache trimming (SSD hygiene):**
-  - Keep `.blood/store-*` trimmed by running `blood cache prune --max-gb 1` after heavy builds/sprints.
-  - Do not leave stray `.exe` build outputs in the repo root (build into `target/` with `-o target/...` or remove temporary binaries after local tests), and prune `.blood/` inside retired worktrees.
+  - Blood keeps the store of each checkout outside it, in `%LOCALAPPDATA%\blood\cache\v1\ws\` (Linux: `~/.cache/blood/v1/ws/`). Keep it trimmed by running `blood cache prune --max-gb 1` after heavy builds/sprints.
+  - Do not leave stray `.exe` build outputs in the repo root (build into `target/` with `-o target/...` or remove temporary binaries after local tests), and delete the stores of retired worktrees: the file `origin` in each `v1\ws\<key>\` names its checkout. Removing the worktree does not free them.
 - **Finish gate (run once at the end of every task):**
   ```powershell
   blood check

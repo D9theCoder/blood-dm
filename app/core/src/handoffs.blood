@@ -19,13 +19,28 @@ priv struct Handed {
     /// The app looks at its link.
     looking: bool = true
     film: bool = false
+    /// The bytes of a file that a page made itself. `.None` for one with an address, and after it has its place.
+    content: Option<Content> = .None
     id: Option<i64> = .None
     over_ns: u64 = 0
 }
 
-priv fn begin_handoff(mut w: Worker, no: u64, what: ipc.Takeover) needs { queue.Services } {
+priv fn begin_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64, what: ipc.Takeover) needs { queue.Services } fails { bsqlite.Error } {
     w.handed.push(Handed { no, url: what.url.clone(), headers: what.headers.clone(), what: what.clone(), begun_ns: w.now })
-    let _ = w.q.verify(w.now, what.url, what.headers, what.page_url)
+    let i = w.handed.len() - 1
+    let size = what.content_bytes ?? {
+        let _ = verify(mut w, i)
+        return
+    }
+    w.handed[i].content = open_content(w, no, size)
+    if w.handed[i].content.is_none() { refuse_content(mut w, mail, i) } else if size == 0 { let _ = finish_content(mut w, mut s, mail, i)? }
+}
+
+/// Asks the server of the address that is looked at now. When the browser itself got a web page as a file, one is no
+/// mistake.
+priv fn verify(mut w: Worker, i: u64) -> Option<film.Offer> needs { queue.Services } {
+    let h = w.handed[i].clone()
+    w.q.verify(w.now, h.url, h.headers, h.what.page_url, engine.is_page_name(browser_name(h.what)))
 }
 
 /// Goes on with every handoff whose link has an answer. Returns whether the list of downloads changed.
@@ -33,7 +48,11 @@ priv fn handoffs_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Ma
     let added = false
     for i in 0..w.handed.len() {
         if !w.handed[i].looking { continue }
-        let offer = w.q.verify(w.now, w.handed[i].url, w.handed[i].headers, w.handed[i].what.page_url)
+        if w.handed[i].content.is_some() {
+            if w.now.saturating_sub(w.handed[i].begun_ns) >= CONTENT_NS { refuse_content(mut w, mail, i) }
+            continue
+        }
+        let offer = verify(mut w, i)
         if offer is .None {
             if w.now.saturating_sub(w.handed[i].begun_ns) < LOOK_NS { continue }
             w.q.forget_verify(w.handed[i].url)
@@ -42,7 +61,7 @@ priv fn handoffs_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Ma
                 w.handed[i].second = true
                 w.handed[i].url = w.handed[i].what.final_url.clone()
                 w.handed[i].headers = w.handed[i].what.final_headers.clone()
-                let _ = w.q.verify(w.now, w.handed[i].url, w.handed[i].headers, w.handed[i].what.page_url)
+                let _ = verify(mut w, i)
                 continue
             }
             end_handoff(mut w, i)
@@ -90,8 +109,8 @@ priv fn accept_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<M
     // A fresh link for a download that waits for one needs no question.
     let same = what.clone()
     same.url = w.handed[i].what.url.clone()
-    let waiting = w.q.expired_for(what)
-    if waiting.is_none() { waiting = w.q.expired_for(same) }
+    let waiting = if w.handed[i].content.is_some() { Option<i64>.None } else { w.q.expired_for(what) }
+    if waiting.is_none() && w.handed[i].content.is_none() { waiting = w.q.expired_for(same) }
     if waiting is .Some(id) && continued(mut w, mut s, id, what)? {
         w.handed[i].id = .Some(id)
         end_handoff(mut w, i)
@@ -103,13 +122,24 @@ priv fn accept_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<M
         mail.with({ mut m => m.show_arrival(arrival) })
         return false
     }
-    let added = try add_placed(mut w, mut s, what)
-    if added is .Ok(id) { w.handed[i].id = .Some(id) }
+    let added = try add_handed(mut w, mut s, i, what)
+    if added is .Ok(.Some(id)) { w.handed[i].id = .Some(id) } else { drop_content(mut w, i) }
     end_handoff(mut w, i)
-    if added.is_ok() { mail.with({ mut m => m.settle_handoff(no) }) } else { mail.with({ mut m => m.refuse_handoff(no) }) }
+    if added is .Ok(.Some(_)) { mail.with({ mut m => m.settle_handoff(no) }) } else { mail.with({ mut m => m.refuse_handoff(no) }) }
     let _ = added?
     true
 }
+
+/// Gives a handoff its place in the list. `.None`: no folder takes the file that is here already.
+priv fn add_handed(mut w: Worker, mut s: store.Store, i: u64, move what: queue.Addition) -> Option<i64> needs { queue.Services } fails { bsqlite.Error } {
+    let c = w.handed[i].content.clone() ?? return .Some(add_placed(mut w, mut s, what)?)
+    let id = place_content(mut w, mut s, what, c.path)?
+    if id.is_some() { w.handed[i].content = .None }
+    id
+}
+
+/// The name that the browser gives a file. The type says the ending when the name has none.
+priv fn browser_name(what: ipc.Takeover) -> str { engine.name_for_type(what.file_name.clone() ?? "", what.mime) }
 
 /// What the window shows. The browser knows the name best, because it has the whole answer of the server.
 priv fn arrival_of(h: Handed, offer: Option<film.Offer>) -> Arrival {
@@ -123,10 +153,18 @@ priv fn arrival_of(h: Handed, offer: Option<film.Offer>) -> Arrival {
         let title = if name.is_empty() { h.what.file_name.clone() ?? "video" } else { name.clone() }
         return Arrival { no: h.no, url: h.url.clone(), name: title, film: true }
     }
+    if h.content is .Some(c) {
+        // The name inside of the browser says nothing to a person.
+        let name = browser_name(h.what)
+        return Arrival { no: h.no, url: h.what.page_url.clone(), name: if name.is_empty() { engine.sanitize_filename(name) } else { name }, size: .Some(c.size) }
+    }
     if found.is_empty() { found = engine.answer_filename(.None, h.what.url, h.url, h.what.mime) }
     let name = h.what.file_name.clone() ?? found.clone()
-    let ending = if engine.file_ending(found).is_empty() { engine.type_ending(h.what.mime) } else { engine.file_ending(found) }
-    if engine.file_ending(name).is_empty() && !ending.is_empty() { name = engine.sanitize_filename("$name.$ending") }
+    if !engine.has_ending(name) {
+        // `Makefile` is a whole name: a server that calls it plain text says nothing more about it.
+        let ending = engine.file_ending(found)
+        name = if ending.is_empty() || (ending == "txt" && h.what.file_name.is_some()) { engine.name_for_type(name, h.what.mime) } else { engine.sanitize_filename("$name.$ending") }
+    }
     Arrival { no: h.no, url: h.url.clone(), name, size }
 }
 
@@ -144,17 +182,23 @@ priv fn handed_addition(h: Handed, name: str, dir: str) -> queue.Addition {
 priv fn carry_decision(mut w: Worker, mut s: store.Store, d: Decision) needs { queue.Services } fails { bsqlite.Error } {
     let i = w.handed.find_index({ h => h.no == d.no && h.open }) ?? return
     let what = handed_addition(w.handed[i], if d.name.is_empty() { "" } else { engine.sanitize_filename(d.name) }, d.dir)
+    if what.name.is_none() && w.handed[i].content.is_some() { what.name = .Some(arrival_of(w.handed[i], .None).name) }
     end_handoff(mut w, i)
-    if d.choice == .Cancel { return }
+    if d.choice == .Cancel {
+        drop_content(mut w, i)
+        return
+    }
+    // A file that is here already has nothing left to load later.
     what.paused = d.choice == .Later
-    w.handed[i].id = .Some(add_placed(mut w, mut s, what)?)
+    w.handed[i].id = add_handed(mut w, mut s, i, what)?
 }
 
 /// The browser keeps the download. `false`: nobody knows the number, or the file is complete.
 priv fn drop_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64) -> bool needs { queue.Services } fails { bsqlite.Error } {
     if !mail.with({ mut m => m.handoff(no).is_some() }) { return false }
     if w.handed.find_index({ h => h.no == no }) is .Some(i) {
-        if w.handed[i].looking { w.q.forget_verify(w.handed[i].url) }
+        if w.handed[i].looking && w.handed[i].content.is_none() { w.q.forget_verify(w.handed[i].url) }
+        drop_content(mut w, i)
         if w.handed[i].id is .Some(id) && w.q.state(id).is_some() && !give_back(mut w, mut s, id)? { return false }
         let _ = (try w.handed.remove(i)).is_ok()
     }
@@ -167,10 +211,13 @@ priv fn drop_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mai
 priv fn keep_undecided(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) needs { queue.Services } fails { bsqlite.Error } {
     for i in 0..w.handed.len() {
         let no = w.handed[i].no
-        if !w.handed[i].open || !mail.with({ mut m => m.browser_let_go(no) }) { continue }
+        if !w.handed[i].open || !mail.with({ mut m => m.browser_let_go(no) }) {
+            drop_content(mut w, i)
+            continue
+        }
         let what = handed_addition(w.handed[i], arrival_of(w.handed[i], .None).name, "")
         what.paused = true
         end_handoff(mut w, i)
-        w.handed[i].id = .Some(add_placed(mut w, mut s, what)?)
+        w.handed[i].id = add_handed(mut w, mut s, i, what)?
     }
 }

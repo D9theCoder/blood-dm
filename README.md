@@ -25,14 +25,14 @@ Optional tools (`ffmpeg.exe` for lossless MP4/MKV remuxing and `yt-dlp.exe` for 
 - **Blood-Owned Headless Core Engine:** Pure, deterministically tested Blood scheduler (`engine/`, `caps: []`) featuring zero-extra-RTT start, dual-timescale EWMA adaptive leases, speed-weighted work-stealing, closed-loop adaptive concurrency, connection-isolation vs. HTTP/2-3 multiplexing with multi-IP CDN fan-out, and endgame tail hedging.
 - **Zero-Rebuild Windows NTFS Disk I/O:** Coalesced aligned write buffers with `CURL_WRITEFUNC_PAUSE` backpressure, sparse pre-sized files (`FSCTL_SET_SPARSE` with non-NTFS fallback), positioned `OVERLAPPED` writes, `FlushFileBuffers` before SQLite checkpointing, and atomic rename on completion.
 - **Mature HTTPS Transport via FFI:** External HTTP/TLS traffic runs behind a typed Blood service backed by `libcurl` (`curl_multi`, HTTP/2 & HTTP/3) over tightly isolated FFI—never Blood's unaudited pre-alpha `pkg/tls`. Blood's `pkg/http` is used only for the authenticated `127.0.0.1` IPC server and local test mocks.
-- **Media & Browser Pipeline:** Manifest V3 extension (shared source for Chromium & Firefox) with a compact IDM-style download icon on videos (on by default, toggleable globally and per-site) that opens an inline quality menu and starts the chosen quality in the background, multi-signal non-DRM media sniffing (YouTube SABR/UMP, DOM `<video>`/`<audio>`, HLS/DASH, progressive streams), a list of every downloadable file on the page, IDM-style download interception with a confirmation window in the app (no Save As race, never a web page instead of the file), Native Messaging auto-launch + constant-time bearer-token IPC, live session handoff & silent token refresh, smart 4-tier URL resolution (`webpage/` HTML scanner + `extract/` `yt-dlp`), concurrent HLS/DASH fetching, lossless `ffmpeg.exe` remuxing, and 1-click managed tool installs (`kit/`).
+- **Media & Browser Pipeline:** Manifest V3 extension (shared source for Chromium & Firefox) with a compact IDM-style download icon on videos (on by default, toggleable globally and per-site) that opens an inline quality menu and starts the chosen quality in the background, multi-signal non-DRM media sniffing (YouTube SABR/UMP, DOM `<video>`/`<audio>`, HLS/DASH, progressive streams), a list of every downloadable file on the page, IDM-style download interception for every file type, also for files that a page makes itself, with a small confirmation window over the browser (no Save As race, never a web page instead of the file), Native Messaging auto-launch + constant-time bearer-token IPC, live session handoff & silent token refresh, smart 4-tier URL resolution (`webpage/` HTML scanner + `extract/` `yt-dlp`), concurrent HLS/DASH fetching, lossless `ffmpeg.exe` remuxing, and 1-click managed tool installs (`kit/`).
 
 See [PRODUCT.md](PRODUCT.md) for the full specification, architecture tradeoffs, and design details.
 
 ## Build from Source (Windows Prerequisites)
 
 - **OS:** 64-bit Windows 10 or 11 (x86-64 with AVX2)
-- **Blood Compiler:** `0.0.21` (`blood.exe` installed via `anomalyco/blood` `install.ps1`)
+- **Blood Compiler:** `0.0.23` (`blood.exe` installed via `anomalyco/blood` `install.ps1`)
 - **LLVM:** Clang 16+ with `lld-link.exe` and `llvm-dlltool.exe` (`winget install LLVM.LLVM`)
 - **Visual Studio Build Tools:** C++ x64 desktop workload
 - **Node.js:** 20+ (for browser extension tests)
@@ -44,7 +44,7 @@ pwsh -File tools/setup-curl.ps1     # once (pinned curl.se 8.24.0_4 Win64)
 pwsh -File tools/setup-inno.ps1     # once, only to package a release (pinned Inno Setup 6.7.4)
 . .\tools\env.ps1                   # each session: Blood, LLVM, SDK & libcurl on PATH/INCLUDE/LIB
 
-blood pkg fetch                     # once per fresh clone
+blood pkg fetch                     # once, and when package.lock changes
 blood check
 blood lint
 blood test                          # 707 tests across all Blood packages

@@ -162,13 +162,34 @@ priv fn fname_from_query(url: str, signed: bool) -> Option<str> {
     .None
 }
 
+/// Whether a file name has an ending, known or not, or needs none: `app.config`, `x.properties` and `.gitignore`. A
+/// version such as `v1.2` is none, and neither are words behind a dot.
+pub fn has_ending(name: str) -> bool {
+    if name.len() > 1 && name.starts_with(".") { return true }
+    let at = fname_extension_at(name)
+    let letters = false
+    for i in at + 1..std.num.max(name.len(), at + 1) {
+        let b = name.byte(i)
+        if std.text.is_ascii_alpha(b) { letters = true } else if !std.text.is_ascii_digit(b) && b != '_' && b != '-' && b != '~' && b != '+' { return false }
+    }
+    letters
+}
+
+/// The name of a file from the browser, with the ending of its content type when it has none. `Makefile` and `LICENSE` stay
+/// as they are, because plain text can be anything.
+pub fn name_for_type(name: str, content_type: str) -> str {
+    let ending = type_ending(content_type)
+    if name.is_empty() || ending.is_empty() || ending == "txt" || has_ending(name) { return name.clone() }
+    sanitize_filename("$name.$ending")
+}
+
 /// Puts the ending of the content type behind a name that has none. The program that sent the file, such as `get.php`,
 /// gives its place up.
 priv fn fname_with_type(name: str, content_type: str) -> str {
     let ending = type_ending(content_type)
     if ending.is_empty() { return name.clone() }
+    if !has_ending(name) { return sanitize_filename("$name.$ending") }
     let own = file_ending(name)
-    if own.is_empty() { return sanitize_filename("$name.$ending") }
     for script in ["php", "asp", "aspx", "ashx", "jsp", "cgi", "do"] {
         if own == script { return sanitize_filename("${name[..name.len() - own.len()]}$ending") }
     }

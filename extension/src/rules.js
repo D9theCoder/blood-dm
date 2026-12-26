@@ -91,7 +91,6 @@ const FRAMES = ["main_frame", "sub_frame"];
 const HTML = new Set(["text/html", "application/xhtml+xml"]);
 /** Parts of the browser itself, which it installs. */
 const EXTENSION_TYPES = new Set(["application/x-chrome-extension", "application/x-xpinstall"]);
-const EXTENSION_PATH = /\.(crx|xpi)\/*$/i;
 // These endings are mostly the pages or the parts of a site. Only the server or a `download` attribute makes them a file.
 const UNSURE = new Set(["ts", "md", "txt"]);
 const NAME_PARAMETERS = new Set(["filename", "file_name", "file", "fname", "download", "response-content-disposition", "rscd"]);
@@ -99,6 +98,25 @@ const NAME_PARAMETERS = new Set(["filename", "file_name", "file", "fname", "down
 const NO_NAMES = /^(f|json|response|api|data)\.(txt|bin|json)$/i;
 const SCRIPT_TYPE = /json|javascript|^text\/(plain|css|xml)$|^application\/(xml|x-protobuf|grpc)/;
 const LONGEST_NAME = 255;
+/** The endings that a browser puts in the place of the real one, because the server called the file by a common type. */
+const ENDINGS_OF_BROWSER = new Map(Object.entries({
+  "text/plain": ["txt"],
+  "text/html": ["html", "htm"],
+  "text/xml": ["xml"],
+  "application/xml": ["xml"],
+  "application/json": ["json"],
+  "text/javascript": ["js"],
+  "application/javascript": ["js"],
+  "text/css": ["css"],
+}));
+/** Programs that send a file. Their own ending says nothing about it. */
+const SCRIPT_ENDINGS = new Set(["php", "phtml", "asp", "aspx", "ashx", "jsp", "jspx", "cgi", "do", "action", "cfm"]);
+/** Files that never have an ending. */
+const BARE_NAMES = new Set(
+  "makefile gnumakefile dockerfile containerfile jenkinsfile vagrantfile gemfile rakefile procfile brewfile justfile pipfile license licence copying notice readme authors contributors changelog changes todo codeowners pkgbuild kconfig kbuild md5sums sha1sums sha256sums sha512sums".split(" "),
+);
+/** Types that Firefox shows in the tab, or plays there. It also shows most kinds of text. */
+const SHOWN_TYPE = /^(text|image|audio|video|multipart)\/|\+(xml|json)$|^application\/(xml|json|pdf|ogg|(x-)?(java|ecma)script|http-index-format)$/;
 const PAGE_TYPE = /^(text|video|audio|image)\/|^application\/(xhtml\+xml|xml|json|pdf)$/;
 
 export const SMALLEST_MEDIA = 500 * 1024;
@@ -274,10 +292,35 @@ function classifyFile({ url, type: place, statusCode, responseHeaders }) {
   return { url: withoutFragment(url), kind: "file", fileKind, ext, type, size: totalSize(statusCode, responseHeaders) || null, name };
 }
 
-/** What a response says of its file: `{name, type, size}`. A packed answer does not say how long the file is. */
+/** What a response says of its file. `size` is null for a packed answer, because that does not say how long the file is. */
 export function describeAnswer({ statusCode, responseHeaders }) {
-  const size = headerValue(responseHeaders, "content-encoding") ? null : totalSize(statusCode, responseHeaders);
-  return { name: givenName(responseHeaders), type: contentType(responseHeaders), size };
+  const isPacked = headerValue(responseHeaders, "content-encoding") !== "";
+  const size = isPacked ? null : totalSize(statusCode, responseHeaders);
+  return { name: givenName(responseHeaders), type: contentType(responseHeaders), size, isPacked, isAttachment: isAttachment(responseHeaders) };
+}
+
+const endingAt = (name) => {
+  const at = name.lastIndexOf(".");
+  // `v1.2` has no ending.
+  return at > 0 && /^\.[\w~+-]*[a-z][\w~+-]*$/i.test(name.slice(at)) ? at : name.length;
+};
+
+/**
+ * The name for a file that the server gave none. Browsers call `a.ini` from the server `a.txt` when it comes as plain text,
+ * and put a number behind a name that they have already. The address still has the real one.
+ */
+export function realName(name, address, type) {
+  const own = plainName(fileName(address));
+  const shown = name.replace(/ ?\(\d+\)(?=(\.[^.]*)?$)/, "");
+  if (!own || shown === own) return name;
+  const [at, ownAt] = [endingAt(shown), endingAt(own)];
+  const ownEnding = own.slice(ownAt + 1).toLowerCase();
+  // Chromium takes the dot of `.gitignore` away, and Firefox makes `Untitled.gitignore` of it.
+  const isRenamed = (whole) => [whole, whole.replace(/^\./, ""), whole.replace(/^\./, "_")].includes(shown.slice(0, at));
+  if (own.startsWith(".") && (isRenamed(own) || own.slice(1) === shown.replace(/^_/, "") || (ownEnding === "" && shown.slice(at) === own))) return own;
+  if (!ENDINGS_OF_BROWSER.get(type)?.includes(shown.slice(at + 1).toLowerCase())) return name;
+  if (ownEnding) return !SCRIPT_ENDINGS.has(ownEnding) && isRenamed(own.slice(0, ownAt)) ? own : name;
+  return BARE_NAMES.has(own.toLowerCase()) && isRenamed(own) ? own : name;
 }
 
 /** Whether Firefox saves this answer and does not show it, so that the app can have it instead. */
@@ -286,20 +329,25 @@ export function isFileAnswer({ url, type: place, method, statusCode, responseHea
   const type = contentType(responseHeaders);
   if (!isForApp(type, [url])) return false;
   if (isAttachment(responseHeaders)) return true;
-  if (type === "application/pdf") return false;
-  if (ENDING_BY_TYPE.has(type)) return true;
+  if (type === "" || type === "application/pdf" || PLAYLIST_TYPES.has(type)) return false;
   // Firefox can show a PDF that has the type of a plain file.
-  return FILE_TYPES.has(type) && type !== "" && kindOfName(nameInAddress(url)).ext !== "pdf";
+  if (FILE_TYPES.has(type)) return kindOfName(nameInAddress(url)).ext !== "pdf";
+  return ENDING_BY_TYPE.has(type) || !SHOWN_TYPE.test(type);
+}
+
+/** Whether the address is one of a file that a page made itself. Only the browser can read it. */
+export function isMade(address) {
+  return /^(blob|data|filesystem):/i.test(address);
 }
 
 /** Whether the app can have a download of this type and with these addresses at all. */
 export function isForApp(type, addresses) {
-  if (EXTENSION_TYPES.has(type) || HTML.has(type)) return false;
-  return addresses.every((address) => {
-    if (!isWeb(address)) return false;
-    const { hostname, pathname } = parse(address);
-    return hostname !== "127.0.0.1" && !EXTENSION_PATH.test(pathname);
-  });
+  return !EXTENSION_TYPES.has(type) && (addresses.every(isWeb) || addresses.every(isMade));
+}
+
+/** Whether browsers show a file of this type as a page, so that somebody can also save it from there. */
+export function isPageType(type) {
+  return HTML.has(type) || type === "multipart/related";
 }
 
 /** What a response offers: `{url, kind, type, size}` with kind "playlist", "video", "audio" or "file", or null. */

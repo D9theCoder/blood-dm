@@ -123,7 +123,9 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
         m.show_settings(settings.clone())
         m.show_browser(browser.clone())
     })
-    Worker { q: move q, places: places.clone(), folder, battery, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
+    let w = Worker { q: move q, places: places.clone(), folder, battery, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
+    adopt_contents(mut w, mut s)?
+    w
 }
 
 priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
@@ -252,9 +254,10 @@ priv fn without_stroke(dir: str) -> str {
 priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, wish: Wish) -> Reply needs { queue.Services } fails { bsqlite.Error } {
     match wish {
         .TakeOver { no, what } => {
-            begin_handoff(mut w, no, what)
+            begin_handoff(mut w, mut s, mail, no, what)?
             .Done { id: 0 }
         }
+        .Content { no, at, data } => if take_content(mut w, mut s, mail, no, at, data)? { .Done { id: 0 } } else { .Refused }
         .DropHandoff { no } => if drop_handoff(mut w, mut s, mail, no)? { .Done { id: 0 } } else { .Refused }
         .Probe { what, title, background } => {
             let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, background)

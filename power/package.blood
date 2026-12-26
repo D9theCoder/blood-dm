@@ -7,6 +7,8 @@ Package {
             c_sources: ["c/power_win32.c"]
             c_flags: ["-Wall", "-Wextra", "-Werror"]
             libs: ["kernel32", "powrprof"]
+            // No console window opens. Only the program of `app` links this package, and it is the one with a window.
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }
 }

@@ -447,17 +447,17 @@ test "flags" {
     assert parse_flags(["x", "https://h/a", "http://h/b"]).link == "https://h/a"
 }
 
-test "links from other starts open the add dialog one after the other" {
+test "links from other starts open their own window one after the other" {
     let m = Model {}
     let _ = send(mut m, .Offer("https://h/a"))
-    assert m.dialog == .Add && m.add_url == "https://h/a"
+    assert m.prompt == .Add && m.dialog == .None && m.add_url == "https://h/a" && m.prompt_no == 1
     let _ = send(mut m, .AddUrl("https://h/typed"))
     let _ = send(mut m, .Offer("https://h/b"))
     assert m.add_url == "https://h/typed"
-    let _ = send(mut m, .CloseDialog)
-    assert m.dialog == .Add && m.add_url == "https://h/b"
-    let _ = send(mut m, .CloseDialog)
-    assert m.dialog == .None
+    let _ = send(mut m, .ClosePrompt)
+    assert m.prompt == .Add && m.add_url == "https://h/b" && m.prompt_no == 2
+    let _ = send(mut m, .ClosePrompt)
+    assert m.prompt == .None && m.dialog == .None
 }
 
 test "a tick takes links from other starts, but only when the guard is on" {
@@ -471,10 +471,11 @@ test "a tick takes links from other starts, but only when the guard is on" {
         let cmds = ui.Cmds.new<Msg>()
         let alone = Desktop {}
         let _ = tick(mut alone, mail)
-        assert alone.model.dialog == .None
-        let d = Desktop { guarded: true, refocus: false }
-        assert tick(mut d, mail) && d.refocus
-        assert d.model.dialog == .Add && d.model.add_url == "https://h/a.zip" && d.model.offered.is_empty()
+        assert alone.model.prompt == .None
+        // The empty message is a second start without a link, which wants the main window.
+        let d = Desktop { guarded: true, refocus: false, hidden: true }
+        assert tick(mut d, mail) && d.refocus && !d.hidden
+        assert d.model.prompt == .Add && d.model.dialog == .None && d.model.add_url == "https://h/a.zip" && d.model.offered.is_empty()
         update(mut d, mail, bells, .ConfirmAdd, mut cmds)
         assert mail.with({ mut m => m.take_work() }).orders == [
             .Ask { url: "https://h/a.zip", headers: [], page_url: "" }
@@ -488,7 +489,7 @@ test "a tick takes links from other starts, but only when the guard is on" {
     let _ = std.sync.Mutex.into_inner(move events)
 }
 
-test "the first focus goes to the add dialog when a link is there, else to the list" {
+test "the first focus goes to the list, and in a prompt to its first field" {
     let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
@@ -496,16 +497,20 @@ test "the first focus goes to the add dialog when a link is there, else to the l
         let mail = std.sync.Mutex.new(Mailbox.new())
         let bells = Bells.new()
         defer close_bells(move bells)
-        for (link, want) in [("https://h/a", dialog_id().child("form").child("url")), ("", list_id())] {
+        for msg in [Msg.Offer("https://h/a"), .Intercept(Arrival { no: 1, url: "https://h/a.zip" })] {
             let d = Desktop {}
-            if link != "" { on(mut d.model, .Offer(link.clone()), mut d.orders) }
+            let offers = msg is .Offer(_)
+            on(mut d.model, msg.clone(), mut d.orders)
             let cmds = ui.Cmds.new<Msg>()
             update(mut d, mail, bells, .Settle, mut cmds)
             let effect = cmds.pop()
-            assert effect is .Some(.Focus { key }) && key == want
+            assert effect is .Some(.Focus { key }) && key == list_id()
             assert cmds.is_empty()
             update(mut d, mail, bells, .Settle, mut cmds)
             assert cmds.is_empty()
+            update(mut d, mail, bells, .SettlePrompt, mut cmds)
+            let field = cmds.pop()
+            assert field is .Some(.Focus { key }) && key == prompt_id().child("form").child(if offers { "url" } else { "name" })
         }
         let _ = std.sync.Mutex.into_inner(move mail)
     }

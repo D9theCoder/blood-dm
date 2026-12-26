@@ -12,6 +12,8 @@ pub layer Instance.Memory(first: bool, messages: view std.sync.Mutex<Vec<str>>):
     }
     fn received() -> Vec<str> { messages.with { mut m => std.mem.take(mut m) } }
     fn show_window(_title: str) -> bool { false }
+    fn front(_title: str) -> u64 { 0 }
+    fn give_front(_title: str, _window: u64) -> bool { false }
 }
 
 /// `Folders` for tests, with fixed answers.

@@ -8,7 +8,8 @@
     LibreWolf and Floorp look in the place of Firefox. It never touches the downloads or the data folder of the app,
     %LOCALAPPDATA%\blood-dm.
 .PARAMETER Source
-    The folder with app.exe and blood-dm-host.exe.
+    The folder with app.exe and blood-dm-host.exe. An app.exe from a Blood before 0.0.23 opens a black window together
+    with the app, so build it again.
 .PARAMETER Build
     Builds both programs into Source first. Needs PowerShell 7, see tools/env.ps1.
 .PARAMETER Uninstall
@@ -167,17 +168,6 @@ foreach ($file in $files.Keys) {
 }
 Assert-NotRunning
 
-# Blood builds console programs. Without this change of the header, a black window opens together with the app.
-function Set-WindowsProgram([string]$path) {
-    $bytes = [IO.File]::ReadAllBytes($path)
-    $header = [BitConverter]::ToInt32($bytes, 0x3c)
-    if ([BitConverter]::ToUInt32($bytes, $header) -ne 0x4550) { throw "'$path' is not a Windows program." }
-    $subsystem = $header + 0x5c
-    $bytes[$subsystem] = 2
-    $bytes[$subsystem + 1] = 0
-    [IO.File]::WriteAllBytes($path, $bytes)
-}
-
 function Write-Manifest([string]$path, [string]$callers, [string]$caller) {
     $manifest = [ordered]@{
         name        = $hostName
@@ -192,7 +182,6 @@ function Write-Manifest([string]$path, [string]$callers, [string]$caller) {
 New-Item -ItemType Directory -Force -Path $Target, $fonts, $StartMenu | Out-Null
 foreach ($file in $files.Keys) { Copy-Item -Force -LiteralPath $file -Destination $files[$file] }
 if (Test-Path -LiteralPath $oldFont) { Remove-Item -Force -LiteralPath $oldFont }
-Set-WindowsProgram $app
 
 Remove-Extension
 & (Join-Path $PSScriptRoot "extension.ps1") -Out $extension | Out-Null

@@ -2,9 +2,16 @@ namespace app.core
 
 priv fn arrival(no: u64, name: str) -> Arrival { Arrival { no, url: "https://files.example/get?id=$no", name: name.clone(), size: .Some(3 * MB) } }
 
-priv fn field(name: str) -> ui.Id { dialog_id().child("form").child(name) }
+priv fn field(name: str) -> ui.Id { prompt_id().child("form").child(name) }
 
-priv fn choice_id(name: str) -> ui.Id { dialog_id().child("buttons").child(name) }
+priv fn choice_id(name: str) -> ui.Id { prompt_id().child("buttons").child(name) }
+
+/// The small window with these downloads of the browser, the first one open.
+priv fn asked(whats: Vec<Arrival>, room: f32) -> Bench {
+    let m = Model {}
+    for what in whats { let _ = send(mut m, .Intercept(what.clone())) }
+    open_popup(move m, room)
+}
 
 test "downloads of the browser are asked about one after the other, and none is lost" {
     let m = Model {}
@@ -13,16 +20,16 @@ test "downloads of the browser are asked about one after the other, and none is 
     // The same one again counts once.
     let _ = send(mut m, .Intercept(arrival(2, "a2.zip")))
     let _ = send(mut m, .Intercept(arrival(1, "a1.zip")))
-    assert m.dialog == .Intercept { no: 1 } && m.arrivals.len() == 2 && m.hand.dir == "D:\\Files"
+    assert m.prompt == .Intercept { no: 1 } && m.arrivals.len() == 2 && m.hand.dir == "D:\\Files"
     let _ = send(mut m, .Decide(.Start))
-    assert m.dialog == .Intercept { no: 2 } && m.arrivals.len() == 1
+    assert m.prompt == .Intercept { no: 2 } && m.arrivals.len() == 1
     let _ = send(mut m, .HandDir(" E:\\x "))
     let _ = send(mut m, .HandName("own"))
     let _ = send(mut m, .Decide(.Later))
-    assert m.dialog == .Intercept { no: 3 } && m.hand.name == "a3.zip" && m.hand.dir == "D:\\Files"
+    assert m.prompt == .Intercept { no: 3 } && m.hand.name == "a3.zip" && m.hand.dir == "D:\\Files"
     // Escape and the cross.
-    let _ = send(mut m, .CloseDialog)
-    assert m.dialog == .None && m.decisions == [
+    let _ = send(mut m, .ClosePrompt)
+    assert m.prompt == .None && m.decisions == [
         Decision { no: 1, choice: .Start, dir: "D:\\Files", name: "a1.zip" }
         Decision { no: 2, choice: .Later, dir: "E:\\x", name: "own.zip" }
         Decision { no: 3, choice: .Cancel, dir: "D:\\Files", name: "a3.zip" }
@@ -32,18 +39,18 @@ test "downloads of the browser are asked about one after the other, and none is 
     assert m.decisions.len() == 3
 }
 
-test "an open dialog keeps what the user typed, and an unfinished question comes back" {
+test "the question of the browser and the dialogs of the main window leave each other alone" {
     let m = Model {}
     let _ = send(mut m, .AskAdd)
     let _ = send(mut m, .AddUrl("https://h/typed.zip"))
     let _ = send(mut m, .Intercept(arrival(1, "a.zip")))
-    assert m.dialog == .Add && m.add_url == "https://h/typed.zip"
-    let _ = send(mut m, .CloseDialog)
-    assert m.dialog == .Intercept { no: 1 }
+    assert m.dialog == .Add && m.add_url == "https://h/typed.zip" && m.prompt == .Intercept { no: 1 }
     let _ = send(mut m, .HandName("typed.zip"))
-    let _ = send(mut m, .AskAdd)
     let _ = send(mut m, .CloseDialog)
-    assert m.dialog == .Intercept { no: 1 } && m.hand.name == "typed.zip" && m.decisions.is_empty()
+    assert m.dialog == .None && m.prompt == .Intercept { no: 1 } && m.hand.name == "typed.zip" && m.decisions.is_empty()
+    let _ = send(mut m, .AskBatch)
+    let _ = send(mut m, .ClosePrompt)
+    assert m.dialog == .Batch && m.prompt == .None && m.decisions.len() == 1 && m.decisions[0].choice == .Cancel
 }
 
 test "a download that the browser keeps leaves the window" {
@@ -51,11 +58,11 @@ test "a download that the browser keeps leaves the window" {
     for no in 1u64..4 { let _ = send(mut m, .Intercept(arrival(no, "a.zip"))) }
     let _ = send(mut m, .InterceptGone(2))
     let _ = send(mut m, .InterceptGone(9))
-    assert m.dialog == .Intercept { no: 1 } && m.arrivals.len() == 1
+    assert m.prompt == .Intercept { no: 1 } && m.arrivals.len() == 1
     let _ = send(mut m, .InterceptGone(1))
-    assert m.dialog == .Intercept { no: 3 }
+    assert m.prompt == .Intercept { no: 3 }
     let _ = send(mut m, .InterceptGone(3))
-    assert m.dialog == .None && m.decisions.is_empty()
+    assert m.prompt == .None && m.decisions.is_empty()
 }
 
 test "a name is safe for Windows and keeps its ending" {
@@ -72,50 +79,54 @@ test "a name is safe for Windows and keeps its ending" {
     assert kind_line(arrival(1, "a.exe")) == "Program, 3.0 MB" && kind_line(Arrival { name: "a" }) == "File, Size unknown"
 }
 
-test "the confirmation shows what comes and from where, fits into the smallest window, and each button works" {
+test "the confirmation shows what comes and from where, is as high as its content, and each button works" {
     for (button, choice) in [("confirm", Choice.Start), ("later", .Later), ("cancel", .Cancel)] {
-        let b = open_bench(820.0, 480.0, queue.Snapshot {})
-        for no in 1u64..3 { on(mut b.rig.model, .Intercept(arrival(no, "setup.zip")), mut b.rig.orders) }
-        settle(mut b)
-        for text in ["Download file", "ZIP", "Archive, 3.0 MB", "From files.example", "https://files.example/get?id=1", "Save to", "Show this window for browser downloads", "1 more waiting", "Start Download", "Download Later"] {
+        let b = asked([arrival(1, "setup.zip"), arrival(2, "setup.zip")], PROMPT_ROOM)
+        for text in ["ZIP", "Archive, 3.0 MB", "From files.example", "https://files.example/get?id=1", "Save to", "Show this window for browser downloads", "1 more waiting", "Start Download", "Download Later"] {
             assert shows(b, text)
         }
-        let all = rect(b, dialog_id())
-        assert all.y >= 0.0 && all.bottom() <= 480.0
+        let all = rect(b, prompt_id())
+        assert all.y == 0.0 && std.f32.ceil(all.h) == rect(b, ui.key("prompt")).h && all.h > 300.0 && all.h < PROMPT_ROOM
+        // Everything is there without scrolling.
+        assert rect(b, field("waiting")).bottom() <= rect(b, prompt_id().child("form")).bottom()
         for name in ["confirm", "later", "cancel"] {
             let r = rect(b, choice_id(name))
-            assert r.x >= all.x && r.right() <= all.right() && r.bottom() <= all.bottom()
+            assert r.x >= all.x && r.right() <= all.right() - PROMPT_PAD + 0.5 && r.bottom() <= all.bottom() - PROMPT_PAD + 0.5
         }
         assert rect(b, field("name")).w > 100.0 && rect(b, field("dir")).w > 100.0
         click(mut b, choice_id(button))
-        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.dialog == .Intercept { no: 2 }
+        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.prompt == .Intercept { no: 2 }
     }
 }
 
-test "a confirmation with a very long address and name still fits" {
-    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+test "a confirmation with a very long address and name still fits, also on a low screen" {
     let what = Arrival { no: 1, url: "https://h.example/${"long".repeat(500)}", name: "${"name ".repeat(40)}.zip" }
-    on(mut b.rig.model, .Intercept(what), mut b.rig.orders)
-    settle(mut b)
-    let all = rect(b, dialog_id())
-    assert all.x >= 0.0 && all.right() <= 820.0 && all.y >= 0.0 && all.bottom() <= 480.0 && shows(b, "Size unknown")
+    for room in [PROMPT_ROOM, 300.0] {
+        let b = asked([what.clone()], room)
+        let all = rect(b, prompt_id())
+        assert all.x == 0.0 && all.w == DIALOG_W && all.h <= room && shows(b, "Size unknown")
+        assert rect(b, choice_id("confirm")).bottom() <= all.h - PROMPT_PAD + 0.5
+    }
+}
+
+test "in a bigger window the question stays in the middle" {
+    let b = asked([arrival(1, "a.zip")], PROMPT_ROOM)
+    input(mut b, .Resize { width: 900.0, height: 700.0 })
+    let all = rect(b, prompt_id())
+    assert all.x == (900.0 - DIALOG_W) / 2.0 && all.w == DIALOG_W
 }
 
 test "Enter starts, Escape cancels, and the switch turns the question off" {
     for (starts, choice) in [(true, Choice.Start), (false, .Cancel)] {
-        let b = open_bench(820.0, 480.0, queue.Snapshot {})
-        on(mut b.rig.model, .Intercept(arrival(1, "a.zip")), mut b.rig.orders)
-        settle(mut b)
+        let b = asked([arrival(1, "a.zip")], PROMPT_ROOM)
         click(mut b, field("name"))
         if starts { input(mut b, .Key { key: .Enter }) } else { input(mut b, .Key { key: .Escape }) }
-        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.dialog == .None
+        assert b.rig.model.decisions.len() == 1 && b.rig.model.decisions[0].choice == choice && b.rig.model.prompt == .None
     }
-    let b = open_bench(1100.0, 900.0, queue.Snapshot {})
-    on(mut b.rig.model, .Intercept(arrival(1, "a.zip")), mut b.rig.orders)
-    settle(mut b)
+    let b = asked([arrival(1, "a.zip")], PROMPT_ROOM)
     click(mut b, field("ask"))
-    assert b.rig.orders == [.Setting { key: "confirm_browser", value: "off" }] && b.rig.model.dialog == .Intercept { no: 1 }
-    assert focus_id(b.rig.model) == field("name")
+    assert b.rig.orders == [.Setting { key: "confirm_browser", value: "off" }] && b.rig.model.prompt == .Intercept { no: 1 }
+    assert prompt_focus_id(b.rig.model) == field("name")
 }
 
 test "a chosen folder goes to the confirmation" {
@@ -126,7 +137,7 @@ test "a chosen folder goes to the confirmation" {
     assert m.hand.dir == "E:\\b" && m.add_dir != "E:\\b"
 }
 
-test "a browser download brings a hidden window back with the question, and the answer reaches the worker" {
+test "a browser download asks without the main window, and the answer reaches the worker" {
     let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
     let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
@@ -140,7 +151,7 @@ test "a browser download brings a hidden window back with the question, and the 
         let no = mail.with({ mut m => m.take_over(ipc.Takeover { url: "https://h/a.zip" }) })
         mail.with({ mut m => m.show_arrival(arrival(no, "a.zip")) })
         assert mail.with({ mut m => m.handoff(no) }) == .Some(.Waiting)
-        assert tick(mut d, mail) && !d.hidden && !d.model.away && d.refocus && d.model.dialog == .Intercept { no }
+        assert tick(mut d, mail) && d.hidden && d.model.away && !d.refocus && d.model.prompt == .Intercept { no } && d.model.dialog == .None
         // The window has it, so the browser can let go before the user decides.
         assert mail.with({ mut m => m.handoff(no) }) == .Some(.Taken)
         let _ = mail.with({ mut m => m.take_work() })

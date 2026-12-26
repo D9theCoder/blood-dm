@@ -10,9 +10,11 @@ priv struct Bench {
 priv struct Rig {
     model: Model = Model {}
     orders: Vec<queue.Order> = []
+    /// The window of the prompt, not the main one.
+    popup: bool = false
 }
 
-priv fn paint(r: Rig, mut v: ui.View<Msg>) { draw(r.model, mut v) }
+priv fn paint(r: Rig, mut v: ui.View<Msg>) { if r.popup { draw_prompt(r.model, mut v) } else { draw(r.model, mut v) } }
 
 priv fn redraw(mut b: Bench) {
     b.scene.invalidate()
@@ -25,6 +27,17 @@ priv fn open_bench(w: f32, h: f32, move snapshot: queue.Snapshot) -> Bench {
     redraw(mut b)
     b
 }
+
+/// The window of the prompt on a screen that is `room` points high, as big as its content.
+priv fn open_popup(move m: Model, room: f32) -> Bench {
+    let b = Bench { scene: ui.Scene.open<Msg>(256, DIALOG_W, 400.0), rig: Rig { model: m, popup: true } }
+    b.rig.model.prompt_room = room
+    redraw(mut b)
+    fit_popup(mut b)
+    b
+}
+
+priv fn fit_popup(mut b: Bench) { input(mut b, .Resize { width: DIALOG_W, height: std.f32.ceil(rect(b, prompt_id()).h) }) }
 
 priv fn input(mut b: Bench, ev: ui.Input) {
     b.scene.input_with(mut b.rig, ev, paint, { mut r, move msg, move cmds =>

@@ -52,10 +52,10 @@ export class App {
     return id;
   }
 
-  /** Lets the app show the qualities of the video that a page is about. */
+  /** Lets the app show the qualities of the video that a page is about, in a small window of its own. */
   async openPage(page) {
     try {
-      await this.#call("POST", "/v1/pages", { body: page, start: true });
+      await this.#call("POST", "/v1/pages", { body: page, start: true, quiet: true });
     } catch (error) {
       throw error.reason === "unknown" ? new AppError("too_old") : error;
     }
@@ -70,11 +70,16 @@ export class App {
     }
   }
 
-  /** Offers a download of the browser. The number is only for the two calls below. */
+  /** Offers a download of the browser. The app asks in a small window of its own. The number is only for the two calls below. */
   async handOff(offer) {
-    const { id } = (await this.#call("POST", "/v1/handoffs", { body: offer, start: true })) ?? {};
+    const { id } = (await this.#call("POST", "/v1/handoffs", { body: offer, start: true, quiet: true })) ?? {};
     if (!Number.isInteger(id)) throw new AppError("failed");
     return id;
+  }
+
+  /** Gives the app the next bytes of a file that a page made, for an offer with `content_bytes`. At most 1 MiB at once. */
+  async content(id, at, bytes) {
+    await this.#call("PUT", `/v1/handoffs/${id}/content/${at}`, { bytes });
   }
 
   /** "waiting", "taken" or "refused". */
@@ -100,12 +105,12 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
-  async #call(method, path, { body, start = false, quiet = false } = {}) {
+  async #call(method, path, { body, bytes, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");
     for (let again = true; ; again = false) {
       const connection = await this.#connect(start, quiet);
-      const response = await this.#send(connection, method, path, text);
+      const response = await this.#send(connection, method, path, bytes ?? text);
       if (response && response.status !== 401 && response.status !== 403) {
         if (!response.ok) throw new AppError(REASONS[response.status] ?? "failed");
         if (response.status === 204) return null;
@@ -120,7 +125,7 @@ export class App {
 
   async #send({ port, token }, method, path, body) {
     const headers = { Authorization: `Bearer ${token}` };
-    if (body) headers["Content-Type"] = "application/json";
+    if (body) headers["Content-Type"] = typeof body === "string" ? "application/json" : "application/octet-stream";
     try {
       return await this.#browser.fetch(`http://127.0.0.1:${port}${path}`, {
         method,

@@ -42,7 +42,7 @@ priv fn visit(mut f: Film, now_ns: u64, url: str, headers: Vec<engine.Header>) n
     f.headers = headers.clone()
     if f.strict {
         // A login page can be in the place of a text, and only its first bytes tell the two apart.
-        load(mut f, now_ns, engine.is_text_name(url))
+        load(mut f, now_ns, !f.page_is_file && engine.is_text_name(url))
         return
     }
     if webpage.is_video_site(url) && !is_file_link(url) && f.hunt.asked.is_empty() { ask_site(mut f, now_ns) } else { load(mut f, now_ns, true) }

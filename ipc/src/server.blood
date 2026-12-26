@@ -284,6 +284,11 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         if id == 0 { srv_answer(mut c, 503, "", "", now) } else { srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now) }
         return
     }
+    if c.route is .Content { id, at } {
+        let data = c.rx.view_range(c.body_at, c.body_at + c.body_len).to_vec()
+        srv_answer(mut c, if Inbox.content(id, at, data) { 204 } else { 404 }, "", "", now)
+        return
+    }
     if c.route is .Origin {
         let named = gate_origin(c.rx.view_range(c.body_at, c.body_at + c.body_len))
         if named is .Some(origin) { srv_register(mut origins, origin) }

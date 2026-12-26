@@ -153,12 +153,22 @@ pub fn is_page_name(text: str) -> bool {
 /// Whether a file name or an address is one of plain text. Some servers call every text `text/html`, so only the text
 /// itself can say whether it is a web page.
 pub fn is_text_name(text: str) -> bool {
-    let ending = file_ending(text)
-    for known in ["txt", "csv", "tsv", "md", "srt", "vtt", "ass", "tex", "json", "xml", "log", "ini", "yml", "yaml", "js", "css", "bat", "ps1", "sh"] {
-        if ending == known { return true }
-    }
-    false
+    let name = name_in(text)
+    // Files such as `.gitignore` are settings.
+    let ending = std.text.ascii_lower_str(if name.starts_with(".") && last_ending(name).is_empty() { name[1..].clone() } else { last_ending(name) })
+    TEXT_ENDINGS.any({ known => ending == known })
 }
+
+/// Texts, settings and source code.
+priv const TEXT_ENDINGS: [str; 143] = [
+    "txt", "csv", "tsv", "md", "rst", "adoc", "tex", "bib", "srt", "vtt", "ass", "log", "json", "jsonl", "json5", "ndjson", "geojson", "ipynb", "xml", "xsd", "xsl"
+    "ini", "inf", "cfg", "conf", "config", "cnf", "properties", "toml", "yml", "yaml", "env", "reg", "desktop", "service", "plist", "editorconfig", "gitignore", "lock"
+    "js", "mjs", "cjs", "jsx", "ts", "mts", "tsx", "vue", "svelte", "css", "scss", "less", "py", "pyi", "rb", "php", "pl", "pm", "lua", "r", "jl", "tcl"
+    "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "java", "kt", "kts", "scala", "groovy", "gradle", "swift", "m", "mm", "go", "rs", "zig", "d", "dart", "hs", "ml"
+    "ex", "exs", "erl", "clj", "lisp", "el", "f90", "asm", "s", "v", "sv", "vhd", "sql", "graphql", "proto", "cmake", "mk", "patch", "diff", "blood"
+    "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "psm1", "sln", "csproj", "vcxproj", "props", "targets", "xaml", "hcl", "tf", "nix", "sass", "coffee"
+    "htaccess", "npmrc", "gitattributes", "nfo", "cue", "ics", "vcf", "inc", "tmpl", "tpl", "glsl", "hlsl", "wgsl", "vert", "frag", "edn", "fs", "vb", "pas"
+]
 
 /// Whether the first bytes of a file are those of a web page.
 pub fn begins_like_page(data: [u8]) -> bool {

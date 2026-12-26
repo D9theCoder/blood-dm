@@ -626,7 +626,7 @@ test "a strict look takes a file as it is, and no page around it" {
         serve("a.zip", "application/zip", "zip")
         serve_at("https://vimeo.com/get", "application/zip", "zip")
         for (url, file) in [("${SITE}page", false), ("${SITE}a.zip", true), ("https://vimeo.com/get", true)] {
-            let f = Film.check(9, url, [], 4)
+            let f = Film.check(9, url, [], 4, false)
             drive(mut f, 120_000)
             assert f.offer() is .Some(offer) && (offer is .File { .. }) == file && (file || offer is .Page { .. })
         }
@@ -637,7 +637,7 @@ test "a strict look takes a file as it is, and no page around it" {
         serve("login.csv", "text/html", "<!doctype html><title>Log in</title><meta http-equiv='refresh' content='0; url=a.zip'><a href='a.zip'>A</a>")
         serve("plain.txt", "text/plain", "words")
         for (name, file) in [("real.csv", true), ("login.csv", false), ("plain.txt", true)] {
-            let f = Film.check(9, "$SITE$name", [], 4)
+            let f = Film.check(9, "$SITE$name", [], 4, false)
             drive(mut f, 120_000)
             if file { assert f.offer() is .Some(.File { .. }) } else { assert f.offer() == .Some(Offer.Page { title: "", links: [], no_yt_dlp: false, note: "" }) }
         }

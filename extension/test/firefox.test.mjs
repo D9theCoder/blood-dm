@@ -79,20 +79,24 @@ test("Firefox goes on at once with everything that is no file", async (t) => {
     image: [{ "Content-Type": "image/png" }],
     PDF: [{ "Content-Type": "application/pdf" }],
     JSON: [{ "Content-Type": "application/json" }],
+    "other JSON": [{ "Content-Type": "application/vnd.api+json" }],
+    XML: [{ "Content-Type": "application/xml" }],
+    script: [{ "Content-Type": "application/javascript" }],
     text: [{ "Content-Type": "text/plain" }],
+    "text of a program": [{ "Content-Type": "text/x-python" }],
+    playlist: [{ "Content-Type": "application/vnd.apple.mpegurl" }],
     "no type": [{}],
     POST: [{ ...ZIP, ...file }, { method: "POST" }],
     "sub-resource": [ZIP, { type: "xmlhttprequest" }],
     "part of a file": [ZIP, { statusCode: 206 }],
     error: [{ ...ZIP, ...file }, { statusCode: 404 }],
     "own request": [ZIP, { originUrl: `${ORIGIN}/background.js` }],
-    "this computer": [ZIP, { url: "http://127.0.0.1:9/a.zip" }],
     "an add-on": [{ "Content-Type": "application/x-xpinstall" }, { url: "https://a.test/a.xpi" }],
   };
   for (const [name, [headers, more]] of Object.entries(normal)) assert.equal(all.worker.takeover.responded(answerOf(headers, more)), undefined, name);
   await settle();
   assert.deepEqual(all.app.calls, []);
-  for (const headers of [ZIP, { "Content-Type": "application/octet-stream" }, { "Content-Type": "video/mp4", ...file }, { "Content-Type": "application/pdf", ...file }]) {
+  for (const headers of [ZIP, { "Content-Type": "application/octet-stream" }, { "Content-Type": "video/mp4", ...file }, { "Content-Type": "application/pdf", ...file }, { "Content-Type": "application/x-sh" }, { "Content-Type": "application/toml" }, { ...HTML, ...file }]) {
     assert.ok(all.worker.takeover.responded(answerOf(headers)) instanceof Promise);
   }
   await settle();
@@ -136,13 +140,15 @@ test("the empty tab of a file link closes, a tab with a page stays", async (t) =
   }
 });
 
-test("a post, a form that leads to a file and the settings keep a file in Firefox", async (t) => {
+test("a post and the settings keep a file in Firefox, and the address behind a form gives it", async (t) => {
   const all = await setup(t);
   await all.worker.sniffer.sent({ ...answerOf({}), method: "POST", url: "https://a.test/form", requestHeaders: [] });
-  assert.deepEqual(await respond(all, ZIP), {});
+  assert.deepEqual(await respond(all, ZIP), { cancel: true });
+  assert.deepEqual([all.app.offered.get(1).url, all.app.offered.get(1).final_url], [FILE, ""]);
+  assert.equal(all.worker.takeover.responded(answerOf(ZIP, { method: "POST" })), undefined);
   await all.browser.storage.local.set({ smallerThan: 1 });
   assert.deepEqual(await respond(all, ZIP, { requestId: "r2" }), {});
-  assert.equal(all.app.offered.size, 0);
+  assert.equal(all.app.offered.size, 1);
 });
 
 test("a download runs on until the app has it", async (t) => {
@@ -178,13 +184,44 @@ test("a refused download was never touched", async (t) => {
   assert.deepEqual(all.app.dropped, [1]);
 });
 
-test("a download that finishes meanwhile stays", async (t) => {
+test("a small file that Firefox has already completed goes to the app all the same", async (t) => {
+  for (const early of [true, false]) {
+    const complete = (all) => Object.assign(all.browser.items.get(1), { state: "complete", totalBytes: 326, fileSize: 1601 });
+    const all = await setup(t, { states: () => (early || complete(all), "taken") });
+    const url = "https://a.test/a.ini";
+    await load(all.worker.sniffer, url, { type: "main_frame", originUrl: "https://a.test/page", headers: { "Content-Encoding": "gzip" } });
+    const item = { id: 1, url, state: "in_progress", filename: "/dl/a(1).txt", mime: "text/plain", totalBytes: -1 };
+    all.browser.items.set(1, { ...item });
+    if (early) complete(all);
+    await all.worker.takeover.created(item);
+    assert.deepEqual(all.browser.log, ["cancel 1", "remove 1", "erase 1"]);
+    assert.deepEqual([all.app.offered.get(1).file_name, all.app.offered.get(1).size_bytes], ["a.ini", early ? 1601 : null]);
+    assert.deepEqual(all.app.dropped, []);
+  }
+});
+
+test("a complete file that Firefox cannot remove stays, and the app gives its own up", async (t) => {
   const all = await setup(t, { states: () => ((all.browser.items.get(1).state = "complete"), "taken") });
+  all.browser.downloads.removeFile = async () => {
+    throw new Error("The file is open");
+  };
   await download(all);
   assert.deepEqual(all.browser.log, ["cancel 1"]);
   await until(() => all.app.dropped.length > 0);
   assert.deepEqual(all.app.dropped, [1]);
   assert.equal(all.browser.items.size, 1);
+});
+
+test("a download that no request belongs to needs a size, and the cookies of its own window", async (t) => {
+  for (const [more, cookie] of [[{ cookieStoreId: "firefox-container-2" }, "a=box"], [{ incognito: true }, "a=private"], [{ incognito: false }, "a=open"], [{ incognito: false, totalBytes: -1 }, null]]) {
+    const all = await setup(t);
+    all.browser.stores = ["firefox-default", "firefox-private", "firefox-container-2"].map((id) => ({ id, tabIds: [] }));
+    all.browser.jar = [["firefox-default", "open"], ["firefox-private", "private"], ["firefox-container-2", "box"]].map(([store, value]) => ({ name: "a", value, path: "/", store }));
+    const item = { id: 1, url: FILE, state: "in_progress", filename: "", totalBytes: 5, ...more };
+    all.browser.items.set(1, item);
+    await all.worker.takeover.created({ ...item });
+    assert.equal(all.app.offered.get(1)?.headers.find(({ name }) => name === "Cookie").value ?? null, cookie);
+  }
 });
 
 test("the native host hears the origin of this installation, in Chromium it does not", async (t) => {
