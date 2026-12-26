@@ -186,8 +186,10 @@ test "when MP4 fails, MKV gets one try, and errors have a name" {
         let full = test_said("av_interleaved_write_frame(): No space left on device\n")
         let (none, calls, _) = test_remux(order, [test_said(TEST_TS), full.clone()])
         assert none == .Err(Error.DiskFull) && calls.len() == 2
-        let coded = system.Output { ran: system.Ran { code: RMX_NO_SPACE }, text: "" }
-        assert test_remux(order, [test_said(TEST_TS), coded]).0 == .Err(Error.DiskFull)
+        for code in [RMX_NO_SPACE, RMX_NO_SPACE_BYTE] {
+            let coded = system.Output { ran: system.Ran { code }, text: "" }
+            assert test_remux(order, [test_said(TEST_TS), coded]).0 == .Err(Error.DiskFull)
+        }
         assert test_remux(order, [test_said("nothing")]).0 is .Err(.Failed { .. })
     }
 }

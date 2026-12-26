@@ -166,7 +166,7 @@ test "without ffmpeg one track stays as it is and two tracks are refused at the 
         serve_show()
         let two = film(job("show.m3u8", Plan {}))
         drive(mut two, std.u64.MAX)
-        assert two.ended() == .Some(.Failed { reason: "ffmpeg.exe is needed to join picture and sound and was not found" })
+        assert two.ended() == .Some(.Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join picture and sound and was not found" })
         assert files()? == ["one.ts"]
     }
 }

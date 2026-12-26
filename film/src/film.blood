@@ -290,7 +290,7 @@ priv fn give_up(mut f: Film, now_ns: u64, move end: download.End) needs { transp
 
 priv fn ask_page(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if !Helper.has_yt_dlp() {
-        give_up(mut f, now_ns, .Failed { reason: "yt-dlp.exe is needed for this page and was not found" })
+        give_up(mut f, now_ns, .Failed { reason: "${kit.tool_file(.YtDlp)} is needed for this page and was not found" })
         return
     }
     f.stage = .Asking
@@ -508,7 +508,7 @@ priv fn needs_ffmpeg(f: Film) -> bool { f.tracks.len() > 1 }
 
 priv fn start_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if needs_ffmpeg(f) && !Helper.has_ffmpeg() {
-        stop(mut f, .Failed { reason: "ffmpeg.exe is needed to join picture and sound and was not found" })
+        stop(mut f, .Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join picture and sound and was not found" })
         return
     }
     let counts: Vec<u64> = []
@@ -573,7 +573,7 @@ priv fn new_addresses(mut f: Film, now_ns: u64) -> bool needs { transport.Transp
 priv fn join(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
     if !Helper.has_ffmpeg() {
         if f.parts.len() == 1 { finish_raw(mut f) } else {
-            stop(mut f, .Failed { reason: "ffmpeg.exe is needed to join the parts and was not found" })
+            stop(mut f, .Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join the parts and was not found" })
         }
         return
     }

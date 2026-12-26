@@ -21,6 +21,8 @@ pub fn friendly(error: str) -> str {
         ("is not open", "Windows could not write the file. Check the drive, then press Try again.")
         ("does not match its checksum", "The file is damaged, or it is not the file you expected. Press Try again.")
         // Videos.
+        ("yt-dlp is needed", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
+        ("ffmpeg is needed", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
         ("yt-dlp.exe is needed", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
         ("ffmpeg.exe is needed", "This video needs the program ffmpeg. Press Install in Settings, then press Try again.")
         ("ffmpeg could not join", "The parts of the video could not be joined. Press Try again.")
