@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/D9theCoder/blood-dm)](https://github.com/D9theCoder/blood-dm/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
 
-A native Windows 10/11 (x86-64), local-first, high-speed desktop download manager for every kind of file (archives, programs, documents, disk images, music and videos), written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language.
+A native Windows 10/11 and Linux (x86-64), local-first, high-speed desktop download manager for every kind of file (archives, programs, documents, disk images, music and videos), written in Anomaly's [Blood](https://github.com/anomalyco/blood) programming language.
 
 `blood-dm` combines a D3D12 GPU-accelerated desktop UI (`pkg/ui` + `pkg/motion`), an adaptive multi-connection download scheduler, zero-rebuild Windows NTFS sparse I/O, crash-safe `bsqlite` persistence, HLS/DASH remuxing, and Chromium + Firefox Manifest V3 browser integration—with zero Electron, zero Tauri, and zero local web dashboard.
 
@@ -18,6 +18,14 @@ A native Windows 10/11 (x86-64), local-first, high-speed desktop download manage
 See [docs/install.md](docs/install.md) for the portable version, other Firefox-based browsers, updates and uninstalling.
 
 Optional tools (`ffmpeg.exe` for lossless MP4/MKV remuxing and `yt-dlp.exe` for video pages): install or update them in one click inside `blood-dm` (stored under `%LOCALAPPDATA%\blood-dm\tools\`), or point Settings / `PATH` to your own copies.
+
+## Quick Install (Linux x64)
+
+1. Download `blood-dm-<version>-linux-x64.tar.gz` from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest) and extract it.
+2. Run `./install.sh` in its folder. It needs no root, connects the app to your browsers, and also installs updates.
+3. Load the browser extension from `~/.local/lib/blood-dm/extension`, with the same [steps](docs/install.md#browser-extension) as on Windows.
+
+It needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or later) and a graphics driver with Vulkan. See [docs/install.md](docs/install.md#linux).
 
 ## Architecture at a Glance
 
@@ -65,6 +73,21 @@ pwsh -File tools/test-installer.ps1 -Setup dist/v0.1.0/blood-dm-setup-x64.exe  #
 
 A tag such as `v0.5.0` makes a release. `v0.5.0-beta.1` makes a pre-release.
 
+## Build from Source (Linux)
+
+Debian and Ubuntu, x86-64. `setup.sh` installs Clang 19, the libraries, wgpu-native 29.0.1.1 (pinned by its SHA-256) and what the tests need. The Blood compiler comes from `install.sh` in `anomalyco/blood`.
+
+```bash
+tools/linux/setup.sh                        # once
+export BLOOD_CC="$PWD/tools/linux/blood-cc" # each session: Blood 0.0.23 cannot link a window without it
+blood pkg fetch
+. scripts/cloud-config.sh
+build                                       # guardrails, extension tests, check, lint, and all tests that need no Windows
+end_to_end                                  # the CLI, the browser host and the window, as real programs
+tools/linux/package.sh v0.0.1               # the archive, into dist/v0.0.1/
+python3 tools/linux/test-install.py dist/v0.0.1/blood-dm-v0.0.1-linux-x64.tar.gz
+```
+
 ## Delivery Status
 
 - [x] **Phase 0 — Windows Toolchain Smoke Test:** `smoke/ffi` C FFI + `smoke/ui` D3D12 window verified on Windows x86-64.
@@ -84,10 +107,13 @@ engine/                 # Pure Blood scheduler (EWMA work-stealing, adaptive con
 download/ & queue/      # Download driver, multi-file queue, bandwidth caps, checksum & battery rules
 transport/ & curl/      # Typed Transport service + isolated libcurl (curl_multi) C shim
 disk/ & disk/win32/     # Typed Disk service + Win32 NTFS sparse OVERLAPPED I/O
+disk/linux/             # The same over pwrite, sparse files and renameat2
 store/                  # bsqlite persistence & crash-safe byte-range checkpoints
 ipc/ & ipc/win32/       # Authenticated 127.0.0.1 HTTP server + user-ACL bearer token vault
-power/                  # Handle-based PowerCreateRequest sleep lock + suspend checkpoint hook
+ipc/linux/              # The vault as files that only the user can read
+power/                  # Handle-based PowerCreateRequest sleep lock + suspend checkpoint hook, logind on Linux
 system/ & system/win32/ # Single-instance mutex, CNG SHA-256/AES-128, MOTW, sandboxed runner
+system/linux/           # The same over a socket, libcrypto and extended attributes; desktop/ has the tray and windows
 media/ stream/ remux/   # HLS/DASH parsers, parallel segment fetcher, ffmpeg remuxer
 webpage/ kit/           # Pure-Blood HTML/share-link scanner & managed yt-dlp/ffmpeg installer
 extract/ & film/        # yt-dlp page extractor (with short-lived cookie handoff) & stream orchestrator
@@ -97,8 +123,8 @@ smoke/                  # Phase 0 C FFI and D3D12 UI smoke packages
 assets/                 # App icon (from tools/make-icons.py) and bundled Inter + OpenMono fonts
 installer/              # Inno Setup script of blood-dm-setup-x64.exe
 docs/                   # Install guide, design references
-tools/                  # Toolchain setup, env, installer, release packager & guardrail scripts
-.github/workflows/      # Windows x64 CI & tagged release workflows
+tools/                  # Toolchain setup, env, installer, release packager & guardrail scripts; linux/ has those for Linux
+.github/workflows/      # Windows x64 & Linux x64 CI, tagged release workflows
 AGENTS.md / PRODUCT.md  # Coding-agent rules & full product specification
 ```
 
