@@ -27,7 +27,7 @@ tools() {
   if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -q "^blood $BLOOD_VERSION "; then
     local dir
     dir="$(mktemp -d)"
-    curl -fsSL -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
+    curl -fsSL --retry 5 -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
       sh "$dir/install.sh" --version "$BLOOD_VERSION" || return 1
     rm -rf "$dir"
   fi
