@@ -1,0 +1,15 @@
+/// The `system` services over Linux: a lock file and a socket, the folders of freedesktop.org, libcrypto, extended
+/// attributes, other programs.
+Package {
+    name: "system.linux"
+    deps: [Dep { name: "system" }]
+    test_deps: [Dep { name: "media" }, Dep { name: "remux", caps: [.Fs] }]
+    ffi: Ffi {
+        symbols: ["bdm_linux_system_*"]
+        linux: Link {
+            c_sources: ["c/files_linux.c", "c/instance_linux.c", "c/launcher_linux.c", "c/program_linux.c"]
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+            libs: ["crypto"]
+        }
+    }
+}

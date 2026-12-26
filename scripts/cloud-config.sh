@@ -10,7 +10,7 @@ BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 WINDOWS_ONLY="app cli disk/win32 host ipc/win32 remux smoke/ffi system/win32 transport/curl"
 
 # What the C code of the Linux packages and their tests need. `tools` installs it.
-LINUX_PACKAGES="libdbus-1-dev dbus python3-dbus python3-gi"
+LINUX_PACKAGES="libdbus-1-dev libssl-dev ffmpeg dbus python3-dbus python3-gi"
 
 # The test targets. `<dir>/src` selects one package only: a bare `system` would also select `system.win32`.
 test_targets() {
