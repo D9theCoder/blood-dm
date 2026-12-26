@@ -2,8 +2,9 @@ namespace app.core
 
 /// What the browser wants from the worker.
 pub enum Wish {
-    /// `format`: one of the qualities in the answer to a `Probe`. Empty: whatever is best.
-    Add { what: queue.Addition, format: str }
+    /// `format`: one of the qualities in the answer to a `Probe`. Empty: whatever is best, or a pick of `video` and `sound`.
+    /// `video` and `sound`: the two picks of the format picker, empty when none. `merge`: picture and sound into one file.
+    Add { what: queue.Addition, format: str, video: str, sound: str, merge: bool }
     /// What can be downloaded from this address? The window does not hear about it.
     Probe { what: queue.Addition, title: str, background: bool }
     /// A download that the browser has begun. Nobody waits for the answer, see `Mailbox.handoff`.
