@@ -18,8 +18,56 @@ env:
   BLOOD_VERSION: "0.0.23"
 
 jobs:
+  release-linux:
+    name: Build Linux x64 Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}, Clang & the libraries
+        run: |
+          . scripts/cloud-config.sh
+          tools
+          packages
+
+      - name: Run the Linux gate
+        run: |
+          . scripts/cloud-config.sh
+          build
+          end_to_end
+
+      - name: Package, install, check & uninstall the archive
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          . scripts/cloud-config.sh
+          archive "$TAG"
+          mv "target/ci-dist/$TAG" target/release
+
+      # The Windows job publishes everything together.
+      - name: Hand the archive over
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            target/release/*.tar.gz
+            target/release/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 1
+
   release-windows:
     name: Build & Publish Windows x64 Release
+    needs: release-linux
     runs-on: windows-latest
     defaults:
       run:
@@ -147,6 +195,19 @@ jobs:
       - name: Install, check & uninstall the setup program
         run: |
           pwsh -File tools/test-installer.ps1 -Setup "dist/${{ steps.meta.outputs.tag }}/blood-dm-setup-x64.exe"
+
+      - name: Take the Linux archive
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: target/linux-release
+
+      - name: Add it to the release
+        run: |
+          $dir = "dist/${{ steps.meta.outputs.tag }}"
+          Move-Item -Path target/linux-release/*.tar.gz -Destination $dir
+          $line = (Get-Content -Raw target/linux-release/SHA256SUMS-linux.txt).Trim()
+          [IO.File]::AppendAllText((Join-Path $PWD "$dir/SHA256SUMS.txt"), "$line`n")
 
       - name: Publish GitHub Release
         env:

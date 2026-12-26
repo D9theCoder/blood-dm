@@ -92,6 +92,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Build & package release preview, then install, check & uninstall it
+        run: |
+          . scripts/cloud-config.sh
+          archive "v0.0.${{ github.run_number }}"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dm-linux-x64-v0.0.${{ github.run_number }}
+          path: target/ci-dist/v0.0.${{ github.run_number }}/*.tar.gz
+          retention-days: 7
+
   windows-build-and-test:
     name: Windows x64 Build & Test (Blood)
     runs-on: windows-latest
