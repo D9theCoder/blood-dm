@@ -114,11 +114,11 @@ async function chromium() {
 }
 
 async function firefox() {
-  const driver = spawn(process.env.GECKO ?? "geckodriver", ["--port", "4567"], { stdio: ["ignore", "pipe", "pipe"], shell: isWindows });
+  const driver = spawn(process.env.GECKO ?? "geckodriver", ["--port", process.env.GECKO_PORT ?? "4567"], { stdio: ["ignore", "pipe", "pipe"], shell: isWindows });
   for (const stream of [driver.stdout, driver.stderr]) stream.on("data", (text) => fs.appendFileSync(path.join(out, "browser.txt"), text));
   await wait(2000);
   const call = async (method, where, body) => {
-    const answer = await fetch(`http://127.0.0.1:4567${where}`, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+    const answer = await fetch(`http://127.0.0.1:${process.env.GECKO_PORT ?? "4567"}${where}`, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
     const { value } = await answer.json();
     if (!answer.ok) throw new Error(`${where} ${JSON.stringify(value).slice(0, 400)}`);
     return value;

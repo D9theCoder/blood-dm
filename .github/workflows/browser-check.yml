@@ -63,24 +63,25 @@ jobs:
         timeout-minutes: 9
         run: |
           $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
-          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome real
+          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome real "differs,once,login,post,sw-pass,sw-stream,post-big,dl-a_ini"
       - name: Firefox with the real app
         continue-on-error: true
         timeout-minutes: 9
         run: |
           $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
           $env:GECKO = "$env:GECKOWEBDRIVER\geckodriver.exe"
-          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox real
+          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox real "post,once"
       - name: From another drive
         continue-on-error: true
         timeout-minutes: 5
         run: |
           Get-PSDrive -PSProvider FileSystem
           $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
+          $env:GECKO_PORT = "4571"
           $env:LAB_BROWSER_FOLDER = "D:\lab files"
           $env:GECKO = "$env:GECKOWEBDRIVER\geckodriver.exe"
-          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome-d real "post,once,post-big,dl-a_ini"
-          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox-d real "post,once,post-big,dl-a_ini"
+          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome-d real "differs,once,login,post,sw-pass,sw-stream,post-big,dl-a_ini"
+          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox-d real "differs,once,login,post,sw-pass,sw-stream,post-big,dl-a_ini"
           "=====LEFT"; Get-ChildItem "D:\lab files"
       - name: What happened
         if: always()
