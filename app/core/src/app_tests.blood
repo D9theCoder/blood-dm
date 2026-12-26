@@ -209,6 +209,8 @@ test "a chosen folder goes to the field that asked for it" {
     assert m.add_dir == "E:\\b" && m.saved[0] == "" && m.picking.is_none()
     let _ = send(mut m, .PickFolder(.Settings))
     assert send(mut m, .Happened(.FolderNotChosen)).is_empty() && m.saved[0] == ""
+    assert send(mut m, .Happened(.NoFolderDialog)).is_empty() && m.picking is .None && m.notice.contains("Type the folder")
+    m.notice = ""
     let _ = send(mut m, .PickFolder(.Settings))
     assert send(mut m, .Happened(.FolderChosen { path: "E:\\c" })) == [.Setting { key: "dir", value: "E:\\c" }]
     assert m.saved[0] == "E:\\c" && m.add_dir == "E:\\b"

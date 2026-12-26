@@ -418,3 +418,13 @@ test "the command line of an entry has its own rules for quotes" {
     assert lnx_exec("/100%/a\\b") == .Some("\"/100%%/a\\\\\\\\b\" --tray")
     assert lnx_exec("/a\nb") is .None
 }
+
+@target(os: "linux")
+test "a signal to end only asks" {
+    provide { Native } {
+        Native.listen_for_end()
+        assert Native.asked_to_end() == 0
+        Native.test_ask()
+        assert Native.asked_to_end() == 1
+    }
+}

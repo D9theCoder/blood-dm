@@ -122,6 +122,8 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
 pub layer Look.Memory(reduced: bool): Look {
     fn reduced_motion() -> bool { reduced }
     fn show_icon(_title: str) -> bool { false }
+    fn is_minimized(_title: str) -> bool { false }
+    fn withdraw(_title: str) {}
 }
 
 /// What `Program.Memory` was asked to run.

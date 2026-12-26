@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["bdm_linux_system_*"]
         linux: Link {
-            c_sources: ["c/files_linux.c", "c/instance_linux.c", "c/launcher_linux.c", "c/program_linux.c"]
+            c_sources: ["c/end_linux.c", "c/files_linux.c", "c/instance_linux.c", "c/launcher_linux.c", "c/program_linux.c"]
             c_flags: ["-Wall", "-Wextra", "-Werror"]
             libs: ["crypto"]
         }

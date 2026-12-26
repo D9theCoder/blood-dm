@@ -730,6 +730,10 @@ priv fn happened(mut m: Model, event: system.ShellEvent, mut orders: Vec<queue.O
             m.picking = .None
         }
         .FolderNotChosen => m.picking = .None
+        .NoFolderDialog => {
+            m.picking = .None
+            tell_user(mut m, "This desktop has no folder dialog. Type the folder into the field.")
+        }
         .Missing { .. } => tell_user(mut m, "The file is no longer there. It was moved or deleted.")
         .Failed { .. } => tell_user(mut m, "Windows could not open this file.")
     }

@@ -8,11 +8,13 @@ pub service Tray {
     /// Shows the icon with the text `tip`, or changes the text. The menu always has "Open" and "Quit", and the other
     /// two only on request. Call it again now and then: it also brings back an icon that the taskbar did not take.
     fn show(tip: str, can_pause: bool, can_resume: bool) -> ();
-    /// Shows a notification of Windows with its sound. A click on it gives `.Open`. Without the icon there is none.
+    /// Shows a notification of the system with its sound. A click on it gives `.Open`. On Windows there is none
+    /// without the icon.
     fn say(title: str, text: str) -> ();
     /// Whether the icon is there now, so that the user can get back to a hidden window.
     fn is_there() -> bool;
-    /// The next choice of the user, oldest first. The calling thread of `show` gets a message when there is one.
+    /// The next choice of the user, oldest first. On Windows the calling thread of `show` gets a message when there
+    /// is one.
     fn event() -> Option<TrayEvent>;
 }
 

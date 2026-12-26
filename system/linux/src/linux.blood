@@ -43,9 +43,15 @@ pub shareable extern service Native {
 
     fn say(text: [u8]) -> u32 = "bdm_linux_system_say";
 
+    /// From here on SIGTERM, SIGINT and SIGHUP do not end the program at once.
+    fn listen_for_end() -> () = "bdm_linux_system_listen_for_end";
+    /// Not 0 once one of them came.
+    fn asked_to_end() -> u32 = "bdm_linux_system_asked_to_end";
+
     fn test_attribute(path: [u8], name: [u8], mut text: [u8], mut len: u64) -> u32 = "bdm_linux_system_test_attribute";
     /// Starts a program from a process that then dies. Answers the id of the last child of the program.
     fn test_orphan(path: [u8], args: [u8]) -> u32 = "bdm_linux_system_test_orphan";
+    fn test_ask() -> () = "bdm_linux_system_test_ask";
     fn test_fds() -> u32 = "bdm_linux_system_test_fds";
 }
 

@@ -159,6 +159,8 @@ pub layer Shell: system.Shell needs { Native } {
 pub layer Look: system.Look needs { Native } {
     fn reduced_motion() -> bool { Native.reduced_motion() != 0 }
     fn show_icon(title: str) -> bool { Native.show_icon(title) != 0 }
+    fn is_minimized(_title: str) -> bool { false }
+    fn withdraw(_title: str) {}
 }
 
 /// `Program` over `CreateProcessW` and a job object.
