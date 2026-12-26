@@ -78,6 +78,11 @@ jobs:
           blood lint
           blood test --all-reaching $(test_targets)
 
+      - name: Build the CLI & download with it
+        run: |
+          . scripts/cloud-config.sh
+          end_to_end
+
   windows-build-and-test:
     name: Windows x64 Build & Test (Blood)
     runs-on: windows-latest

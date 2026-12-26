@@ -39,6 +39,6 @@ fi
 
 (tools && packages && warm_store) || exit 1
 say "Running the Linux gate"
-(build) 9>&- || { say "The gate failed"; exit 1; }
+(build && end_to_end) 9>&- || { say "The gate failed"; exit 1; }
 blood cache prune --max-gb 1
-say "Done. Not covered here: app, CLI and Win32 packages"
+say "Done. Not covered here: app and Win32 packages"
