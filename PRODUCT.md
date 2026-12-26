@@ -2,7 +2,7 @@
 
 ## 1. Vision & Goals
 
-Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download manager in Anomaly's **Blood** programming language designed to **surpass Internet Download Manager (IDM)** in real-world completion speed while matching its broad website and media capture support. It is a **general download manager first**: archives, programs, documents, disk images and any other file get the same care as videos.
+Build a native Windows 10/11 and Linux (x86-64), local-first, high-speed desktop download manager in Anomaly's **Blood** programming language designed to **surpass Internet Download Manager (IDM)** in real-world completion speed while matching its broad website and media capture support. It is a **general download manager first**: archives, programs, documents, disk images and any other file get the same care as videos.
 
 ### Ownership Boundary
 - **Windows-first, Blood owns the application:** Build the entire native desktop app—D3D12 GPU-accelerated UI (`pkg/ui` + `pkg/motion` + `pkg/ui/inbox`), download scheduler, work-stealing engine, disk I/O orchestration, HLS/DASH orchestration, and `bsqlite` persistence—directly in Blood. No Electron, no Tauri, and no local web dashboard.
@@ -75,6 +75,23 @@ Build a native Windows 10/11 (x86-64), local-first, high-speed desktop download 
   - A piece whose place in the part file is known in advance (a piece of a one-file track, or a byte-range segment without encryption) goes straight there, and the file is sparse. Only other segments wait in memory for an earlier one, up to 64 MiB.
   - When no new work can start, a second request races a segment that is later than the p95 of those before it, for the missing rest if its place is known. These requests take at most 5 % of the bytes plus 4 MiB.
 - **Managed `yt-dlp.exe` & `ffmpeg.exe` (`kit/`):** Lossless remuxing via `ffmpeg.exe` and page extraction via `yt-dlp.exe`. Resolve tools in order: explicit Settings path → `%LOCALAPPDATA%\blood-dm\tools\` → beside app binary → `PATH`. Provide 1-click **Install / Update** actions (in Settings and inline in the Add dialog when needed) that fetch official verified builds over `blood-dm`'s `libcurl` transport (never `pkg/tls`) and install atomically into `%LOCALAPPDATA%\blood-dm\tools\`.
+
+### 2.4 The Same App on Linux
+The core, the window and the extension are the same. `main` of `app`, `cli` and `host` picks the layers of the system that it is built for, and these packages stand in for Win32:
+
+| What | Linux |
+|---|---|
+| Window | `pkg/ui` on Vulkan (wgpu-native), over Wayland or X11. On a desktop that draws no title bars for Wayland windows, such as GNOME, it uses X11 when that is there. |
+| Disk (`disk/linux`) | Sparse files with `pwrite`, `fdatasync` before each checkpoint, and `renameat2` that never replaces a file. exFAT and FAT work without sparse files. |
+| Transport | `libcurl` of the system, 7.85 or newer. HTTP/3 only where it has it. |
+| Sleep (`power`) | A lock of `logind`, and a delay before a suspend for the checkpoint. The battery comes from `/sys/class/power_supply`. |
+| Token (`ipc/linux`) | A file that only the user can read, in `~/.local/share/blood-dm/`. |
+| System (`system/linux`) | A lock file and a socket for the single instance, `libcrypto` for hashes, `user.xdg.origin.url` in place of the Mark of the Web, an entry in `~/.config/autostart`. |
+| Desktop (`system/linux/desktop`) | StatusNotifierItem for the icon near the clock, the notifications and portals of freedesktop.org, `xdg-open`. |
+| Prompt window | A Wayland layer above all windows (KDE, Sway, Hyprland), or a window that stays above on X11. Elsewhere a normal window, with a notification that has the buttons **Start download** and **Open** when it opens behind others. |
+| Tools (`kit/`) | `yt-dlp_linux` and a static `ffmpeg`, both checked by their SHA-256. |
+| Browsers | Manifests in the folders of each browser, from `tools/linux/register-browsers.sh`. |
+| Install | `blood-dm-<version>-linux-x64.tar.gz` with `install.sh`, for the user only and without root. |
 
 ---
 
