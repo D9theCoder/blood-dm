@@ -262,6 +262,8 @@ pub struct Model {
     pub eclipse: Eclipse = Eclipse {}
     /// Downloads that were completed since the last notification.
     pub completed: Vec<str> = []
+    /// Files that the user wanted here and that stay in the browser, since the last notification.
+    pub kept: Vec<str> = []
     /// The first list only says what was completed before.
     pub greeted: bool = false
 }

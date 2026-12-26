@@ -32,7 +32,13 @@ tools() {
       sh "$dir/install.sh" --version "$BLOOD_VERSION" || return 1
     rm -rf "$dir"
   fi
-  ln -sfn "$HOME/.blood/bin/blood" /usr/local/bin/blood
+  if [ "$(id -u)" -eq 0 ]; then
+    ln -sfn "$HOME/.blood/bin/blood" /usr/local/bin/blood
+  elif command -v sudo > /dev/null 2>&1 && sudo -n true 2> /dev/null; then
+    sudo ln -sfn "$HOME/.blood/bin/blood" /usr/local/bin/blood
+  fi
+  export PATH="$HOME/.blood/bin:$PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.blood/bin" >> "$GITHUB_PATH"; fi
 }
 
 packages() { blood pkg fetch; }
@@ -50,7 +56,7 @@ build() {
 # app on a screen that nobody sees. Python 3 and openssl are on every Ubuntu.
 end_to_end() {
   blood build cli.main -o target/blood-dm-cli &&
-    python3 tools/linux/test-cli.py target/blood-dm-cli &&
+    python3 tools/linux/test-cli.py --https "" target/blood-dm-cli &&
     blood build host.main -o target/blood-dm-host &&
     python3 tools/linux/test-browsers.py target/blood-dm-host &&
     blood build app.main -o target/blood-dm &&

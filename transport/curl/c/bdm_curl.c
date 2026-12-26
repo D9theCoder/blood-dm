@@ -447,8 +447,8 @@ static int set_address(transfer *t, const char *url, const char *ip) {
         if (ok) {
             /* Some versions of curl compare the ASCII form of a name such as `bücher.example`, and others do not. An
              * empty name means every host, and this request has only one. */
-            const char *any = host;
-            while (*any > 0) any++;
+            const unsigned char *any = (const unsigned char *)host;
+            while (*any && *any < 0x80) any++;
             snprintf(line, cap, "%s:%s:%s%s%s:%s", *any ? "" : host, port, v6 ? "[" : "", ip, v6 ? "]" : "", port);
             ok = append(&t->connect_to, line) &&
                  curl_easy_setopt(t->easy, CURLOPT_CONNECT_TO, t->connect_to) == CURLE_OK;

@@ -59,6 +59,8 @@ priv struct Passage {
     way: Way = .Looking
     /// The browser knows that the app has it, so it has ended its own transfer.
     told: bool = false
+    /// The browser has the whole file, so the app has nothing before the file is in its folder.
+    file: bool = false
 }
 
 /// What the window takes on a tick.
@@ -76,6 +78,8 @@ pub struct News {
     pub arrivals: Vec<Arrival> = []
     /// The numbers of those that the browser keeps after all.
     pub gone: Vec<u64> = []
+    /// The names of files that the user wanted here and that stay in the browser.
+    pub kept: Vec<str> = []
 }
 
 /// Pages that may wait for the window.
@@ -97,6 +101,7 @@ pub struct Mailbox {
     priv next_handoff: u64 = 1
     priv arrivals: Vec<Arrival> = []
     priv gone: Vec<u64> = []
+    priv kept: Vec<str> = []
     priv decisions: Vec<Decision> = []
     priv newest: Option<queue.Snapshot> = .None
     priv running: Option<queue.Snapshot> = .None
@@ -122,6 +127,10 @@ pub fn Mailbox.new() -> Mailbox {
     reserve(mut m)
     m
 }
+
+/// `from`: the first number of a handoff. Each start of the app needs another one, because the browser may still ask about a
+/// number of the last start, and an answer about somebody else's file would make it forget its own.
+pub fn Mailbox.count_from(mut m: Mailbox, from: u64) { m.next_handoff = std.num.max(from, m.next_handoff) }
 
 priv fn reserve(mut m: Mailbox) {
     if m.window is .Some(window) { m.ticket = m.tickets.reserve(window).ok() }
@@ -161,18 +170,19 @@ pub fn Mailbox.take_over(mut m: Mailbox, move what: ipc.Takeover) -> u64 {
     }
     let no = m.next_handoff
     m.next_handoff += 1
-    m.passages.push(Passage { no })
+    m.passages.push(Passage { no, file: !what.path.is_empty() })
     m.calls.push(Call { no: m.next_call, wish: .TakeOver { no, what: move what } })
     m.next_call += 1
     no
 }
 
 /// From the listener: who has the download. A cancelled one stays with the app, so that the browser does not load it
-/// behind the back of the user.
+/// behind the back of the user. A file that the browser has already stays there until it is in the folder of the app.
 pub fn Mailbox.handoff(mut m: Mailbox, no: u64) -> Option<ipc.HandoffState> {
     let at = m.passages.find_index({ p => p.no == no })?
     .Some(match m.passages[at].way {
         .Looking | .Sent => .Waiting
+        .Open if m.passages[at].file => .Waiting
         .Open | .Decided => {
             m.passages[at].told = true
             ipc.HandoffState.Taken
@@ -206,13 +216,17 @@ pub fn Mailbox.drop_arrival(mut m: Mailbox, no: u64) {
     if shown { m.gone.push(no) }
 }
 
+/// From the worker: the user wanted this file, and it could not be moved.
+pub fn Mailbox.tell_kept(mut m: Mailbox, name: str) { m.kept.push(name.clone()) }
+
 /// Whether the browser has ended its own transfer of this one, because the app has it.
 pub fn Mailbox.browser_let_go(m: Mailbox, no: u64) -> bool { m.passages.any({ p => p.no == no && p.told }) }
 
 /// From the window.
 pub fn Mailbox.decide(mut m: Mailbox, move d: Decision) {
     if m.closed { return }
-    set_way(mut m, d.no, .Decided)
+    // The worker says later whether the file of the browser could be moved.
+    if !m.passages.any({ p => p.no == d.no && p.file }) { set_way(mut m, d.no, .Decided) }
     m.decisions.push(move d)
 }
 
@@ -277,6 +291,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         pages: std.mem.replace(mut m.pages, [])
         arrivals: std.mem.replace(mut m.arrivals, [])
         gone: std.mem.replace(mut m.gone, [])
+        kept: std.mem.replace(mut m.kept, [])
     }
     for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }

@@ -43,6 +43,9 @@ pub struct Takeover {
     /// A page made this file itself, so `url` is only a name inside of the browser (`blob:` or `data:`). So many bytes
     /// follow with `Inbox.content`. `.None`: the app loads the file from its address.
     pub content_bytes: Option<u64> = .None
+    /// The browser has the whole file here, with `size_bytes`, and the app only moves it. Until it has done that, the file
+    /// belongs to the browser. Empty: the app loads the file itself, or gets its bytes.
+    pub path: str = ""
 }
 
 /// The most bytes that the browser can give the app itself.
@@ -51,11 +54,11 @@ pub const LARGEST_CONTENT: u64 = 1_073_741_824
 /// Who has a download that the browser has begun.
 @derive(Copy, Eq, Show)
 pub enum HandoffState {
-    /// The app still looks at the link.
+    /// The app still looks at the link. For a file with a `path`: the user decides, or the app moves it.
     Waiting
-    /// The app. The browser ends its own transfer.
+    /// The app. The browser ends its own transfer, or forgets the file that it had.
     Taken
-    /// The browser goes on, because the link does not give the app the file.
+    /// The browser goes on, because the link does not give the app the file. A file with a `path` is still there.
     Refused
 }
 

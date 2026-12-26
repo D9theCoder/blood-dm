@@ -10,6 +10,8 @@ pub struct Arrival {
     pub size: Option<u64> = .None
     /// It comes in parts, so its name has no ending yet.
     pub film: bool = false
+    /// The browser has the whole file, and the app only moves it.
+    pub here: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -87,18 +89,20 @@ priv fn intercept_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
             }
         }
         copy_row(m, p, mut v, "address", what.url, DIALOG_IN, 1, p.quiet)
+        if what.here { words(mut v, "here", "Your browser has loaded this file. blood-dm only moves it.", DIALOG_IN, font(p, WORDS, 14.0), p.text) }
         label(p, mut v, "name-label", "File name")
         let spec = field_spec(p, mut v, .Fill, m.hand.name, false)
         v.field("name", what.name, m.hand.name, spec) { move text => .HandName(text) }
         v.on_key(.Enter, ui.Mods {}, .Decide(.Start))
         label(p, mut v, "dir-label", "Save to")
         folder_field(p, mut v, "dir", m.hand.dir, .Hand, .Decide(.Start))
-        switch(p, mut v, "ask", "Show this window for browser downloads", "Off: downloads start at once.", switch_on(m, CONFIRM_ROW), DIALOG_IN, .Flip(CONFIRM_ROW))
+        switch(p, mut v, "ask", "Show this window for browser downloads", if what.here { "Off: files move at once." } else { "Off: downloads start at once." }, switch_on(m, CONFIRM_ROW), DIALOG_IN, .Flip(CONFIRM_ROW))
         if !m.arrivals.is_empty() { line(mut v, "waiting", "${m.arrivals.len()} more waiting", DIALOG_IN, font(p, WORDS, 13.0), p.quiet) }
     }
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
-        button(p, mut v, "cancel", "Cancel", .Plain, true, .Decide(.Cancel))
-        button(p, mut v, "later", "Download Later", .Plain, true, .Decide(.Later))
-        button(p, mut v, "confirm", "Start Download", .Primary, true, .Decide(.Start))
+        button(p, mut v, "cancel", if what.here { "Leave in Browser" } else { "Cancel" }, .Plain, true, .Decide(.Cancel))
+        // Nothing of a complete file is left for later.
+        if !what.here { button(p, mut v, "later", "Download Later", .Plain, true, .Decide(.Later)) }
+        button(p, mut v, "confirm", if what.here { "Move File" } else { "Start Download" }, .Primary, true, .Decide(.Start))
     }
 }

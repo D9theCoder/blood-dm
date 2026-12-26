@@ -367,8 +367,10 @@ static void bdm_take_front(HWND window) {
     SetForegroundWindow(window);
     HWND front = GetForegroundWindow();
     if (front == NULL || front == window || IsHungAppWindow(front)) return;
-    DWORD own = GetCurrentThreadId(), other = GetWindowThreadProcessId(front, NULL);
-    if (other == 0 || other == own || !AttachThreadInput(own, other, TRUE)) return;
+    DWORD own = GetCurrentThreadId();
+    DWORD win_thread = GetWindowThreadProcessId(window, NULL);
+    DWORD other = GetWindowThreadProcessId(front, NULL);
+    if (other == 0 || other == win_thread || win_thread != own || !AttachThreadInput(own, other, TRUE)) return;
     BringWindowToTop(window);
     SetForegroundWindow(window);
     AttachThreadInput(own, other, FALSE);
@@ -383,7 +385,6 @@ uint32_t bdm_system_show_window(const uint8_t *title, size_t len) {
     return 1;
 }
 
-/* Windows shows its own picture for a window class without an icon, even when the program has one. */
 uint64_t bdm_system_front(const uint8_t *title, size_t len) {
     HWND front = GetForegroundWindow();
     return front == NULL || front == bdm_find_window(title, len) ? 0 : (uint64_t)(uintptr_t)front;
@@ -396,6 +397,7 @@ uint32_t bdm_system_give_front(const uint8_t *title, size_t len, uint64_t window
     return SetForegroundWindow(back) != FALSE;
 }
 
+/* Windows shows its own picture for a window class without an icon, even when the program has one. */
 uint32_t bdm_system_show_icon(const uint8_t *title, size_t len) {
     HWND window = bdm_find_window(title, len);
     if (window == NULL) return 0;

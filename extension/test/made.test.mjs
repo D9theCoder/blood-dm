@@ -41,14 +41,17 @@ test("a page may take the address away right after the click", async (t) => {
   assert.deepEqual(all.browser.log, TAKEN);
   assert.equal(bytesIn(all).toString(), "gone");
 
-  // Not for long, and not for every file.
+  // Not for long, and not for every file (both unrevoked and revoked maps stay bounded).
   const old = all.frame.make("old");
   all.frame.takeAway(old);
   all.frame.late();
   const first = all.frame.make("first");
   all.frame.takeAway(first);
   for (let i = 0; i < 20; i++) all.frame.takeAway(all.frame.make(String(i)));
-  for (const address of [old, first]) {
+  const leaked = all.frame.make("leaked");
+  for (let i = 0; i < 64; i++) all.frame.make(`u${i}`);
+  all.frame.takeAway(leaked);
+  for (const address of [old, first, leaked]) {
     all.browser.log.length = 0;
     await download(all, address);
     assert.deepEqual(all.browser.log, ["suggest 1"]);

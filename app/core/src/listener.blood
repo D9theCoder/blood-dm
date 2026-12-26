@@ -2,6 +2,8 @@ namespace app.core
 
 /// How long the browser waits for the worker.
 const ANSWER_NS: u64 = 2_000_000_000
+/// Writing and flushing a 1 MiB page-made file chunk can take longer under antivirus scanning.
+const CONTENT_ANSWER_NS: u64 = 15_000_000_000
 /// A question comes again by itself, and all other requests wait behind it.
 const PROBE_ANSWER_NS: u64 = 500_000_000
 
@@ -21,7 +23,7 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
         if no != 0 { ring(bells, .Worker) }
         no
     }
-    fn content(id: u64, at: u64, data: Vec<u8>) -> bool { ask(mail, bells, .Content { no: id, at, data: data.clone() }, ANSWER_NS) is .Done { .. } }
+    fn content(id: u64, at: u64, data: Vec<u8>) -> bool { ask(mail, bells, .Content { no: id, at, data: data.clone() }, CONTENT_ANSWER_NS) is .Done { .. } }
     fn handoff(id: u64) -> Option<ipc.HandoffState> { mail.with({ mut m => m.handoff(id) }) }
     fn drop_handoff(id: u64) -> bool { ask(mail, bells, .DropHandoff { no: id }, ANSWER_NS) is .Done { .. } }
     fn open_page(h: ipc.Handoff) -> bool { mail.with({ mut m => m.open_page(offered_page(h)) }) }

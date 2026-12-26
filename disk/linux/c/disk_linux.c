@@ -257,7 +257,10 @@ static uint32_t bdm_move_by_copy(const char *from, const char *to, uint32_t way)
     const char *slash = strrchr(to, '/');
     int folder = slash == NULL ? 0 : (int)(slash - to) + 1;
     uint64_t mark = 0;
-    if (getrandom(&mark, sizeof(mark), 0) != (ssize_t)sizeof(mark)) return EIO;
+    ssize_t rnd;
+    do rnd = getrandom(&mark, sizeof(mark), 0);
+    while (rnd < 0 && errno == EINTR);
+    if (rnd != (ssize_t)sizeof(mark)) return EIO;
     int len = snprintf(work, sizeof(work), "%.*s.%016llx.bloodpart", folder, to, (unsigned long long)mark);
     if (len >= (int)sizeof(work)) return ENAMETOOLONG;
 

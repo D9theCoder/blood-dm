@@ -84,7 +84,7 @@ pub fn prompt_title(prompt: Prompt) -> str { if prompt == .Add { "Add download" 
 /// The title, the text and the first button of a notification that asks the same as the prompt.
 priv fn prompt_words(m: Model) -> (str, str, str) {
     if m.prompt is .Intercept { .. } {
-        ("Download file", "${finished_name(m.hand)}, ${kind_line(m.hand.what)}", "Start download")
+        (if m.hand.what.here { "Move finished file" } else { "Download file" }, "${finished_name(m.hand)}, ${kind_line(m.hand.what)}", if m.hand.what.here { "Move file" } else { "Start download" })
     } else {
         // Only the window has what a link needs before it can start.
         ("Add download", m.add_url.clone(), "")

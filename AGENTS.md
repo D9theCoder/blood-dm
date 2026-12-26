@@ -24,7 +24,7 @@ These guidelines apply to every coding agent working in this repository.
    - External HTTP/HTTPS/HTTP2/HTTP3 transfers must go behind a typed Blood service (`needs` / `provide`) backed by `libcurl` (`curl_multi`) over isolated FFI.
    - Use Blood's `pkg/http` **only** for the local `127.0.0.1` IPC server (browser extension handoff) and local test/benchmark mocks.
 3. **Strict FFI and `std.Unsafe` isolation:**
-   - Restrict `ffi: Ffi { ... }`, `extern service`, and `std.Unsafe` strictly to small, dedicated platform packages (e.g., `transport.curl`, `disk.win32`, `disk.linux`, `power`, `ipc.win32`).
+   - Restrict `ffi: Ffi { ... }`, `extern service`, and `std.Unsafe` strictly to small, dedicated platform packages (e.g., `transport.curl`, `disk.win32`, `disk.linux`, `power`, `ipc.win32`, `ipc.linux`, `system.win32`, `system.linux`, `system.linux.desktop`).
    - Entry binary packages (`cli`, desktop `app`) may declare `allow_ffi: true` **only** on `Dep` lines referencing our own isolated platform packages and `ui`/`ui.app` so `main()` can `provide` their layers, while keeping zero `ffi:` blocks, zero `extern service`, and zero `std.Unsafe`. All core logic packages must stay completely without `allow_ffi`.
    - Keep all scheduling, state machines, UI logic, filename sanitization, and persistence in safe Blood with zero `std.Unsafe`.
    - Prefer a small C polling shim (`c_sources`) around `curl_multi` instead of re-entrant Blood `@c_fn` callbacks, using two `CURLM` pools (`CURLPIPE_NOTHING` primary, `CURLPIPE_MULTIPLEX` fallback) and `CURL_WRITEFUNC_PAUSE` for backpressure.

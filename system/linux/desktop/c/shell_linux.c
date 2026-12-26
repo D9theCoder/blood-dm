@@ -127,8 +127,7 @@ static char *bdm_path(const char *address) {
    its folder instead, and starts it there. The bit for programs says nothing here: on a drive with exFAT or NTFS
    every file can have it. */
 static int bdm_runs(const char *path) {
-    static const char *const endings[] = {".desktop", ".jar", ".exe", ".msi", ".bat", ".cmd", ".com", ".scr", ".ps1",
-                                          ".vbs", ".appimage", ".run", ".sh", ".py", ".pl"};
+    static const char *const endings[] = {".desktop", ".jar", ".exe", ".msi", ".appimage", ".run"};
     const char *name = strrchr(path, '/');
     const char *dot = strrchr(name != NULL ? name : path, '.');
     for (size_t i = 0; dot != NULL && i < sizeof(endings) / sizeof(endings[0]); i++) {
@@ -139,7 +138,7 @@ static int bdm_runs(const char *path) {
     if (file < 0) return 0;
     ssize_t got = read(file, start, sizeof(start) - 1);
     close(file);
-    return got >= 2 && (memcmp(start, "#!", 2) == 0 || memcmp(start, "MZ", 2) == 0 || strncmp(start, "\177ELF", 4) == 0 ||
+    return got >= 2 && (memcmp(start, "#!", 2) == 0 || (got >= 4 && memcmp(start, "\177ELF", 4) == 0) ||
                         strstr(start, "[Desktop Entry]") != NULL);
 }
 
@@ -293,6 +292,7 @@ static int bdm_portal_choose(DBusConnection *bus, const bdm_job *job, char **cho
     if (ours != 0) snprintf(window, sizeof(window), "x11:%x", ours);
     /* The answer can come before the reply, so we listen first. */
     const char *self = dbus_bus_get_unique_name(bus);
+    if (self == NULL || self[0] == 0) return -1;
     dbus_bus_add_match(bus, "type='signal',sender='" BDM_PORTAL "',interface='" BDM_REQUEST "',member='Response'", NULL);
     snprintf(handle, sizeof(handle), BDM_PORTAL_PATH "/request/%s/%s", self + 1, token);
     for (char *at = handle; *at != 0; at++) {
@@ -333,12 +333,14 @@ static int bdm_portal_choose(DBusConnection *bus, const bdm_job *job, char **cho
         snprintf(handle, sizeof(handle), "%s", path);
     }
     dbus_message_unref(reply);
-    /* As long as the user wants. */
+    /* Wait up to 5 minutes so a wedged portal cannot permanently disable the folder picker. */
     int kind = BDM_NONE;
+    int64_t deadline = bdm_now_ms() + 300000;
     while (kind == BDM_NONE) {
         DBusMessage *message = dbus_connection_pop_message(bus);
         if (message == NULL) {
-            if (!dbus_connection_read_write(bus, -1)) return BDM_NOT_CHOSEN;
+            int64_t left = deadline - bdm_now_ms();
+            if (left <= 0 || !dbus_connection_read_write(bus, left > 1000 ? 1000 : (int)left)) return BDM_NOT_CHOSEN;
             continue;
         }
         DBusMessageIter in;

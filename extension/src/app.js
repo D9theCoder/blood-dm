@@ -82,7 +82,14 @@ export class App {
     await this.#call("PUT", `/v1/handoffs/${id}/content/${at}`, { bytes });
   }
 
-  /** "waiting", "taken" or "refused". */
+  /** Offers a complete file of the browser's own list, which the app moves. The number is for the two calls below too. */
+  async offerFile(file) {
+    const { id } = (await this.#call("POST", "/v1/files", { body: file, start: true, quiet: true })) ?? {};
+    if (!Number.isInteger(id)) throw new AppError("failed");
+    return id;
+  }
+
+  /** "waiting", "taken" or "refused". For a complete file "taken" says that the app has moved it. */
   async handoffState(id) {
     return (await this.#call("GET", `/v1/handoffs/${id}`))?.state;
   }

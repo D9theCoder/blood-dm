@@ -21,6 +21,8 @@ priv struct Handed {
     film: bool = false
     /// The bytes of a file that a page made itself. `.None` for one with an address, and after it has its place.
     content: Option<Content> = .None
+    /// The file of the browser is on its way into its folder.
+    go: Option<Move> = .None
     id: Option<i64> = .None
     over_ns: u64 = 0
 }
@@ -28,6 +30,10 @@ priv struct Handed {
 priv fn begin_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64, what: ipc.Takeover) needs { queue.Services } fails { bsqlite.Error } {
     w.handed.push(Handed { no, url: what.url.clone(), headers: what.headers.clone(), what: what.clone(), begun_ns: w.now })
     let i = w.handed.len() - 1
+    if !what.path.is_empty() {
+        begin_file(mut w, mail, i)
+        return
+    }
     let size = what.content_bytes ?? {
         let _ = verify(mut w, i)
         return
@@ -179,8 +185,13 @@ priv fn handed_addition(h: Handed, name: str, dir: str) -> queue.Addition {
     }
 }
 
-priv fn carry_decision(mut w: Worker, mut s: store.Store, d: Decision) needs { queue.Services } fails { bsqlite.Error } {
+priv fn carry_decision(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, d: Decision) needs { queue.Services } fails { bsqlite.Error } {
     let i = w.handed.find_index({ h => h.no == d.no && h.open }) ?? return
+    if !w.handed[i].what.path.is_empty() {
+        w.handed[i].open = false
+        if d.choice == .Cancel { end_move(mut w, mail, i, .None) } else { start_move(mut w, i, if d.name.is_empty() { "" } else { engine.sanitize_filename(d.name) }, d.dir, true) }
+        return
+    }
     let what = handed_addition(w.handed[i], if d.name.is_empty() { "" } else { engine.sanitize_filename(d.name) }, d.dir)
     if what.name.is_none() && w.handed[i].content.is_some() { what.name = .Some(arrival_of(w.handed[i], .None).name) }
     end_handoff(mut w, i)
@@ -193,12 +204,13 @@ priv fn carry_decision(mut w: Worker, mut s: store.Store, d: Decision) needs { q
     w.handed[i].id = add_handed(mut w, mut s, i, what)?
 }
 
-/// The browser keeps the download. `false`: nobody knows the number, or the file is complete.
+/// The browser keeps the download. `false`: nobody knows the number, or the file is complete here.
 priv fn drop_handoff(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, no: u64) -> bool needs { queue.Services } fails { bsqlite.Error } {
     if !mail.with({ mut m => m.handoff(no).is_some() }) { return false }
     if w.handed.find_index({ h => h.no == no }) is .Some(i) {
         if w.handed[i].looking && w.handed[i].content.is_none() { w.q.forget_verify(w.handed[i].url) }
         drop_content(mut w, i)
+        undo_move(mut w, mut s, i)?
         if w.handed[i].id is .Some(id) && w.q.state(id).is_some() && !give_back(mut w, mut s, id)? { return false }
         let _ = (try w.handed.remove(i)).is_ok()
     }

@@ -166,7 +166,7 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     let r = store.Record {
         source_url: a.url.clone()
         page_url: a.page_url.clone()
-        dir: if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
+        dir: q.folder_for(a)
         name: a.name.clone() ?? ""
         created_ms: now_ms()
         status: if a.paused { .Paused } else { .Queued }
@@ -194,17 +194,38 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
 /// Takes a whole file into the list and moves it from `path` to its folder. `a.name` is its name, and nothing is loaded.
 /// `.None`: the folder does not take it, so it stays where it is.
 pub fn Queue.add_file(mut q: Queue, mut s: store.Store, a: Addition, path: str) -> Option<i64> needs { Services } fails { bsqlite.Error } {
-    let dir = if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
-    let size = size_on_disk(path)
+    let dir = q.folder_for(a)
     let target = (try disk.Disk.commit(path, dir, engine.sanitize_filename(a.name.clone() ?? ""))).ok()?
+    match try list_file(mut q, mut s, a, dir, target) {
+        .Ok(id) => .Some(id)
+        .Err(e) => {
+            // A file that the list does not know would be lost to the user.
+            let flavor = std.path.host_flavor()
+            let _ = (try disk.Disk.commit(target, std.path.parent_in(flavor, path) ?? "", std.path.file_name_in(flavor, path) ?? "")).is_ok()
+            fail e
+        }
+    }
+}
+
+/// Takes a whole file into the list that is in its folder already, under a name that it keeps.
+pub fn Queue.adopt_file(mut q: Queue, mut s: store.Store, a: Addition, path: str) -> i64 needs { Services } fails { bsqlite.Error } {
+    list_file(mut q, mut s, a, q.folder_for(a), path)?
+}
+
+/// Where the file of a new download goes, with the subfolder for its kind.
+pub fn Queue.folder_for(q: Queue, a: Addition) -> str needs { std.sys.Fs } {
+    if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
+}
+
+priv fn list_file(mut q: Queue, mut s: store.Store, a: Addition, dir: str, target: str) -> i64 needs { Services } fails { bsqlite.Error } {
     if q.mark { let _ = system.WebMark.mark(target, a.url, a.page_url) }
     let now = now_ms()
     let r = store.Record {
         source_url: a.url.clone()
         page_url: a.page_url.clone()
-        dir
-        name: std.path.file_name_in(.Windows, target) ?? ""
-        size
+        dir: dir.clone()
+        name: std.path.file_name_in(std.path.host_flavor(), target) ?? ""
+        size: size_on_disk(target)
         status: .Complete
         created_ms: now
         finished_ms: now
@@ -213,7 +234,7 @@ pub fn Queue.add_file(mut q: Queue, mut s: store.Store, a: Addition, path: str) 
     let id = r.id
     q.entries.push(Entry { record: move r, done: engine.SpanSet.new() })
     q.changes += 1
-    .Some(id)
+    id
 }
 
 /// The headers and the page for a download from the answer to `question`.
