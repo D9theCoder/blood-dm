@@ -1,0 +1,94 @@
+# Temporary: tries downloads in real browsers. Never merge this.
+name: Browser check
+on:
+  push:
+    branches: [tmp/finished-check]
+permissions:
+  contents: read
+concurrency:
+  group: finished-check
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Keep the built programs
+        id: app
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/app.exe
+            target/blood-dm-host.exe
+            third_party/build/curl/dll
+          key: real-app-${{ hashFiles('workspace.blood', 'package.lock', '**/*.blood', '**/*.c', '**/*.h') }}
+      - name: Build
+        if: steps.app.outputs.cache-hit != 'true'
+        run: |
+          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o "$env:RUNNER_TEMP\install.ps1"
+          pwsh -File "$env:RUNNER_TEMP\install.ps1" -Version 0.0.23
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pwsh -File tools/setup-winsdk.ps1
+          pwsh -File tools/setup-curl.ps1
+          . .\tools\env.ps1
+          blood pkg fetch
+          New-Item -ItemType Directory -Force target | Out-Null
+          blood build app.main -o target/app.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          blood build host.main -o target/blood-dm-host.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Save them
+        if: steps.app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/app.exe
+            target/blood-dm-host.exe
+            third_party/build/curl/dll
+          key: ${{ steps.app.outputs.cache-primary-key }}
+      - name: Install it as people do
+        run: |
+          pwsh -File tools/install.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python ui-check/browser/start.py
+      - name: Chrome with the real app
+        continue-on-error: true
+        timeout-minutes: 9
+        run: |
+          $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
+          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome real
+      - name: Firefox with the real app
+        continue-on-error: true
+        timeout-minutes: 9
+        run: |
+          $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
+          $env:GECKO = "$env:GECKOWEBDRIVER\geckodriver.exe"
+          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox real
+      - name: From another drive
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          Get-PSDrive -PSProvider FileSystem
+          $env:LAB_APP_FOLDER = "$env:USERPROFILE\Downloads"
+          $env:LAB_BROWSER_FOLDER = "D:\lab files"
+          $env:GECKO = "$env:GECKOWEBDRIVER\geckodriver.exe"
+          node ui-check/browser/run.mjs chromium "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\chromium" out-chrome-d real "post,once,post-big,dl-a_ini"
+          node ui-check/browser/run.mjs firefox "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "$env:LOCALAPPDATA\Programs\blood-dm\extension\firefox" out-firefox-d real "post,once,post-big,dl-a_ini"
+          "=====LEFT"; Get-ChildItem "D:\lab files"
+      - name: What happened
+        if: always()
+        run: |
+          foreach ($one in "out-chrome", "out-firefox", "out-chrome-d", "out-firefox-d") {
+            "=====RESULTS $one"; Get-Content "$one/results.txt" -ErrorAction SilentlyContinue
+            "=====LOG $one"; Get-Content "$one/log.txt" -ErrorAction SilentlyContinue
+            "=====BROWSER $one"; Get-Content "$one/browser.txt" -Tail 20 -ErrorAction SilentlyContinue
+          }
+          "=====INCOMING"; Get-ChildItem "$env:LOCALAPPDATA\blood-dm" -Recurse | Select-Object FullName, Length | Format-Table -AutoSize -Wrap
+          python ui-check/browser/start.py list
