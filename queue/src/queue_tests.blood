@@ -1023,6 +1023,13 @@ test "a whole file moves into its folder, or is listed where it is, and a list t
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
         for dir in [DIR, "web"] { std.sys.Fs.make_dir_all(dir)? }
         for name in ["a.zip", "b.zip", "c.zip"] { std.sys.write_text("web/$name", name)? }
+        store.Store.close(store.Store.open("whole.db")?)
+        {
+            // The store then refuses a second download from the same address.
+            let db = bsqlite.Database.open_rw("whole.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE UNIQUE INDEX once ON downloads(source_url)")?
+        }
         let s = store.Store.open("whole.db")?
         defer store.Store.close(move s)
         let q = Queue.load(mut s)?
@@ -1033,14 +1040,11 @@ test "a whole file moves into its folder, or is listed where it is, and a list t
         assert q.add_file(mut s, Addition { dir: "nowhere", ..what.clone() }, "web/b.zip")?.is_none() && std.sys.Fs.exists("web/b.zip")?
 
         // It keeps its name.
-        let kept = q.adopt_file(mut s, Addition { dir: "web", ..what.clone() }, "web/b.zip")?
+        let kept = q.adopt_file(mut s, Addition { url: "https://h/b", dir: "web", ..what.clone() }, "web/b.zip")?
         let item = test_item(q, kept)?
         assert item.name == "b.zip" && item.dir == "web" && item.size == .Some(5) && item.status == .Complete && std.sys.Fs.exists("web/b.zip")?
 
-        // Without its table the store takes no download, and a file that the list does not have must not be here.
-        let other = bsqlite.Database.open_rw("whole.db")?
-        defer bsqlite.Database.close(move other)
-        let _ = other.exec("DROP TABLE downloads")?
+        // A file that the list does not have must not be here.
         assert (try q.add_file(mut s, what, "web/c.zip")).is_err()
         assert std.sys.Fs.read_text("web/c.zip")? == "c.zip" && std.sys.Fs.list(DIR)?.len() == 1 && q.snapshot(0).items.len() == 2
     }
