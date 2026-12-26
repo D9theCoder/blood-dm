@@ -139,6 +139,7 @@ priv fn real_stranger(exe: str, origin: str) -> bool needs { std.sys.Process } f
 // The build takes most of the time, above all on a machine that builds it for the first time.
 @tag("slow")
 @timeout(ms: 120_000)
+@target(os: "windows")
 test "the real host starts the app, and the app outlives the browser" {
     provide { std.sys.Host, std.tasks.PoolTasks, TestInbox, ipc.win32.Native, ipc.win32.Win32 } {
         let dir = std.r#test.TempDir.with_prefix("blood dm-host ü")?

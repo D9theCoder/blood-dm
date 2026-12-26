@@ -48,4 +48,7 @@ test("the app and the native host accept the ids that the manifests give", () =>
   const letters = [...digest.slice(0, 32)].map((digit) => String.fromCharCode(97 + parseInt(digit, 16)));
   assert.equal(id("EXTENSION_ID"), letters.join(""));
   assert.equal(id("FIREFOX_ID"), read("manifest.firefox.json").browser_specific_settings.gecko.id);
+  const linux = readFileSync(new URL("../../tools/linux/register-browsers.sh", import.meta.url), "utf8");
+  assert.equal(linux.match(/^CHROMIUM_ID=(.+)$/m)[1], id("EXTENSION_ID"));
+  assert.equal(linux.match(/^FIREFOX_ID=(.+)$/m)[1], id("FIREFOX_ID"));
 });

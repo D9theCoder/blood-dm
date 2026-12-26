@@ -78,7 +78,7 @@ jobs:
           blood lint
           blood test --all-reaching $(test_targets)
 
-      - name: Build the CLI & download with it
+      - name: Build the CLI & the browser host, and use them
         run: |
           . scripts/cloud-config.sh
           end_to_end

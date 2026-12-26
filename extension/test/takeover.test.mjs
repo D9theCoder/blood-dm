@@ -344,6 +344,8 @@ test("the app hears the real name when the browser made another ending of it", a
     ["h.html", "h.py", "text/html", "h.py"],
     ["b.json", "b.ipynb", "application/json", "b.ipynb"],
     ["b.xml", "b.csproj", "text/xml", "b.csproj"],
+    ["j.js", "j.mts", "text/javascript", "j.mts"],
+    ["j.es", "j.mts", "text/javascript", "j.mts"],
     // The browser or the page knows more than the address here.
     ["report.txt", "a.ini", PLAIN, "report.txt"],
     ["a.csv", "a.ini", PLAIN, "a.csv"],

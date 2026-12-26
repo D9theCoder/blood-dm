@@ -6,7 +6,7 @@ priv const TOKEN_CHARS: u64 = 64
 @derive(Eq, Show)
 pub enum VaultError {
     Missing
-    /// Somebody other than the current user, SYSTEM and Administrators has access.
+    /// Somebody other than the current user has access. SYSTEM and Administrators do not count on Windows, nor root on Linux.
     Exposed
     Io { detail: str }
 }
@@ -51,13 +51,13 @@ priv fn token_text(bytes: [u8]) -> Option<str> {
 
 priv fn token_new() -> str needs { std.sys.Random } fails { VaultError } {
     let drawn = try std.sys.Random.bytes(TOKEN_BYTES)
-    let .Ok(bytes) = drawn else { fail VaultError.Io { detail: "Windows gave no random bytes" } }
+    let .Ok(bytes) = drawn else { fail VaultError.Io { detail: "the system gave no random bytes" } }
     let digits = "0123456789abcdef"
     let hex = std.bytes.Bytes.with_capacity(TOKEN_CHARS)
     for b in bytes {
         hex.push_byte(digits.byte((b >> 4).to_u64()))
         hex.push_byte(digits.byte((b & 15).to_u64()))
     }
-    let .Some(token) = token_text(hex) else { fail VaultError.Io { detail: "Windows gave too few random bytes" } }
+    let .Some(token) = token_text(hex) else { fail VaultError.Io { detail: "the system gave too few random bytes" } }
     token
 }
