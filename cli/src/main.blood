@@ -20,14 +20,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
     }
     try {
-        provide {
-            disk.win32.Native
-            disk.win32.Live
-            transport.curl.Native
-            transport.curl.Client
-            transport.curl.NativeDns
-            transport.curl.Dns
-        } { run(mut o)? }
+        // Blood drops the branch of the other system when it builds.
+        if std.os.target() is .Windows {
+            provide {
+                disk.win32.Native
+                disk.win32.Live
+                transport.curl.Native
+                transport.curl.Client
+                transport.curl.NativeDns
+                transport.curl.Dns
+            } { run(mut o)? }
+        } else {
+            provide {
+                disk.linux.Native
+                disk.linux.Live
+                transport.curl.Native
+                transport.curl.Client
+                transport.curl.NativeDns
+                transport.curl.Dns
+            } { run(mut o)? }
+        }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("$path: ${kind.message()}")
