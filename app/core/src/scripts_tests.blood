@@ -1,0 +1,26 @@
+namespace app.core
+
+test "each writing gets its own font, and a text in Latin, Greek or Cyrillic keeps the usual one" {
+    for text in ["", "movie.mkv", "Café – Müller…", "Ελληνικά", "Кино.mkv", "→ 🎬"] { assert script_of(text) is .None }
+    let wanted: [(str, u8); 12] = [
+        ("日本語.mp3", 0), ("a 한국어", 0), ("ｆｕｌｌ", 0), ("𠀀", 0), ("العربية", 1), ("ไทย", 2), ("हिन्दी", 3), ("বাংলা", 4), ("ગુજરાતી", 5), ("தமிழ்", 6), ("తెలుగు", 7)
+        ("ಕನ್ನಡ", 8),
+    ]
+    for (text, at) in wanted { assert script_of(text) == .Some(at) }
+    assert script_of("മലയാളം") == .Some(9)
+}
+
+test "only Linux changes the font of a text" {
+    let f = ui.Font.sized(14.0, WORDS)
+    assert spelled(f, "movie").face == WORDS
+    assert spelled(f, "日本").face == (if std.os.target() is .Linux { SCRIPT_FACE } else { WORDS })
+}
+
+@target(os: "linux")
+test "the Latin parts of a name in Arabic or Hebrew stay readable" {
+    let cases: [(str, str); 7] = [
+        ("العربية.pdf", "العربية.fdp"), ("קובץ (2).tar.gz", "קובץ (2).zg.rat"), ("כן a(b)My film 12", "כן a(b)21 mlif yM"), ("العربية", "العربية")
+        ("film العربية.mkv", "film العربية.mkv"), ("movie.mkv", "movie.mkv"), ("", ""),
+    ]
+    for (text, wanted) in cases { assert drawn_order(text) == wanted }
+}

@@ -72,16 +72,16 @@ priv fn settings_groups(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
 }
 
 priv fn general_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
-    group(p, mut v, "windows", "Windows", "", w)
+    group(p, mut v, "windows", here("Windows", "Desktop"), "", w)
     switch(p, mut v, "tray", "Hide to system tray when closing",
         "Downloads go on. To quit, right-click the icon near the clock.", switch_on(m, TRAY_ROW), w, .Flip(TRAY_ROW))
-    switch(p, mut v, "startup", "Start blood-dm when Windows starts",
+    switch(p, mut v, "startup", here("Start blood-dm when Windows starts", "Start blood-dm when you log in"),
         "It starts without a window, as an icon near the clock.", m.startup, w, .FlipStartup)
     switch(p, mut v, "notify", "Tell me when a download is completed",
-        "Windows shows a notification and plays its sound.", switch_on(m, NOTIFY_ROW), w, .Flip(NOTIFY_ROW))
+        here("Windows shows a notification and plays its sound.", "Your desktop shows a notification."), switch_on(m, NOTIFY_ROW), w, .Flip(NOTIFY_ROW))
     group(p, mut v, "safety", "Safety", "", w)
-    switch(p, mut v, "mark", "Warn before opening files from the internet",
-        "Windows asks you first when you open a downloaded file that could harm your PC.", switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
+    switch(p, mut v, "mark", here("Warn before opening files from the internet", "Note in each file where it is from"),
+        here("Windows asks you first when you open a downloaded file that could harm your PC.", "The address goes into the attributes of the file. Nothing warns you."), switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
 }
 
 priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
@@ -92,13 +92,14 @@ priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
         "Files in a folder that you choose for one download stay there.", switch_on(m, AUTO_SORT_ROW), w, .Flip(AUTO_SORT_ROW))
     let on = switch_on(m, AUTO_SORT_ROW)
     let base = without_stroke(if m.saved[0].is_empty() { "Downloads" } else { m.saved[0].clone() })
+    let stroke = here("\\", "/")
     // The end of the path says what the switch does, so a long one loses its start.
-    if v.measure_text("$base\\${engine.Category.Document.folder()}", font(p, WORDS, 13.0)) > w - 160.0 { base = "…\\${last_folder(base)}" }
+    if v.measure_text("$base$stroke${engine.Category.Document.folder()}", font(p, WORDS, 13.0)) > w - 160.0 { base = "…$stroke${last_folder(base)}" }
     v.col("preview", ui.Box { w: .Fixed { pt: w }, gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
         for kind in engine.CATEGORIES {
             v.row(kind.folder(), ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 }, gap: 8.0, align: .Center }) { mut v =>
                 icon(mut v, "icon", "folder", 14.0, if on { p.lit } else { p.disabled })
-                line(mut v, "path", "$base\\${kind.folder()}", w - 160.0, font(p, WORDS, 13.0), if on { p.text } else { p.disabled })
+                line(mut v, "path", "$base$stroke${kind.folder()}", w - 160.0, font(p, WORDS, 13.0), if on { p.text } else { p.disabled })
                 line(mut v, "example", kind_examples(kind), 120.0, font(p, WORDS, 13.0), if on { p.quiet } else { p.disabled })
             }
         }
@@ -116,7 +117,7 @@ priv fn kind_examples(kind: engine.Category) -> str {
         .Video => "mp4, mkv, webm"
         .Music => "mp3, m4a, flac"
         .Archive => "zip, 7z, rar"
-        .Program => "exe, msi, apk"
+        .Program => here("exe, msi, apk", "deb, rpm, jar")
         .Document => "pdf, docx, txt"
         .Other => ""
     }

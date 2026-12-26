@@ -4,7 +4,7 @@ const PAD: f32 = 20.0
 const CONTROL_H: f32 = 32.0
 const WORDS: u8 = ui.FACE_USER
 const STRONG: u8 = ui.FACE_USER + 1
-/// Digits that change stay in Segoe UI, where they all have one width. In Inter the 1 is a third narrower.
+/// Digits that change stay in Segoe UI, or in a cut of Inter for Linux, where they all have one width. In Inter the 1 is a third narrower.
 const DIGITS: u8 = ui.FACE_USER + 2
 /// blood-lang.org's OpenMono faces, used only while the Blood Moon theme is active. All their digits have one width.
 const MOON_WORDS: u8 = ui.FACE_USER + 3
@@ -20,11 +20,22 @@ priv const FACES: [(u8, str, str, u8); 5] = [
     (MOON_STRONG, "OpenMono-Bold.ttf", "Consolas", ui.FACE_BOLD)
 ]
 
-/// The folder with the files of `FACES`: beside the program, or in the source tree. Empty without them.
+/// Linux takes a font file as it is, so there each weight is a file of its own. `tools/linux/make-fonts.py` makes them.
+priv const LINUX_FACES: [(u8, str, str, u8); 5] = [
+    (WORDS, "linux/Inter-Medium.ttf", "Inter", ui.FACE_MEDIUM)
+    (STRONG, "linux/Inter-SemiBold.ttf", "Inter", ui.FACE_SEMIBOLD)
+    (DIGITS, "linux/Inter-Digits.ttf", "DejaVu Sans", ui.FACE_MEDIUM)
+    (MOON_WORDS, "OpenMono-Medium.ttf", "DejaVu Sans Mono", ui.FACE_MEDIUM)
+    (MOON_STRONG, "OpenMono-Bold.ttf", "DejaVu Sans Mono", ui.FACE_BOLD)
+]
+
+priv fn faces() -> [(u8, str, str, u8); 5] { if std.os.target() is .Linux { LINUX_FACES } else { FACES } }
+
+/// The folder with the files of `faces`: beside the program, or in the source tree. Empty without them.
 priv fn font_folder() -> str needs { system.Folders, std.sys.Fs } {
     let program = system.Folders.program() ?? ""
     for dir in [std.path.join(program, "fonts"), std.path.join("assets", "fonts")] {
-        if FACES.all({ face => face.1.is_empty() || ((try std.sys.Fs.exists(std.path.join(dir, face.1))).ok() ?? false) }) { return dir.clone() }
+        if faces().all({ face => face.1.is_empty() || ((try std.sys.Fs.exists(std.path.join(dir, face.1))).ok() ?? false) }) { return dir.clone() }
     }
     ""
 }
@@ -52,8 +63,9 @@ priv fn aligned(p: Palette, face: u8, size: f32, align: ui.TextAlign) -> ui.Font
 
 /// Text in one line of `w` points, cut with an ellipsis when it is longer.
 priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color: ui.Color) {
-    let style = v.style(ui.Style { font: f, color: .Some(color) })
-    let shown = fit(mut v, text, w, f)
+    let face = spelled(f, text)
+    let style = v.style(ui.Style { font: face, color: .Some(color) })
+    let shown = drawn_order(fit(mut v, text, w, face))
     v.text_box(key, shown, .Fixed { pt: std.num.max(w, 0.0) }, .Hug, style)
 }
 
@@ -65,7 +77,7 @@ priv fn number(p: Palette, mut v: ui.View<Msg>, key: str, text: str, w: f32, siz
 
 /// Text that may take several lines of `w` points.
 priv fn words(mut v: ui.View<Msg>, key: str, text: str, w: f32, f: ui.Font, color: ui.Color) {
-    let style = v.style(ui.Style { font: f, color: .Some(color) })
+    let style = v.style(ui.Style { font: spelled(f, text), color: .Some(color) })
     v.text_box(key, text, .Fixed { pt: std.num.max(w, 0.0) }, .Hug, style)
 }
 
@@ -84,9 +96,37 @@ priv fn fit(mut v: ui.View<Msg>, text: str, w: f32, f: ui.Font) -> str {
     "${text[0..lo]}…"
 }
 
+/// Linux has no font of icons, so `tools/linux/make-fonts.py` puts these into Inter.
+priv const LINUX_ICONS: [(str, str); 14] = [
+    ("magnifyingglass", "\u{E000}")
+    ("gear", "\u{E001}")
+    ("xmark", "\u{E002}")
+    ("trash", "\u{E003}")
+    ("folder", "\u{E004}")
+    ("doc", "\u{E005}")
+    ("play.fill", "\u{E006}")
+    ("pause.fill", "\u{E007}")
+    ("checkmark", "\u{E008}")
+    ("line.3.horizontal", "\u{E009}")
+    ("text.alignleft", "\u{E00A}")
+    ("exclamationmark.triangle", "\u{E00B}")
+    ("chevron.down", "\u{E00C}")
+    ("chevron.right", "\u{E00D}")
+]
+
+priv fn linux_icon(symbol: str) -> str {
+    for (name, glyph) in LINUX_ICONS { if name == symbol { return glyph.clone() } }
+    "?"
+}
+
 /// Decoration beside a text, so a screen reader skips it.
 priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
-    v.system_symbol(key, symbol, size + 2.0, size, 0, .Color { color })
+    if std.os.target() is .Linux {
+        let font = ui.Font.aligned(size, WORDS, .Center)
+        v.text_box(key, linux_icon(symbol), .Fixed { pt: size + 2.0 }, .Fixed { pt: size + 2.0 }, v.style(ui.Style { font, color: .Some(color) }))
+    } else {
+        v.system_symbol(key, symbol, size + 2.0, size, 0, .Color { color })
+    }
     v.decorative()
 }
 
@@ -197,7 +237,7 @@ priv fn choices(p: Palette, mut v: ui.View<Msg>, key: str, labels: [str], chosen
 /// An empty field shows its label as a hint, so the hint is dimmed.
 priv fn field_spec(p: Palette, mut v: ui.View<Msg>, w: ui.Sizing, text: str, wrong: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        font: font(p, WORDS, 14.0)
+        font: spelled(font(p, WORDS, 14.0), text)
         bg: .Some(p.ground)
         color: .Some(if text.is_empty() { p.disabled } else { p.text })
         caret_ink: .Some(p.lit)

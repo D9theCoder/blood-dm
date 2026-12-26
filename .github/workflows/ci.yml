@@ -49,7 +49,7 @@ jobs:
           path: ~/.blood
           key: blood-linux-x64-${{ env.BLOOD_VERSION }}
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }} & Clang
+      - name: Install Blood ${{ env.BLOOD_VERSION }}, Clang & the libraries
         run: |
           . scripts/cloud-config.sh
           tools
@@ -78,10 +78,19 @@ jobs:
           blood lint
           blood test --all-reaching $(test_targets)
 
-      - name: Build the CLI & the browser host, and use them
+      - name: Build the CLI, the browser host & the app, and use them
         run: |
           . scripts/cloud-config.sh
           end_to_end
+
+      - name: Upload the picture of the window
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-dm-linux-window-${{ github.run_number }}
+          path: target/window.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   windows-build-and-test:
     name: Windows x64 Build & Test (Blood)

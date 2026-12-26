@@ -1,5 +1,8 @@
 namespace app.core
 
+/// The words for the system that the app runs on.
+priv fn here(windows: str, linux: str) -> str { if std.os.target() is .Linux { linux.clone() } else { windows.clone() } }
+
 const WRITE_AGAIN: str = "The connection broke off. Check your internet connection, then press Try again."
 const WRONG_DATA: str = "The server sent wrong data. Press Try again."
 const BUSY: str = "The server is busy. Wait a few minutes, then press Try again."
@@ -10,15 +13,17 @@ const EXPIRED: str = "Link expired. Refresh from browser or paste a new link"
 pub fn friendly(error: str) -> str {
     let e = error.trim()
     if e.starts_with("the server answered HTTP ") { return answered(e["the server answered HTTP ".len()..]) }
+    let drive = here("Windows could not write the file. Check the drive, then press Try again.", "The file could not be written. Check the drive, then press Try again.")
     for (part, words) in [
         // Texts with a path in them come first: a path can hold any word.
         ("the disk is full", "The disk is full. Free some space, then press Resume.")
         ("a file this large", "This drive cannot hold a file this large. Remove this download and choose another folder.")
         ("not found: ", "The folder is not there any more. Put it back, then press Try again.")
-        ("access denied: ", "Windows does not let blood-dm write to this folder. Remove this download and choose another folder.")
-        ("(windows error ", "Windows could not write the file. Check the drive, then press Try again.")
-        ("the volume took no bytes", "Windows could not write the file. Check the drive, then press Try again.")
-        ("is not open", "Windows could not write the file. Check the drive, then press Try again.")
+        ("access denied: ", here("Windows does not let blood-dm write to this folder. Remove this download and choose another folder.", "blood-dm may not write to this folder. Remove this download and choose another folder."))
+        ("(windows error ", drive.clone())
+        ("(system error ", drive.clone())
+        ("the volume took no bytes", drive.clone())
+        ("is not open", drive)
         ("does not match its checksum", "The file is damaged, or it is not the file you expected. Press Try again.")
         // Videos.
         ("yt-dlp is needed", "This page needs the program yt-dlp. Press Install in Settings, then press Try again.")
@@ -137,7 +142,7 @@ pub fn install_trouble(error: str) -> str {
     for (part, words) in [
         ("checksum", "The downloaded program was damaged, so it was not installed.")
         ("cannot replace", "The program is in use now. Wait until no video loads, then press Try again.")
-        ("cannot write to", "Windows does not let blood-dm write to its own folder. Check your virus scanner, then press Try again.")
+        ("cannot write to", here("Windows does not let blood-dm write to its own folder. Check your virus scanner, then press Try again.", "blood-dm may not write to its own folder. Check who owns that folder, then press Try again."))
         ("disk is full", "The disk is full. Free some space, then press Try again.")
     ] {
         if contains_folded(error, part) { return words.clone() }

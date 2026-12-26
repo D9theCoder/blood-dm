@@ -308,7 +308,7 @@ test "a switch works with the mouse and the keyboard, and a screen reader hears 
     on(mut b.rig.model, .Open(.Settings), mut b.rig.orders)
     redraw(mut b)
     let mark = b.scene.a11y.speak(switch_id("mark"))
-    assert mark.contains("Warn before opening files from the internet") && mark.contains("checked")
+    assert mark.contains(here("Warn before opening files from the internet", "Note in each file where it is from")) && mark.contains("checked")
     click(mut b, switch_id("mark"))
     assert b.rig.orders == [.Setting { key: "mark", value: "off" }]
     assert !b.scene.a11y.speak(switch_id("mark")).contains(", checked")

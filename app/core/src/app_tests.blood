@@ -192,7 +192,7 @@ test "what Windows says about a file stays for 6 seconds" {
     let _ = send(mut m, .Tick)
     assert m.notice == ""
     let _ = send(mut m, .Happened(.Failed { path: "D:\\d\\zeta.pdf" }))
-    assert m.notice == "Windows could not open this file."
+    assert m.notice == here("Windows could not open this file.", "Your desktop could not open this.")
     let _ = send(mut m, .CloseNotice)
     assert m.notice == ""
 }
