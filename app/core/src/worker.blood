@@ -253,10 +253,10 @@ priv fn add_placed(mut w: Worker, mut s: store.Store, move what: queue.Addition)
     w.q.add(mut s, w.now, what)?
 }
 
-/// Both ignore a stroke at the end, and Windows ignores case.
+/// Both ignore a stroke at the end, and Windows ignores case and slash differences.
 priv fn same_folder(a: str, b: str) -> bool {
     let (left, right) = (without_stroke(a), without_stroke(b))
-    if std.os.target() is .Linux { left == right } else { std.text.eq_ignore_ascii_case(left, right) }
+    if std.os.target() is .Linux { left == right } else { std.text.eq_ignore_ascii_case(left.replace("/", "\\"), right.replace("/", "\\")) }
 }
 
 priv fn without_stroke(dir: str) -> str {

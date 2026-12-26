@@ -100,7 +100,12 @@ priv fn rmx_failed(detail: str) -> Error { .Failed { detail: detail.clone() } }
 priv fn rmx_name(path: str) -> str { std.path.file_name_in(.Windows, path) ?? "" }
 
 /// The folder of a file, with the separator at its end.
-priv fn rmx_folder(path: str) -> str { path[..path.len() - rmx_name(path).len()].clone() }
+priv fn rmx_folder(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let trimmed: str = path[..end]
+    trimmed[..trimmed.len() - rmx_name(trimmed).len()].clone()
+}
 
 priv fn rmx_io(e: std.sys.IoError) -> Error {
     if e.kind is .Other { code } {

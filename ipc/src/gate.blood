@@ -292,7 +292,8 @@ priv fn gate_file(body: [u8]) -> Option<Takeover> {
 
 /// Whether a browser can have a finished download here: a full path without detours, on a drive of this PC. Another computer
 /// (`\\server`) would hear the name and the password of the user as soon as the app looks there, and a device or a stream of a
-/// file is no download. Folders in `/run` are the windows of a sandbox into the real files.
+/// file is no download. Sandbox portal folders under `/run/user` and `/run/flatpak` are refused, while removable drives under
+/// `/run/media` are allowed.
 priv fn gate_is_path(path: str, windows: bool) -> bool {
     if path.is_empty() || path.len() > GATE_MAX_PATH { return false }
     for i in 0..path.len() { if path.byte(i) < 0x20 || path.byte(i) == 0x7F { return false } }
@@ -302,18 +303,16 @@ priv fn gate_is_path(path: str, windows: bool) -> bool {
         if path.len() < 4 || !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) || !path[1..].starts_with(":\\") { return false }
     } else {
         if !path.starts_with("/") { return false }
-        for system in ["/run/", "/proc/", "/dev/", "/sys/"] { if path.starts_with(system) { return false } }
+        for system in ["/run/user/", "/run/flatpak/", "/proc/", "/dev/", "/sys/"] { if path.starts_with(system) { return false } }
     }
     let stroke = if windows { "\\" } else { "/" }
     let names = path[from..].clone()
     for part in names.split(stroke) {
         if part.is_empty() || part == "." || part == ".." { return false }
-        // This also keeps the names of devices out, and `file:stream`.
-        if windows && (part.contains("/") || part.contains(":") || part.ends_with(".") || part.ends_with(" ")) { return false }
+        // This also keeps Windows device names (`CON`, `NUL`, `COM1`, ...) and `file:stream` out in every folder.
+        if windows && (part.contains("/") || part.contains(":") || part.ends_with(".") || part.ends_with(" ") || engine.is_reserved_filename(part)) { return false }
     }
-    // `NUL` and the like are devices in every folder, also as `nul.zip`.
-    let name = std.path.file_name_in(.Windows, path) ?? ""
-    !windows || engine.sanitize_filename(name) != "_$name"
+    true
 }
 
 /// The handoff, and whether the user decides about it in the add dialog. `.None` when the body is not one that the app

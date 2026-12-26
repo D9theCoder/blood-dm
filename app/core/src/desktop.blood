@@ -346,7 +346,10 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             dress(mut r, .Main, fonts)
             let _ = system.Look.show_icon(TITLE)
         }
-        if desktop.refocus && drawn { let _ = r.send(mut desktop, .Main, .Settle, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) }) }
+        if desktop.refocus && drawn {
+            let _ = r.send(mut desktop, .Main, .Settle, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) })
+            r.invalidate(.Main)
+        }
         if popup_turn(mut r, mut desktop, fonts) {
             let _ = r.send(mut desktop, .Prompt, .SettlePrompt, { mut d, move msg, mut cmds => update(mut d, mail, bells, move msg, mut cmds) })
         }

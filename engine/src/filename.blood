@@ -324,6 +324,9 @@ priv fn fname_fit(s: str) -> str {
     fname_trim("$stem$tail")
 }
 
+/// Whether `name` is a Windows reserved device name (such as `CON`, `NUL`, `COM1`, `nul.zip`, `con .txt`).
+pub fn is_reserved_filename(name: str) -> bool { fname_is_reserved(name) }
+
 priv fn fname_is_reserved(name: str) -> bool {
     let end: u64 = 0
     while end < name.len() && name.byte(end) != '.' { end += 1 }

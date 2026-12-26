@@ -51,7 +51,7 @@ priv fn file_of_browser(w: Worker, what: ipc.Takeover) -> Option<std.sys.Stat> n
 priv fn begin_file(mut w: Worker, mail: std.sync.Mutex<Mailbox>, i: u64) needs { queue.Services } {
     w.handed[i].looking = false
     let path = w.handed[i].what.path.clone()
-    let twice = w.handed.count({ h => h.what.path == path }) > 1
+    let twice = w.handed.count({ h => same_folder(h.what.path, path) }) > 1
     if twice || file_of_browser(w, w.handed[i].what).is_none() {
         end_move(mut w, mail, i, .None)
         return
@@ -98,6 +98,18 @@ priv fn moves_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailb
 }
 
 priv fn move_step(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64) needs { queue.Services } fails { bsqlite.Error } {
+    move_step_inner(mut w, mut s, mail, i, false)?
+}
+
+priv fn same_drive(folder: std.sys.Stat, stat: std.sys.Stat, real: str, path: str) -> bool {
+    if folder.dev != 0 && stat.dev != 0 { return folder.dev == stat.dev }
+    if std.os.target() is .Windows && real.len() >= 2 && path.len() >= 2 && real.byte(1) == ':' && path.byte(1) == ':' {
+        return std.text.ascii_lower(real.byte(0)) == std.text.ascii_lower(path.byte(0))
+    }
+    folder.dev == stat.dev
+}
+
+priv fn move_step_inner(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, i: u64, closing: bool) needs { queue.Services } fails { bsqlite.Error } {
     let go = w.handed[i].go.clone() ?? return
     let path = w.handed[i].what.path.clone()
     let late = w.now.saturating_sub(go.since_ns) >= LOCKED_NS
@@ -130,11 +142,13 @@ priv fn move_step(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     }
     let there = (try std.sys.Fs.stat(real)).ok()
     if there is .Some(folder) {
-        if folder.dev == stat.dev && !w.apart {
+        if same_drive(folder, stat, real, path) && !w.apart {
             if w.q.add_file(mut s, go.what, path)? is .Some(id) {
                 end_move(mut w, mail, i, .Some(id))
                 return
             }
+        } else if closing {
+            return
         } else if copying(w) {
             // Its time has not begun yet.
             w.handed[i].go = .Some(Move { since_ns: w.now, ..go })
@@ -151,8 +165,14 @@ priv fn begin_copy(mut w: Worker, mut s: store.Store, i: u64, dir: str, stat: st
     let go = w.handed[i].go.clone() ?? return false
     if read_piece(w.handed[i].what.path, stat, 0, 1).is_none() { return false }
     let path = std.path.join(dir, "${w.handed[i].no}$UNFINISHED")
-    s.set_setting(HALF_MOVED, path)?
+    let _ = (try disk.Disk.remove(path)).is_ok()
     let .Ok(file) = try disk.Disk.open(path) else { return false }
+    let saved = try s.set_setting(HALF_MOVED, path)
+    if saved is .Err(e) {
+        disk.Disk.close(file)
+        let _ = (try disk.Disk.remove(path)).is_ok()
+        fail e
+    }
     w.handed[i].go = .Some(Move { copy: .Some(Copying { path, file, source: stat }), ..go })
     true
 }
@@ -237,12 +257,16 @@ priv fn drop_copy(mut w: Worker, mut s: store.Store, i: u64) needs { queue.Servi
 
 /// The app ends. What takes no time still happens, and the browser keeps the others.
 priv fn end_moves(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>) needs { queue.Services } fails { bsqlite.Error } {
+    let first: Option<bsqlite.Error> = .None
     for i in 0..w.handed.len() {
-        if w.handed[i].go is .Some(go) && go.copy.is_none() { move_step(mut w, mut s, mail, i)? }
+        if w.handed[i].go is .Some(go) && go.copy.is_none() {
+            if (try move_step_inner(mut w, mut s, mail, i, true)) is .Err(e) && first.is_none() { first = .Some(e) }
+        }
         if w.handed[i].go.is_none() { continue }
-        undo_move(mut w, mut s, i)?
+        if (try undo_move(mut w, mut s, i)) is .Err(e) && first.is_none() { first = .Some(e) }
         end_move(mut w, mail, i, .None)
     }
+    if first is .Some(e) { fail e }
 }
 
 /// The copy of an app that broke down in the middle. The browser still has the file.

@@ -441,7 +441,8 @@ priv fn is_packed<P>(d: Download<P>, head: transport.Head) -> bool {
     let coding = std.text.ascii_lower_str(header(head, "content-encoding") ?? "").trim()
     if coding.is_empty() || coding == "identity" { return false }
     let kind = std.text.ascii_lower_str(header(head, "content-type") ?? "")
-    let ending = engine.file_ending(wanted_name(d))
+    let disp = engine.filename_from_disposition(header(head, "content-disposition") ?? "") ?? ""
+    let ending = if !engine.file_ending(disp).is_empty() { engine.file_ending(disp) } else { engine.file_ending(wanted_name(d)) }
     !(kind.contains("gzip") || kind.contains("zstd") || ending.ends_with("gz") || ending == "br" || ending.ends_with("zst"))
 }
 

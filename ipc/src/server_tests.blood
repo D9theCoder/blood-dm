@@ -605,15 +605,15 @@ test "a finished file of the browser arrives with its path, and an ordinary hand
 }
 
 test "only a full path without detours on this PC can be a finished file" {
-    for path in ["/home/u/a.zip", "/home/u/Downloads/a b: ä?.zip", "/tmp/a", "/home/u/snap/firefox/common/Downloads/a.zip", "/home/u/..a", "/running/a"] { assert gate_is_path(path, false) }
+    for path in ["/home/u/a.zip", "/home/u/Downloads/a b: ä?.zip", "/tmp/a", "/home/u/snap/firefox/common/Downloads/a.zip", "/home/u/..a", "/running/a", "/run/media/u/usb/a.zip"] { assert gate_is_path(path, false) }
     for path in [
-        "", "a", "/", "a/b", "./a", "~/a", "/a/", "//a", "/a//b", "/a/./b", "/a/../b", "/a/..", "/a\nb", "/a\u{0}b", "/a\u{7F}", "/run/user/1000/doc/5f/a.zip"
+        "", "a", "/", "a/b", "./a", "~/a", "/a/", "//a", "/a//b", "/a/./b", "/a/../b", "/a/..", "/a\nb", "/a\u{0}b", "/a\u{7F}", "/run/user/1000/doc/5f/a.zip", "/run/flatpak/a.zip"
         "/proc/self/fd/3", "/dev/null", "/sys/a", "C:\\a", "/${"a".repeat(4_095)}"
     ] { if gate_is_path(path, false) { std.test.assert_eq("linux", path, "refused") } }
     for path in ["C:\\a.zip", "d:\\Users\\u\\Downloads\\a b (1).zip", "C:\\a\\.config", "C:\\a\\console.zip", "C:\\a\\com10.txt", "C:\\a\\ä.zip"] { assert gate_is_path(path, true) }
     for path in [
         "", "C:", "C:\\", "C:a", "a.zip", "\\a", "\\\\server\\share\\a", "\\\\?\\C:\\a", "\\\\.\\C:\\a", "//server/a", "C:/a", "C:\\a/b", "C:\\a\\..\\b", "C:\\.\\a", "C:\\a\\\\b", "C:\\a\\"
-        "C:\\a:stream", "C:\\a.zip:x:$$DATA", "C:\\a.", "C:\\a ", "C:\\b \\a", "C:\\NUL", "C:\\a\\nul.zip", "C:\\a\\Com1", "C:\\a\\lpt9.txt", "C:\\a\\con .txt", "1:\\a", "é:\\a", "/home/a", "C:\\a\tb"
+        "C:\\a:stream", "C:\\a.zip:x:$$DATA", "C:\\a.", "C:\\a ", "C:\\b \\a", "C:\\NUL", "C:\\CON\\a.zip", "C:\\a\\nul.zip", "C:\\a\\Com1", "C:\\a\\lpt9.txt", "C:\\a\\con .txt", "C:\\a\\con.${"a".repeat(250)}", "1:\\a", "é:\\a", "/home/a", "C:\\a\tb"
     ] { if gate_is_path(path, true) { std.test.assert_eq("windows", path, "refused") } }
 }
 
