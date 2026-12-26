@@ -1,4 +1,4 @@
-/// Joins the downloaded tracks of a film into one MP4 or MKV file with ffmpeg.exe, without a new encoding.
+/// Joins the downloaded tracks of a film into one MP4 or MKV file with ffmpeg, without a new encoding.
 Package {
     name: "remux"
     caps: [.Fs]

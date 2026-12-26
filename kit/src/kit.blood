@@ -8,6 +8,8 @@ priv const QUESTION: u64 = 0xffff_ffff
 priv const LANE_BITS: u64 = 32
 priv const ANSWER_NS: u64 = 15_000_000_000
 priv const MAX_TRIES: u32 = 3
+/// `rwxr-xr-x`
+priv const PROGRAM_MODE: u32 = 0o755
 
 @derive(Copy, Eq, Show)
 pub enum Step {
@@ -131,7 +133,7 @@ pub fn Installer.chore_done(mut i: Installer, now_ns: u64, result: Result<str, s
         }
     }
     if i.step == .Unpacking {
-        put_in_place(mut i, now_ns, work_path(i, "ffmpeg.exe"))
+        put_in_place(mut i, now_ns, work_path(i, tool_file(.Ffmpeg)))
         return
     }
     if std.text.ascii_lower_str(text.trim()) != i.want.sha256 {
@@ -143,19 +145,12 @@ pub fn Installer.chore_done(mut i: Installer, now_ns: u64, result: Result<str, s
         return
     }
     i.step = .Unpacking
-    ask(mut i, .Unpack { archive: i.archive.clone(), out: work_path(i, "ffmpeg.exe") })
+    ask(mut i, .Unpack { archive: i.archive.clone(), out: work_path(i, tool_file(.Ffmpeg)) })
 }
 
 /// Ends the work and removes what is unfinished. Tools that are complete stay.
 pub fn Installer.stop(mut i: Installer) needs { transport.Transport, disk.Disk, std.sys.Fs } {
     if !i.ended { give_up(mut i, "stopped") }
-}
-
-priv fn tool_name(tool: Tool) -> str {
-    match tool {
-        .YtDlp => "yt-dlp"
-        .Ffmpeg => "ffmpeg"
-    }
 }
 
 priv fn work_path(i: Installer, name: str) -> str { std.path.join(std.path.join(i.folder, WORK), name) }
@@ -198,10 +193,11 @@ priv fn next_tool(mut i: Installer, now_ns: u64) needs { transport.Transport, di
             ask_version(mut i, now_ns)
         }
         .Ffmpeg => {
-            i.want = Note { version: FFMPEG_VERSION, sha256: FFMPEG_SHA256 }
+            let build = ffmpeg_build()
+            i.want = Note { version: build.version.clone(), sha256: build.sha256.clone() }
             if is_current(i) { skip(mut i, now_ns) } else {
                 i.step = .Downloading
-                fetch(mut i, now_ns, FFMPEG_URL, "ffmpeg.zip")
+                fetch(mut i, now_ns, build.url, "ffmpeg.zip")
             }
         }
     }
@@ -291,8 +287,9 @@ priv fn after_download(mut i: Installer, now_ns: u64) needs { transport.Transpor
 priv fn read_list(mut i: Installer, now_ns: u64, path: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
     let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
     let _ = (try std.sys.Fs.remove(path)).is_ok()
-    let .Some(sum) = listed_sum(text, YT_DLP_FILE) else {
-        give_up(mut i, "the list of checksums has no $YT_DLP_FILE")
+    let asset = yt_dlp_asset()
+    let .Some(sum) = listed_sum(text, asset) else {
+        give_up(mut i, "the list of checksums has no $asset")
         return
     }
     i.want.sha256 = sum
@@ -301,7 +298,17 @@ priv fn read_list(mut i: Installer, now_ns: u64, path: str) needs { transport.Tr
         return
     }
     i.step = .Downloading
-    fetch(mut i, now_ns, "$YT_DLP_BASE${i.want.version}/$YT_DLP_FILE", YT_DLP_FILE)
+    fetch(mut i, now_ns, "$YT_DLP_BASE${i.want.version}/$asset", asset)
+}
+
+/// Linux starts only files that have the right for it.
+priv fn make_program(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Files in memory have no rights.
+    if std.sys.Fs.native_fd(fd).is_none() { return }
+    std.sys.set_file_mode(fd, PROGRAM_MODE)?
 }
 
 priv fn put_in_place(mut i: Installer, now_ns: u64, from: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
@@ -309,6 +316,7 @@ priv fn put_in_place(mut i: Installer, now_ns: u64, from: str) needs { transport
     let done = try {
         // Without its note the old program counts as unknown, so an interruption here only means another download.
         if std.sys.Fs.exists(note_path(i.folder, tool))? { std.sys.Fs.remove(note_path(i.folder, tool))? }
+        make_program(from)?
         std.sys.Fs.rename(from, tool_path(i.folder, tool))?
         std.sys.write_text(note_path(i.folder, tool), std.json.encode(i.want))?
     }

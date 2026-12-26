@@ -174,8 +174,9 @@ priv fn test_serve_yt_dlp() needs { transport.scripted.Script } {
         status: 302
         headers: [engine.Header { name: "Location", value: "${base}tag/2026.12.12" }]
     })
-    test_text("${base}download/2026.12.12/SHA2-256SUMS", "text/plain", "$SUM  yt-dlp.exe\n")
-    test_text("${base}download/2026.12.12/yt-dlp.exe", "application/octet-stream", "program")
+    let asset = if std.os.target() is .Windows { "yt-dlp.exe" } else { "yt-dlp_linux" }
+    test_text("${base}download/2026.12.12/SHA2-256SUMS", "text/plain", "$SUM  $asset\n")
+    test_text("${base}download/2026.12.12/$asset", "application/octet-stream", "program")
 }
 
 priv fn test_clip() -> film.Answer {

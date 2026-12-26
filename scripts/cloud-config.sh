@@ -7,7 +7,7 @@
 BLOOD_VERSION="$(sed -n 's/.*toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)"
 
 # Packages whose tests need Win32. Every other workspace member is tested, so a new package is picked up by itself.
-WINDOWS_ONLY="app disk/win32 host ipc/win32 remux smoke/ffi system/win32"
+WINDOWS_ONLY="app disk/win32 host ipc/win32 smoke/ffi system/win32"
 
 # What the C code of the Linux packages and their tests need. `tools` installs it.
 LINUX_PACKAGES="libcurl4-openssl-dev libdbus-1-dev libssl-dev ffmpeg dbus python3-dbus python3-gi"
@@ -21,8 +21,6 @@ test_targets() {
       *) echo "$member/src" ;;
     esac
   done
-  # The rest of remux needs ffmpeg.exe.
-  echo remux/src/remux_tests.blood
 }
 
 # A cloud session is root, and a job on GitHub is not.

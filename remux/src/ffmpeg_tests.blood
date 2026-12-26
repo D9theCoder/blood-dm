@@ -34,16 +34,25 @@ priv struct Bench {
 }
 
 priv fn bench_new(dir: str) -> Bench needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let ffmpeg = std.sys.which("ffmpeg.exe", .BinaryOnly) ?? fail rmx_failed("these tests need ffmpeg.exe in the PATH")
-    Bench { ffmpeg, dir: dir.replace("/", "\\") }
+    let windows = std.os.target() is .Windows
+    let name = if windows { "ffmpeg.exe" } else { "ffmpeg" }
+    let ffmpeg = std.sys.which(name, .BinaryOnly) ?? fail rmx_failed("these tests need $name in the PATH")
+    // A path of Windows in full, as the app has it.
+    Bench { ffmpeg, dir: if windows { dir.replace("/", "\\") } else { dir.clone() } }
 }
 
-priv fn bench_path(b: Bench, name: str) -> str { "${b.dir}\\$name" }
+priv fn bench_path(b: Bench, name: str) -> str { std.path.join_in(std.path.host_flavor(), b.dir, name) }
+
+/// The path as an address of ffmpeg and as a word of `bench_make` have it.
+priv fn bench_word(b: Bench, name: str) -> str {
+    let path = bench_path(b, name)
+    if std.os.target() is .Windows { path.replace("\\", "/") } else { path }
+}
 
 /// Runs ffmpeg with `args`, where `@` at the start stands for the folder of the test.
 priv fn bench_make(b: Bench, args: str) needs { system.Program } fails { Error } {
     let list: Vec<str> = ["-nostdin", "-hide_banner", "-v", "error", "-y"]
-    for a in args.split(" ") { list.push(if a.starts_with("@") { bench_path(b, a[1..].clone()).replace("\\", "/") } else { a.clone() }) }
+    for a in args.split(" ") { list.push(if a.starts_with("@") { bench_word(b, a[1..].clone()) } else { a.clone() }) }
     let stop = std.sync.Atomic.new(false)
     let out = system.run_text(b.ffmpeg, list, stop, 1_000_000) catch { e => fail rmx_program(e) }
     if out.ran.code != 0 { fail rmx_failed(out.ran.errors) }
@@ -124,7 +133,7 @@ priv fn bench_bait(dir: str, list: (str) -> str, bait: str) -> Bench
     let b = bench_new(dir)?
     bench_make(b, "$BENCH_FILM -metadata service_name=TOPSECRET -f mpegts @secret.ts")?
     bench_make(b, "$BENCH_FILM -metadata service_name=harmless -f mpegts @good.ts")?
-    std.sys.write_text(bench_path(b, "evil.ts"), list("file:${bench_path(b, "secret.ts").replace("\\", "/")}"))?
+    std.sys.write_text(bench_path(b, "evil.ts"), list("file:${bench_word(b, "secret.ts")}"))?
     // The bait works: without our options ffmpeg opens the other file.
     bench_make(b, "$bait -i @evil.ts -c copy -f mpegts @bait.ts")?
     assert std.sys.Fs.stat(bench_path(b, "bait.ts"))?.len > std.sys.Fs.stat(bench_path(b, "secret.ts"))?.len / 2
