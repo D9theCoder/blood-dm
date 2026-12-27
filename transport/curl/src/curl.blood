@@ -31,6 +31,8 @@ pub shareable extern service Native {
     fn set_workers(ctx: u64, workers: u32) -> () = "bdm_curl_set_workers";
     fn running(ctx: u64, pool: u32) -> u32 = "bdm_curl_running";
     fn buffered(ctx: u64) -> u64 = "bdm_curl_buffered";
+    /// 1 when a poll has nothing to do and nothing to tell.
+    fn idle(ctx: u64) -> u32 = "bdm_curl_idle";
     fn start(
         ctx: u64,
         id: u64,
@@ -228,8 +230,9 @@ priv fn curl_poll(mut s: CurlState, timeout_ms: u64, mut out: transport.Batch) n
     let pending = std.mem.take(mut s.pending)
     out.events.append_move(move pending)
     let wait = if out.events.is_empty() { std.num.min(timeout_ms, CURL_MAX_WAIT_MS) } else { 0 }
-    if s.ctx == 0 {
-        out.data.clear()
+    if s.ctx == 0 || Native.idle(s.ctx) != 0 {
+        // The context stays for a long time after the last request, and the owner of `out` may have let its memory go.
+        s.filled = 0
         if wait > 0 { std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1_000_000).to_i64() }) }
     } else {
         curl_receive(mut s, wait.to_u32(), curl_room(s, out), mut out)

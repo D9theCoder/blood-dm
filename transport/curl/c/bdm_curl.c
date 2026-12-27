@@ -589,6 +589,8 @@ uint32_t bdm_curl_running(uint64_t handle, uint32_t pool) { return from_handle(h
 
 uint64_t bdm_curl_buffered(uint64_t handle) { return from_handle(handle)->buffered; }
 
+uint32_t bdm_curl_idle(uint64_t handle) { return from_handle(handle)->first == NULL; }
+
 uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
                         const uint8_t *url, size_t url_len,
                         const uint8_t *headers, size_t headers_len,

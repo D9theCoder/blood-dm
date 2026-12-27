@@ -762,3 +762,67 @@ test "more bodies than a batch holds share it fairly and arrive unchanged" {
         }
     }
 }
+
+test "a poll without requests leaves the memory that the batch gave back alone, and only sleeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { loopback.serve(listener, loopback.ServerOptions { size: 3_000_000 }, stop)? }
+            for round in 0..2 {
+                let batch = transport.Batch {}
+                let replies: Vec<TestReply> = [TestReply {}]
+                transport.Transport.start(0, transport.Request { url: test_url(port) })
+                while test_note(mut replies, [0], batch) == 0 { transport.Transport.poll(100, mut batch) }
+                assert replies[0].done && replies[0].body_len == 3_000_000 && replies[0].wrong == 0
+                assert batch.data.len() >= CURL_FIRST_BYTES
+
+                batch.data = std.bytes.Bytes.new()
+                transport.Transport.poll(0, mut batch)
+                let before = std.perf.heap_bytes()
+                for _ in 0..1000 {
+                    transport.Transport.poll(0, mut batch)
+                    assert batch.events.is_empty() && batch.data.is_empty()
+                }
+                assert std.perf.heap_bytes() - before < CURL_FIRST_BYTES
+                let begun = std.sys.Clock.now()
+                transport.Transport.poll(30, mut batch)
+                assert std.sys.Clock.now() - begun >= 25_000_000 && batch.now_ns >= begun && batch.data.is_empty()
+            }
+            stop.store(true, .Release)
+            let stats = server.join()?
+            assert stats.requests == 2
+        }
+    }
+}
+
+test "a request that ended while it was held is not forgotten by an idle poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native, Client } {
+        let stop = std.sync.Atomic.new(false)
+        let (listener, port) = loopback.listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { loopback.serve(listener, loopback.ServerOptions { size: 1000 }, stop)? }
+            let replies: Vec<TestReply> = [TestReply {}]
+            let batch = transport.Batch {}
+            transport.Transport.start(0, transport.Request { url: test_url(port) })
+            transport.Transport.hold(0, true)
+            for _ in 0..20 {
+                transport.Transport.poll(10, mut batch)
+                assert test_note(mut replies, [0], batch) == 0
+            }
+            assert replies[0].status == 200 && replies[0].body_len == 0
+            transport.Transport.hold(0, false)
+            test_finish(mut replies, [0], 1)
+            assert replies[0].done && replies[0].body_len == 1000 && replies[0].wrong == 0
+            transport.Transport.start(1, transport.Request { url: test_url(port) })
+            transport.Transport.cancel(1)
+            batch.data = std.bytes.Bytes.new()
+            transport.Transport.poll(0, mut batch)
+            assert batch.events.is_empty() && batch.data.is_empty()
+            stop.store(true, .Release)
+            let _ = server.join()?
+        }
+    }
+}

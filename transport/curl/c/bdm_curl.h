@@ -41,6 +41,8 @@ void bdm_curl_close(uint64_t handle);
 void bdm_curl_set_workers(uint64_t handle, uint32_t workers);
 uint32_t bdm_curl_running(uint64_t handle, uint32_t pool);
 uint64_t bdm_curl_buffered(uint64_t handle);
+/* 1 when poll has nothing to do and nothing to tell: every request was cancelled or its end was reported. */
+uint32_t bdm_curl_idle(uint64_t handle);
 
 /* `headers` holds lines that each end in LF. No text may contain NUL. An empty if_range or
  * edge_ip means none, and an end of UINT64_MAX means open. Returns an error kind. */
