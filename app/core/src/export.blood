@@ -14,36 +14,165 @@ pub struct SettingsBackup {
     pub entries: Vec<SettingPair> = []
 }
 
-/// Encodes all saved settings into pretty JSON.
+const BACKUP_FILE: str = "blood-dm-settings.json"
+/// A longer file is no backup of these settings.
+const LONGEST_BACKUP: u64 = 1_048_576
+
+/// The name of a row in a backup. The queue keeps the total speed limit itself, so that one has no `setting_key`.
+priv fn backup_key(row: u64) -> str { if row == LIMIT_ROW { "limit" } else { setting_key(row) } }
+
+/// Encodes all saved settings into pretty JSON. A login in a proxy or a header does not leave the PC.
 pub fn export_settings_json(m: Model) -> str {
     let entries: Vec<SettingPair> = []
     for row in 0..SETTINGS {
-        let key = setting_key(row)
+        let key = backup_key(row)
         if key.is_empty() { continue }
-        entries.push(SettingPair { key, value: m.saved[row].clone() })
+        let value = m.saved[row].clone()
+        if row == HEADERS_ROW && !headers_problem(value).is_empty() { continue }
+        if row == PROXY_ROW && !value.is_empty() && !queue.is_proxy(value) { continue }
+        entries.push(SettingPair { key, value })
     }
     let raw = std.json.encode(SettingsBackup { version: 1, entries })
     (try std.json.format_pretty(raw)).ok() ?? raw
 }
 
-/// Decodes a settings backup JSON string into validated `(row, value)` pairs, ignoring unknown keys.
+priv fn read_backup(text: str) -> Result<SettingsBackup, str> {
+    match try std.json.decode<SettingsBackup>(text) {
+        .Ok(b) => .Ok(b)
+        .Err(_) => .Err("Settings file is not valid JSON.")
+    }
+}
+
+/// Decodes a settings backup JSON string into `(row, value)` pairs, ignoring unknown keys. See `import_settings` for what
+/// is wrong with a value.
 pub fn parse_settings_backup(text: str) -> Result<Vec<(u64, str)>, str> {
-    let backup = match try std.json.decode<SettingsBackup>(text) {
-        .Ok(b) => b
-        .Err(_) => return .Err("Settings file is not valid JSON.")
+    match read_backup(text) {
+        .Ok(backup) => .Ok(known_pairs(backup))
+        .Err(reason) => .Err(reason)
     }
+}
+
+priv fn known_pairs(backup: SettingsBackup) -> Vec<(u64, str)> {
     let out: Vec<(u64, str)> = []
-    for pair in backup.entries {
-        if row_for_key(pair.key) is .Some(row) {
-            out.push((row, pair.value.clone()))
-        }
-    }
-    .Ok(out)
+    for pair in backup.entries { if row_for_key(pair.key) is .Some(row) { out.push((row, pair.value.clone())) } }
+    out
 }
 
 priv fn row_for_key(key: str) -> Option<u64> {
     for row in 0..SETTINGS {
-        if setting_key(row) == key && !key.is_empty() { return .Some(row) }
+        if backup_key(row) == key && !key.is_empty() { return .Some(row) }
     }
     .None
+}
+
+/// Takes over the settings of a backup that make sense, and returns what the user has to hear about it.
+pub fn import_settings(mut m: Model, text: str, mut orders: Vec<queue.Order>) -> str {
+    let backup = match read_backup(text) {
+        .Ok(b) => b
+        .Err(reason) => return reason
+    }
+    let pairs = known_pairs(backup)
+    if pairs.is_empty() { return "This file has no settings of blood-dm." }
+    let unknown = backup.entries.len() - pairs.len()
+    let applied: u64 = 0
+    let wrong: Vec<str> = []
+    // Each of these three has to fit to the other two, and those can be new too.
+    let workers = import_workers(m, pairs, mut wrong)
+    // The limit comes before its switch, because a new limit turns the switch on.
+    let rows: Vec<u64> = [LIMIT_ROW]
+    for row in 0..SETTINGS { if row != LIMIT_ROW { rows.push(row) } }
+    for row in rows {
+        for (at, value) in pairs {
+            if at != row { continue }
+            if row >= 1 && row <= 3 {
+                let fits = workers.any({ n => n.0 == row })
+                if fits && value.trim() != m.saved[row] {
+                    keep_value(mut m, row, value, mut orders)
+                    applied += 1
+                }
+                continue
+            }
+            if value.trim() == m.saved[row].trim() { continue }
+            if !takes_value(mut m, row, value) {
+                wrong.push(backup_key(row))
+                continue
+            }
+            if row == AFTER_DONE_ROW { set_after_done(mut m, value.trim(), mut orders) } else { save(mut m, row, mut orders) }
+            applied += 1
+        }
+    }
+    import_words(applied, wrong, unknown)
+}
+
+/// The rows of the numbers of connections that the backup can change.
+priv fn import_workers(m: Model, pairs: Vec<(u64, str)>, mut wrong: Vec<str>) -> Vec<(u64, u64)> {
+    let most = engine.ConcurrencyOptions {}.max.to_u64()
+    let numbers: [u64; 4] = [0; 4]
+    for row in 1..4 { numbers[row] = whole(m.saved[row]) ?? 0 }
+    let new: Vec<(u64, u64)> = []
+    for (row, value) in pairs {
+        if row < 1 || row > 3 { continue }
+        if whole(value) is .Some(n) && n <= most {
+            numbers[row] = n
+            new.push((row, n))
+        } else {
+            wrong.push(backup_key(row))
+        }
+    }
+    if numbers[1] <= numbers[2] && numbers[2] <= numbers[3] { return new }
+    for (row, _) in new { wrong.push(backup_key(row)) }
+    []
+}
+
+priv fn keep_value(mut m: Model, row: u64, value: str, mut orders: Vec<queue.Order>) {
+    m.drafts[row] = value.trim()
+    m.saved[row] = value.trim()
+    orders.push(.Setting { key: setting_key(row), value: value.trim() })
+}
+
+/// Puts `value` into the draft of `row` when it makes sense there. Else the draft is what counts now.
+priv fn takes_value(mut m: Model, row: u64, value: str) -> bool {
+    let text = value.trim()
+    let right = if is_switch(row) {
+        text == switch_value(row, true) || text == switch_value(row, false)
+    } else if row == AFTER_DONE_ROW {
+        text == "none" || text == "quit"
+    } else {
+        // Only these can have more than one line.
+        row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || is_plain_line(text)
+    }
+    m.drafts[row] = text
+    if right && setting_problem(m, row).is_empty() { return true }
+    m.drafts[row] = m.saved[row].clone()
+    false
+}
+
+priv fn is_plain_line(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < ' ' { return false } }
+    true
+}
+
+priv fn import_words(applied: u64, wrong: Vec<str>, unknown: u64) -> str {
+    let out = if applied > 0 { "Imported $applied ${if applied == 1 { "setting" } else { "settings" }}." } else if wrong.is_empty() { "These settings are the same as yours." } else { "Imported no settings." }
+    if !wrong.is_empty() { out = "$out Not used, because the value is wrong: ${std.text.join(wrong, ", ")}." }
+    if unknown > 0 { out = "$out This version does not know $unknown of them." }
+    out
+}
+
+/// Writes the backup into `dir`, and returns what the user has to hear about it.
+priv fn export_to(m: Model, dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "Choose a download folder before exporting settings." }
+    let target = std.path.join(dir, BACKUP_FILE)
+    match try std.sys.write_text(target, export_settings_json(m)) {
+        .Ok(_) => "Exported settings to $target"
+        .Err(e) => "Could not export settings: ${e.kind.message()}"
+    }
+}
+
+priv fn import_from(mut m: Model, dir: str, mut orders: Vec<queue.Order>) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "Choose a download folder before importing settings." }
+    let target = std.path.join(dir, BACKUP_FILE)
+    if (try std.sys.Fs.stat(target)).ok() is .Some(stat) && stat.len > LONGEST_BACKUP { return "This file has no settings of blood-dm." }
+    let text: Option<str> = try std.sys.Fs.read_text(target)
+    import_settings(mut m, text ?? return "Could not read $target", mut orders)
 }

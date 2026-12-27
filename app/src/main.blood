@@ -4,7 +4,7 @@ pub fn main() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let flags = app.core.parse_flags(std.os.args())
     // Blood takes foreign layers only here, so the worker and the listener borrow theirs.
-    if std.os.target() is .Windows {
+    let ended = if std.os.target() is .Windows {
         provide { system.win32.Native, system.win32.Terminal, system.win32.Instance } {
             if flags.version {
                 let _ = system.Terminal.say("blood-dm ${engine.VERSION}")
@@ -19,7 +19,6 @@ pub fn main() -> u8
                 ui.WindowHost
                 system.win32.Folders
                 system.win32.Shell
-                system.win32.Launcher
                 system.win32.Look
                 system.win32.Cipher
                 system.win32.Digest
@@ -58,7 +57,6 @@ pub fn main() -> u8
                     std.tasks.PoolTasks
                     ui.WindowHost
                     system.linux.Folders
-                    system.linux.Launcher
                     system.linux.Cipher
                     system.linux.Digest
                     system.linux.Program
@@ -85,6 +83,14 @@ pub fn main() -> u8
             }
         }
     }
+    let .Some(update) = ended.update else { return ended.status }
+    // Everything is saved now, and `system.Instance` is closed. An installer that finds the running app does nothing.
+    let started = if std.os.target() is .Windows {
+        provide { system.win32.Native, system.win32.Launcher } { app.core.launch_update(update) }
+    } else {
+        provide { system.linux.Native, system.linux.Launcher } { app.core.launch_update(update) }
+    }
+    if started { ended.status } else { 3 }
 }
 
 /// A positive start below JavaScript's `MAX_SAFE_INTEGER`, independent of system clock jumps.
@@ -98,10 +104,10 @@ priv fn initial_handoff_no() -> u64 needs { std.sys.Clock, std.sys.Random } {
 }
 
 /// Runs the app until the user quits or the system asks for its end.
-priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> u8
+priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> app.core.Ended
     needs {
         transport.Transport, transport.Resolver, disk.Disk, power.Power, ipc.Vault, ui.WindowHost
-        system.Instance, system.Folders, system.Shell, system.Launcher, system.Look, system.Cipher, system.Digest, system.Program, system.WebMark
+        system.Instance, system.Folders, system.Shell, system.Look, system.Cipher, system.Digest, system.Program, system.WebMark
         system.Tray, system.Startup
         std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
     } {
@@ -111,12 +117,12 @@ priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> u8
     mail.with({ mut m => m.count_from(initial_handoff_no()) })
     let bells = app.core.Bells.new()
     let places = app.core.places_of(flags.data)
-    let status: u8 = 0
+    let ended = app.core.Ended {}
     scope {
         let worker = fork { app.core.work(mail, bells, stop, places) }
         let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
         app.core.give_way()
-        status = app.core.show(mail, bells, flags, asked_to_end)
+        ended = app.core.show(mail, bells, flags, asked_to_end)
         stop.store(true, .Release)
         app.core.ring(bells, .Worker)
         std.tasks.Task.cancel(move listener)
@@ -124,5 +130,5 @@ priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> u8
     }
     app.core.close_bells(move bells)
     let _ = std.sync.Mutex.into_inner(move mail)
-    status
+    ended
 }

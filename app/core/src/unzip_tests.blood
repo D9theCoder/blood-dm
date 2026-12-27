@@ -1,0 +1,149 @@
+namespace app.core
+
+test "names in an archive that are safe stay, and dangerous ones are refused" {
+    let good: Vec<(str, str)> = [
+        ("a.txt", "a.txt")
+        ("one/two/three/a.txt", "one/two/three/a.txt")
+        ("a/./b.txt", "a/b.txt")
+        ("a\\b.txt", "a/b.txt")
+        ("Ünïcödé/日本語 🎬.txt", "Ünïcödé/日本語 🎬.txt")
+        ("console.log", "console.log")
+        ("nullable/com10.c", "nullable/com10.c")
+        (".gitignore", ".gitignore")
+        ("a b/c d (1).tar.gz", "a b/c d (1).tar.gz")
+        ("..a/b..c", "..a/b..c")
+    ]
+    for (name, path) in good {
+        assert safe_entry(name, false) == .Some(path.clone())
+        assert safe_entry(name, true) == .Some(path.replace("/", "\\"))
+    }
+    for name in ["", "/", ".", "../a", "a/../b", "a\\..\\b", "/etc/passwd", "\\\\server\\share\\a", "C:\\a", "c:a", "a.txt:stream", "a/\n", "a\u{0}b", "a\u{7f}"] {
+        assert safe_entry(name, true) == .None && safe_entry(name, false) == .None
+    }
+    // Only Windows reads these in another way.
+    for name in ["nul", "NUL.txt", "a/con", "aux.c/b", "sub/COM1.log", "lpt9", "a.txt.", "a.txt ", "dir./a", "dir /a", "a?.txt", "a*b", "a<b", "a>b", "a|b", "a\"b"] {
+        assert safe_entry(name, true) == .None && safe_entry(name, false) == .Some(name.clone())
+    }
+    assert safe_zip_entry("NUL.txt").is_none() == (std.os.target() is .Windows)
+}
+
+priv fn archive_of(files: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for (name, text) in files { a.put(name, std.bytes.of_str(text), .Deflated)? }
+    a.to_bytes()
+}
+
+priv fn unzip(what: Unzip, most: u64) -> Result<(u64, str), str> needs { std.sys.Fs, system.WebMark } {
+    extract_zip_here(what, most, std.sync.Atomic.new(false))
+}
+
+priv fn from(path: str) -> Unzip { Unzip { path: path.clone(), url: "https://h.example/a.zip", page_url: "https://h.example/page", mark: true } }
+
+test "every extracted file gets the mark of the archive, when the user wants marks" {
+    for mark in [true, false] {
+        let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<system.Mark>>([]))
+        defer std.sync.Shared.release_mutex(move marks)
+        provide { std.sys.MemFs, system.WebMark.Memory(marks.share()) } {
+            std.sys.Fs.make_dir_all("/dl")?
+            std.sys.Fs.write("/dl/Pack.ZIP", archive_of([("read me.txt", "one"), ("sub/", ""), ("sub/日本.exe", "two"), ("sub/deep/c.txt", "")])?)?
+            let what = from("/dl/Pack.ZIP")
+            what.mark = mark
+            assert unzip(what, MIB) == .Ok((3, "/dl/Pack"))
+            let inside: Vec<str> = []
+            for (name, text) in [("read me.txt", "one"), (here("sub\\日本.exe", "sub/日本.exe"), "two"), (here("sub\\deep\\c.txt", "sub/deep/c.txt"), "")] {
+                let path = std.path.join("/dl/Pack", name)
+                assert std.sys.Fs.read_text(path)? == text
+                inside.push(path)
+            }
+            let got = marks.with_mutex() { mut m => m.clone() }
+            assert got.len() == (if mark { 3 } else { 0 })
+            for i in 0..got.len() { assert got[i] == system.Mark { path: inside[i].clone(), url: "https://h.example/a.zip", referrer: "https://h.example/page" } }
+        }
+    }
+}
+
+test "an archive that is too large, unsafe or broken writes nothing" {
+    let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<system.Mark>>([]))
+    defer std.sync.Shared.release_mutex(move marks)
+    provide { std.sys.MemFs, system.WebMark.Memory(marks.share()) } {
+        std.sys.Fs.make_dir_all("/dl")?
+        // Its size alone is enough, so nobody finds out that this is no archive.
+        std.sys.write_text("/dl/a.zip", "no archive ".repeat(100))?
+        assert unzip(from("/dl/a.zip"), 1000) == .Err(TOO_LARGE)
+        assert unzip(from("/dl/a.zip"), MIB) is .Err(why) && why.starts_with("Invalid zip archive")
+        // Small on the disk, large outside of the archive.
+        std.sys.Fs.write("/dl/a.zip", archive_of([("a.txt", "x".repeat(60_000)), ("b.txt", "x".repeat(60_000))])?)?
+        assert std.sys.Fs.stat("/dl/a.zip")?.len < 2000
+        for most in [50_000u64, 100_000] { assert unzip(from("/dl/a.zip"), most) == .Err(TOO_LARGE) }
+        std.sys.Fs.write("/dl/a.zip", archive_of([("good.txt", "x"), ("sub/a:b.txt", "x")])?)?
+        assert unzip(from("/dl/a.zip"), MIB) == .Err("Refused unsafe path in archive: sub/a:b.txt")
+        assert !std.sys.Fs.exists("/dl/a")?
+        assert unzip(from("/dl/none.zip"), MIB) is .Err(why) && why.contains("no longer there")
+        std.sys.Fs.write("/dl/a.zip", archive_of([("good.txt", "x")])?)?
+        assert extract_zip_here(from("/dl/a.zip"), MIB, std.sync.Atomic.new(true)) is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join("/dl/a", "good.txt"))?
+        assert unzip(from("/dl/a.zip"), MIB) is .Ok(_)
+    }
+    assert marks.with_mutex() { mut m => m.len() } == 1
+}
+
+test "the button asks for the archive with its address and the setting for marks" {
+    let m = Model {}
+    let zipped = item(1, "a.zip", .Complete)
+    zipped.page_url = "https://h.example/page"
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [zipped, item(2, "b.zip", .Active), item(3, "c.txt", .Complete)] }))
+    for mark in [true, false] {
+        for id in 1i64..4 { let _ = send(mut m, .Do { id, deed: .ExtractZip }) }
+        assert m.asks.len() == 1 && m.asks[0] is .ExtractZip { what } && what == Unzip { path: std.path.join(m.snapshot.items[0].dir, "a.zip"), url: m.snapshot.items[0].url.clone(), page_url: "https://h.example/page", mark }
+        m.asks.clear()
+        let _ = send(mut m, .Flip(MARK_ROW))
+    }
+}
+
+test "the same archive is not extracted twice at once" {
+    let m = Mailbox.new()
+    assert m.unzip(from("/dl/a.zip")) && !m.unzip(from("/dl/a.zip")) && m.unzip(from("/dl/b.zip"))
+    assert m.next_unzip() is .Some(first) && first.path == "/dl/a.zip" && !m.unzip(from("/dl/a.zip"))
+    m.unzipped("done")
+    assert m.unzip(from("/dl/a.zip")) && m.next_unzip() is .Some(second) && second.path == "/dl/b.zip"
+    assert m.take_news().told == ["done"] && m.take_news().told.is_empty()
+    let _ = m.close()
+    assert !m.unzip(from("/dl/c.zip"))
+    let _ = std.sync.Mutex.into_inner(std.sync.Mutex.new(move m))
+}
+
+test "the window hands an archive to a task and hears how it ended" {
+    let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<system.Mark>>([]))
+    defer std.sync.Shared.release_mutex(move marks)
+    provide { std.sys.Host, std.tasks.PoolTasks, system.WebMark.Memory(marks.share()) } {
+        let dir = std.r#test.TempDir.with_prefix("bdm-zip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.zip")
+        std.sys.Fs.write(path, archive_of([("sub/a.txt", "one")])?)?
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        defer close_mail(move mail)
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        let shifts = Shifts {}
+        scope {
+            let zips = fork { while shift_next(shifts, bells, .Zips) { unzip_all(mail, shifts.closed) } }
+            for (what, end) in [(path.clone(), "Extracted 1 file to "), (std.path.join(dir.path(), "none.zip"), "The archive is no longer there.")] {
+                let d = Desktop {}
+                start_unzip(mut d, mail, bells, from(what))
+                assert d.model.notice == "Extracting the files…"
+                let told: Vec<str> = []
+                for _ in 0..500 {
+                    told = mail.with({ mut m => m.take_news() }).told
+                    if !told.is_empty() { break }
+                    // Nobody rings here, so this only gives the task its time.
+                    let _ = await_ring(bells, .Listener, 10_000_000)
+                }
+                assert told.len() == 1 && told[0].starts_with(end)
+            }
+            shifts_close(shifts, bells)
+            std.tasks.Task.join_ok(move zips)
+        }
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(dir.path(), "a"), "sub"), "a.txt"))? == "one"
+    }
+    assert marks.with_mutex() { mut m => m.len() } == 1
+}

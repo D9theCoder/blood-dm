@@ -1,0 +1,146 @@
+namespace app.core
+
+priv fn backup(pairs: Vec<(str, str)>) -> str {
+    let b = SettingsBackup {}
+    for (key, value) in pairs { b.entries.push(SettingPair { key: key.clone(), value: value.clone() }) }
+    std.json.encode(b)
+}
+
+/// The saved text of a setting, by its name in a backup.
+priv fn saved_of(m: Model, key: str) -> str { m.saved[row_for_key(key) ?? 0].clone() }
+
+test "a backup brings every setting to another PC, with the total limit" {
+    let changed: Vec<(str, str)> = [
+        ("dir", "D:\\Files"), ("workers.min", "3"), ("workers.start", "5"), ("workers.max", "9"), ("proxy", "socks5://10.0.0.1:1080")
+        ("headers", "Referer: https://h.example/"), ("ffmpeg", "D:\\ffmpeg.exe"), ("ytdlp", "D:\\yt-dlp.exe"), ("mark", "off"), ("battery", "pause")
+        ("tray", "off"), ("limit", "750"), ("browser.take_over", "off"), ("browser.button", "off"), ("browser.smallest", "2.5")
+        ("browser.not_from", "a.example, b.example"), ("browser.hidden_on", "c.example"), ("auto_sort_folders", "on"), ("max_concurrent", "7")
+        ("notify_on_complete", "off"), ("speed_limiter_on", "on"), ("confirm_browser", "off"), ("auto_update", "off"), ("clipboard_watch", "on")
+        ("schedule.on", "on"), ("schedule.start", "23:30"), ("schedule.end", "05:15"), ("after_done", "quit")
+    ]
+    assert changed.len() == SETTINGS
+    let old = Model {}
+    let orders: Vec<queue.Order> = []
+    // The new limit turns its switch on, so that one is no change of its own.
+    assert import_settings(mut old, backup(changed), mut orders) == "Imported 27 settings."
+    for (key, value) in changed { assert saved_of(old, key) == value && old.drafts[row_for_key(key) ?? 0] == value }
+    assert orders.len() == 27 && orders.any({ o => o == .Limit { id: .None, bps: 750 * 1024 } }) && orders.any({ o => o == .Setting { key: "after_done", value: "quit" } })
+
+    let new = Model {}
+    assert import_settings(mut new, export_settings_json(old), mut []) == "Imported 27 settings." && new.saved == old.saved && new.drafts == old.drafts
+    let again: Vec<queue.Order> = []
+    assert import_settings(mut new, export_settings_json(old), mut again) == "These settings are the same as yours." && again.is_empty()
+}
+
+test "a limit that is off stays off and keeps its speed" {
+    for text in [backup([("speed_limiter_on", "off"), ("limit", "500")]), backup([("limit", "500"), ("speed_limiter_on", "off")])] {
+        let m = Model {}
+        let orders: Vec<queue.Order> = []
+        let _ = import_settings(mut m, text, mut orders)
+        assert orders == [.Limit { id: .None, bps: 500 * 1024 }, .Setting { key: "speed_limiter_on", value: "off" }]
+        assert !switch_on(m, LIMITER_ROW) && m.saved[LIMIT_ROW] == "500"
+    }
+}
+
+test "a value that makes no sense changes nothing, and the user hears its name" {
+    for (key, value) in [
+        ("mark", "yes"), ("mark", ""), ("battery", "off"), ("tray", "pause"), ("clipboard_watch", "ON!"), ("speed_limiter_on", "1"), ("schedule.on", "true")
+        ("after_done", "shutdown"), ("after_done", ""), ("proxy", "10.0.0.1:80"), ("proxy", "http://me:pw@h.example:80"), ("proxy", "ftp://h.example")
+        ("headers", "Cookie: a=b"), ("headers", "Referer: x\nAuthorization: y"), ("headers", "no colon"), ("schedule.start", "25:00"), ("schedule.end", "soon")
+        ("max_concurrent", "0"), ("max_concurrent", "99"), ("limit", "fast"), ("limit", "-5"), ("browser.smallest", "-1"), ("dir", "D:\\a\nb")
+        ("workers.min", "0"), ("workers.max", "x"), ("workers.max", "4294967297"), ("workers.start", "")
+    ] {
+        let m = Model {}
+        let before = m.saved.clone()
+        let orders: Vec<queue.Order> = []
+        let told = import_settings(mut m, backup([(key.clone(), value.clone())]), mut orders)
+        assert told == "Imported no settings. Not used, because the value is wrong: $key."
+        assert orders.is_empty() && m.saved == before && m.drafts == before
+    }
+}
+
+test "good values count although others are wrong or unknown" {
+    let m = Model {}
+    let orders: Vec<queue.Order> = []
+    let told = import_settings(mut m, backup([("mark", "off"), ("proxy", "nonsense"), ("max_concurrent", "5"), ("tray", "maybe"), ("from.the.future", "1"), ("limit", "")]), mut orders)
+    assert told == "Imported 2 settings. Not used, because the value is wrong: proxy, tray. This version does not know 1 of them."
+    assert orders == [.Setting { key: "mark", value: "off" }, .Setting { key: "max_concurrent", value: "5" }]
+    let one = Model {}
+    assert import_settings(mut one, backup([("mark", "off")]), mut []) == "Imported 1 setting."
+}
+
+test "the numbers of connections fit to each other, whatever they were and in any order" {
+    let usual = engine.ConcurrencyOptions {}
+    let most = "${usual.max}"
+    let wanted: Vec<[str; 3]> = [["1", "1", "1"], ["2", "3", "4"], [most.clone(), most.clone(), most.clone()], ["1", "2", most.clone()]]
+    let earlier: Vec<[str; 3]> = [["1", "1", "1"], [most.clone(), most.clone(), most.clone()], ["1", "4", "8"]]
+    for now in wanted {
+        for was in earlier {
+            for order in [[0u64, 1, 2], [2, 1, 0], [1, 2, 0]] {
+                let m = Model {}
+                for i in 0..3 {
+                    m.saved[i + 1] = was[i].clone()
+                    m.drafts[i + 1] = was[i].clone()
+                }
+                let all: Vec<(str, str)> = [("workers.min", now[0].clone()), ("workers.start", now[1].clone()), ("workers.max", now[2].clone())]
+                let told = import_settings(mut m, backup([all[order[0]].clone(), all[order[1]].clone(), all[order[2]].clone()]), mut [])
+                assert !told.contains("wrong") && m.saved[1] == now[0] && m.saved[2] == now[1] && m.saved[3] == now[2] && m.drafts == m.saved
+            }
+        }
+    }
+    // They fit neither to each other nor to the old ones.
+    let m = Model {}
+    let orders: Vec<queue.Order> = []
+    let told = import_settings(mut m, backup([("workers.min", "9"), ("workers.start", "5"), ("workers.max", "7"), ("mark", "off")]), mut orders)
+    assert told == "Imported 1 setting. Not used, because the value is wrong: workers.min, workers.start, workers.max."
+    assert orders.len() == 1 && m.saved[1] == "${usual.min}" && m.saved[3] == most && m.drafts[2] == m.saved[2]
+}
+
+test "a login in the proxy or in a header stays out of the backup" {
+    let m = Model {}
+    m.saved[PROXY_ROW] = "http://me:hunter2@h.example:80"
+    m.saved[HEADERS_ROW] = "Referer: https://h.example/\nAuthorization: Basic hunter2"
+    let json = export_settings_json(m)
+    assert !json.contains("hunter2") && !json.contains("proxy") && !json.contains("headers") && json.contains("workers.min")
+    m.saved[PROXY_ROW] = "http://h.example:80"
+    m.saved[HEADERS_ROW] = "Referer: https://h.example/"
+    let clean = export_settings_json(m)
+    assert clean.contains("http://h.example:80") && clean.contains("Referer: https://h.example/")
+}
+
+test "a backup goes through a file, and other files are refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dl")?
+        let m = Model {}
+        m.saved[LIMIT_ROW] = "300"
+        m.saved[LIMITER_ROW] = "on"
+        let path = std.path.join("/dl", BACKUP_FILE)
+        assert import_from(mut m, "/dl", mut []) == "Could not read $path"
+        assert export_to(m, "/dl") == "Exported settings to $path"
+        let new = Model {}
+        let orders: Vec<queue.Order> = []
+        assert import_from(mut new, "/dl", mut orders) == "Imported 1 setting." && orders == [.Limit { id: .None, bps: 300 * 1024 }]
+        for (text, start) in [("{}", "This file has no settings"), ("{\"version\":1,\"entries\":[]}", "This file has no settings"), ("[1,2]", "Settings file is not valid"), ("x".repeat(LONGEST_BACKUP + 1), "This file has no settings")] {
+            std.sys.write_text(path, text)?
+            assert import_from(mut new, "/dl", mut orders).starts_with(start) && orders.len() == 1
+        }
+        assert export_to(m, "").starts_with("Choose a download folder") && import_from(mut new, "", mut orders).starts_with("Choose a download folder")
+    }
+}
+
+test "the settings page shows what came of a backup, and a wrong proxy" {
+    let b = open_bench(1100.0, 900.0, queue.Snapshot {})
+    on(mut b.rig.model, .OpenTab(.General), mut b.rig.orders)
+    settle(mut b)
+    assert b.scene.rect_of(main_id().child("notice")).is_none()
+    tell_user(mut b.rig.model, "Imported 3 settings.")
+    settle(mut b)
+    assert shows(b, "Imported 3 settings.")
+    click(mut b, main_id().child("notice").child("close"))
+    settle(mut b)
+    assert b.rig.model.notice == "" && b.scene.rect_of(main_id().child("notice")).is_none()
+    for (text, fits) in [("http://h.example:80", true), ("h.example:80", false), ("http://a:b@h.example:80", false)] {
+        b.rig.model.drafts[PROXY_ROW] = text.clone()
+        assert can_save(b.rig.model, PROXY_ROW) == fits && setting_problem(b.rig.model, PROXY_ROW).is_empty() == fits
+    }
+}

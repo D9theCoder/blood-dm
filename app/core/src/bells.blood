@@ -11,6 +11,8 @@ pub enum Sleeper {
     Joins
     Pages
     Hashes
+    /// Extracts archives for the window.
+    Zips
 }
 
 /// Who wakes whom, beside the `Mailbox`. Each flag is good for one ring, so the sleeper then puts up a new one. A
@@ -21,7 +23,7 @@ pub linear struct Bells {
 
 pub fn Bells.new() -> std.sync.Mutex<Bells> {
     let flags = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
-    for _ in 0..place_of(.Hashes) + 1 { flags.push_linear(new_flag()) }
+    for _ in 0..place_of(.Zips) + 1 { flags.push_linear(new_flag()) }
     std.sync.Mutex.new(Bells { flags: move flags })
 }
 
@@ -34,6 +36,7 @@ priv fn place_of(who: Sleeper) -> u64 {
         .Joins => 2
         .Pages => 3
         .Hashes => 4
+        .Zips => 5
     }
 }
 
@@ -83,7 +86,7 @@ priv fn shift_start(shifts: Shifts, bells: std.sync.Mutex<Bells>, who: Sleeper) 
         .Joins => shifts.joins.store(false, .Release)
         .Pages => shifts.pages.store(false, .Release)
         .Hashes => shifts.hashes.store(false, .Release)
-        .Worker | .Listener => ()
+        .Worker | .Listener | .Zips => ()
     }
     ring(bells, who)
 }
@@ -98,7 +101,7 @@ priv fn shifts_end(shifts: Shifts) {
 priv fn shifts_close(shifts: Shifts, bells: std.sync.Mutex<Bells>) {
     shifts.closed.store(true, .Release)
     shifts_end(shifts)
-    for who in [Sleeper.Joins, .Pages, .Hashes] { ring(bells, who) }
+    for who in [Sleeper.Joins, .Pages, .Hashes, .Zips] { ring(bells, who) }
 }
 
 /// Starts the shift that a job needs.

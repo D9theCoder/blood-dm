@@ -43,7 +43,10 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             header(m, mut v)
             match m.page {
                 .Downloads => downloads(m, mut v)
-                .Settings => settings_page(m, mut v)
+                .Settings => {
+                    if notice_height(m) > 0.0 { notice(m, mut v) }
+                    settings_page(m, mut v)
+                }
             }
         }
         settings_rail(m, mut v)
@@ -96,7 +99,7 @@ priv fn search(m: Model, p: Palette, mut v: ui.View<Msg>) {
 }
 
 priv fn downloads(m: Model, mut v: ui.View<Msg>) {
-    v.key(.Escape, ui.Mods {}, .ClosePanel)
+    v.key(.Escape, ui.Mods {}, if m.leaving > 0 { .CancelQuit } else { .ClosePanel })
     tabs(m, mut v)
     let notice_h = notice_height(m)
     if notice_h > 0.0 { notice(m, mut v) }
@@ -214,9 +217,10 @@ priv fn split_words(p: Palette, on: bool, text: str, w: f32, mut v: ui.View<Msg>
 /// The bold width in both states, so that the neighbours stay where they are.
 priv fn tab_w(p: Palette, mut v: ui.View<Msg>, text: str) -> f32 { v.measure_text(text, font(p, STRONG, 14.0)) + 8.0 }
 
-priv fn notice_text(m: Model) -> str { if m.notice.is_empty() { short_trouble(m.trouble) } else { m.notice.clone() } }
+priv fn notice_text(m: Model) -> str { if m.leaving > 0 { leaving_text(m.leaving) } else if m.notice.is_empty() { short_trouble(m.trouble) } else { m.notice.clone() } }
 
-priv fn notice_height(m: Model) -> f32 { if notice_text(m).is_empty() { 0.0 } else { NOTICE_H } }
+/// The settings show a problem in the background at their end.
+priv fn notice_height(m: Model) -> f32 { if notice_text(m).is_empty() || (m.page == .Settings && m.leaving == 0 && m.notice.is_empty()) { 0.0 } else { NOTICE_H } }
 
 /// A strip for what came of a click, or for a problem in the background.
 priv fn notice(m: Model, mut v: ui.View<Msg>) {
@@ -227,7 +231,10 @@ priv fn notice(m: Model, mut v: ui.View<Msg>) {
     v.row("notice", ui.Box { h: .Fixed { pt: NOTICE_H }, gap: 10.0, align: .Center, style }) { mut v =>
         icon(mut v, "icon", "exclamationmark.triangle", 14.0, p.wait)
         line(mut v, "text", text, w, font(p, WORDS, 14.0), p.text)
-        if m.notice.is_empty() {
+        if m.leaving > 0 {
+            v.space()
+            button(p, mut v, "stay", "Cancel", .Plain, true, .CancelQuit)
+        } else if m.notice.is_empty() {
             v.space()
             copy_button(m, p, mut v, "trouble", m.trouble)
         } else {
@@ -437,7 +444,7 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
                 line(mut v, "when", if when.is_empty() { status_text(item.status) } else { when }, rest - (if stamped { 92.0 } else { 20.0 }), font(p, WORDS, 13.0), quiet)
             }
             .Paused => line(mut v, "word", status_text(item.status), rest, font(p, WORDS, 13.0), p.wait)
-            _ => line(mut v, "word", waiting_text(item.status, m.snapshot.on_battery), rest, font(p, WORDS, 13.0), quiet)
+            _ => line(mut v, "word", queued_text(item.status, m.snapshot), rest, font(p, WORDS, 13.0), quiet)
         }
         number(p, mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else if tight { percent_text(item.done, item.size) } else { done_text(item.done, item.size) }, done_w, 13.0, quiet)
     }

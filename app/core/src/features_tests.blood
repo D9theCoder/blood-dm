@@ -59,12 +59,361 @@ test "speed presets and post-completion actions emit the right orders" {
     assert m.saved[AFTER_DONE_ROW] == "none"
 }
 
-test "pasting a SHA-256 hash into the Add dialog auto-fills checksum" {
+priv const HASH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "a SHA-256 in the empty field for the link goes to the checksum" {
+    for by_prompt in [false, true] {
+        let m = Model {}
+        if by_prompt { let _ = send(mut m, .OfferPage(Offered { url: "" })) } else { let _ = send(mut m, .AskAdd) }
+        assert adding(m) && !m.more
+        assert send(mut m, .AddUrl(" ${HASH.upper()}\n")).is_empty()
+        assert m.add_sum == HASH && m.more && m.add_url == "" && m.notice.contains("checksum")
+        let _ = send(mut m, .AddUrl("https://h.example/f.zip"))
+        assert m.add_url == "https://h.example/f.zip" && m.add_sum == HASH && can_add(m)
+        assert send(mut m, .ConfirmAdd) == [.Add { url: "https://h.example/f.zip", dir: "", name: .None, film: .None, sha256: HASH }]
+    }
+}
+
+test "only a whole SHA-256 in an empty field is a checksum" {
     let m = Model {}
     let _ = send(mut m, .AskAdd)
-    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let _ = send(mut m, .Pasted(hash.clone()))
-    assert m.add_sum == hash && m.more
+    for text in [HASH[..63].clone(), "${HASH}0", "g${HASH[1..]}", "https://h.example/$HASH"] {
+        let _ = send(mut m, .AddUrl(""))
+        let _ = send(mut m, .AddUrl(text.clone()))
+        assert m.add_url == text && m.add_sum == "" && !m.more && m.notice == ""
+    }
+    // A link is there already, and the user goes on with it.
+    let _ = send(mut m, .AddUrl(HASH.clone()))
+    assert m.add_url == HASH && m.add_sum == ""
+}
+
+test "the window takes a pasted SHA-256 into the checksum and leaves the field free for the link" {
+    let b = open_bench(1100.0, 700.0, queue.Snapshot {})
+    click(mut b, head("add"))
+    settle(mut b)
+    click(mut b, dialog_id().child("form").child("url"))
+    input(mut b, .Commit { text: HASH })
+    settle(mut b)
+    assert b.rig.model.add_url == "" && b.rig.model.add_sum == HASH
+    assert rect(b, dialog_id().child("form").child("name")).h > 0.0
+    input(mut b, .Commit { text: "https://h.example/f.zip" })
+    settle(mut b)
+    assert b.rig.model.add_url == "https://h.example/f.zip" && b.rig.model.add_sum == HASH
+}
+
+priv fn list(items: [(i64, store.Status)]) -> queue.Snapshot {
+    let s = queue.Snapshot {}
+    for (id, status) in items { s.items.push(item(id, "$id.bin", status)) }
+    s
+}
+
+/// A model that quits after the last download, with these downloads in its list.
+priv fn quitter(items: [(i64, store.Status)]) -> Model {
+    let m = Model {}
+    let _ = send(mut m, .SetAfterDone("quit"))
+    let _ = send(mut m, .Arrived(list(items)))
+    m
+}
+
+/// Counts the ticks until the app quits, and returns the orders of the last one.
+priv fn wait_out(mut m: Model) -> (u64, Vec<queue.Order>) {
+    for n in 1..500u64 {
+        let orders = send(mut m, .Tick)
+        if m.leaves { return (n, orders) }
+        assert orders.is_empty()
+    }
+    (0, [])
+}
+
+test "only a completed download ends the queue, not a pause, a failure or a list that was complete before" {
+    let cases: Vec<(Vec<(i64, store.Status)>, Vec<(i64, store.Status)>)> = [
+        ([(1, .Active)], [(1, .Paused)])
+        ([(1, .Active)], [(1, .Failed)])
+        ([(1, .Active)], [(1, .NeedsRefresh)])
+        ([(1, .Active)], [(1, .Queued)])
+        ([(1, .Complete)], [(1, .Complete)])
+        ([(1, .Complete), (2, .Active)], [(1, .Complete), (2, .Failed)])
+        ([(1, .Complete), (2, .Queued)], [(1, .Complete), (2, .Paused)])
+        ([(1, .Active), (2, .Queued)], [(1, .Complete), (2, .Queued)])
+        ([(1, .Active), (2, .Active)], [(1, .Complete), (2, .Active)])
+        ([(1, .Active)], [])
+    ]
+    for (before, after) in cases {
+        let m = quitter(before)
+        assert m.leaving == 0
+        let _ = send(mut m, .Arrived(list(after)))
+        assert m.leaving == 0 && wait_out(mut m).0 == 0 && m.saved[AFTER_DONE_ROW] == "quit"
+    }
+    // The other one completed first, and then this one was paused.
+    let m = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Active)])))
+    let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Paused)])))
+    assert m.leaving == 0
+    // Without the setting nothing happens.
+    let stays = quitter([(1, .Active)])
+    let _ = send(mut stays, .SetAfterDone("none"))
+    let _ = send(mut stays, .Arrived(list([(1, .Complete)])))
+    let _ = send(mut stays, .SetAfterDone("quit"))
+    assert stays.leaving == 0 && wait_out(mut stays).0 == 0
+}
+
+test "after the last download the app counts down, quits and forgets the setting" {
+    let ends: Vec<Vec<(i64, store.Status)>> = [[(1, .Complete)], [(1, .Complete), (2, .Paused)], [(1, .Complete), (2, .Failed)]]
+    for after in ends {
+        let m = quitter([(1, .Active)])
+        let _ = send(mut m, .Arrived(list(after)))
+        assert m.leaving == LEAVE_TICKS && notice_text(m) == "All downloads are complete. blood-dm quits in 20 seconds." && notice_height(m) > 0.0
+        // Later news of the same list do not begin it again.
+        for _ in 0..4 { let _ = send(mut m, .Tick) }
+        let _ = send(mut m, .Arrived(list(after)))
+        assert m.leaving == LEAVE_TICKS - 4 && notice_text(m).contains("19 seconds")
+        assert wait_out(mut m) == (LEAVE_TICKS - 4, [.Setting { key: "after_done", value: "none" }])
+        assert m.saved[AFTER_DONE_ROW] == "none" && m.drafts[AFTER_DONE_ROW] == "none"
+    }
+    assert leaving_text(4).contains("in 1 second.")
+}
+
+test "a cancel, a new start or another setting ends the countdown" {
+    for msg in [Msg.CancelQuit, .SetAfterDone("none"), .ResumeAll, .Do { id: 2, deed: .Resume }] {
+        let m = quitter([(1, .Active)])
+        let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Paused)])))
+        assert m.leaving > 0
+        let _ = send(mut m, msg.clone())
+        assert m.leaving == 0 && wait_out(mut m).0 == 0
+    }
+    // The browser can add one too.
+    for status in [store.Status.Queued, .Active] {
+        let m = quitter([(1, .Active)])
+        let _ = send(mut m, .Arrived(list([(1, .Complete)])))
+        let _ = send(mut m, .Arrived(list([(1, .Complete), (2, status)])))
+        assert m.leaving == 0
+        // And its end counts again.
+        let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Complete)])))
+        assert m.leaving == LEAVE_TICKS
+    }
+    let m = quitter([(1, .Active)])
+    let _ = send(mut m, .Arrived(list([(1, .Complete)])))
+    let _ = send(mut m, .CancelQuit)
+    assert m.saved[AFTER_DONE_ROW] == "quit" && m.notice == "blood-dm stays open."
+}
+
+test "the countdown waits while the user answers a question, and for a checksum" {
+    let m = quitter([(1, .Active)])
+    let _ = send(mut m, .Arrived(list([(1, .Complete)])))
+    let _ = send(mut m, .AskAdd)
+    for _ in 0..200 { let _ = send(mut m, .Tick) }
+    assert m.leaving == LEAVE_TICKS && !m.leaves
+    let _ = send(mut m, .CloseDialog)
+    assert wait_out(mut m).0 == LEAVE_TICKS
+
+    for (end, leaves) in [(store.Status.Complete, true), (.Failed, false)] {
+        let c = quitter([(1, .Active)])
+        let checking = list([(1, .Complete)])
+        checking.items[0].phase = .Checking
+        let _ = send(mut c, .Arrived(checking))
+        assert c.leaving == 0
+        let _ = send(mut c, .Arrived(list([(1, end)])))
+        assert (c.leaving > 0) == leaves
+    }
+}
+
+test "the bar with the countdown has a button, and Escape does the same, on both pages" {
+    for (page, by_key) in [(Page.Downloads, true), (.Downloads, false), (.Settings, true), (.Settings, false)] {
+        let b = open_bench(1100.0, 700.0, list([(1, .Active)]))
+        on(mut b.rig.model, .SetAfterDone("quit"), mut b.rig.orders)
+        on(mut b.rig.model, .Arrived(list([(1, .Active)])), mut b.rig.orders)
+        on(mut b.rig.model, .Arrived(list([(1, .Complete)])), mut b.rig.orders)
+        on(mut b.rig.model, .Open(page), mut b.rig.orders)
+        settle(mut b)
+        assert b.rig.model.leaving > 0 && rect(b, main_id().child("notice")).h == NOTICE_H
+        if by_key { input(mut b, .Key { key: .Escape }) } else { click(mut b, main_id().child("notice").child("stay")) }
+        assert b.rig.model.leaving == 0 && b.rig.model.page == page
+    }
+}
+
+test "the desktop quits after the countdown and tells the worker about the setting" {
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+    let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+    provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
+        for end in [store.Status.Complete, .Paused, .Failed] {
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            let d = Desktop { refocus: false, settings_loaded: true, next_update_tick: 1_000_000 }
+            d.model.saved[AFTER_DONE_ROW] = "quit"
+            for status in [store.Status.Active, end] {
+                mail.with({ mut m => m.publish(list([(1, status)]), []) })
+                let _ = tick(mut d, mail)
+            }
+            let drawn: u64 = 0
+            for _ in 0..100 { if !d.quits && tick(mut d, mail) { drawn += 1 } }
+            assert d.quits == (end == .Complete)
+            if d.quits {
+                assert d.orders == [.Setting { key: "after_done", value: "none" }]
+                assert drawn >= 19 && drawn <= 25
+            } else {
+                assert d.orders.is_empty()
+            }
+            let _ = std.sync.Mutex.into_inner(move mail)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move messages)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move events)
+}
+
+test "the schedule sends no orders of its own from the window, and its downloads say what they wait for" {
+    let messages: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+    let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+    provide { system.Instance.Memory(true, messages), system.Shell.Memory(calls, events), system.Look.Memory(false), std.sys.Clock.Fixed } {
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        // It is midnight, and the hours begin at 01:00.
+        let d = Desktop { refocus: false, settings_loaded: true, next_update_tick: 1_000_000 }
+        d.model.saved[SCHEDULE_ROW] = "on"
+        d.model.saved[AFTER_DONE_ROW] = "quit"
+        mail.with({ mut m => m.publish(list([(1, .Active), (2, .Queued)]), []) })
+        for _ in 0..12 { let _ = tick(mut d, mail) }
+        let held = list([(1, .Queued), (2, .Queued)])
+        held.off_hours = true
+        mail.with({ mut m => m.publish(held.clone(), []) })
+        for _ in 0..200 { let _ = tick(mut d, mail) }
+        assert d.orders.is_empty() && !d.quits && d.model.leaving == 0
+        assert queued_text(.Queued, d.model.snapshot) == "Waits for the hours of your schedule"
+        assert queued_text(.Queued, queue.Snapshot { on_battery: true, off_hours: true }) == waiting_text(.Queued, true)
+        assert queued_text(.Queued, queue.Snapshot {}) == status_text(.Queued) && queued_text(.Paused, d.model.snapshot) == status_text(.Paused)
+        mail.with({ mut m => m.publish_running(queue.Snapshot {}) })
+        assert tick(mut d, mail) && !d.model.snapshot.off_hours
+        let _ = std.sync.Mutex.into_inner(move mail)
+    }
+    let _ = std.sync.Mutex.into_inner(move messages)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move events)
+}
+
+priv fn offers(mut d: Desktop, clip: str) -> bool {
+    let had = d.model.prompt_no + d.model.offered.len()
+    let told = clip_turn(mut d, clip)
+    assert told == (d.model.prompt_no + d.model.offered.len() > had)
+    told
+}
+
+test "the clipboard monitor offers a new link once, and leaves everything else alone" {
+    let d = Desktop {}
+    assert !offers(mut d, "https://h.example/off.zip") && !d.clip_seeded
+    d.model.saved[CLIPBOARD_ROW] = "on"
+    assert !offers(mut d, "https://h.example/old.zip")
+    assert !offers(mut d, " https://h.example/old.zip\n")
+    assert offers(mut d, " https://h.example/new.zip\r\n") && d.model.add_url == "https://h.example/new.zip"
+    // A picture, or a clipboard that another program holds.
+    assert !offers(mut d, "") && !offers(mut d, " \n") && !offers(mut d, "https://h.example/new.zip")
+    for text in ["a word", "https://", "see https://h.example/x.zip", "https://h.example/a.zip\nhttps://h.example/b.zip", "file:///C:/x", "https://h.example/${"x".repeat(9000)}"] {
+        assert !offers(mut d, text.clone()) && !offers(mut d, text)
+        assert d.last_clip.len() <= LONGEST_CLIP
+    }
+    // The user copied it once more, after something else.
+    assert offers(mut d, "https://h.example/new.zip")
+    // Off and on again: what is there now does not count.
+    d.model.saved[CLIPBOARD_ROW] = "off"
+    assert !offers(mut d, "https://h.example/c.zip")
+    d.model.saved[CLIPBOARD_ROW] = "on"
+    assert !offers(mut d, "https://h.example/d.zip") && offers(mut d, "https://h.example/e.zip")
+}
+
+test "a link that the app itself copied is not offered" {
+    let d = Desktop {}
+    d.model.saved[CLIPBOARD_ROW] = "on"
+    assert !offers(mut d, "before")
+    d.last_clip = clip_kept(" https://h.example/own.zip ")
+    assert !offers(mut d, "https://h.example/own.zip") && offers(mut d, "https://h.example/other.zip")
+}
+
+/// A clock on the wall that a test moves, in a zone one hour east of UTC.
+priv service WallHand {
+    fn at(minute: i64) -> ();
+}
+
+priv layer WallClock: std.sys.Clock, WallHand {
+    let ns: std.sync.Mutex<i64> = std.sync.Mutex.new(0)
+
+    fn now() -> u64 { 0 }
+    fn sleep(_d: std.time.Duration) -> () {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.with({ mut n => n }) } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 3600 }
+    fn at(minute: i64) -> () { ns.with({ mut n => n = (minute - 60) * 60_000_000_000 }) }
+}
+
+test "the worker holds the downloads outside of the hours, also after a restart, and goes on by itself inside" {
+    let hosts: Vec<str> = []
+    // Hours of one day, and hours over midnight.
+    for (start, end, before, inside, after) in [("01:00", "07:00", 30i64, 60i64, 420i64), ("23:00", "06:00", 22 * 60, 24 * 60 + 5, 24 * 60 + 6 * 60)] {
+        provide { std.sys.MemFs, WallClock, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+            std.sys.Fs.make_dir_all("/dl")?
+            std.sys.Fs.make_dir_all("/data")?
+            transport.scripted.Script.page(page("a.bin", 1, 24 * MIB))
+            transport.scripted.Script.page(page("b.bin", 2, 24 * MIB))
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            defer close_mail(move mail)
+            let bells = Bells.new()
+            defer close_bells(move bells)
+            let s = store.Store.open("/data/blood-dm.db")?
+            defer store.Store.close(move s)
+            WallHand.at(before)
+            let w = worker_open(mail, mut s, test_places())?
+            for name in ["a.bin", "b.bin"] { put(mail, .Add { url: "https://cdn.example/$name", dir: "", name: .None, film: .None, sha256: "" }) }
+            for _ in 0..4 { worker_turn(mut w, mut s, mail, bells) }
+            assert w.q.busy() && PowerLog.held() == 1
+            put(mail, .Pause { id: 2 })
+            for (key, value) in [("schedule.start", start.clone()), ("schedule.end", end.clone()), ("schedule.on", "on")] { put(mail, .Setting { key: key.clone(), value: value.clone() }) }
+            for _ in 0..4 { worker_turn(mut w, mut s, mail, bells) }
+            assert w.q.idle() && PowerLog.held() == 0
+            assert w.q.state(1) is .Some(a) && a.status == .Queued && w.q.state(2) is .Some(b) && b.status == .Paused
+            assert (news(mail).snapshot ?? queue.Snapshot {}).off_hours
+            worker_end(mut w, mut s, mail, bells)?
+
+            let next = std.sync.Mutex.new(Mailbox.new())
+            defer close_mail(move next)
+            let again = worker_open(next, mut s, test_places())?
+            let asked = transport.scripted.Script.seen().len()
+            for _ in 0..4 { worker_turn(mut again, mut s, next, bells) }
+            assert again.q.idle() && transport.scripted.Script.seen().len() == asked
+            assert (news(next).snapshot ?? queue.Snapshot {}).off_hours
+
+            // As after a sleep, so the transport does not wait too.
+            WallHand.at(inside)
+            again.rested = true
+            worker_turn(mut again, mut s, next, bells)
+            assert !again.q.idle() && news(next).running is .Some(shown) && !shown.off_hours
+            again.rested = false
+            for _ in 0..2 { worker_turn(mut again, mut s, next, bells) }
+            assert again.q.busy() && again.q.state(2) is .Some(b) && b.status == .Paused
+
+            WallHand.at(after)
+            // While bytes arrive a turn is short, and the clock is asked four times a second.
+            for _ in 0..100 { if !again.q.idle() { worker_turn(mut again, mut s, next, bells) } }
+            assert again.q.idle() && again.q.state(1) is .Some(a) && a.status == .Queued
+            put(next, .Setting { key: "schedule.on", value: "off" })
+            for _ in 0..4 { worker_turn(mut again, mut s, next, bells) }
+            assert again.q.busy()
+            worker_end(mut again, mut s, next, bells)?
+        }
+    }
+}
+
+test "hours that are no time leave the old ones, and a schedule that is off holds nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let h = Hours {}
+        assert !h.are_over()
+        h.take("schedule.on", "on")
+        assert h.are_over()
+        for (key, value) in [("schedule.start", "soon"), ("schedule.end", "")] { h.take(key, value) }
+        assert h == Hours { on: true }
+        h.take("schedule.start", "00:00")
+        assert !h.are_over()
+        for off in ["off", "", " off "] {
+            h.take("schedule.on", off)
+            assert !h.on
+        }
+    }
 }
 
 test "settings export and import round-trips known keys and ignores unknown keys" {

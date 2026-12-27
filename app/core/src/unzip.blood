@@ -1,0 +1,111 @@
+namespace app.core
+
+/// A completed archive whose files the user wants in a folder beside it.
+@derive(Eq, Show)
+pub struct Unzip {
+    pub path: str
+    /// Where the archive came from, for the marks of its files.
+    pub url: str = ""
+    pub page_url: str = ""
+    /// Tell Windows that the files come from the internet. An archive hides that from it.
+    pub mark: bool = false
+}
+
+/// Whether `path` ends with `.zip` (ASCII case-insensitive).
+pub fn is_zip_name(name: str) -> bool {
+    let n = name.len()
+    n >= 4 && std.text.eq_ignore_ascii_case(name[n - 4..].clone(), ".zip")
+}
+
+/// Safe relative path check for ZIP extraction: rejects absolute paths, drive letters, `..` segments and names that the
+/// file system reads in another way.
+pub fn safe_zip_entry(name: str) -> Option<str> { safe_entry(name, std.os.target() is .Windows) }
+
+/// Windows opens a device for `nul.txt`, a hidden stream for `a:b` and another file for `a.exe.`. On Linux these are
+/// ordinary names, and archives with source code have some of them.
+priv fn safe_entry(name: str, windows: bool) -> Option<str> {
+    if name.is_empty() || name.starts_with("/") || name.starts_with("\\") || name.contains(":") { return .None }
+    let parts: Vec<str> = []
+    for raw in name.replace("\\", "/").split("/") {
+        if raw.is_empty() || raw == "." { continue }
+        if raw == ".." || !is_plain_name(raw, windows) { return .None }
+        parts.push(raw.clone())
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, if windows { "\\" } else { "/" }))
+}
+
+priv fn is_plain_name(name: str, windows: bool) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b == 0x7f { return false }
+        if windows && (b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*') { return false }
+    }
+    if !windows { return true }
+    let last = name.byte(name.len() - 1)
+    last != '.' && last != ' ' && !engine.is_reserved_filename(name)
+}
+
+/// Maximum size of an archive, and of all its files together, for 1-click "Extract here" (2 GiB).
+priv const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024
+const TOO_LARGE: str = "This archive is too large for Extract here. Open it with another program."
+
+/// Extracts a completed `.zip` archive into a sibling folder `<dir>/<stem>/` with path-traversal protection. It writes
+/// nothing before it knows all names. `stop` ends it before the next file.
+pub fn extract_zip_here(what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> Result<(u64, str), str> needs { std.sys.Fs, system.WebMark } {
+    let stat = (try std.sys.Fs.stat(what.path)).ok() ?? return .Err("The archive is no longer there. It was moved or deleted.")
+    // The whole archive comes into memory.
+    if stat.len > most { return .Err(TOO_LARGE.clone()) }
+    let data = (try std.sys.Fs.read(what.path)).ok() ?? return .Err("Could not read archive.")
+    let options = zip.Options { max_archive_bytes: most, max_entry_bytes: most, max_inflated_bytes: most, max_inflate_bytes: most }
+    let archive = match try zip.Archive.from_bytes_with(data, options) {
+        .Ok(a) => a
+        .Err(.ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. }) => return .Err(TOO_LARGE.clone())
+        .Err(e) => return .Err("Invalid zip archive: $e")
+    }
+    let entries = archive.entries()
+    let files: Vec<(u64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].path.clone()
+        if name.ends_with("/") || name.ends_with("\\") { continue }
+        let .Some(rel) = safe_zip_entry(name) else { return .Err("Refused unsafe path in archive: $name") }
+        files.push((i, rel))
+    }
+    let stem = zip_stem(what.path)
+    let made = try std.sys.Fs.make_dir_all(stem)
+    if made is .Err(e) { return .Err("Could not create folder: ${e.kind.message()}") }
+    let total: u64 = 0
+    for (i, rel) in files {
+        if stop.load(.Acquire) { return .Err("Stopped before all files were extracted.") }
+        let bytes = match try archive.bytes_at(i, options) {
+            .Ok(b) => b
+            .Err(e) => return .Err("Could not extract $rel: $e")
+        }
+        total += bytes.len()
+        if total > most { return .Err(TOO_LARGE.clone()) }
+        let out_path = std.path.join(stem, rel)
+        if (try std.path.parent_in(std.path.host_flavor(), out_path)).ok() is .Some(parent) {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) { return .Err("Could not create folder: ${e.kind.message()}") }
+        }
+        if (try std.sys.Fs.write_atomic(out_path, bytes)) is .Err(e) { return .Err("Could not write file: ${e.kind.message()}") }
+        // Volumes such as FAT32 have no place for it, and the archive has the same mark or none.
+        if what.mark { let _ = system.WebMark.mark(out_path, what.url, what.page_url) }
+    }
+    .Ok((files.len(), stem))
+}
+
+priv fn zip_stem(path: str) -> str {
+    if is_zip_name(path) { path[0..path.len() - 4].clone() } else { "${path}_extracted" }
+}
+
+/// The task for archives, beside the worker and the window: extracts everything that waits, and tells the user.
+priv fn unzip_all(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, system.WebMark } {
+    while !stop.load(.Acquire) {
+        let .Some(what) = mail.with({ mut m => m.next_unzip() }) else { return }
+        let told = match extract_zip_here(what, MAX_EXTRACT_BYTES, stop) {
+            .Ok((count, dir)) => "Extracted $count ${if count == 1 { "file" } else { "files" }} to $dir"
+            .Err(reason) => reason
+        }
+        mail.with({ mut m => m.unzipped(told) })
+    }
+}

@@ -32,7 +32,7 @@ priv fn rail_shift(m: Model, w: f32, h: f32) -> f32 {
 priv fn settings_rail(m: Model, mut v: ui.View<Msg>) {
     if m.page != .Settings || rail_shift(m, v.width(), v.height()) == 0.0 { return }
     let p = m.eclipse.inks(m.eclipse.h * 0.45)
-    v.col("rail", ui.Box { w: .Fixed { pt: PAD + RAIL_W }, h: .Hug, gap: 4.0, pad: ui.Insets { left: PAD, top: HEADER_H + 20.0 } }) { mut v =>
+    v.col("rail", ui.Box { w: .Fixed { pt: PAD + RAIL_W }, h: .Hug, gap: 4.0, pad: ui.Insets { left: PAD, top: HEADER_H + notice_height(m) + 20.0 } }) { mut v =>
         for t in TABS {
             let on = m.tab == t
             let style = v.style(ui.Style {
@@ -188,7 +188,7 @@ priv fn queue_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     for i in 1..4 { setting(m, p, i, w, mut v) }
     group(p, mut v, "schedule", "Schedule & completion", "Optionally restrict downloads to specific hours or quit when the queue finishes.", w)
     switch(p, mut v, "schedule-on", "Schedule downloads",
-        "Off by default. Pauses downloads outside the hours below and resumes inside them.", switch_on(m, SCHEDULE_ROW), w, .Flip(SCHEDULE_ROW))
+        "Off by default. Outside the hours below downloads wait, and they go on by themselves later.", switch_on(m, SCHEDULE_ROW), w, .Flip(SCHEDULE_ROW))
     setting(m, p, SCHED_START_ROW, w, mut v)
     setting(m, p, SCHED_END_ROW, w, mut v)
     v.row("after-done", ui.Box { w: .Fixed { pt: w }, gap: 12.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>

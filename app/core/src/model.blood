@@ -5,6 +5,9 @@ pub const HISTORY: u64 = 240
 pub const ROW_H: f32 = 72.0
 /// A message about a click stays this many ticks, 6 seconds.
 const NOTICE_TICKS: u64 = 24
+const TICKS_A_SECOND: u64 = 4
+/// So long the user can still keep the app open after the last download, 20 seconds.
+const LEAVE_TICKS: u64 = 80
 
 @derive(Copy, Eq, Show)
 pub enum Page { Downloads, Settings }
@@ -65,7 +68,7 @@ pub enum Ask {
     /// Launches the verified installer or update archive and quits blood-dm.
     InstallUpdate { path: str }
     /// Extracts a completed `.zip` archive into a sibling folder.
-    ExtractZip { path: str }
+    ExtractZip { what: Unzip }
     /// Writes settings backup JSON to the download folder.
     ExportSettings
     /// Reads settings backup JSON from the download folder.
@@ -266,6 +269,12 @@ pub struct Model {
     /// What came of a click, for a few seconds.
     pub notice: str = ""
     pub notice_ticks: u64 = 0
+    /// A download was completed and nothing runs or waits since then. See `plan_leave`.
+    pub all_done: bool = false
+    /// Ticks until the app quits by itself. 0: it stays.
+    pub leaving: u64 = 0
+    /// The countdown came to its end.
+    pub leaves: bool = false
     /// What the user marks with the mouse.
     pub marked: Option<Marked> = .None
     /// The text that was copied a moment ago, by the name of its place.
@@ -383,6 +392,8 @@ pub enum Msg {
     SetSpeedPreset(u64)
     /// Post-completion action (`"none"` or `"quit"`).
     SetAfterDone(str)
+    /// The app stays open, although all downloads are complete.
+    CancelQuit
     ExportSettings
     ImportSettings
     CloseDialog
@@ -566,6 +577,7 @@ priv fn whole(text: str) -> Option<u64> {
     if n >= 1 { .Some(n) } else { .None }
 }
 
+pub const PROXY_ROW: u64 = 4
 pub const HEADERS_ROW: u64 = 5
 
 priv fn is_switch(row: u64) -> bool {
@@ -589,6 +601,9 @@ pub fn setting_problem(m: Model, row: u64) -> str {
         return if parse_limit(text).is_some() { "" } else { "Use a whole number, or leave it empty for no limit." }
     }
     if row == HEADERS_ROW { return headers_problem(text) }
+    if row == PROXY_ROW {
+        return if text.is_empty() || queue.is_proxy(text) { "" } else { "Use an address such as http://host:8080 or socks5://host:1080, without a name and a password." }
+    }
     if row == SMALLEST_ROW { return if parse_smallest(text).is_some() { "" } else { "Use a number of MB, or leave it empty for all files." } }
     if row == CONCURRENT_ROW {
         if whole(text) is .Some(n) && n <= queue.MAX_CONCURRENT { return "" }
@@ -608,12 +623,15 @@ pub fn setting_problem(m: Model, row: u64) -> str {
 
 /// The queue refuses names that carry a login, and drops a text without a colon.
 priv fn headers_problem(text: str) -> str {
-    if text.is_empty() { return "" }
-    let at = text.find(":") ?? 0
-    if engine.is_credential_header(if at > 0 { text[0..at].clone() } else { text.clone() }) {
-        return "Cookies and passwords cannot be saved here."
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let at = line.find(":") ?? 0
+        if engine.is_credential_header(if at > 0 { line[0..at].clone() } else { line.clone() }) {
+            return "Cookies and passwords cannot be saved here."
+        }
+        if at == 0 { return "Write a name, a colon and a value." }
     }
-    if at == 0 { "Write a name, a colon and a value." } else { "" }
+    ""
 }
 
 /// Whether the text in `row` is a change that the queue can use.
@@ -666,6 +684,7 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
             if find(m, new.id) is .Some(i) && m.snapshot.items[i].status != new.status { m.eclipse.stamp(new.id) }
         }
     }
+    plan_leave(mut m, snapshot)
     note_completed(mut m, snapshot)
     m.snapshot = snapshot
     refilter(mut m)
@@ -677,6 +696,52 @@ priv fn arrive(mut m: Model, move snapshot: queue.Snapshot) {
         _ => {}
     }
 }
+
+/// Starts the countdown to the end of the app when the last download of the queue was completed, if the user wants that.
+/// A download that fails or is paused ends no queue, and the schedule leaves its downloads waiting.
+priv fn plan_leave(mut m: Model, new: queue.Snapshot) {
+    let (completed, broken, open, checking) = (false, false, false, false)
+    // Both lists have the lowest numbers first.
+    let at: u64 = 0
+    for item in new.items {
+        while at < m.snapshot.items.len() && m.snapshot.items[at].id < item.id { at += 1 }
+        let before: Option<store.Status> = if at < m.snapshot.items.len() && m.snapshot.items[at].id == item.id { .Some(m.snapshot.items[at].status) } else { .None }
+        if item.status == .Complete && before != .Some(.Complete) && m.greeted { completed = true }
+        if item.status != .Complete && before == .Some(.Complete) { broken = true }
+        if item.status == .Active || item.status == .Queued { open = true }
+        if item.phase == .Checking { checking = true }
+    }
+    if open || broken {
+        m.all_done = false
+        m.leaving = 0
+        return
+    }
+    if completed { m.all_done = true }
+    // A file with a wrong checksum is no good end.
+    if !m.all_done || checking { return }
+    m.all_done = false
+    if m.saved[AFTER_DONE_ROW] == "quit" { m.leaving = LEAVE_TICKS }
+}
+
+/// One tick of the countdown. It stops while a question is open, because the user is there.
+priv fn count_down(mut m: Model, mut orders: Vec<queue.Order>) {
+    if m.leaving == 0 || m.dialog != .None || m.prompt != .None || !m.offered.is_empty() || !m.arrivals.is_empty() { return }
+    m.leaving -= 1
+    if m.leaving > 0 { return }
+    // It counts for this queue only, or the next start would quit again without a word.
+    set_after_done(mut m, "none", mut orders)
+    m.leaves = true
+}
+
+priv fn set_after_done(mut m: Model, mode: str, mut orders: Vec<queue.Order>) {
+    if mode != "quit" { m.leaving = 0 }
+    m.drafts[AFTER_DONE_ROW] = mode.clone()
+    m.saved[AFTER_DONE_ROW] = mode.clone()
+    orders.push(.Setting { key: setting_key(AFTER_DONE_ROW), value: mode.clone() })
+}
+
+/// Whether a download begins or goes on with this.
+priv fn starts_one(o: queue.Order) -> bool { o is .Add { .. } || o is .Resume { .. } || o is .ResumeAll || o is .Refresh { .. } }
 
 /// Between two whole snapshots. No download comes, goes or gets another status here.
 priv fn move_on(mut m: Model, move part: queue.Snapshot) {
@@ -759,7 +824,10 @@ priv fn act(mut m: Model, id: i64, deed: Deed, mut orders: Vec<queue.Order>) {
         .Remove => m.dialog = .Remove { id }
         .OpenFile => if can.open { m.asks.push(.OpenFile { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
         .OpenFolder => if can.open { m.asks.push(.ShowInFolder { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
-        .ExtractZip => if can.open && is_zip_name(m.snapshot.items[at].name) { m.asks.push(.ExtractZip { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
+        .ExtractZip => if can.open && is_zip_name(m.snapshot.items[at].name) {
+            let item = m.snapshot.items[at]
+            m.asks.push(.ExtractZip { what: Unzip { path: std.path.join(item.dir, item.name), url: item.url.clone(), page_url: item.page_url.clone(), mark: switch_on(m, MARK_ROW) } })
+        }
     }
 }
 
@@ -793,6 +861,7 @@ priv fn save(mut m: Model, row: u64, mut orders: Vec<queue.Order>) {
     if row == LIMIT_ROW {
         // A new limit counts at once.
         m.saved[LIMITER_ROW] = switch_value(LIMITER_ROW, (parse_limit(value) ?? 0) > 0)
+        m.drafts[LIMITER_ROW] = m.saved[LIMITER_ROW].clone()
         orders.push(.Limit { id: .None, bps: parse_limit(value) ?? 0 })
     } else {
         orders.push(.Setting { key: setting_key(row), value })
@@ -837,6 +906,8 @@ pub fn on(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         if adding(m) && can_add(m) { add_link(mut m, mut orders) }
     }
     if !adding(m) { stop_looking(mut m, mut orders) }
+    // The next list shows it only after a moment.
+    if m.leaving > 0 && orders.any({ o => starts_one(o) }) { m.leaving = 0 }
     next_prompt(mut m)
     // The logo is behind the dialog now.
     if m.dialog != .None && m.eclipse.pressed { m.eclipse.let_go() }
@@ -875,6 +946,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
             m.copied_ticks = m.copied_ticks.saturating_sub(1)
             if m.copied_ticks == 0 { m.copied = "" }
             look_behind(mut m, mut orders)
+            count_down(mut m, mut orders)
         }
         .Settle => {}
         .Sized { w, h, scale, focused } => {
@@ -961,7 +1033,13 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .TakeBatchLine => if m.batch.draft.trim().is_empty() { add_batch(mut m, mut orders) } else { take_batch_line(mut m) }
         .EmptyBatch => empty_batch(mut m)
         .ConfirmBatch => add_batch(mut m, mut orders)
-        .AddUrl(text) => {
+        .AddUrl(text) => if m.add_url.trim().is_empty() && system.parse_sha256(text) is .Some(hash) {
+            // Many pages show the checksum beside the link, and people copy it first.
+            m.add_url = ""
+            m.add_sum = hash
+            m.more = true
+            tell_user(mut m, "Filled in the SHA-256 checksum. Paste the link now.")
+        } else {
             look_again(mut m, text)
             m.add_url = text
         }
@@ -976,13 +1054,7 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Subtitle(at) => m.look.subtitle = at
         .MoreOptions => m.more = !m.more
         .Paste => if !m.prompt_active && (m.dialog == .None || m.dialog == .Batch) { m.asks.push(.ReadClipboard) }
-        .Pasted(text) => if m.dialog == .Batch { take_batch(mut m, text) } else if m.dialog == .Add {
-            if system.parse_sha256(text) is .Some(hash) {
-                m.add_sum = hash
-                m.more = true
-                tell_user(mut m, "Filled SHA-256 checksum from clipboard.")
-            }
-        } else if m.dialog == .None {
+        .Pasted(text) => if m.dialog == .Batch { take_batch(mut m, text) } else if m.dialog == .None {
             let link = first_line(text)
             if is_web_link(link) { ask_add(mut m, Offered { url: link }) } else { tell_user(mut m, "There is no web link in the clipboard.") }
         }
@@ -1039,11 +1111,10 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
                 orders.push(.Limit { id: .None, bps: kbps * 1024 })
             }
         }
-        .SetAfterDone(mode) => {
-            let clean = if mode == "quit" { "quit" } else { "none" }
-            m.drafts[AFTER_DONE_ROW] = clean.clone()
-            m.saved[AFTER_DONE_ROW] = clean.clone()
-            orders.push(.Setting { key: setting_key(AFTER_DONE_ROW), value: clean })
+        .SetAfterDone(mode) => set_after_done(mut m, if mode == "quit" { "quit" } else { "none" }, mut orders)
+        .CancelQuit => if m.leaving > 0 {
+            m.leaving = 0
+            tell_user(mut m, "blood-dm stays open.")
         }
         .ExportSettings => m.asks.push(.ExportSettings)
         .ImportSettings => m.asks.push(.ImportSettings)

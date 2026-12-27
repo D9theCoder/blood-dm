@@ -6,7 +6,7 @@ const STEP_MS: u64 = 100
 const QUICK_STEP_MS: u64 = 10
 /// The browser mostly asks again within this time.
 const QUICK_NS: u64 = 1_000_000_000
-/// The longest sleep while there is nothing to do. The battery has no bell.
+/// The longest sleep while there is nothing to do. The battery and the clock have no bell.
 const REST_NS: u64 = 1_000_000_000
 
 /// The folders the worker uses.
@@ -31,6 +31,9 @@ priv struct Worker {
     /// The worker has just slept instead of the transport.
     rested: bool = false
     battery: bool = false
+    hours: Hours = Hours {}
+    /// The hours for downloads are over.
+    off_hours: bool = false
     /// The PC is kept awake.
     awake: bool = false
     /// Expired downloads that the browser started again, and what they had by then.
@@ -51,7 +54,7 @@ priv struct Worker {
 pub fn give_way() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1)) }
 
 /// Runs the queue until `stop`, and beside it the slow programs that it needs. The only code that touches the
-/// database and the files. Ring for the worker after `stop`.
+/// database and, beside the archives that the window wants extracted, the files. Ring for the worker after `stop`.
 pub fn work(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places)
     needs {
         transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark,
@@ -64,12 +67,14 @@ pub fn work(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: s
         let joins = fork { while shift_next(shifts, bells, .Joins) { film.join_parts(bench, signals, shifts.joins) } }
         let pages = fork { while shift_next(shifts, bells, .Pages) { film.read_pages(bench, signals, shifts.pages) } }
         let hashes = fork { while shift_next(shifts, bells, .Hashes) { film.hash_files(bench, signals, shifts.hashes) } }
+        let zips = fork { while shift_next(shifts, bells, .Zips) { unzip_all(mail, shifts.closed) } }
         give_way()
         provide { film.Helper.Programs(bench, signals), Called(shifts, bells) } { work_with(mail, bells, stop, places, shifts) }
         shifts_close(shifts, bells)
         std.tasks.Task.join_ok(move joins)
         std.tasks.Task.join_ok(move pages)
         std.tasks.Task.join_ok(move hashes)
+        std.tasks.Task.join_ok(move zips)
     }
     let _ = std.sync.Mutex.into_inner(move bench)
 }
@@ -122,11 +127,16 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     q.use_data(std.sys.Fs.resolve(places.data) ?? places.data)
     let battery = power.Power.on_battery()
     q.power(battery)
+    let hours = Hours {}
+    for row in SCHEDULE_ROW..=SCHED_END_ROW { hours.take(setting_key(row), s.get_setting(setting_key(row))? ?? "") }
+    // Before the first step, or a start in the night would load for a moment.
+    let off_hours = hours.are_over()
+    q.rest_now(off_hours)
     mail.with({ mut m =>
         m.show_settings(settings.clone())
         m.show_browser(browser.clone())
     })
-    let w = Worker { q: move q, places: places.clone(), folder, battery, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
+    let w = Worker { q: move q, places: places.clone(), folder, battery, hours, off_hours, browser, confirm: (s.get_setting(setting_key(CONFIRM_ROW))? ?? "") != "off" }
     adopt_contents(mut w, mut s)?
     forget_half(mut s)?
     w
@@ -169,9 +179,12 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
     let due = w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS
     if due || changed || w.rested {
         let battery = power.Power.on_battery()
-        if battery != w.battery { w.settled = false }
+        let off_hours = w.hours.are_over()
+        if battery != w.battery || off_hours != w.off_hours { w.settled = false }
         w.battery = battery
         w.q.power(battery)
+        w.off_hours = off_hours
+        w.q.rest_now(off_hours)
     }
     if changed || (still && !w.settled) || (!still && due) { publish(mut w, mail) }
 }
@@ -227,6 +240,7 @@ priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
             continue
         }
         if o is .Setting { key, value } && key == setting_key(CONFIRM_ROW) { w.confirm = value.trim() != "off" }
+        if o is .Setting { key, value } { w.hours.take(key, value) }
         if o is .Setting { key, value } && key == "dir" { w.folder = folder_of(value, w.places) }
         let trouble = if o is .Add { url, dir, name, film, sha256 } {
             (try add_placed(mut w, mut s, queue.Addition { url: url.clone(), dir: dir.clone(), name: name.clone(), film: film.clone(), sha256: sha256.clone() })).err()

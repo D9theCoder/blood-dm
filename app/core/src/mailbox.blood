@@ -81,6 +81,8 @@ pub struct News {
     pub gone: Vec<u64> = []
     /// The names of files that the user wanted here and that stay in the browser.
     pub kept: Vec<str> = []
+    /// How the extraction of archives ended.
+    pub told: Vec<str> = []
 }
 
 /// Pages that may wait for the window.
@@ -104,6 +106,11 @@ pub struct Mailbox {
     priv gone: Vec<u64> = []
     priv kept: Vec<str> = []
     priv decisions: Vec<Decision> = []
+    /// Archives that wait for the task that extracts them.
+    priv unzips: Vec<Unzip> = []
+    /// The path of the one that it works on.
+    priv unzipping: str = ""
+    priv told: Vec<str> = []
     priv newest: Option<queue.Snapshot> = .None
     priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
@@ -231,6 +238,24 @@ pub fn Mailbox.decide(mut m: Mailbox, move d: Decision) {
     m.decisions.push(move d)
 }
 
+/// From the window. `false` when this archive waits already, or is just being extracted.
+pub fn Mailbox.unzip(mut m: Mailbox, move what: Unzip) -> bool {
+    if m.closed || m.unzipping == what.path || m.unzips.any({ u => u.path == what.path }) { return false }
+    m.unzips.push(move what)
+    true
+}
+
+pub fn Mailbox.next_unzip(mut m: Mailbox) -> Option<Unzip> {
+    let next = (try m.unzips.remove(0)).ok()?
+    m.unzipping = next.path.clone()
+    .Some(next)
+}
+
+pub fn Mailbox.unzipped(mut m: Mailbox, text: str) {
+    m.unzipping = ""
+    m.told.push(text.clone())
+}
+
 pub fn Mailbox.is_closed(m: Mailbox) -> bool { m.closed }
 
 /// The answer to call `no`, once.
@@ -293,6 +318,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         arrivals: std.mem.replace(mut m.arrivals, [])
         gone: std.mem.replace(mut m.gone, [])
         kept: std.mem.replace(mut m.kept, [])
+        told: std.mem.replace(mut m.told, [])
     }
     for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }

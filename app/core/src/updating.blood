@@ -1,0 +1,82 @@
+namespace app.core
+
+priv const RELEASES: str = "https://github.com/D9theCoder/blood-dm/releases/latest"
+
+/// A verified update that starts when nothing of this program runs any more.
+@derive(Eq, Show)
+pub struct Update {
+    pub installer: str
+    /// The folder of the program that it replaces.
+    pub dir: str
+}
+
+/// How the window ended.
+@derive(Eq, Show)
+pub struct Ended {
+    /// `0` after a clean close, `2` when no window opened.
+    pub status: u8 = 0
+    pub update: Option<Update> = .None
+}
+
+/// Whether the update replaces the program in `dir`. The setup and `install.ps1` both use the usual folder, and the
+/// uninstaller of the setup shows any other one. The update of a copy that somebody only extracted would install a second
+/// blood-dm somewhere else.
+priv fn is_installed(dir: str) -> bool needs { system.Folders, std.sys.Fs } {
+    if dir.is_empty() { return false }
+    if std.os.target() is .Linux { return without_stroke(dir).ends_with("/.local/lib/blood-dm") }
+    if (try std.sys.Fs.exists(std.path.join(dir, "unins000.exe"))).ok() ?? false { return true }
+    let base = system.Folders.local_app_data() ?? return false
+    same_folder(dir, std.path.join(std.path.join(base, "Programs"), "blood-dm"))
+}
+
+/// The user wants the update at `path`. The app ends for it, or says why it does not.
+priv fn take_update(mut d: Desktop, path: str) needs { system.Folders, system.Shell, std.sys.Fs } {
+    if path.is_empty() { return }
+    let dir = system.Folders.program() ?? ""
+    if !is_installed(dir) {
+        let opened = system.Shell.open_page(RELEASES)
+        tell_user(mut d.model, if opened { "This copy is not installed, so it cannot update itself. Your browser shows the new version." } else { "This copy is not installed, so it cannot update itself. Get the new version from $RELEASES" })
+        return
+    }
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        tell_user(mut d.model, "The downloaded update is gone. Check for updates again in the settings.")
+        return
+    }
+    d.update = .Some(Update { installer: path.clone(), dir })
+    d.quits = true
+}
+
+/// Unpacks the archive `$$1` and installs it when the app has ended. Without that wait the installer would refuse, because
+/// the app still saves its downloads. The app starts again in any case, so an update that fails costs nobody the program.
+/// `exec` runs no `EXIT` trap, so the folder has to go before it.
+priv const LINUX_UPDATE: str = "app=\"$$HOME/.local/lib/blood-dm/blood-dm\"
+real=$$(readlink -f \"$$app\")
+runs() {
+  for exe in /proc/[0-9]*/exe; do
+    [ \"$$(readlink \"$$exe\" 2> /dev/null)\" != \"$$real\" ] || return 0
+  done
+  return 1
+}
+tmp=
+trap 'rm -rf \"$$tmp\"' EXIT
+trap 'exit 1' HUP INT TERM
+waited=0
+while runs && [ \"$$waited\" -lt 30 ]; do
+  sleep 1
+  waited=$$((waited + 1))
+done
+tmp=$$(mktemp -d) && tar -xzf \"$$1\" -C \"$$tmp\" && \"$$tmp\"/*/install.sh
+rm -rf \"$$tmp\"
+trap - EXIT
+exec \"$$app\"
+"
+
+/// Starts the update. Only after the end of the worker and of `system.Instance`, because the installer looks for the running
+/// app and stops when it finds it. `false`: it did not start, so the old version starts again.
+pub fn launch_update(u: Update) -> bool needs { system.Launcher } {
+    if std.os.target() is .Linux { return system.Launcher.start("/bin/sh", ["-c", LINUX_UPDATE, "blood-dm-update", u.installer.clone()]) }
+    let args: Vec<str> = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPP=1", "/DIR=${u.dir}"]
+    if system.Launcher.start(u.installer, args) { return true }
+    let _ = system.Launcher.start(std.path.join(u.dir, "blood-dm.exe"), [])
+    false
+}

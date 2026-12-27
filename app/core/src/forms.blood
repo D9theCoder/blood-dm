@@ -250,7 +250,7 @@ priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
 /// `shift` is the room for the rail at the left.
 priv fn settings_list(m: Model, w: f32, shift: f32, mut v: ui.View<Msg>) {
     let p = m.eclipse.inks(m.eclipse.h * 0.45)
-    v.key(.Escape, ui.Mods {}, .Open(.Downloads))
+    v.key(.Escape, ui.Mods {}, if m.leaving > 0 { .CancelQuit } else { .Open(.Downloads) })
     v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: PAD + shift, top: 16.0, right: PAD, bottom: 24.0 } }) { mut v =>
         v.row("title", ui.Box { w: .Fixed { pt: w }, align: .Center, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
             line(mut v, "text", "Settings", 200.0, font(p, STRONG, 28.0), p.text)

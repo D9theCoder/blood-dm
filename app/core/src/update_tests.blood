@@ -24,3 +24,77 @@ test "manual check update and install update produce the right orders and asks" 
     let _ = send(mut m, .InstallUpdate)
     assert m.asks == [.InstallUpdate { path: "C:\\updates\\blood-dm-setup-x64.exe" }]
 }
+
+priv const SHARE: str = "/home/me/.local/share"
+
+/// A program that was started from `dir`.
+priv layer StartedFrom(move dir: str): system.Folders {
+    fn downloads() -> Option<str> { .None }
+    fn local_app_data() -> Option<str> { .Some(SHARE.clone()) }
+    fn program() -> Option<str> { if dir.is_empty() { .None } else { .Some(dir.clone()) } }
+}
+
+test "only an installed copy updates itself, and any other one shows the page of the new version" {
+    // The setup leaves its uninstaller beside the program, and `install.ps1` has only the usual folder.
+    let cases: Vec<(str, bool)> = if std.os.target() is .Windows {
+        [("/apps/with setup", true), ("/home/me/.local/share\\Programs\\blood-dm", true), ("/HOME/me/.local/share/programs/Blood-DM/", true), ("/apps/portable", false), ("/home/me/.local/share/Programs/blood-dm-2", false), ("", false)]
+    } else {
+        [("/home/me/.local/lib/blood-dm", true), ("/home/me/.local/lib/blood-dm/", true), ("/home/me/blood-dm-v1", false), ("/opt/blood-dm", false), ("", false)]
+    }
+    let installer = "/data/updates/new"
+    for (dir, installed) in cases {
+        let calls: std.sync.Mutex<Vec<system.ShellCall>> = std.sync.Mutex.new([])
+        let events: std.sync.Mutex<Vec<system.ShellEvent>> = std.sync.Mutex.new([])
+        provide { std.sys.MemFs, StartedFrom(dir.clone()), system.Shell.Memory(calls, events) } {
+            for folder in ["/apps/with setup", "/apps/portable", "/data/updates"] { assert (try std.sys.Fs.make_dir_all(folder)).is_ok() }
+            assert (try std.sys.write_text(std.path.join("/apps/with setup", "unins000.exe"), "")).is_ok()
+            // The file can be gone again.
+            let early = Desktop {}
+            take_update(mut early, installer)
+            assert !early.quits && early.update.is_none() && early.model.notice.contains(if installed { "update is gone" } else { "not installed" })
+            let _ = calls.with({ mut c => std.mem.take(mut c) })
+
+            assert (try std.sys.write_text(installer, "setup")).is_ok()
+            let d = Desktop {}
+            take_update(mut d, installer)
+            assert d.quits == installed
+            if installed {
+                assert d.update == .Some(Update { installer: installer.clone(), dir: dir.clone() }) && calls.with({ mut c => c.is_empty() })
+            } else {
+                assert d.update.is_none() && d.model.notice.contains("not installed")
+                assert calls.with({ mut c => c.clone() }) == [.OpenPage { url: RELEASES }]
+            }
+            let none = Desktop {}
+            take_update(mut none, "")
+            assert !none.quits && none.model.notice.is_empty()
+        }
+        let _ = std.sync.Mutex.into_inner(move calls)
+        let _ = std.sync.Mutex.into_inner(move events)
+    }
+}
+
+test "the update starts with the folder of the program, and the old version comes back when it cannot" {
+    for works in [true, false] {
+        let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        let started = provide { system.Launcher.Memory(calls, works) } { launch_update(Update { installer: "/data/updates/new", dir: "/apps/blood dm" }) }
+        assert started == works
+        let got = std.sync.Mutex.into_inner(move calls)
+        if std.os.target() is .Windows {
+            assert got[0].starts_with("/data/updates/new ") && got[0].contains("/SILENT") && got[0].contains("/RESTARTAPP=1") && got[0].contains("/DIR=/apps/blood dm")
+            assert got.len() == (if works { 1 } else { 2 })
+            if !works { assert got[1].trim() == std.path.join("/apps/blood dm", "blood-dm.exe") }
+        } else {
+            assert got == ["/bin/sh -c $LINUX_UPDATE blood-dm-update /data/updates/new"]
+        }
+    }
+}
+
+test "the Linux script waits for the end of the app, cleans up and starts the app again" {
+    let at: u64 = 0
+    // In this order, and no fixed sleep instead of the wait.
+    for part in ["trap 'rm -rf \"$$tmp\"' EXIT", "while runs && [ \"$$waited\" -lt 30 ]; do", "mktemp -d", "tar -xzf \"$$1\"", "/install.sh", "rm -rf \"$$tmp\"", "trap - EXIT", "exec \"$$app\""] {
+        at += (LINUX_UPDATE[at..].find(part) ?? 1_000_000) + part.len()
+        assert at <= LINUX_UPDATE.len()
+    }
+    assert !LINUX_UPDATE.contains("sleep 2") && !LINUX_UPDATE.contains("\r")
+}

@@ -119,6 +119,17 @@ pub fn waiting_text(status: store.Status, on_battery: bool) -> str {
     if status == .Queued && on_battery { "Waits until the PC is plugged in" } else { status_text(status) }
 }
 
+/// `ticks` are quarters of a second.
+pub fn leaving_text(ticks: u64) -> str {
+    let left = (ticks + TICKS_A_SECOND - 1) / TICKS_A_SECOND
+    "All downloads are complete. blood-dm quits in $left ${if left == 1 { "second" } else { "seconds" }}."
+}
+
+/// What a download that waits is waiting for.
+pub fn queued_text(status: store.Status, now: queue.Snapshot) -> str {
+    if status == .Queued && now.off_hours && !now.on_battery { "Waits for the hours of your schedule" } else { waiting_text(status, now.on_battery) }
+}
+
 /// `version` is empty when blood-dm has not installed the program itself.
 pub fn tool_text(name: str, version: str, found: bool) -> str {
     if !version.is_empty() { "$name $version, installed by blood-dm" } else if found { "$name, found on this PC" } else { "$name, not installed" }
