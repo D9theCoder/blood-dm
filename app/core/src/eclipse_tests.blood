@@ -399,11 +399,11 @@ test "the moon is a globe of dots, bright on the side of the sun and black on th
 }
 
 test "the moon turns, and the same place looks the same after a whole turn" {
-    let (a, b, c) = (printed(100.0, 0.5), printed(100.0, 1.2), printed(100.0, 0.5 + ui.motion.TAU))
+    let (a, b, c) = (printed(100.0, 0.5), printed(100.0, 1.2), printed(100.0, 0.5 + motion.TAU))
     assert a.count == c.count && a.count != b.count
     // A large crater goes from the sun into the dark, and the reticle finds one at any time.
     for i in 0..60 {
-        let spin = num(i) / 60.0 * ui.motion.TAU
+        let spin = num(i) / 60.0 * motion.TAU
         let best: f32 = 0.0
         for k in 0..MAJORS { best = std.num.max(best, prey_light(k, spin)) }
         assert best > 0.0

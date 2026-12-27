@@ -1,0 +1,325 @@
+namespace kit
+
+/// Redirects to the newest published release of blood-dm.
+priv const APP_LATEST: str = "https://github.com/D9theCoder/blood-dm/releases/latest"
+priv const APP_BASE: str = "https://github.com/D9theCoder/blood-dm/releases/download/"
+priv const APP_SUMS: str = "SHA256SUMS.txt"
+
+/// What the app self-updater is doing, or how the last check ended.
+@derive(Copy, Eq, Show)
+pub enum UpdateStep {
+    Idle
+    Checking
+    UpToDate
+    Available
+    Downloading
+    Verifying
+    Ready
+    Failed
+}
+
+/// What the window shows about app and extension updates.
+@derive(Eq, Show)
+pub struct UpdateStatus {
+    pub step: UpdateStep = .Idle
+    /// Latest version found, e.g. `"0.10.0"`. Empty when none is known.
+    pub version: str = ""
+    pub done: u64 = 0
+    pub size: Option<u64> = .None
+    /// Full path of the verified installer or archive when `step == .Ready`.
+    pub installer: str = ""
+    /// Why the update check or download failed. Empty otherwise.
+    pub error: str = ""
+    /// Whether the user clicked "Check for updates" manually.
+    pub manual: bool = false
+}
+
+/// Checks GitHub Releases for a newer version of blood-dm, downloads the platform installer (which includes the
+/// updated browser extension), and verifies its SHA-256 against the release's `SHA256SUMS.txt`.
+pub struct Updater {
+    priv folder: str
+    priv current: str
+    priv lane: u32
+    priv auto_download: bool
+    priv manual: bool
+    priv step: UpdateStep = .Checking
+    priv version: str = ""
+    priv sha256: str = ""
+    priv installer: str = ""
+    priv error: str = ""
+    priv ended: bool = false
+    priv downloads: Vec<download.Download<engine.Scheduler>> = []
+    priv answer_by_ns: Option<u64> = .None
+    priv tries: u32 = 0
+    priv chore: Option<Chore> = .None
+    priv waits: bool = false
+    priv pending_path: str = ""
+    priv fetching_sums: bool = false
+}
+
+/// Options for an app update check.
+@derive(Copy, Eq, Show)
+pub struct UpdateOptions {
+    pub auto_download: bool = true
+    pub manual: bool = false
+}
+
+pub fn Updater.new(folder: str, current: str, lane: u32, options: UpdateOptions) -> Updater {
+    Updater { folder: folder.clone(), current: current.clone(), lane, auto_download: options.auto_download, manual: options.manual }
+}
+
+/// Whether a transport event with this request number belongs to this updater.
+pub fn Updater.owns(u: Updater, id: u64) -> bool { id >> LANE_BITS == u.lane.to_u64() }
+
+pub fn Updater.ended(u: Updater) -> bool { u.ended }
+
+pub fn Updater.status(u: Updater) -> UpdateStatus {
+    let s = UpdateStatus {
+        step: u.step
+        version: u.version.clone()
+        installer: u.installer.clone()
+        error: u.error.clone()
+        manual: u.manual
+    }
+    if u.step == .Downloading {
+        for d in u.downloads {
+            s.done = d.policy().done().total()
+            s.size = d.size()
+        }
+    }
+    s
+}
+
+/// When `on_time` is needed next, if at all.
+pub fn Updater.deadline_ns(u: Updater) -> Option<u64> {
+    for d in u.downloads { return d.deadline_ns() }
+    u.answer_by_ns
+}
+
+/// Work for another thread, once. Its result goes to `chore_done`.
+pub fn Updater.chore(mut u: Updater) -> Option<Chore> { std.mem.replace(mut u.chore, .None) }
+
+pub fn Updater.begin(mut u: Updater, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    clear_update_work(u)
+    let made = try std.sys.Fs.make_dir_all(std.path.join(u.folder, WORK))
+    if made is .Err(e) {
+        fail_update(mut u, "cannot write to ${u.folder}: ${e.kind.message()}")
+        return
+    }
+    u.step = .Checking
+    u.tries = 0
+    ask_app_version(mut u, now_ns)
+}
+
+pub fn Updater.on_event(mut u: Updater, now_ns: u64, ev: transport.Event, data: [u8]) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if u.ended { return }
+    if u.answer_by_ns.is_some() {
+        on_app_answer(mut u, now_ns, ev)
+        return
+    }
+    for d in mut u.downloads { d.on_event(now_ns, ev, data) }
+    after_app_download(mut u, now_ns)
+}
+
+pub fn Updater.on_time(mut u: Updater, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if u.ended { return }
+    if u.answer_by_ns is .Some(at) && now_ns >= at { ask_app_again(mut u, now_ns, "the server took too long to answer") }
+    for d in mut u.downloads { d.on_time(now_ns) }
+    after_app_download(mut u, now_ns)
+}
+
+pub fn Updater.chore_done(mut u: Updater, _now_ns: u64, result: Result<str, str>) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if u.ended || !u.waits { return }
+    u.waits = false
+    let text = match result {
+        .Ok(t) => t.clone()
+        .Err(reason) => {
+            fail_update(mut u, reason)
+            return
+        }
+    }
+    if std.text.ascii_lower_str(text.trim()) != u.sha256 {
+        fail_update(mut u, "the downloaded update does not match its published checksum")
+        return
+    }
+    let final_path = std.path.join(u.folder, app_asset(u.version))
+    let moved = try {
+        if std.sys.Fs.exists(final_path)? { std.sys.Fs.remove(final_path)? }
+        std.sys.Fs.rename(u.pending_path, final_path)?
+    }
+    if moved is .Err(e) {
+        fail_update(mut u, "cannot save update: ${e.kind.message()}")
+        return
+    }
+    u.installer = final_path
+    u.step = .Ready
+    finish_update(mut u)
+}
+
+pub fn Updater.stop(mut u: Updater) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if !u.ended { fail_update(mut u, "stopped") }
+}
+
+/// Platform release asset name for version `version` (without leading `v`).
+pub fn app_asset(version: str) -> str {
+    if std.os.target() is .Windows { "blood-dm-setup-x64.exe" } else { "blood-dm-v$version-linux-x64.tar.gz" }
+}
+
+/// Parses a strict `X.Y.Z` or `vX.Y.Z` semantic version into `(major, minor, patch)`.
+pub fn parse_semver(text: str) -> Option<(u64, u64, u64)> {
+    let trimmed = text.trim()
+    let body = if trimmed.starts_with("v") || trimmed.starts_with("V") { trimmed[1..].clone() } else { trimmed }
+    if body.is_empty() || body.len() > 32 { return .None }
+    let parts: Vec<u64> = []
+    let start: u64 = 0
+    for i in 0..=body.len() {
+        if i == body.len() || body.byte(i) == '.' {
+            let seg = body[start..i].clone()
+            if seg.is_empty() { return .None }
+            for j in 0..seg.len() {
+                let b = seg.byte(j)
+                if b < '0' || b > '9' { return .None }
+            }
+            let .Some(n) = (try std.num.parse_u64(seg)).ok() else { return .None }
+            parts.push(n)
+            start = i + 1
+        }
+    }
+    if parts.len() != 3 { return .None }
+    .Some((parts[0], parts[1], parts[2]))
+}
+
+/// Returns `true` when `latest` is strictly newer than `current`.
+pub fn is_newer(latest: str, current: str) -> bool {
+    let .Some((a0, a1, a2)) = parse_semver(latest) else { return false }
+    let .Some((b0, b1, b2)) = parse_semver(current) else { return false }
+    if a0 != b0 { return a0 > b0 }
+    if a1 != b1 { return a1 > b1 }
+    a2 > b2
+}
+
+/// Extracts `0.9.0` from `https://github.com/D9theCoder/blood-dm/releases/tag/v0.9.0`.
+pub fn app_version_in(address: str) -> Option<str> {
+    let at = address.find("/releases/tag/") ?? return .None
+    let raw = address[at + "/releases/tag/".len()..].trim()
+    let .Some((maj, min, pat)) = parse_semver(raw) else { return .None }
+    .Some("$maj.$min.$pat")
+}
+
+priv fn app_question_id(u: Updater) -> u64 { (u.lane.to_u64() << LANE_BITS) | QUESTION }
+
+priv fn clear_update_work(u: Updater) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove_tree(std.path.join(u.folder, WORK))).is_ok()
+}
+
+priv fn end_app_question(mut u: Updater) needs { transport.Transport } {
+    if u.answer_by_ns.is_some() { transport.Transport.cancel(app_question_id(u)) }
+    u.answer_by_ns = .None
+}
+
+priv fn finish_update(mut u: Updater) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    end_app_question(mut u)
+    for d in mut u.downloads { if d.ended().is_none() { d.pause() } }
+    u.downloads.clear()
+    u.chore = .None
+    u.waits = false
+    u.ended = true
+    clear_update_work(u)
+}
+
+priv fn fail_update(mut u: Updater, reason: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    u.error = reason.clone()
+    u.step = .Failed
+    finish_update(mut u)
+}
+
+priv fn ask_app_version(mut u: Updater, now_ns: u64) needs { transport.Transport } {
+    u.answer_by_ns = .Some(now_ns.saturating_add(ANSWER_NS))
+    transport.Transport.start(app_question_id(u), transport.Request { url: APP_LATEST })
+}
+
+priv fn ask_app_again(mut u: Updater, now_ns: u64, reason: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    end_app_question(mut u)
+    u.tries += 1
+    if u.tries >= MAX_TRIES { fail_update(mut u, reason) } else { ask_app_version(mut u, now_ns) }
+}
+
+priv fn on_app_answer(mut u: Updater, now_ns: u64, ev: transport.Event) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    match ev {
+        .Head { id, head } if id == app_question_id(u) => {
+            end_app_question(mut u)
+            for h in head.headers {
+                if !std.text.eq_ignore_ascii_case(h.name, "location") { continue }
+                let .Some(version) = app_version_in(h.value) else { continue }
+                u.version = version.clone()
+                if !is_newer(version, u.current) {
+                    u.step = .UpToDate
+                    finish_update(mut u)
+                    return
+                }
+                if !u.auto_download {
+                    u.step = .Available
+                    finish_update(mut u)
+                    return
+                }
+                u.fetching_sums = true
+                u.step = .Downloading
+                fetch_update(mut u, now_ns, "${APP_BASE}v${u.version}/$APP_SUMS", APP_SUMS)
+                return
+            }
+            fail_update(mut u, "the server answered HTTP ${head.status}")
+        }
+        .Failed { id, error } if id == app_question_id(u) => {
+            u.answer_by_ns = .None
+            ask_app_again(mut u, now_ns, if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() })
+        }
+        _ => ()
+    }
+}
+
+priv fn fetch_update(mut u: Updater, now_ns: u64, url: str, name: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let job = download.Job { id: 1, url: url.clone(), dir: std.path.join(u.folder, WORK), name: .Some(name.clone()) }
+    let options = engine.SchedulerOptions { concurrency: engine.ConcurrencyOptions { min: 1, start: 2, max: FEW } }
+    let policy = engine.Scheduler.resume(move options, .None, engine.SpanSet.new())
+    let d = download.Download.new(move job, move policy, u.lane)
+    d.begin(now_ns)
+    u.downloads.clear()
+    u.downloads.push(move d)
+    after_app_download(mut u, now_ns)
+}
+
+priv fn after_app_download(mut u: Updater, now_ns: u64) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    if u.downloads.is_empty() { return }
+    let .Some(end) = u.downloads[0].ended() else { return }
+    u.downloads.clear()
+    match end {
+        .Complete { path } => {
+            if u.fetching_sums {
+                u.fetching_sums = false
+                read_app_sums(mut u, now_ns, path)
+            } else {
+                u.pending_path = path.clone()
+                u.step = .Verifying
+                u.chore = .Some(.Hash { path: path.clone() })
+                u.waits = true
+            }
+        }
+        .DiskFull => fail_update(mut u, "the disk is full")
+        .NeedsRefresh => fail_update(mut u, "the server refused the update download")
+        .Failed { reason } => fail_update(mut u, reason)
+        .Paused => fail_update(mut u, "stopped")
+    }
+}
+
+priv fn read_app_sums(mut u: Updater, now_ns: u64, path: str) needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+    let asset = app_asset(u.version)
+    let .Some(sum) = listed_sum(text, asset) else {
+        fail_update(mut u, "the list of checksums has no $asset")
+        return
+    }
+    u.sha256 = sum
+    u.step = .Downloading
+    fetch_update(mut u, now_ns, "${APP_BASE}v${u.version}/$asset", asset)
+}

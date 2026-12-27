@@ -356,7 +356,7 @@ pub fn Eclipse.turn_of(e: Eclipse, seconds: f64) -> f32 {
 }
 
 /// A wave between -1 and 1 that needs `seconds`. `shift` is a part of a turn.
-pub fn Eclipse.sway(e: Eclipse, seconds: f64, shift: f32) -> f32 { std.f32.sin((e.turn_of(seconds) + shift) * ui.motion.TAU) }
+pub fn Eclipse.sway(e: Eclipse, seconds: f64, shift: f32) -> f32 { std.f32.sin((e.turn_of(seconds) + shift) * motion.TAU) }
 
 /// Whether the picture changes by itself. Without that nothing draws, so the usual theme costs what it always did.
 pub fn Eclipse.needs_beat(e: Eclipse) -> bool {
@@ -512,7 +512,7 @@ priv fn Eclipse.grow(mut e: Eclipse) {
     let (x, y, h) = e.logo_at(e.seat)
     let step = std.num.clamp(std.num.min(e.w, e.h) * 0.072, 28.0, 120.0)
     // The logo of the header is in a corner, so its veins go right and down.
-    let (first, width): (f32, f32) = if e.seat == .Header { (-0.05, 1.72) } else { (0.0, ui.motion.TAU) }
+    let (first, width): (f32, f32) = if e.seat == .Header { (-0.05, 1.72) } else { (0.0, motion.TAU) }
     let roots: u64 = if e.seat == .Header { 8 } else { 11 }
     let tips: Vec<Tip> = Vec.with_capacity(MAX_VEINS)
     for i in 0..roots {
@@ -559,7 +559,7 @@ priv fn Eclipse.burst(mut e: Eclipse) {
     e.shock(x, y, all * 0.36, 1.0, 1.4)
     e.shards.clear()
     for i in 0..SHARDS {
-        let around = (i.to_f64().to_f32() + e.roll()) / SHARDS.to_f64().to_f32() * ui.motion.TAU
+        let around = (i.to_f64().to_f32() + e.roll()) / SHARDS.to_f64().to_f32() * motion.TAU
         let speed = e.between(150.0, 640.0)
         let (up, along) = std.f32.sin_cos(around)
         e.shards.push(Shard {
@@ -567,7 +567,7 @@ priv fn Eclipse.burst(mut e: Eclipse) {
             y: up * e.between(0.0, 9.0)
             vx: along * speed
             vy: up * speed - 90.0
-            turn: e.roll() * ui.motion.TAU
+            turn: e.roll() * motion.TAU
             spin: e.between(-16.0, 16.0)
             size: e.between(2.0, 7.0)
             heat: e.roll()
@@ -615,7 +615,7 @@ priv fn ease_out(t: f32) -> f32 {
 }
 
 /// How far the moon has turned around itself, in radians. It comes up with a swing.
-pub fn Eclipse.moon_turn(e: Eclipse) -> f32 { (e.turn_of(MOON_DAY_S) * ui.motion.TAU) - (1.0 - ease_out(e.moon)) * 1.3 }
+pub fn Eclipse.moon_turn(e: Eclipse) -> f32 { (e.turn_of(MOON_DAY_S) * motion.TAU) - (1.0 - ease_out(e.moon)) * 1.3 }
 
 /// How far the shadow of the eclipse has gone over the moon, from 0 to 1. Before it the moon is pale, after it red.
 pub fn Eclipse.eclipse(e: Eclipse) -> f32 { ease(part(e.moon, 0.42, 1.0)) }
@@ -891,7 +891,7 @@ priv fn Eclipse.land(mut e: Eclipse) {
     e.shock(x, y, 260.0, 1.4, 0.6)
     e.shock(x, y, 130.0, 1.0, 0.5)
     for i in 0..26 {
-        let (up, along) = std.f32.sin_cos((i.to_f64().to_f32() + e.roll()) / 26.0 * ui.motion.TAU)
+        let (up, along) = std.f32.sin_cos((i.to_f64().to_f32() + e.roll()) / 26.0 * motion.TAU)
         let speed = e.between(90.0, 330.0)
         let size = e.between(1.2, 3.0)
         let life = e.between(0.3, 0.7)
@@ -1070,7 +1070,7 @@ priv fn Eclipse.hatch(mut e: Eclipse, all: bool) {
     for i in 0..FAR_BATS + MID_BATS {
         if !all && !is_native(i) { continue }
         e.enter(i)
-        let around = (i.to_f64().to_f32() + e.roll()) / (FAR_BATS + MID_BATS).to_f64().to_f32() * ui.motion.TAU
+        let around = (i.to_f64().to_f32() + e.roll()) / (FAR_BATS + MID_BATS).to_f64().to_f32() * motion.TAU
         let (up, along) = std.f32.sin_cos(around)
         let push = if i < FAR_BATS { e.between(60.0, 130.0) } else { e.between(260.0, 520.0) }
         e.bats[i].x = mx + along * r * 0.3

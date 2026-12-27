@@ -54,9 +54,14 @@ Root: HKCU; Subkey: "Software\Mozilla\NativeMessagingHosts\{#Host}"; ValueType: 
 
 [Run]
 Filename: "{app}\blood-dm.exe"; Description: "{cm:LaunchProgram,blood-dm}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\blood-dm.exe"; Flags: postinstall nowait; Check: ShouldRestart
 Filename: "{#Guide}#browser-extension"; Description: "Show how to add the extension to your browser"; Flags: postinstall shellexec nowait skipifsilent
 
 [Code]
+function ShouldRestart: Boolean;
+begin
+  Result := ExpandConstant('{param:RESTARTAPP|0}') = '1';
+end;
 { Another copy of blood-dm can have registered itself after this one. }
 procedure RemoveHost(Browser, Manifest: String);
 var

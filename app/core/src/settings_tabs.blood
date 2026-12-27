@@ -82,6 +82,43 @@ priv fn general_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     group(p, mut v, "safety", "Safety", "", w)
     switch(p, mut v, "mark", here("Warn before opening files from the internet", "Note in each file where it is from"),
         here("Windows asks you first when you open a downloaded file that could harm your PC.", "The address goes into the attributes of the file. Nothing warns you."), switch_on(m, MARK_ROW), w, .Flip(MARK_ROW))
+    group(p, mut v, "updates", "Updates", "Updates blood-dm and its browser extension together.", w)
+    switch(p, mut v, "auto-update", "Check for updates automatically",
+        "Downloads and verifies new releases in the background.", switch_on(m, AUTO_UPDATE_ROW), w, .Flip(AUTO_UPDATE_ROW))
+    update_row(m, p, w, mut v)
+}
+
+priv fn update_row(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let u = m.snapshot.update
+    let detail = match u.step {
+        .Idle => "Installed version: blood-dm ${engine.VERSION}"
+        .Checking => "Checking GitHub Releases…"
+        .UpToDate => "blood-dm ${engine.VERSION} is up to date."
+        .Available => "blood-dm ${u.version} is available (includes browser extension)."
+        .Downloading => {
+            if u.size is .Some(total) && total > 0 {
+                "Downloading blood-dm ${u.version}… ${size_text(u.done)} / ${size_text(total)}"
+            } else {
+                "Downloading blood-dm ${u.version}…"
+            }
+        }
+        .Verifying => "Verifying SHA-256 checksum for blood-dm ${u.version}…"
+        .Ready => "blood-dm ${u.version} is verified and ready to install."
+        .Failed => if u.error.is_empty() { "Could not check for updates." } else { "Update failed: ${u.error}" }
+    }
+    let busy = u.step == .Checking || u.step == .Downloading || u.step == .Verifying
+    v.row("update-action", ui.Box { w: .Fixed { pt: w }, gap: 12.0, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        line(mut v, "status", detail, std.num.max(w - 190.0, 120.0), font(p, WORDS, 13.0), if u.step == .Failed { p.blood } else if u.step == .Ready { p.good } else { p.quiet })
+        v.space()
+        if u.step == .Ready {
+            button(p, mut v, "install-update", "Install & restart", .Primary, true, .InstallUpdate)
+        } else if u.step == .Available {
+            button(p, mut v, "download-update", "Download update", .Primary, true, .CheckUpdate { auto_download: true, manual: true })
+        } else {
+            let label = if busy { "Checking…" } else { "Check for updates" }
+            button(p, mut v, "check-update", label, .Plain, !busy, .CheckUpdate { auto_download: switch_on(m, AUTO_UPDATE_ROW), manual: true })
+        }
+    }
 }
 
 priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {

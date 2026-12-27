@@ -159,8 +159,14 @@ export function fakeBrowser() {
     },
     action: { setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text) },
     own: `chrome-extension://${OWN_ID}/`,
+    manifestVersion: "0.9.0",
+    reloads: 0,
     runtime: {
       getURL: (path) => browser.own + path,
+      getManifest: () => ({ version: browser.manifestVersion }),
+      reload: () => {
+        browser.reloads++;
+      },
       async sendNativeMessage(host, message) {
         browser.nativeCalls.push({ host, ...message });
         return browser.native(message);
@@ -280,7 +286,13 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
       return answer(401);
     }
     const id = Number(request.url.split("/")[3]);
-    if (request.url === "/v1/ping") return answer(200, { app: "blood-dm" });
+    if (request.url === "/v1/ping") {
+      const headers = { "Content-Type": "application/json" };
+      if (app.version) headers["X-Blood-DM-Version"] = app.version;
+      response.writeHead(200, headers);
+      response.end(JSON.stringify({ app: "blood-dm" }));
+      return;
+    }
     if (request.url === "/v1/refreshes") return answer(200, app.refreshes);
     if (request.url.startsWith("/v1/refreshes/")) {
       app.refreshed.push({ id, ...JSON.parse(body) });

@@ -25,7 +25,7 @@ test_targets() {
 
 tools() {
   sh tools/linux/setup.sh || return 1
-  if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -q "^blood $BLOOD_VERSION "; then
+  if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -qE "^blood $BLOOD_VERSION($| )"; then
     local dir
     dir="$(mktemp -d)"
     curl -fsSL --retry 5 -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&

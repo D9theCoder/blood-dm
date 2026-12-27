@@ -9,7 +9,7 @@ priv fn dialog(p: Palette, mut v: ui.View<Msg>, title: str, body: (mut ui.View<M
         overlay: true
         bg: .Some(ui.Color.srgb(0, 0, 0, 0.6))
         fade_enter: true
-        transition: .Curve(ui.motion.LEAD.enter)
+        transition: .Curve(motion.LEAD.enter)
     })
     v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>

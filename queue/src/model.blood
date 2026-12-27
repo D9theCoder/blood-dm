@@ -64,6 +64,7 @@ pub struct Snapshot {
     /// For the newest question only.
     pub answer: Option<Answer> = .None
     pub tools: Tools = Tools {}
+    pub update: kit.UpdateStatus = kit.UpdateStatus {}
 }
 
 /// The programs for videos: whether they are there, and how far their installation is.
@@ -80,13 +81,14 @@ pub struct Tools {
 
 /// Takes over what `Queue.running` shows. Returns whether a download got another name.
 pub fn Snapshot.update(mut s: Snapshot, move part: Snapshot) -> bool {
-    let Snapshot { items, bps, limit_bps, limiter, on_battery, answer, tools } = move part
+    let Snapshot { items, bps, limit_bps, limiter, on_battery, answer, tools, update } = move part
     s.bps = bps
     s.limit_bps = limit_bps
     s.limiter = limiter
     s.on_battery = on_battery
     s.answer = move answer
     s.tools = move tools
+    s.update = move update
     let renamed = false
     for item in move items {
         let at = s.items.find_index({ old => old.id == item.id }) ?? continue
@@ -117,6 +119,8 @@ pub enum Order {
     ForgetQuestion
     /// Installs the programs for videos that are missing. With both there, it updates them. See `Snapshot.tools`.
     InstallTools
+    /// Checks GitHub Releases for a newer blood-dm version (and optionally downloads & verifies it). See `Snapshot.update`.
+    CheckUpdate { auto_download: bool, manual: bool }
     Pause { id: i64 }
     Resume { id: i64 }
     /// Pauses everything that runs or waits.

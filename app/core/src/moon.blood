@@ -80,7 +80,7 @@ pub fn Relief.work(mut r: Relief) {
     r.step += 1
 }
 
-priv fn row_angle(row: u64) -> f32 { (num(row) + 0.5) / num(LAND_H) * ui.motion.TAU * 0.5 - ui.motion.TAU * 0.25 }
+priv fn row_angle(row: u64) -> f32 { (num(row) + 0.5) / num(LAND_H) * motion.TAU * 0.5 - motion.TAU * 0.25 }
 
 /// The numbers around a point, smooth between whole ones, from 0 to 1.
 priv fn haze(x: f32, y: f32, z: f32) -> f32 {
@@ -99,7 +99,7 @@ priv fn haze(x: f32, y: f32, z: f32) -> f32 {
 priv fn Relief.raise(mut r: Relief, row: u64) {
     let (y, flat) = std.f32.sin_cos(row_angle(row))
     for col in 0..LAND_W {
-        let (s, c) = std.f32.sin_cos(num(col) / num(LAND_W) * ui.motion.TAU)
+        let (s, c) = std.f32.sin_cos(num(col) / num(LAND_W) * motion.TAU)
         let (x, z) = (flat * s, flat * c)
         let land: f32 = 0.0
         for (often, high) in [(3.0f32, 0.022f32), (6.3, 0.014), (13.0, 0.0095), (27.0, 0.0055)] {
@@ -123,7 +123,7 @@ priv fn crater_at(i: u64) -> (f32, f32, f32) {
         5 => (0.62, 3.4, 0.18)
         _ => {
             let size = grain(i * 7 + 303)
-            (std.f32.asin((grain(i * 7 + 301) - 0.5) * 1.94), grain(i * 7 + 302) * ui.motion.TAU, 0.024 + 0.105 * size * size * std.f32.sqrt(size))
+            (std.f32.asin((grain(i * 7 + 301) - 0.5) * 1.94), grain(i * 7 + 302) * motion.TAU, 0.024 + 0.105 * size * size * std.f32.sqrt(size))
         }
     }
 }
@@ -143,11 +143,11 @@ priv fn Relief.dig(mut r: Relief, i: u64) {
     for row in first..last + 1 {
         let (y, wide) = std.f32.sin_cos(row_angle(row))
         // Near the poles a circle covers many more columns.
-        let half = if wide > 0.02 { std.num.min((reach / wide * 1.25 / ui.motion.TAU * num(LAND_W)).to_u64() + 2, LAND_W / 2) } else { LAND_W / 2 }
-        let mid = (lon / ui.motion.TAU * num(LAND_W)).to_u64()
+        let half = if wide > 0.02 { std.num.min((reach / wide * 1.25 / motion.TAU * num(LAND_W)).to_u64() + 2, LAND_W / 2) } else { LAND_W / 2 }
+        let mid = (lon / motion.TAU * num(LAND_W)).to_u64()
         for k in 0..half * 2 {
             let col = (mid + LAND_W + k - half) % LAND_W
-            let (ls, lc) = std.f32.sin_cos(num(col) / num(LAND_W) * ui.motion.TAU)
+            let (ls, lc) = std.f32.sin_cos(num(col) / num(LAND_W) * motion.TAU)
             let (x, z) = (wide * ls, wide * lc)
             let far = std.f32.acos(std.num.clamp(x * cx + y * cy + z * cz, -1.0, 1.0)) / size
             // The rim of a large crater is not a perfect circle.
@@ -171,13 +171,13 @@ priv fn Relief.dig(mut r: Relief, i: u64) {
 }
 
 priv fn row_of(lat: f32) -> u64 {
-    std.num.min((std.num.max((lat / ui.motion.TAU + 0.25) * 2.0 * num(LAND_H), 0.0)).to_u64(), LAND_H - 1)
+    std.num.min((std.num.max((lat / motion.TAU + 0.25) * 2.0 * num(LAND_H), 0.0)).to_u64(), LAND_H - 1)
 }
 
 /// The light needs only how steep the ground is.
 priv fn Relief.lean(mut r: Relief, row: u64) {
     let (up, down) = (row.saturating_sub(1), std.num.min(row + 1, LAND_H - 1))
-    let step = ui.motion.TAU / num(LAND_W)
+    let step = motion.TAU / num(LAND_W)
     for col in 0..LAND_W {
         let at = row * LAND_W
         r.east[at + col] = (r.land[at + (col + 1) % LAND_W] - r.land[at + (col + LAND_W - 1) % LAND_W]) / (2.0 * step)
@@ -352,8 +352,8 @@ priv fn Halftone.light(mut h: Halftone) {
         let steep = 1.15 * (0.35 + 0.65 * ui.clamp01(day * 1.5)) * lit
         let edge = 1.0 - z
         h.facets[row * wide + col] = Facet {
-            row: (std.num.clamp(((lat / ui.motion.TAU + 0.25) * 2.0 * num(LAND_H)).to_u64(), 1, LAND_H - 2) * LAND_W).to_u32()
-            turn: (lon / ui.motion.TAU + 1.0) * num(LAND_W)
+            row: (std.num.clamp(((lat / motion.TAU + 0.25) * 2.0 * num(LAND_H)).to_u64(), 1, LAND_H - 2) * LAND_W).to_u32()
+            turn: (lon / motion.TAU + 1.0) * num(LAND_W)
             flat: 0.66 * sun * (1.15 - 0.15 * sun) * lit
             east: -east * steep
             north: -north * steep
@@ -374,7 +374,7 @@ priv fn Halftone.scan(mut h: Halftone, map: Relief, row: u64) {
     let first = std.f32.ceil(std.num.max(num(h.next_half) - reach - 0.5, 0.0)).to_u64()
     let last = std.num.min(wide - first, wide)
     if last <= first { return }
-    let turn = h.next_spin / ui.motion.TAU
+    let turn = h.next_spin / motion.TAU
     let shift = (turn - std.f32.floor(turn)) * num(LAND_W)
     let price: [f32; 7] = [0.0; 7]
     for i in 1..SHADES { price[i] = SHADE_COST[i] * h.thrift }

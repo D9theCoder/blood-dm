@@ -1,0 +1,116 @@
+namespace kit
+
+priv const UPDATE_DIR: str = "/data/updates"
+priv const UPDATE_SUM: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn serve_app_release(version: str) needs { transport.scripted.Script } {
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: APP_LATEST
+        status: 302
+        headers: [engine.Header { name: "Location", value: "https://github.com/D9theCoder/blood-dm/releases/tag/v$version" }]
+    })
+}
+
+priv fn drive_updater(mut u: Updater, hash: Result<str, str>) -> UpdateStatus
+    needs { transport.Transport, disk.Disk, std.sys.Fs } {
+    let batch = transport.Batch {}
+    transport.Transport.poll(0, mut batch)
+    u.begin(batch.now_ns)
+    for _ in 0..5000 {
+        if u.ended() { break }
+        if u.chore() is .Some(_) {
+            u.chore_done(batch.now_ns, hash)
+            continue
+        }
+        let wait_ns = (u.deadline_ns() ?? std.u64.MAX).saturating_sub(batch.now_ns)
+        transport.Transport.poll(std.num.min(wait_ns / 1_000_000 + 1, 100), mut batch)
+        for ev in batch.events { u.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        u.on_time(batch.now_ns)
+    }
+    u.status()
+}
+
+test "semver parsing and comparison" {
+    assert parse_semver("0.9.0") == .Some((0, 9, 0))
+    assert parse_semver("v0.10.2") == .Some((0, 10, 2))
+    assert parse_semver("0.9") == .None
+    assert parse_semver("0.9.0-beta.1") == .None
+    assert parse_semver("not-a-version") == .None
+
+    assert is_newer("0.10.0", "0.9.0")
+    assert is_newer("0.9.1", "0.9.0")
+    assert is_newer("1.0.0", "0.99.99")
+    assert !is_newer("0.9.0", "0.9.0")
+    assert !is_newer("0.8.9", "0.9.0")
+    assert !is_newer("bad", "0.9.0")
+
+    assert app_version_in("https://github.com/D9theCoder/blood-dm/releases/tag/v0.10.0") == .Some("0.10.0")
+    assert app_version_in("https://github.com/D9theCoder/blood-dm/releases/tag/0.10.1") == .Some("0.10.1")
+    assert app_version_in("https://github.com/D9theCoder/blood-dm/releases/tag/v0.10.0-rc1") == .None
+    assert app_version_in("https://github.com/D9theCoder/blood-dm/releases") == .None
+}
+
+test "updater reports up to date when latest matches current" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_app_release("0.9.0")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: true, manual: true })
+        let st = drive_updater(mut u, .Ok(""))
+        assert st.step == .UpToDate
+        assert st.version == "0.9.0"
+        assert st.manual
+        assert st.error == ""
+    }
+}
+
+test "updater reports available without downloading when auto_download is off" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_app_release("0.10.0")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: false, manual: true })
+        let st = drive_updater(mut u, .Ok(""))
+        assert st.step == .Available
+        assert st.version == "0.10.0"
+        assert st.installer == ""
+    }
+}
+
+test "updater downloads and verifies checksum against SHA256SUMS.txt" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let asset = app_asset("0.10.0")
+        serve_app_release("0.10.0")
+        serve("${APP_BASE}v0.10.0/$APP_SUMS", "$UPDATE_SUM  $asset\n")
+        serve("${APP_BASE}v0.10.0/$asset", "installer-payload")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: true, manual: false })
+        let st = drive_updater(mut u, .Ok(UPDATE_SUM))
+        assert st.step == .Ready
+        assert st.version == "0.10.0"
+        assert st.installer != ""
+        assert there(st.installer)
+    }
+}
+
+test "updater rejects tampered checksum and leaves no installer" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        let asset = app_asset("0.10.0")
+        let bad = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        serve_app_release("0.10.0")
+        serve("${APP_BASE}v0.10.0/$APP_SUMS", "$UPDATE_SUM  $asset\n")
+        serve("${APP_BASE}v0.10.0/$asset", "tampered")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: true, manual: true })
+        let st = drive_updater(mut u, .Ok(bad))
+        assert st.step == .Failed
+        assert st.installer == ""
+        assert st.error.contains("checksum")
+        assert !there("$UPDATE_DIR/$asset")
+    }
+}
+
+test "updater fails closed when asset is missing from SHA256SUMS.txt" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        serve_app_release("0.10.0")
+        serve("${APP_BASE}v0.10.0/$APP_SUMS", "$UPDATE_SUM  unrelated-file.zip\n")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: true, manual: true })
+        let st = drive_updater(mut u, .Ok(UPDATE_SUM))
+        assert st.step == .Failed
+        assert st.error.contains("checksums")
+    }
+}

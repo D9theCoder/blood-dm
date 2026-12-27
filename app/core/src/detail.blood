@@ -124,7 +124,7 @@ const RIGHT_SHARED: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
 
 priv fn speed_graph(p: Palette, mut v: ui.View<Msg>, s: Speeds, w: f32, h: f32) {
     // The top eases, so the whole line does not jump when a new peak comes.
-    let top = v.spring("top", graph_top(s.peak()), ui.motion.SETTLE)
+    let top = v.spring("top", graph_top(s.peak()), motion.SETTLE)
     let ground = v.style(ui.Style { bg: .Some(p.ground), radius: p.round(4.0), clip_children: true })
     v.stack("graph", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: ground }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h / 2.0, w, 1.0), fill: p.raised })

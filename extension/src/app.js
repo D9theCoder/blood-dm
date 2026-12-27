@@ -18,6 +18,23 @@ export class AppError extends Error {
 }
 
 const REASONS = { 400: "bad_address", 404: "unknown", 409: "gone", 503: "busy" };
+const RELOADED_VERSION = "reloadedForVersion";
+
+export function isNewerVersion(latest, current) {
+  const a = parseSemver(latest);
+  const b = parseSemver(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
+function parseSemver(text) {
+  if (typeof text !== "string") return null;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(text.trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
 
 export class App {
   #browser;
@@ -31,11 +48,26 @@ export class App {
 
   async state() {
     try {
-      const { app } = await this.#call("GET", "/v1/ping");
-      return app === "blood-dm" ? "ready" : "closed";
+      const { body, headers } = await this.#callWithHeaders("GET", "/v1/ping");
+      if (body?.app === "blood-dm") {
+        await this.#maybeReload(headers?.get?.("x-blood-dm-version") ?? body.version);
+        return "ready";
+      }
+      return "closed";
     } catch (error) {
       return error.reason === "not_installed" ? "not_installed" : "closed";
     }
+  }
+
+  /** Reloads the unpacked extension once when the desktop app has been updated to a newer version on disk. */
+  async #maybeReload(appVersion) {
+    await this.ready;
+    const mine = this.#browser.runtime.getManifest?.()?.version;
+    if (!isNewerVersion(appVersion, mine)) return;
+    const { [RELOADED_VERSION]: seen } = await this.#browser.storage.session.get(RELOADED_VERSION);
+    if (seen === appVersion) return;
+    await this.#browser.storage.session.set({ [RELOADED_VERSION]: appVersion });
+    this.#browser.runtime.reload?.();
   }
 
   /** For questions that nobody clicked for: whether the app runs, without asking for a closed one again and again. */
@@ -112,7 +144,11 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
-  async #call(method, path, { body, bytes, start = false, quiet = false } = {}) {
+  async #call(method, path, options = {}) {
+    return (await this.#callWithHeaders(method, path, options)).body;
+  }
+
+  async #callWithHeaders(method, path, { body, bytes, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");
     for (let again = true; ; again = false) {
@@ -120,10 +156,11 @@ export class App {
       const response = await this.#send(connection, method, path, bytes ?? text);
       if (response && response.status !== 401 && response.status !== 403) {
         if (!response.ok) throw new AppError(REASONS[response.status] ?? "failed");
-        if (response.status === 204) return null;
-        return response.json().catch(() => {
+        if (response.status === 204) return { body: null, headers: response.headers };
+        const parsed = await response.json().catch(() => {
           throw new AppError("failed");
         });
+        return { body: parsed, headers: response.headers };
       }
       await this.#forget(connection);
       if (!again) throw new AppError("failed");

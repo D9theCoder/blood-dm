@@ -50,7 +50,7 @@ priv fn port_close_file(move f: PortFile) needs { std.sys.Fs } {
 priv fn port_error(kind: std.sys.IoKind, path: str) -> Error {
     match kind {
         .NotFound => Error.NotFound { path: path.clone() }
-        .Denied => Error.Denied { path: path.clone() }
+        .Denied | .NotPermitted => Error.Denied { path: path.clone() }
         .Other { code } if code == std.os.ENOSPC => Error.Full
         .Other { code } if code == std.os.EFBIG => Error.TooLarge
         _ => Error.Io { detail: "$path: ${kind.message()}" }

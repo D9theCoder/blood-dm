@@ -29,7 +29,7 @@ priv fn checker(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, dot: f32, 
 
 /// The marker under the chosen tab: a red line with a wet edge. It glides to the next tab and leaves dots behind.
 priv fn tab_marker(m: Model, x: f32, w: f32, mut v: ui.View<Msg>) {
-    let (at_x, at_w) = (v.spring("mark-x", x, ui.motion.GLIDE), v.spring("mark-w", w, ui.motion.GLIDE))
+    let (at_x, at_w) = (v.spring("mark-x", x, motion.GLIDE), v.spring("mark-w", w, motion.GLIDE))
     let y = TABS_H - 3.0
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at_x, y, at_w, 3.0), fill: dye(INK_BLOOD, 1.0) })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at_x, y, at_w, 1.0), fill: dye(INK_WET, 1.0) })
@@ -316,12 +316,12 @@ priv fn charm(m: Model, mut v: ui.View<Msg>) {
         v.end_memo(move group)
     }
     v.canvas("sight", size) { mut c, _ =>
-        let turn = m.eclipse.turn_of(120.0) * ui.motion.TAU
+        let turn = m.eclipse.turn_of(120.0) * motion.TAU
         let ink = dye(0xC22238, 0.85)
         circle_of(mut c, x, y, CHARM_R + 9.0, 1.0, 0.0, 0.0, ink.with_alpha(0.35))
         circle_of(mut c, x, y, CHARM_R + 12.0, 4.0, turn, 72.0, ink.with_alpha(0.55))
         for i in 0..4 {
-            let (s, k) = std.f32.sin_cos(num(i) * ui.motion.TAU / 4.0)
+            let (s, k) = std.f32.sin_cos(num(i) * motion.TAU / 4.0)
             let near = CHARM_R - 5.0
             hair(mut c, x + k * near, y + s * near, x + k * (CHARM_R + 19.0), y + s * (CHARM_R + 19.0), 1.0, ink)
         }

@@ -244,7 +244,7 @@ priv struct SrvCreated {
 
 priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, std.sys.Net } {
     if c.route is .Ping {
-        srv_answer(mut c, 200, "", "{\"app\":\"blood-dm\"}", now)
+        srv_answer(mut c, 200, "X-Blood-DM-Version: ${engine.VERSION}\r\n", "{\"app\":\"blood-dm\"}", now)
         return
     }
     if c.route is .List {

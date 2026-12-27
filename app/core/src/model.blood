@@ -62,6 +62,8 @@ pub enum Ask {
     WriteClipboard { text: str }
     /// Turns the start with Windows on or off.
     StartWithWindows { on: bool }
+    /// Launches the verified installer or update archive and quits blood-dm.
+    InstallUpdate { path: str }
     /// Brings the prompt in front again.
     RaisePrompt
 }
@@ -122,7 +124,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 22
+pub const SETTINGS: u64 = 23
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -141,8 +143,10 @@ pub const NOTIFY_ROW: u64 = 19
 pub const LIMITER_ROW: u64 = 20
 /// Whether the user is asked before a download of the browser starts. The extension does not know this one.
 pub const CONFIRM_ROW: u64 = 21
+/// Whether blood-dm checks for and downloads updates automatically.
+pub const AUTO_UPDATE_ROW: u64 = 22
 /// These rows came after the theme, so their texts are behind its two.
-pub const LATE_ROWS: [u64; 4] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW]
+pub const LATE_ROWS: [u64; 5] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW]
 /// Links that may wait for the add dialog.
 const MOST_OFFERED: u64 = 64
 
@@ -169,6 +173,7 @@ pub fn setting_key(row: u64) -> str {
         19 => "notify_on_complete"
         20 => "speed_limiter_on"
         21 => "confirm_browser"
+        22 => "auto_update"
         _ => ""
     }
 }
@@ -179,7 +184,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on"]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on"]
 }
 
 pub struct Model {
@@ -351,6 +356,8 @@ pub enum Msg {
     /// Goes on with one of the files that the page links to.
     FollowLink(u64)
     InstallTools
+    CheckUpdate { auto_download: bool, manual: bool }
+    InstallUpdate
     CloseDialog
     /// Escape, Cancel or the cross of the prompt.
     ClosePrompt
@@ -535,7 +542,7 @@ priv fn whole(text: str) -> Option<u64> {
 pub const HEADERS_ROW: u64 = 5
 
 priv fn is_switch(row: u64) -> bool {
-    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW
+    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW || row == AUTO_UPDATE_ROW
 }
 
 /// Whether a switch is on, as the queue reads the stored text.
@@ -967,6 +974,18 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .OpenOffer => if adding(m) && can_open_offer(m) { m.asks.push(.OpenPage { url: m.add_url.trim() }) }
         .FollowLink(at) => follow_link(mut m, at)
         .InstallTools => if !m.snapshot.tools.work.running { orders.push(.InstallTools) }
+        .CheckUpdate { auto_download, manual } => {
+            let s = m.snapshot.update.step
+            if s != .Checking && s != .Downloading && s != .Verifying {
+                orders.push(.CheckUpdate { auto_download, manual })
+            }
+        }
+        .InstallUpdate => {
+            let u = m.snapshot.update
+            if u.step == .Ready && !u.installer.is_empty() {
+                m.asks.push(.InstallUpdate { path: u.installer.clone() })
+            }
+        }
         .CloseDialog => m.dialog = .None
         .ClosePrompt => if m.prompt is .Intercept { .. } { decide(mut m, .Cancel) } else { m.prompt = .None }
         .PromptActive(active) => m.prompt_active = active

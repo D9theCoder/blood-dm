@@ -2,6 +2,10 @@ namespace app.core
 
 const TITLE: str = "blood-dm"
 const TICK_MS: i64 = 250
+/// First background update check runs 5 seconds after startup (20 ticks of 250ms).
+const FIRST_UPDATE_TICK: u64 = 20
+/// Subsequent background update checks run every 6 hours.
+const UPDATE_EVERY_TICKS: u64 = 86_400
 /// How high the window of a prompt starts, unseen, until its content has a size.
 const POPUP_H: f32 = 400.0
 
@@ -49,6 +53,7 @@ priv struct Desktop {
     /// For the clipboard.
     copies: Option<str> = .None
     wants_startup: Option<bool> = .None
+    wants_update: Option<str> = .None
     /// Only the icon near the clock is there.
     hidden: bool = false
     /// The window goes away for so many turns and comes back in front. See `reveal`.
@@ -61,6 +66,10 @@ priv struct Desktop {
     popup: Popup = Popup {}
     /// A link started the app, so its window stays away while the icon near the clock can bring it back.
     by_link: bool = false
+    /// Settings have been loaded from the store, so we know whether auto-update is enabled.
+    settings_loaded: bool = false
+    /// Tick when the next background update check should fire.
+    next_update_tick: u64 = FIRST_UPDATE_TICK
 }
 
 @derive(Eq, Show)
@@ -135,6 +144,10 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
             d.wants_startup = .Some(on)
             true
         }
+        .InstallUpdate { path } => {
+            d.wants_update = .Some(path.clone())
+            true
+        }
         .RaisePrompt => {
             d.popup.raise = true
             true
@@ -143,6 +156,17 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
     if taken { return }
     if ask is .ChooseFolder { .. } { d.model.picking = .None }
     tell_user(mut d.model, busy_words())
+}
+
+priv fn launch_update(mut d: Desktop, path: str) needs { system.Launcher } {
+    if path.is_empty() { return }
+    let started = if std.os.target() is .Windows {
+        system.Launcher.start(path, ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPP=1"])
+    } else {
+        let script = "sleep 2; tmp=$$(mktemp -d) && tar -xzf \"$$1\" -C \"$$tmp\" && \"$$tmp\"/*/install.sh && rm -rf \"$$tmp\" && exec \"$$HOME/.local/lib/blood-dm/blood-dm\""
+        system.Launcher.start("/bin/sh", ["-c", script, "blood-dm-update", path.clone()])
+    }
+    if started { d.quits = true } else { tell_user(mut d.model, "Could not start the update installer.") }
 }
 
 priv fn busy_words() -> str { here("Windows is still busy. Try again in a moment.", "Your desktop is still busy. Try again in a moment.") }
@@ -270,6 +294,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     for name in kept { d.model.kept.push(name.clone()) }
     if settings is .Some(values) {
         on(mut d.model, .Stored(values.clone()), mut d.orders)
+        d.settings_loaded = true
         changed = true
     }
     if browser is .Some(shared) {
@@ -287,10 +312,16 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     }
     if move running is .Some(part) {
         let old = d.model.snapshot
-        if !part.items.is_empty() || part.answer != old.answer || part.tools != old.tools || part.limit_bps != old.limit_bps || part.limiter != old.limiter || part.on_battery != old.on_battery {
+        if !part.items.is_empty() || part.answer != old.answer || part.tools != old.tools || part.update != old.update || part.limit_bps != old.limit_bps || part.limiter != old.limiter || part.on_battery != old.on_battery {
             changed = true
         }
         on(mut d.model, .Moved(part), mut d.orders)
+    }
+    if d.auto_close == 0 && d.settings_loaded && d.ticks >= d.next_update_tick {
+        d.next_update_tick = d.ticks + UPDATE_EVERY_TICKS
+        if switch_on(d.model, AUTO_UPDATE_ROW) {
+            on(mut d.model, .CheckUpdate { auto_download: true, manual: false }, mut d.orders)
+        }
     }
     on(mut d.model, .Tick, mut d.orders)
     if d.model.dialog != dialog { d.refocus = true }
@@ -302,7 +333,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 /// Shows the window until the user closes it. Returns the runner's status: `0` after a clean
 /// close, `2` when no window opened. `asked_to_end` says each turn whether the system wants the program to end.
 pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags, asked_to_end: () -> bool) -> u8
-    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
+    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Launcher, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray || !flags.link.is_empty(), by_link: !flags.link.is_empty() && !flags.tray }
     desktop.model.startup = system.Startup.is_on()
     desktop.model.still = system.Look.reduced_motion()
@@ -395,6 +426,10 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         let was_hidden = desktop.hidden
         tray_turn(mut desktop, false)
         if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(.Main) }
+        if std.mem.replace(mut desktop.wants_update, .None) is .Some(path) {
+            launch_update(mut desktop, path)
+            r.invalidate(.Main)
+        }
         send_orders(mut desktop, mail, bells)
         if asked_to_end() || desktop.quits { break }
         drawn = desktop.refocus

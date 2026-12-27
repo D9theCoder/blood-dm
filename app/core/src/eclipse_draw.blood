@@ -108,7 +108,7 @@ priv fn cracks(s: Spot, q: Pose, r: f32, mid: f32, half: f32, mut v: ui.View<Msg
     let hot = dye(WHITE_HOT, 1.0)
     let glow = dye(INK_LIT, 0.55)
     for i in 0..6 {
-        let aim = (num(i) + 0.5 * grain(i + 5100)) / 6.0 * ui.motion.TAU
+        let aim = (num(i) + 0.5 * grain(i + 5100)) / 6.0 * motion.TAU
         let from = (std.f32.cos(aim) * r * 0.12, mid + std.f32.sin(aim) * r * 0.12)
         let pieces: u64 = 4
         for k in 0..pieces {
@@ -179,7 +179,7 @@ priv fn soft_spot(mut v: ui.View<Msg>, at_x: f32, at_y: f32, rx: f32, ry: f32, s
     let (x, y) = (at_x + NUDGE_X, at_y + NUDGE_Y)
     let last = (x + rx, y)
     for i in 1..=sides {
-        let (up, along) = std.f32.sin_cos(num(i) / num(sides) * ui.motion.TAU)
+        let (up, along) = std.f32.sin_cos(num(i) / num(sides) * motion.TAU)
         let next = (x + along * rx, y + up * ry)
         v.tri(ui.engine.tri_inst(last.0, last.1, next.0, next.1, x, y, edge, edge, core, 1.0, ui.engine.NO_CLIP, ANY_SHARED))
         last = next
@@ -218,10 +218,10 @@ priv fn dotted(mut c: ui.canvas.Ctx, ax: f32, y: f32, bx: f32, wide: f32, ink: u
 
 /// A whole circle, with `marks` short lines across it when there are any.
 priv fn circle_of(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, wide: f32, turn: f32, marks: f32, ink: ui.Color) {
-    let round = ui.motion.TAU * r
+    let round = motion.TAU * r
     let period = if marks > 0.0 { round / marks } else { 0.0 }
     let duty = if marks > 0.0 { ui.clamp01(1.1 / std.num.max(period, 1.2)) } else { 1.0 }
-    c.arc(at(x, y), r, turn, turn + ui.motion.TAU, ui.canvas.StrokeStyle { width: wide, ink, dash_period: period, dash_duty: duty, caps: ui.CAP_DASH })
+    c.arc(at(x, y), r, turn, turn + motion.TAU, ui.canvas.StrokeStyle { width: wide, ink, dash_period: period, dash_duty: duty, caps: ui.CAP_DASH })
 }
 
 /// Between two points of the screen's raster, so that a hairline is one row of pixels.
@@ -296,7 +296,7 @@ priv fn haze_ring(m: Model, mut v: ui.View<Msg>) {
     for (from, to, a0, a1) in [(0.96f32, 1.34f32, 0.34f32, 0.11f32), (1.34, 2.5, 0.11, 0.0)] {
         let (ls, lc): (f32, f32) = (0.0, 1.0)
         for i in 1..=sides {
-            let (s, c) = std.f32.sin_cos(num(i) / num(sides) * ui.motion.TAU)
+            let (s, c) = std.f32.sin_cos(num(i) / num(sides) * motion.TAU)
             let (la, na) = (much * (0.62 - 0.38 * (lc * 0.9 + ls * 0.43)), much * (0.62 - 0.38 * (c * 0.9 + s * 0.43)))
             panel_of(mut v, (x + lc * r * from, y + ls * r * from), (x + c * r * from, y + s * r * from), (x + lc * r * to, y + ls * r * to), (x + c * r * to, y + s * r * to),
                 ink.with_alpha(ui.clamp01(a0 * la)), ink.with_alpha(ui.clamp01(a0 * na)), ink.with_alpha(ui.clamp01(a1 * la)), ink.with_alpha(ui.clamp01(a1 * na)))
@@ -439,12 +439,12 @@ priv fn reticle(m: Model, mut c: ui.canvas.Ctx) {
     circle_of(mut c, x, y, out, 1.3, 0.0, 0.0, ink)
     let turn = (1.0 - come) * 1.6
     for i in 0..4 {
-        let (s, k) = std.f32.sin_cos(turn + num(i) * ui.motion.TAU / 4.0)
+        let (s, k) = std.f32.sin_cos(turn + num(i) * motion.TAU / 4.0)
         hair(mut c, x + k * (out - 6.0), y + s * (out - 6.0), x + k * (out + 9.0), y + s * (out + 9.0), 3.6, dark)
         hair(mut c, x + k * (out - 5.0), y + s * (out - 5.0), x + k * (out + 8.0), y + s * (out + 8.0), 1.3, ink)
     }
     hair(mut c, x - 1.5, y, x + 1.5, y, 3.0, ink)
-    circle_of(mut c, x, y, out + 13.0 + breath * 2.0, 4.0, m.eclipse.turn_of(70.0) * ui.motion.TAU, 40.0, ink.with_alpha(ink.a * 0.4))
+    circle_of(mut c, x, y, out + 13.0 + breath * 2.0, 4.0, m.eclipse.turn_of(70.0) * motion.TAU, 40.0, ink.with_alpha(ink.a * 0.4))
     // The line of a note at the edge of a map.
     let (lx, ly) = (x - out * 0.72, y + out * 0.72)
     hair(mut c, lx, ly, lx - 26.0 * come, ly + 26.0 * come, 1.0, ink.with_alpha(ink.a * 0.75))
@@ -519,8 +519,8 @@ priv fn Body.of(m: Model, b: Bat) -> Body {
     // Fast down and slow up, and now and then it only glides.
     let glide = if still { 1.0 } else { ease(part(m.eclipse.sway(4.3, own * 5.0), 0.45, 0.8)) }
     let flap = if still { 0.08 } else if b.flap < 0.4 { b.flap / 0.4 * 0.5 } else { 0.5 + (b.flap - 0.4) / 0.6 * 0.5 }
-    let (lift, _) = std.f32.sin_cos((flap + 0.25) * ui.motion.TAU)
-    let (lag, _) = std.f32.sin_cos((flap + 0.12) * ui.motion.TAU)
+    let (lift, _) = std.f32.sin_cos((flap + 0.25) * motion.TAU)
+    let (lag, _) = std.f32.sin_cos((flap + 0.12) * motion.TAU)
     Body {
         x: b.x
         y: b.y - lift * b.bob * 0.3 * (1.0 - glide) + (if still { 0.0 } else { b.bob * m.eclipse.sway(2.3, own) })
@@ -655,7 +655,7 @@ priv fn quiet_ritual(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
     edges(w, h, m.eclipse.hold * 0.6, mut v)
     v.canvas("ring", ui.Size { w, h }) { mut c, _ =>
         circle_of(mut c, x, y, size * 0.82, 1.0, 0.0, 0.0, dye(INK_DEEP, 0.9))
-        c.arc(at(x, y), size * 0.82, ui.motion.TAU * -0.25, ui.motion.TAU * (m.eclipse.hold - 0.25), pen(1.6, dye(INK_BLOOD, 1.0)))
+        c.arc(at(x, y), size * 0.82, motion.TAU * -0.25, motion.TAU * (m.eclipse.hold - 0.25), pen(1.6, dye(INK_BLOOD, 1.0)))
     }
     v.stack("altar", ui.Box { w: .Fill, h: .Fill }) { mut v => held(m, mut v) }
 }
@@ -720,13 +720,13 @@ priv fn circle(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     let (x, y, size) = m.eclipse.logo_at(m.eclipse.seat)
     let come = ease(part(hold, 0.01, 0.10))
     let r = size * (0.80 + 0.04 * beat * hold)
-    let spin = m.eclipse.turn_of(14.0) * ui.motion.TAU
-    let start = ui.motion.TAU * -0.25
+    let spin = m.eclipse.turn_of(14.0) * motion.TAU
+    let start = motion.TAU * -0.25
     circle_of(mut c, x, y, r, 1.0, 0.0, 0.0, dye(INK_DEEP, 0.9 * come))
     circle_of(mut c, x, y, r + size * 0.13, size * 0.10, spin, 72.0, dye(INK_RUST, 0.55 * come))
-    c.arc(at(x, y), r, start, start + ui.motion.TAU * hold, pen(1.5 + 0.6 * beat, dye(INK_BLOOD, come)))
-    let head = start + ui.motion.TAU * hold
-    c.arc(at(x, y), r, head - std.num.min(0.5, ui.motion.TAU * hold), head, ui.canvas.StrokeStyle { width: 1.8, ink: dye(INK_WET, come), tail_feather_px: r * 0.5 })
+    c.arc(at(x, y), r, start, start + motion.TAU * hold, pen(1.5 + 0.6 * beat, dye(INK_BLOOD, come)))
+    let head = start + motion.TAU * hold
+    c.arc(at(x, y), r, head - std.num.min(0.5, motion.TAU * hold), head, ui.canvas.StrokeStyle { width: 1.8, ink: dye(INK_WET, come), tail_feather_px: r * 0.5 })
     let (hs, hc) = std.f32.sin_cos(head)
     let star = size * (0.16 + 0.12 * beat) + 3.0
     for (dx, dy) in [(1.0f32, 0.0f32), (0.0, 1.0)] { hair(mut c, x + hc * r - dx * star, y + hs * r - dy * star, x + hc * r + dx * star, y + hs * r + dy * star, 1.0, dye(WHITE_HOT, come)) }
@@ -735,7 +735,7 @@ priv fn circle(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     let far = size * mix(1.72, 1.30, ease(part(hold, 0.0, 0.3))) + size * 0.5 * ease(part(hold, 0.94, 1.0))
     for i in 0..count {
         let lit = part(hold * num(count), num(i) * 0.96, num(i) * 0.96 + 0.5)
-        if lit > 0.0 { rune(m, i, x, y, far, spin * -0.7 + num(i) / num(count) * ui.motion.TAU, size * 0.15 * mix(2.2, 1.0, ease(lit)), lit, mut c) }
+        if lit > 0.0 { rune(m, i, x, y, far, spin * -0.7 + num(i) / num(count) * motion.TAU, size * 0.15 * mix(2.2, 1.0, ease(lit)), lit, mut c) }
     }
     circle_of(mut c, x, y, far + size * 0.30, 1.0, 0.0, 0.0, dye(INK_DEEP, 0.7 * ease(part(hold, 0.12, 0.3))))
     circle_of(mut c, x, y, far + size * 0.36, size * 0.08, spin * -0.5, 120.0, dye(INK_RUST, 0.5 * ease(part(hold, 0.2, 0.4))))
@@ -758,7 +758,7 @@ priv fn circle(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     let turn = (1.0 - aim) * 2.2
     let ink = dye(INK_LIT, aim * 0.9)
     for i in 0..4 {
-        let q = turn + num(i) * ui.motion.TAU / 4.0
+        let q = turn + num(i) * motion.TAU / 4.0
         c.arc(at(x, y), lock, q + 0.42, q + 1.15, pen(1.2, ink))
         let (s, k) = std.f32.sin_cos(q)
         hair(mut c, x + k * (lock - size * 0.2), y + s * (lock - size * 0.2), x + k * (lock + size * 0.3), y + s * (lock + size * 0.3), 1.2, ink)
@@ -773,7 +773,7 @@ priv fn circle(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
 /// A sign of a few strokes. Nobody can read it.
 priv fn rune(m: Model, i: u64, x: f32, y: f32, far: f32, turn: f32, size: f32, lit: f32, mut c: ui.canvas.Ctx) {
     let (s, k) = std.f32.sin_cos(turn)
-    let spot = Spot.of(x + k * far, y + s * far, turn + ui.motion.TAU / 4.0, size)
+    let spot = Spot.of(x + k * far, y + s * far, turn + motion.TAU / 4.0, size)
     let ink = tinge(dye(WHITE_HOT, lit), dye(INK_BLOOD, 0.95), ease(lit) * (1.0 - 0.4 * m.eclipse.pulse()))
     let wide = std.num.max(size * 0.16, 1.0)
     // A staff, and strokes between the points of a small grid.
@@ -820,7 +820,7 @@ priv fn shocks(m: Model, mut c: ui.canvas.Ctx) {
         let out = r.reach * ease_out(u)
         let a = (1.0 - u) * (1.0 - u)
         circle_of(mut c, r.x, r.y, out, r.wide, 0.0, 0.0, dye(INK_WET, a))
-        c.arc(at(r.x, r.y), std.num.max(out - 5.0 - 14.0 * u, 0.0), 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: 1.6, ink: dye(INK_BLOOD, a * 0.9), dash_period: 5.0, dash_duty: 0.35, caps: ui.CAP_DASH })
+        c.arc(at(r.x, r.y), std.num.max(out - 5.0 - 14.0 * u, 0.0), 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 1.6, ink: dye(INK_BLOOD, a * 0.9), dash_period: 5.0, dash_duty: 0.35, caps: ui.CAP_DASH })
     }
 }
 
@@ -891,7 +891,7 @@ priv fn spume(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
 
 /// How far the wave is ahead of its line at `x`: slow swells and sharp points.
 priv fn lip(m: Model, x: f32) -> f32 {
-    let time = m.eclipse.turn_of(40.0) * ui.motion.TAU
+    let time = m.eclipse.turn_of(40.0) * motion.TAU
     let sharp = haze(x * 0.11 + 3.0, time * 1.1, 6.0)
     (haze(x * 0.013 + 7.0, time * 1.5, 2.0) - 0.35) * 46.0 + sharp * sharp * sharp * 150.0
 }
@@ -1048,7 +1048,7 @@ priv fn splinters(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     if since < 0.85 {
         for i in 0..96 {
             let own = grain(i * 3 + 3000)
-            let (s, k) = std.f32.sin_cos((num(i) + grain(i * 3 + 3001)) / 96.0 * ui.motion.TAU)
+            let (s, k) = std.f32.sin_cos((num(i) + grain(i * 3 + 3001)) / 96.0 * motion.TAU)
             let u = ui.clamp01(since / (0.35 + 0.5 * own))
             let out = all * (0.25 + 0.8 * grain(i * 3 + 3002)) * ease_out(u)
             let long = all * (0.05 + 0.24 * own) * (1.0 - u * 0.6)
@@ -1062,7 +1062,7 @@ priv fn splinters(m: Model, w: f32, h: f32, mut c: ui.canvas.Ctx) {
         let own = grain(i * 3 + 3300)
         let u = ui.clamp01(back * 1.5 - own * 0.5)
         if u <= 0.0 || u >= 1.0 { continue }
-        let from = grain(i * 3 + 3301) * ui.motion.TAU
+        let from = grain(i * 3 + 3301) * motion.TAU
         let wide = (0.18 + 0.5 * grain(i * 3 + 3302)) * all * 0.6
         let (tail, mid, to) = (pulled(x, y, from, wide, std.num.max(u - 0.16, 0.0)), pulled(x, y, from, wide, std.num.max(u - 0.08, 0.0)), pulled(x, y, from, wide, u))
         // The bend goes through the middle of the way.

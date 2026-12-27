@@ -55,7 +55,7 @@ Portable builds, SmartScreen info, Linux details, updates and uninstalling: [ins
 
 ### Windows
 
-**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.23`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
+**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.24`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
 
 ```powershell
 pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
@@ -71,13 +71,13 @@ blood test                          # add --skip-tag slow to skip the slow build
 node --test "extension/test/*.test.mjs"
 
 pwsh -File tools/install.ps1 -Build
-pwsh -File tools/package-release.ps1 -Version v0.8.0
-pwsh -File tools/test-installer.ps1 -Setup dist/v0.8.0/blood-dm-setup-x64.exe
+pwsh -File tools/package-release.ps1 -Version v0.9.0
+pwsh -File tools/test-installer.ps1 -Setup dist/v0.9.0/blood-dm-setup-x64.exe
 ```
 
 ### Linux (Debian / Ubuntu x64)
 
-`tools/linux/setup.sh` installs Clang 19, system libraries, and SHA-256-pinned `wgpu-native`. Install Blood `0.0.23` via `anomalyco/blood`'s `install.sh`.
+`tools/linux/setup.sh` installs Clang 19, system libraries, and SHA-256-pinned `wgpu-native`. Install Blood `0.0.24` via `anomalyco/blood`'s `install.sh`.
 
 ```bash
 tools/linux/setup.sh                        # once
@@ -86,8 +86,8 @@ blood pkg fetch
 . scripts/cloud-config.sh
 build                                       # guardrails, extension tests, check, lint, Linux Blood tests
 end_to_end                                  # real CLI, browser host and window render check
-tools/linux/package.sh v0.8.0               # builds dist/v0.8.0/blood-dm-v0.8.0-linux-x64.tar.gz
-python3 tools/linux/test-install.py dist/v0.8.0/blood-dm-v0.8.0-linux-x64.tar.gz
+tools/linux/package.sh v0.9.0               # builds dist/v0.9.0/blood-dm-v0.9.0-linux-x64.tar.gz
+python3 tools/linux/test-install.py dist/v0.9.0/blood-dm-v0.9.0-linux-x64.tar.gz
 ```
 
 </details>

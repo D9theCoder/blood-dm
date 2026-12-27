@@ -1,0 +1,26 @@
+namespace app.core
+
+test "auto-update switch defaults on and saves off/on" {
+    let m = Model {}
+    assert switch_on(m, AUTO_UPDATE_ROW)
+    assert send(mut m, .Flip(AUTO_UPDATE_ROW)) == [.Setting { key: "auto_update", value: "off" }]
+    assert !switch_on(m, AUTO_UPDATE_ROW)
+    assert send(mut m, .Flip(AUTO_UPDATE_ROW)) == [.Setting { key: "auto_update", value: "on" }]
+    assert switch_on(m, AUTO_UPDATE_ROW)
+}
+
+test "manual check update and install update produce the right orders and asks" {
+    let m = Model {}
+    assert send(mut m, .CheckUpdate { auto_download: false, manual: true }) == [.CheckUpdate { auto_download: false, manual: true }]
+
+    // While already checking, another click is ignored.
+    let checking = queue.Snapshot { update: kit.UpdateStatus { step: .Checking, manual: true } }
+    let _ = send(mut m, .Arrived(checking))
+    assert send(mut m, .CheckUpdate { auto_download: true, manual: true }).is_empty()
+
+    // Once verified and ready, InstallUpdate asks the desktop to launch the verified installer.
+    let ready = queue.Snapshot { update: kit.UpdateStatus { step: .Ready, version: "0.10.0", installer: "C:\\updates\\blood-dm-setup-x64.exe" } }
+    let _ = send(mut m, .Arrived(ready))
+    let _ = send(mut m, .InstallUpdate)
+    assert m.asks == [.InstallUpdate { path: "C:\\updates\\blood-dm-setup-x64.exe" }]
+}

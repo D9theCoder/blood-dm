@@ -107,6 +107,12 @@ pub struct Queue {
     priv kit_job: u64 = 0
     priv kit_waits: bool = false
     priv next_kit_ns: u64 = 0
+    /// None or one app self-updater.
+    priv updaters: Vec<kit.Updater> = []
+    priv shown_update: kit.UpdateStatus = kit.UpdateStatus {}
+    priv update_job: u64 = 0
+    priv update_waits: bool = false
+    priv next_update_ns: u64 = 0
     priv batch: transport.Batch = transport.Batch {}
     priv now_ns: u64 = 0
     priv lane: u32 = 0
@@ -321,6 +327,7 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
         .Ask { url, headers, page_url } => q.ask(now_ns, url, headers, page_url)
         .ForgetQuestion => q.forget_question()
         .InstallTools => install(mut q, now_ns)
+        .CheckUpdate { auto_download, manual } => check_update(mut q, now_ns, auto_download, manual)
         .Pause { id } => pause(mut q, mut s, now_ns, id)
         .Resume { id } => resume(mut q, mut s, now_ns, id)
         .PauseAll => for id in ids_of(q, { status => status == .Active || status == .Queued }) { pause(mut q, mut s, now_ns, id) }
@@ -450,6 +457,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
     for question in mut q.questions { question.film.on_time(now) }
     probes_turn(mut q, now)
     install_turn(mut q, now)
+    update_turn(mut q, now)
     take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
@@ -488,8 +496,9 @@ pub fn Queue.tools(q: Queue) -> Tools { q.shown_tools.clone() }
 pub fn Queue.changes(q: Queue) -> u64 { q.changes }
 
 priv fn head_of(q: Queue) -> Snapshot {
-    let snap = Snapshot { limit_bps: q.limit, limiter: q.limiter, on_battery: waits_for_power(q), tools: q.shown_tools.clone() }
+    let snap = Snapshot { limit_bps: q.limit, limiter: q.limiter, on_battery: waits_for_power(q), tools: q.shown_tools.clone(), update: q.shown_update.clone() }
     for i in q.kits { snap.tools.work = i.status() }
+    for u in q.updaters { snap.update = u.status() }
     for question in q.questions {
         snap.answer = .Some(Answer { no: question.no, url: question.url.clone(), offer: question.film.offer() })
     }
@@ -548,6 +557,7 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     q.forget_question()
     drop_probes(mut q)
     install_stop(mut q)
+    update_stop(mut q)
     for id in q.checks.clone() { end_check(mut q, id) }
     // The last chance for everything that an earlier error kept out of the store.
     q.retry_ns = 0
@@ -590,7 +600,7 @@ priv fn fit_running(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Servi
 priv fn rank_of(q: Queue, id: i64) -> (i64, i64) { (if entry_of(q, id) is .Some(i) { q.entries[i].record.priority } else { 0 }, id) }
 
 /// Whether any download runs or is compared, or programs are installed, so that the app holds its power request.
-pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() || !q.kits.is_empty() }
+pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() || !q.kits.is_empty() || !q.updaters.is_empty() }
 
 /// Whether nothing happens before somebody orders something, or the PC gets its power back. `step` can wait until then.
 pub fn Queue.idle(q: Queue) -> bool {
@@ -693,6 +703,7 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
     due = std.num.min(due, probes_due_ns(q))
     if !q.checks.is_empty() { due = std.num.min(due, q.next_check_ns) }
     due = std.num.min(due, install_due_ns(q))
+    due = std.num.min(due, update_due_ns(q))
     if behind(q) { due = std.num.min(due, q.retry_ns) }
     std.num.min(due.saturating_sub(q.now_ns).saturating_add(999_999) / 1_000_000, timeout_ms)
 }
@@ -719,6 +730,7 @@ priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Eve
     for question in mut q.questions { if question.film.owns(id) { question.film.on_event(now_ns, ev, data) } }
     for p in mut q.probes { if p.question.film.owns(id) { p.question.film.on_event(now_ns, ev, data) } }
     for i in mut q.kits { if i.owns(id) { i.on_event(now_ns, ev, data) } }
+    for u in mut q.updaters { if u.owns(id) { u.on_event(now_ns, ev, data) } }
 }
 
 /// When the driver started again from zero, the store must forget the old bytes before new ones

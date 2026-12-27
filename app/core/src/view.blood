@@ -74,6 +74,9 @@ priv fn header(m: Model, mut v: ui.View<Msg>) {
             search(m, p, mut v)
         }
         v.space()
+        if m.snapshot.update.step == .Ready && !m.snapshot.update.version.is_empty() {
+            button(p, mut v, "update-ready", "Update ${m.snapshot.update.version}", .Plain, true, .InstallUpdate)
+        }
         if v.width() >= SIDE_ROOM { button(p, mut v, "batch", "Batch add", .Plain, true, .AskBatch) } else { icon_button(p, mut v, "batch", "Batch add", "text.alignleft", .AskBatch) }
         button(p, mut v, "add", "+ Add Download", .Primary, true, .AskAdd)
         icon_button(p, mut v, "settings", "Settings", "gear", .Open(if m.page == .Settings { .Downloads } else { .Settings }))
@@ -99,11 +102,11 @@ priv fn downloads(m: Model, mut v: ui.View<Msg>) {
     if notice_h > 0.0 { notice(m, mut v) }
     let at = m.selected_at()
     let panel_h = panel_height(m, v.height())
-    let open = v.spring("open", if m.panel && at.is_some() { panel_h } else { 0.0 }, ui.motion.SETTLE)
+    let open = v.spring("open", if m.panel && at.is_some() { panel_h } else { 0.0 }, motion.SETTLE)
     let full = std.num.max(v.height() - HEADER_H - TABS_H - notice_h, ROW_H)
     // The list keeps the place of the panel's end, so a selected row is not hidden when it opens.
     let list_h = std.num.max(full - open, ROW_H)
-    let side = v.spring("side-w", if side_open(m, v.width()) { SIDE_W } else { 0.0 }, ui.motion.SETTLE)
+    let side = v.spring("side-w", if side_open(m, v.width()) { SIDE_W } else { 0.0 }, motion.SETTLE)
     v.row("body", ui.Box { w: .Fill, h: .Fixed { pt: list_h } }) { mut v =>
         if side > 0.5 { sidebar(m, side, list_h, mut v) }
         rows(m, if side > 0.5 { v.width() - side } else { v.width() }, list_h, std.num.max(full - panel_h, ROW_H), mut v)
@@ -237,7 +240,7 @@ priv fn notice(m: Model, mut v: ui.View<Msg>) {
 /// The list is `list_w` wide. `short_h` is the height that the list has while the panel is open.
 priv fn rows(m: Model, list_w: f32, view_h: f32, short_h: f32, mut v: ui.View<Msg>) {
     let count = m.shown.len()
-    let scroll = clamp_scroll(v.spring("scroll", clamp_scroll(m.scroll, count, view_h), ui.motion.LEAD), count, view_h)
+    let scroll = clamp_scroll(v.spring("scroll", clamp_scroll(m.scroll, count, view_h), motion.LEAD), count, view_h)
     let first = (scroll / ROW_H).to_u64()
     let end = std.num.min(first + (view_h / ROW_H).to_u64() + 2, count)
     let clip = v.style(ui.Style { clip_children: true })
@@ -454,7 +457,7 @@ priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<
     let complete = item.status == .Complete
     let shown = m.glides.at(item.id, .None, part_of(item))
     // The name has the download in it: a row that shows another download now has no bar that goes.
-    let ended = v.spring("ended-${item.id}", if complete { 1.0 } else { 0.0 }, ui.motion.DRIFT)
+    let ended = v.spring("ended-${item.id}", if complete { 1.0 } else { 0.0 }, motion.DRIFT)
     if (item.status == .Failed && !p.inked()) || ended >= 1.0 { return }
     let ink = match item.status {
         .Active | .Complete => p.fresh

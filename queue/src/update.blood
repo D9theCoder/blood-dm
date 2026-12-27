@@ -1,0 +1,60 @@
+namespace queue
+
+/// Marks helper hash jobs that belong to an app update check.
+priv const UPDATE_JOB: u64 = 0x4000_0000_0000_0000
+priv const UPDATE_AGAIN_NS: u64 = 100_000_000
+
+priv fn updates_folder(data: str) -> str { std.path.join(data, "updates") }
+
+priv fn check_update(mut q: Queue, now_ns: u64, auto_download: bool, manual: bool) needs { Services } {
+    if !q.updaters.is_empty() { return }
+    if q.tools.data.is_empty() {
+        q.shown_update = kit.UpdateStatus { step: .Failed, error: "the data folder is not known", manual }
+        return
+    }
+    q.lane += 1
+    let u = kit.Updater.new(updates_folder(q.tools.data), engine.VERSION, q.lane, kit.UpdateOptions { auto_download, manual })
+    u.begin(now_ns)
+    q.updaters.push(move u)
+}
+
+priv fn update_due_ns(q: Queue) -> u64 {
+    let due = std.u64.MAX
+    for u in q.updaters { due = u.deadline_ns() ?? std.u64.MAX }
+    if q.update_waits { std.num.min(due, q.next_update_ns) } else { due }
+}
+
+priv fn update_turn(mut q: Queue, now_ns: u64) needs { Services } {
+    if q.updaters.is_empty() { return }
+    for u in mut q.updaters { u.on_time(now_ns) }
+    if q.update_waits && now_ns >= q.next_update_ns {
+        q.next_update_ns = now_ns + UPDATE_AGAIN_NS
+        if film.Helper.answer(UPDATE_JOB | q.update_job) is .Some(answer) {
+            q.update_waits = false
+            let result: Result<str, str> = match answer {
+                .Hashed { sha256 } => .Ok(sha256.clone())
+                .NotHashed { detail } => .Err(detail.clone())
+                _ => .Err("the wrong work was done")
+            }
+            for u in mut q.updaters { u.chore_done(now_ns, result) }
+        }
+    }
+    if !q.update_waits && q.updaters[0].chore() is .Some(chore) {
+        if chore is .Hash { path } {
+            q.update_job += 1
+            film.Helper.hash(UPDATE_JOB | q.update_job, path)
+            q.update_waits = true
+            q.next_update_ns = now_ns
+        }
+    }
+    if !q.updaters[0].ended() { return }
+    q.shown_update = q.updaters[0].status()
+    q.updaters.clear()
+}
+
+priv fn update_stop(mut q: Queue) needs { Services } {
+    if q.update_waits { film.Helper.stop(UPDATE_JOB | q.update_job) }
+    q.update_waits = false
+    for u in mut q.updaters { u.stop() }
+    q.updaters.clear()
+}
