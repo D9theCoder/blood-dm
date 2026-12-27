@@ -845,6 +845,96 @@ test "with the battery saver, downloads wait for power and then go on from their
     }
 }
 
+test "outside of the hours for downloads all wait, also after a restart, and what the user paused stays paused" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for (name, seed) in [("a", 1u64), ("b", 2), ("c", 3)] { transport.scripted.Script.page(test_page(name, seed, 12 * MIB)) }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        let b = q.add(mut s, 0, test_add("b"))?
+        test_until(mut q, mut s, a, 2 * MIB)?
+        q.order(mut s, q.now_ns, .Pause { id: b })?
+        assert !q.snapshot(q.now_ns).off_hours
+
+        q.rest_now(true)
+        test_step(mut q, mut s, 0)?
+        let c = q.add(mut s, q.now_ns, test_add("c"))?
+        let asked = transport.scripted.Script.seen().len()
+        for _ in 0..20 { test_step(mut q, mut s, 1000)? }
+        assert q.idle() && !q.busy() && transport.scripted.Script.seen().len() == asked
+        assert q.snapshot(q.now_ns).off_hours && q.running(q.now_ns).off_hours
+        assert test_status(q, a) == .Some(.Queued) && test_status(q, b) == .Some(.Paused) && test_status(q, c) == .Some(.Queued)
+        let had = test_item(q, a)?.done
+        assert had >= 2 * MIB
+        // The user can still change what goes on later.
+        q.order(mut s, q.now_ns, .Pause { id: c })?
+        q.order(mut s, q.now_ns, .Resume { id: c })?
+        test_step(mut q, mut s, 0)?
+        assert test_status(q, c) == .Some(.Queued) && !q.busy()
+        q.shutdown(mut s)?
+
+        let next = Queue.load(mut s)?
+        next.rest_now(true)
+        for _ in 0..5 { test_step(mut next, mut s, 1000)? }
+        assert !next.busy() && transport.scripted.Script.seen().len() == asked && test_item(next, a)?.done == had
+        assert test_status(next, a) == .Some(.Queued) && test_status(next, b) == .Some(.Paused) && test_status(next, c) == .Some(.Queued)
+
+        next.rest_now(false)
+        assert !next.idle()
+        test_drain(mut next, mut s)?
+        assert test_holds("/dl/a", 1, 12 * MIB) && test_holds("/dl/c", 3, 12 * MIB)
+        assert test_status(next, b) == .Some(.Paused) && !next.snapshot(next.now_ns).off_hours
+        next.shutdown(mut s)?
+    }
+}
+
+test "the hours and the battery hold the downloads on their own" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 24 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Setting { key: "battery", value: "pause" })?
+        let _ = q.add(mut s, 0, test_add("a"))?
+        for (battery, off_hours) in [(true, true), (false, true), (true, false), (false, false), (true, true), (false, false)] {
+            q.power(battery)
+            q.rest_now(off_hours)
+            for _ in 0..3 { test_step(mut q, mut s, 10)? }
+            assert q.busy() == (!battery && !off_hours)
+            let shown = q.running(q.now_ns)
+            assert shown.on_battery == battery && shown.off_hours == off_hours
+        }
+        q.shutdown(mut s)?
+    }
+}
+
+test "an idle queue keeps the memory of its batch free, however often it steps" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a", 1, 2 * MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let _ = q.add(mut s, 0, test_add("a"))?
+        test_drain(mut q, mut s)?
+        q.batch.data.resize(MIB, 0)
+        q.trim_idle()
+        for _ in 0..50 {
+            assert q.idle() && q.batch.data.is_empty()
+            test_step(mut q, mut s, 0)?
+            q.trim_idle()
+        }
+        assert test_holds("/dl/a", 1, 2 * MIB)
+        q.shutdown(mut s)?
+    }
+}
+
 test "random orders and time steps never damage a file" {
     verify.property(seed: 77, trials: 25) { mut t =>
         let hosts = test_no_hosts()

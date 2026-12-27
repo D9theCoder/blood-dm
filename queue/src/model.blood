@@ -61,6 +61,8 @@ pub struct Snapshot {
     pub limiter: bool = false
     /// The PC runs on battery and the user wants no downloads then, so they all wait.
     pub on_battery: bool = false
+    /// The schedule of the user allows no downloads now, so they all wait.
+    pub off_hours: bool = false
     /// For the newest question only.
     pub answer: Option<Answer> = .None
     pub tools: Tools = Tools {}
@@ -81,11 +83,12 @@ pub struct Tools {
 
 /// Takes over what `Queue.running` shows. Returns whether a download got another name.
 pub fn Snapshot.update(mut s: Snapshot, move part: Snapshot) -> bool {
-    let Snapshot { items, bps, limit_bps, limiter, on_battery, answer, tools, update } = move part
+    let Snapshot { items, bps, limit_bps, limiter, on_battery, off_hours, answer, tools, update } = move part
     s.bps = bps
     s.limit_bps = limit_bps
     s.limiter = limiter
     s.on_battery = on_battery
+    s.off_hours = off_hours
     s.answer = move answer
     s.tools = move tools
     s.update = move update

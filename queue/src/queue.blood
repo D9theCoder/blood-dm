@@ -131,6 +131,8 @@ pub struct Queue {
     /// No downloads while the PC runs on battery.
     priv saver: bool = false
     priv battery: bool = false
+    /// The hours that the user wants no downloads in.
+    priv off_hours: bool = false
     /// Removed downloads that the store still has.
     priv removed: Vec<i64> = []
     priv retry_ns: u64 = 0
@@ -461,7 +463,7 @@ pub fn Queue.step(mut q: Queue, mut s: store.Store, timeout_ms: u64) -> u64
     take_checks(mut q, mut s, now)
     // An end flushes too, so checkpoints wait for the next turn.
     if !settle(mut q, mut s, now) { save_most_due(mut q, mut s, now) }
-    if waits_for_power(q) { stop_all(mut q, mut s, now) }
+    if holds_all(q) { stop_all(mut q, mut s, now) }
     fit_running(mut q, mut s, now)
     fit_workers(mut q, now)
     start_waiting(mut q, mut s, now)
@@ -496,7 +498,7 @@ pub fn Queue.tools(q: Queue) -> Tools { q.shown_tools.clone() }
 pub fn Queue.changes(q: Queue) -> u64 { q.changes }
 
 priv fn head_of(q: Queue) -> Snapshot {
-    let snap = Snapshot { limit_bps: q.limit, limiter: q.limiter, on_battery: waits_for_power(q), tools: q.shown_tools.clone(), update: q.shown_update.clone() }
+    let snap = Snapshot { limit_bps: q.limit, limiter: q.limiter, on_battery: waits_for_power(q), off_hours: q.off_hours, tools: q.shown_tools.clone(), update: q.shown_update.clone() }
     for i in q.kits { snap.tools.work = i.status() }
     for u in q.updaters { snap.update = u.status() }
     for question in q.questions {
@@ -576,6 +578,12 @@ pub fn Queue.power(mut q: Queue, on_battery: bool) { q.battery = on_battery }
 
 priv fn waits_for_power(q: Queue) -> bool { q.saver && q.battery }
 
+/// Tells whether these are the hours in which the user wants no downloads. The next `step` acts on it: what runs waits
+/// again and goes on by itself later. A download that the user paused stays paused.
+pub fn Queue.rest_now(mut q: Queue, off_hours: bool) { q.off_hours = off_hours }
+
+priv fn holds_all(q: Queue) -> bool { waits_for_power(q) || q.off_hours }
+
 /// Stops every transfer. The downloads go on by themselves later.
 priv fn stop_all(mut q: Queue, mut s: store.Store, now_ns: u64) needs { Services } {
     while !q.runs.is_empty() { wait_again(mut q, mut s, now_ns, 0) }
@@ -607,7 +615,8 @@ priv fn rank_of(q: Queue, id: i64) -> (i64, i64) { (if entry_of(q, id) is .Some(
 /// Whether any download runs or is compared, or programs are installed, so that the app holds its power request.
 pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty() || !q.kits.is_empty() || !q.updaters.is_empty() }
 
-/// Whether nothing happens before somebody orders something, or the PC gets its power back. `step` can wait until then.
+/// Whether nothing happens before somebody orders something, the PC gets its power back or the hours for downloads begin. `step` can
+/// wait until then.
 pub fn Queue.idle(q: Queue) -> bool {
     q.now_ns > 0 && !q.busy() && !behind(q) && next_waiting(q).is_none()
         && q.questions.all({ question => question.film.offer().is_some() })
@@ -910,7 +919,7 @@ priv fn stop_run(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
 
 /// The waiting download that starts next: highest priority, then oldest.
 priv fn next_waiting(q: Queue) -> Option<u64> {
-    if waits_for_power(q) { return .None }
+    if holds_all(q) { return .None }
     let found: Option<u64> = .None
     let best = std.i64.MIN
     for i in 0..q.entries.len() {
