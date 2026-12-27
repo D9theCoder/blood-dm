@@ -27,7 +27,7 @@ To use a zip instead, download `blood-dm-extension-chromium-<version>.zip` or `b
 2. Turn on **Developer mode**.
 3. Choose **Load unpacked** and select the folder with `manifest.json`. You can paste the path from above into the address bar of the window.
 
-After an update of the app, choose the reload button of blood-dm on the same page. With a zip, first replace the files in your folder with the new ones.
+After an in-app update of an installed copy, the extension reloads itself once automatically (deferring until any active download handoff finishes) to pick up the updated files from disk. With a zip or custom folder, replace the files in your folder with the new ones and choose the reload button of blood-dm on `chrome://extensions`.
 
 ### Firefox
 
@@ -65,11 +65,11 @@ What differs from Windows:
 - **Screen readers** cannot read the window.
 - **Settings and data** are in `~/.local/share/blood-dm`, and the video tools in its folder `tools`.
 
-To update, quit blood-dm and run `./install.sh` of the new version. To uninstall, run `~/.local/lib/blood-dm/install.sh --uninstall`. Your downloads and settings stay.
+Installed copies check for updates automatically (configurable in **Settings → General → Updates**), verify `SHA256SUMS.txt`, and install updates cleanly after blood-dm exits. To update manually, quit blood-dm and run `./install.sh` of the new version. To uninstall, run `~/.local/lib/blood-dm/install.sh --uninstall`. Your downloads and settings stay.
 
 ## Portable version
 
-Download `blood-dm-<version>-windows-x64.zip` from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest), extract it and start `blood-dm.exe`. Keep the other files beside it. To connect the browsers too, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` in that folder.
+Download `blood-dm-<version>-windows-x64.zip` from the [latest release](https://github.com/D9theCoder/blood-dm/releases/latest), extract it and start `blood-dm.exe`. Keep the other files beside it. To connect the browsers too, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` in that folder. Portable copies open the release page when an update is available instead of overwriting an installed copy.
 
 ## Video tools (`ffmpeg.exe` and `yt-dlp.exe`)
 
@@ -80,4 +80,6 @@ You can install or update both in one click inside **blood-dm** (from the Add Do
 
 ## Update and uninstall
 
-The window hides near the clock when you close it. To update, right-click that icon and choose **Quit**, then run the new setup program. To uninstall, open Windows **Settings**, then **Apps**, and remove blood-dm. Your downloads and `%LOCALAPPDATA%\blood-dm` with your settings stay. Remove the extension in the browser itself.
+By default, installed copies check GitHub Releases automatically in the background (configurable in **Settings → General → Updates**), verify the installer's SHA-256 against `SHA256SUMS.txt`, and offer a one-click **Install & restart** / header **Update** button. When installing an update, blood-dm finishes saving, releases its single-instance lock, runs the setup silently in place, and relaunches; the unpacked browser extension reloads once automatically.
+
+To update manually, right-click the tray icon and choose **Quit**, then run the new setup program. To uninstall, open Windows **Settings**, then **Apps**, and remove blood-dm. Your downloads and `%LOCALAPPDATA%\blood-dm` with your settings stay. Remove the extension in the browser itself.
