@@ -265,8 +265,8 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
     for await (const part of request) parts.push(part);
     const bytes = Buffer.concat(parts);
     const body = bytes.toString();
-    const answer = (code, value) => {
-      response.writeHead(code, { "Content-Type": "application/json" });
+    const answer = (code, value, version) => {
+      response.writeHead(code, { "Content-Type": "application/json", ...(version && { "X-Blood-DM-Version": version }) });
       response.end(value === undefined ? "" : JSON.stringify(value));
     };
     if (request.url === "/v1/settings" && request.headers.authorization === `Bearer ${app.token}`) {
@@ -274,7 +274,7 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
       const theirs = JSON.parse(body);
       app.synced.push(theirs);
       if (theirs.changed > app.settings.changed) app.settings = theirs;
-      return answer(200, app.settings);
+      return answer(200, app.settings, app.version);
     }
     app.calls.push(`${request.method} ${request.url}`);
     if (app.forbidden > 0) {
@@ -286,13 +286,7 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
       return answer(401);
     }
     const id = Number(request.url.split("/")[3]);
-    if (request.url === "/v1/ping") {
-      const headers = { "Content-Type": "application/json" };
-      if (app.version) headers["X-Blood-DM-Version"] = app.version;
-      response.writeHead(200, headers);
-      response.end(JSON.stringify({ app: "blood-dm" }));
-      return;
-    }
+    if (request.url === "/v1/ping") return answer(200, { app: "blood-dm" }, app.version);
     if (request.url === "/v1/refreshes") return answer(200, app.refreshes);
     if (request.url.startsWith("/v1/refreshes/")) {
       app.refreshed.push({ id, ...JSON.parse(body) });

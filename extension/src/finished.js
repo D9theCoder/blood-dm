@@ -34,6 +34,7 @@ export class Finished {
     this.#browser = browser;
     this.#app = app;
     this.ready = this.#restore();
+    app.waitsFor(() => this.#jobs.size > 0);
   }
 
   /**

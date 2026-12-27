@@ -61,6 +61,7 @@ export class Takeover {
       if (area === "local") this.#settings = readSettings(browser);
     });
     this.ready = this.#recover();
+    app.waitsFor(() => this.#pending.size > 0 || this.#held.size > 0);
   }
 
   /** Chromium asks for the name before it shows "Save As", and waits for `suggest`. True says that the answer comes later. */

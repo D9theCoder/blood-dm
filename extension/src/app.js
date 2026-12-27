@@ -19,6 +19,7 @@ export class AppError extends Error {
 
 const REASONS = { 400: "bad_address", 404: "unknown", 409: "gone", 503: "busy" };
 const RELOADED_VERSION = "reloadedForVersion";
+const APP_VERSION = "x-blood-dm-version";
 
 export function isNewerVersion(latest, current) {
   const a = parseSemver(latest);
@@ -39,6 +40,9 @@ function parseSemver(text) {
 export class App {
   #browser;
   #asking = null;
+  #isReloading = false;
+  /** Whether something here would be lost with a new start of the extension. */
+  #work = [];
   port = null;
 
   constructor(browser) {
@@ -48,26 +52,37 @@ export class App {
 
   async state() {
     try {
-      const { body, headers } = await this.#callWithHeaders("GET", "/v1/ping");
-      if (body?.app === "blood-dm") {
-        await this.#maybeReload(headers?.get?.("x-blood-dm-version") ?? body.version);
-        return "ready";
-      }
-      return "closed";
+      return (await this.#call("GET", "/v1/ping"))?.app === "blood-dm" ? "ready" : "closed";
     } catch (error) {
       return error.reason === "not_installed" ? "not_installed" : "closed";
     }
   }
 
-  /** Reloads the unpacked extension once when the desktop app has been updated to a newer version on disk. */
+  /** `isBusy` says whether a new start of the extension would break something now. The next answer of the app tries again. */
+  waitsFor(isBusy) {
+    this.#work.push(isBusy);
+  }
+
+  /**
+   * Reloads the unpacked extension once when the app is newer, because its installer has put the new files into the same
+   * folder. An extension from another folder keeps its old version after that. The browser empties `storage.session` with a
+   * reload, so only `storage.local` can remember it, and without that memory there is no reload. Never fails.
+   */
   async #maybeReload(appVersion) {
-    await this.ready;
-    const mine = this.#browser.runtime.getManifest?.()?.version;
-    if (!isNewerVersion(appVersion, mine)) return;
-    const { [RELOADED_VERSION]: seen } = await this.#browser.storage.session.get(RELOADED_VERSION);
-    if (seen === appVersion) return;
-    await this.#browser.storage.session.set({ [RELOADED_VERSION]: appVersion });
-    this.#browser.runtime.reload?.();
+    const { runtime, storage } = this.#browser;
+    if (this.#isReloading || !isNewerVersion(appVersion, runtime.getManifest?.()?.version)) return;
+    if (this.#work.some((isBusy) => isBusy())) return;
+    this.#isReloading = true;
+    try {
+      const { [RELOADED_VERSION]: seen } = await storage.local.get(RELOADED_VERSION);
+      if (seen === appVersion) return;
+      await storage.local.set({ [RELOADED_VERSION]: appVersion });
+      runtime.reload?.();
+    } catch {
+      // The new version comes with the next start of the browser.
+    } finally {
+      this.#isReloading = false;
+    }
   }
 
   /** For questions that nobody clicked for: whether the app runs, without asking for a closed one again and again. */
@@ -144,11 +159,7 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
-  async #call(method, path, options = {}) {
-    return (await this.#callWithHeaders(method, path, options)).body;
-  }
-
-  async #callWithHeaders(method, path, { body, bytes, start = false, quiet = false } = {}) {
+  async #call(method, path, { body, bytes, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");
     for (let again = true; ; again = false) {
@@ -156,11 +167,13 @@ export class App {
       const response = await this.#send(connection, method, path, bytes ?? text);
       if (response && response.status !== 401 && response.status !== 403) {
         if (!response.ok) throw new AppError(REASONS[response.status] ?? "failed");
-        if (response.status === 204) return { body: null, headers: response.headers };
-        const parsed = await response.json().catch(() => {
+        if (response.status === 204) return null;
+        const answer = await response.json().catch(() => {
           throw new AppError("failed");
         });
-        return { body: parsed, headers: response.headers };
+        const version = response.headers.get(APP_VERSION);
+        if (version) await this.#maybeReload(version);
+        return answer;
       }
       await this.#forget(connection);
       if (!again) throw new AppError("failed");

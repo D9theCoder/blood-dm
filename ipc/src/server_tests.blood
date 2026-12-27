@@ -488,9 +488,11 @@ test "the shared settings come out, and newer ones go in" {
             let ours = "{\"changed\":5,\"take_over\":false,\"floating_button\":true,\"smaller_than\":0.5,\"not_from\":\"\",\"hidden_on\":\"a.example\\nb.example\"}"
             let now = test_ask(port, test_request("GET /v1/settings", good, ""))
             assert test_status(now) == "200" && now.ends_with("\r\n\r\n$ours")
+            assert now.contains("\r\nX-Blood-DM-Version: ${engine.VERSION}\r\n")
             assert put(port, whole("5", "0", "")).ends_with(ours)
             let newer = put(port, whole("6", "3", "c.example\\nd.example"))
             assert test_status(newer) == "200" && newer.contains("\"changed\":6") && newer.contains("c.example\\nd.example")
+            assert newer.contains("\r\nX-Blood-DM-Version: ${engine.VERSION}\r\n")
             assert test_status(put(port, whole("6", "1", "busy"))) == "503"
             for bad in ["", "{}x", "[]", "{\"changed\":\"6\"}", whole("6", "-1", ""), whole("6", "1e99", ""), whole("9007199254740992", "0", ""), whole("-1", "0", ""), whole("6", "0", "a".repeat(70_000))] {
                 assert test_status(put(port, bad)) == "400"

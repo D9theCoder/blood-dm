@@ -244,7 +244,7 @@ priv struct SrvCreated {
 
 priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, std.sys.Net } {
     if c.route is .Ping {
-        srv_answer(mut c, 200, "X-Blood-DM-Version: ${engine.VERSION}\r\n", "{\"app\":\"blood-dm\"}", now)
+        srv_answer(mut c, 200, srv_version(), "{\"app\":\"blood-dm\"}", now)
         return
     }
     if c.route is .List {
@@ -333,8 +333,11 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
     srv_answer(mut c, 201, "", std.json.encode(SrvCreated { id }), now)
 }
 
+/// The extension asks for the settings in the background, and also hears there that the app got newer.
+priv fn srv_version() -> str { "X-Blood-DM-Version: ${engine.VERSION}\r\n" }
+
 priv fn srv_settings(mut c: SrvConn, settings: Option<BrowserSettings>, now: u64) needs { std.sys.Net } {
-    if settings is .Some(s) { srv_answer(mut c, 200, "", std.json.encode(s), now) } else { srv_answer(mut c, 503, "", "", now) }
+    if settings is .Some(s) { srv_answer(mut c, 200, srv_version(), std.json.encode(s), now) } else { srv_answer(mut c, 503, "", "", now) }
 }
 
 priv fn srv_register(mut origins: Vec<str>, origin: str) {
