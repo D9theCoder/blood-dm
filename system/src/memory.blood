@@ -42,9 +42,9 @@ pub struct Mark {
 }
 
 /// `WebMark` for tests: keeps the marks in `marks` and touches no file.
-pub layer WebMark.Memory(marks: view std.sync.Mutex<Vec<Mark>>): WebMark {
+pub layer WebMark.Memory(move marks: std.sync.Shared<std.sync.Mutex<Vec<Mark>>>): WebMark {
     fn mark(path: str, url: str, referrer: str) -> bool {
-        marks.with { mut m => m.push(Mark { path: path.clone(), url: url.clone(), referrer: referrer.clone() }) }
+        marks.with_mutex() { mut m => m.push(Mark { path: path.clone(), url: url.clone(), referrer: referrer.clone() }) }
         true
     }
 }

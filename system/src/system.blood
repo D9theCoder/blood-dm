@@ -48,7 +48,8 @@ pub shareable service Digest {
     fn sha256(path: str, stop: std.sync.Atomic<bool>) -> str fails { DigestError };
 }
 
-pub service WebMark {
+/// Shareable, because the files of an archive get their marks in a task of their own.
+pub shareable service WebMark {
     /// Marks a finished file as downloaded from the internet, so that Windows and Office warn before they open it.
     /// A name and password inside a URL are left out.
     /// `false` when the volume has no place for the mark (FAT32, exFAT) or writing failed.

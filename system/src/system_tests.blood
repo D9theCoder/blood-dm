@@ -92,14 +92,14 @@ test "Instance.Memory hands messages from a second process to the first" {
 }
 
 test "the other Memory layers answer what the test gave them" {
-    let marks = std.sync.Mutex.new<Vec<Mark>>([])
-    defer test_drop(move marks)
+    let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<Mark>>([]))
+    defer std.sync.Shared.release_mutex(move marks)
     let hashes: Map<str, str> = Map.new()
     hashes.insert("C:\\a", TEST_HEX.clone())
     let downloads: Option<str> = .Some("C:\\d")
     let nowhere: Option<str> = .None
     let stop = std.sync.Atomic.new(false)
-    provide { Folders.Memory(downloads, nowhere), Digest.Memory(move hashes), WebMark.Memory(marks) } {
+    provide { Folders.Memory(downloads, nowhere), Digest.Memory(move hashes), WebMark.Memory(marks.share()) } {
         assert Folders.downloads() == .Some("C:\\d")
         assert Folders.local_app_data() is .None
         assert Digest.sha256("C:\\a", stop)? == TEST_HEX
@@ -108,7 +108,7 @@ test "the other Memory layers answer what the test gave them" {
         assert (try Digest.sha256("C:\\a", stop)) == .Err(DigestError.Stopped)
         assert WebMark.mark("C:\\a", "https://a/f", "")
     }
-    assert marks.with { mut m => m.clone() } == [Mark { path: "C:\\a", url: "https://a/f", referrer: "" }]
+    assert marks.with_mutex() { mut m => m.clone() } == [Mark { path: "C:\\a", url: "https://a/f", referrer: "" }]
 }
 
 test "Cipher.Memory undoes memory_encrypt with the same key and IV only" {

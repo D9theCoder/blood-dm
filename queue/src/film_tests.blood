@@ -3,7 +3,6 @@ namespace queue
 priv const SHOW: str = "https://site.example/v/show.m3u8"
 
 priv fn test_drop_helper(move m: std.sync.Mutex<film.Memory>) { let _ = std.sync.Mutex.into_inner(move m) }
-priv fn test_drop_marks(move m: std.sync.Mutex<Vec<system.Mark>>) { let _ = std.sync.Mutex.into_inner(move m) }
 
 priv fn test_serve(name: str, text: str, bps: u64) needs { transport.scripted.Script } {
     let body: Vec<u8> = []
@@ -38,11 +37,11 @@ test "a question shows the qualities, and the chosen film arrives with the heade
     let hosts = test_no_hosts()
     let m = std.sync.Mutex.new(film.Memory.new(true))
     defer test_drop_helper(move m)
-    let marks: std.sync.Mutex<Vec<system.Mark>> = std.sync.Mutex.new([])
-    defer test_drop_marks(move marks)
+    let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<system.Mark>>([]))
+    defer std.sync.Shared.release_mutex(move marks)
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
-        system.Cipher.Memory, system.WebMark.Memory(marks), film.Helper.Memory(m)
+        system.Cipher.Memory, system.WebMark.Memory(marks.share()), film.Helper.Memory(m)
     } {
         std.sys.Fs.make_dir_all(DIR)?
         test_serve_show(0)
@@ -70,7 +69,7 @@ test "a question shows the qualities, and the chosen film arrives with the heade
         assert test_file_count()? == 1
         let seen = transport.scripted.Script.seen()
         assert seen[seen.len() - 1].request.headers.any({ h => h.name == "Cookie" })
-        let marked = marks.with({ mut l => std.mem.take(mut l) })
+        let marked = marks.with_mutex() { mut l => std.mem.take(mut l) }
         assert marked.len() == 1 && marked[0].url == SHOW && marked[0].referrer == "https://site.example/watch"
         assert !test_has(std.sys.Fs.read(DB)?, "a=b")
         test_step(mut q, mut s, 0)?
