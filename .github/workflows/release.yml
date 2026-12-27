@@ -274,7 +274,11 @@ jobs:
             # The links to the latest release must not see it before its files are there.
             gh release create "$tag" --draft --verify-tag --title "blood-dm $tag" --generate-notes
           fi
-          gh release upload "$tag" release-dist/* --clobber
+          files=()
+          for f in release-dist/*; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          gh release upload "$tag" "${files[@]}" --clobber
           if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
             if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
               gh release edit "$tag" --draft=false --prerelease
