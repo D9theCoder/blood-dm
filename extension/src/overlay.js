@@ -1031,7 +1031,7 @@
   }
 
   function settingsChanged(changes, area) {
-    if (area === "local" && ("floatingButton" in changes || "hiddenOn" in changes)) void readState();
+    if (area === "local" && ("floatingButton" in changes || "hiddenOn" in changes || "siteRules" in changes)) void readState();
   }
 
   /** After an update of the extension this script is cut off, and the worker places a new one. */

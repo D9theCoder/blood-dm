@@ -1,7 +1,7 @@
 import { browser } from "./src/browser.js";
 import { PAGE, showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
-import { isHidden, readSettings, saveSettings, withoutSite } from "./src/settings.js";
+import { effectiveFloatingButton, hostOf, isHidden, letsAppHave, readSettings, removeSiteRule, ruleFor, saveSettings, setSiteRule, withoutSite } from "./src/settings.js";
 import { APP_WORDS } from "./src/words.js";
 
 const find = (id) => document.getElementById(id);
@@ -34,17 +34,60 @@ async function showFound() {
 }
 
 /** A field that somebody types in keeps its text. */
-async function fillSettings() {
-  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn } = await readSettings(browser);
+async function fillSettings(address = "") {
+  const settings = await readSettings(browser);
+  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn, siteRules } = settings;
   find("take-over").checked = takeOver;
   find("floating-button").checked = floatingButton;
   for (const [id, value] of [["smaller-than", smallerThan || ""], ["not-from", notFrom], ["hidden-on", hiddenOn]]) {
     if (document.activeElement !== find(id)) find(id).value = value;
   }
+  const host = isWeb(address) ? hostOf(address) : "";
+  const section = find("site-section");
+  if (section) {
+    section.hidden = !host;
+    if (host) {
+      const rule = ruleFor(settings, address);
+      find("site-host").textContent = host;
+      find("site-take-over").checked = letsAppHave(settings, null, [address]);
+      find("site-floating").checked = effectiveFloatingButton(settings, address);
+      find("site-reset").hidden = !rule;
+    }
+  }
+  renderSiteRules(siteRules);
+}
+
+function renderSiteRules(siteRules) {
+  const wrap = find("site-rules-wrap");
+  const list = find("site-rules-list");
+  if (!wrap || !list) return;
+  const entries = Object.entries(siteRules ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  wrap.hidden = entries.length === 0;
+  list.textContent = "";
+  for (const [host, rule] of entries) {
+    const item = document.createElement("li");
+    const tags = [];
+    if (typeof rule.takeOver === "boolean") tags.push(rule.takeOver ? "takeover on" : "takeover off");
+    if (typeof rule.floatingButton === "boolean") tags.push(rule.floatingButton ? "button on" : "button off");
+    if (typeof rule.smallerThan === "number") tags.push(`>=${rule.smallerThan} MB`);
+    const label = document.createElement("span");
+    label.textContent = `${host}${tags.length ? ` (${tags.join(", ")})` : ""}`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove rule for ${host}`);
+    remove.addEventListener("click", async () => {
+      const cur = await readSettings(browser);
+      await saveSettings(browser, { siteRules: removeSiteRule(cur.siteRules, host) });
+    });
+    item.append(label, remove);
+    list.append(item);
+  }
 }
 
 async function showSettings() {
-  await fillSettings();
+  const address = (await activeTab())?.url ?? "";
+  await fillSettings(address);
   // The window can close at any time, so each change is kept at once.
   const keep = (id, change) => find(id).addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
   keep("take-over", ({ checked }) => ({ takeOver: checked }));
@@ -53,20 +96,42 @@ async function showSettings() {
   keep("floating-button", ({ checked }) => ({ floatingButton: checked }));
   keep("hidden-on", ({ value }) => ({ hiddenOn: value }));
 
-  const address = (await activeTab())?.url ?? "";
+  const host = isWeb(address) ? hostOf(address) : "";
+  if (host) {
+    find("site-take-over").addEventListener("input", async ({ target }) => {
+      const cur = await readSettings(browser);
+      await saveSettings(browser, { siteRules: setSiteRule(cur.siteRules, address, { takeOver: target.checked }) });
+    });
+    find("site-floating").addEventListener("input", async ({ target }) => {
+      const cur = await readSettings(browser);
+      await saveSettings(browser, { siteRules: setSiteRule(cur.siteRules, address, { floatingButton: target.checked }) });
+    });
+    find("site-reset").addEventListener("click", async () => {
+      const cur = await readSettings(browser);
+      await saveSettings(browser, { siteRules: removeSiteRule(cur.siteRules, host) });
+    });
+  }
+
   const list = find("hidden-on");
   const again = find("show-again");
-  const showAgain = () => (again.hidden = !isHidden({ hiddenOn: list.value }, address));
-  list.addEventListener("input", showAgain);
+  const showAgain = async () => {
+    const cur = await readSettings(browser);
+    again.hidden = !isHidden({ ...cur, hiddenOn: list.value }, address);
+  };
+  list.addEventListener("input", () => void showAgain());
   again.addEventListener("click", async () => {
+    const cur = await readSettings(browser);
     list.value = withoutSite(list.value, address);
-    await saveSettings(browser, { hiddenOn: list.value });
-    showAgain();
+    await saveSettings(browser, {
+      hiddenOn: list.value,
+      siteRules: setSiteRule(cur.siteRules, address, { floatingButton: null }),
+    });
+    await showAgain();
   });
-  showAgain();
+  await showAgain();
   // The app can change them too.
   browser.storage.onChanged.addListener((_, area) => {
-    if (area === "local") void fillSettings().then(showAgain);
+    if (area === "local") void fillSettings(address).then(showAgain);
   });
 }
 

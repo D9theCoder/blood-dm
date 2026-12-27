@@ -1,0 +1,96 @@
+namespace app.core
+
+/// Parses `HH:MM` (24-hour clock) into minutes since midnight (`0..1440`).
+pub fn parse_hhmm(text: str) -> Option<u64> {
+    let t = text.trim()
+    let colon = t.find(":") ?? return .None
+    let h_str = t[0..colon].clone()
+    let m_str = t[colon + 1..].clone()
+    if h_str.is_empty() || h_str.len() > 2 || m_str.len() != 2 { return .None }
+    for i in 0..h_str.len() {
+        let b = h_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    for i in 0..m_str.len() {
+        let b = m_str.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let h = (try std.num.parse_u64(h_str)).ok() ?? return .None
+    let m = (try std.num.parse_u64(m_str)).ok() ?? return .None
+    if h >= 24 || m >= 60 { return .None }
+    .Some(h * 60 + m)
+}
+
+/// Whether `minute` (`0..1440`) lies inside `[start, end)`. Handles overnight ranges such as `23:00` to `06:00`.
+pub fn in_schedule_window(minute: u64, start: u64, end: u64) -> bool {
+    if start == end { return true }
+    if start < end { minute >= start && minute < end } else { minute >= start || minute < end }
+}
+
+/// Local minute of the day (`0..1440`) from `Now`.
+pub fn local_minute_of_day(now: Now) -> u64 {
+    let local_sec = now.ms / 1000 + now.zone
+    let rem = local_sec % 86_400
+    let secs = if rem < 0 { rem + 86_400 } else { rem }
+    (secs / 60).to_u64()
+}
+
+/// Whether `path` ends with `.zip` (ASCII case-insensitive).
+pub fn is_zip_name(name: str) -> bool {
+    let n = name.len()
+    n >= 4 && std.text.eq_ignore_ascii_case(name[n - 4..].clone(), ".zip")
+}
+
+/// Safe relative path check for ZIP extraction: rejects absolute paths, drive letters, and `..` segments.
+pub fn safe_zip_entry(name: str) -> Option<str> {
+    if name.is_empty() || name.starts_with("/") || name.starts_with("\\") || name.contains(":") { return .None }
+    let parts: Vec<str> = []
+    for raw in name.replace("\\", "/").split("/") {
+        if raw.is_empty() || raw == "." { continue }
+        if raw == ".." { return .None }
+        parts.push(raw.clone())
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, here("\\", "/")))
+}
+
+/// Maximum total uncompressed bytes extracted by 1-click "Extract here" (2 GiB).
+priv const MAX_EXTRACT_BYTES: u64 = 2 * 1024 * 1024 * 1024
+
+/// Extracts a completed `.zip` archive into a sibling folder `<dir>/<stem>/` with path-traversal protection.
+pub fn extract_zip_here(archive_path: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read(archive_path)).ok() ?? return .Err("Could not read archive.")
+    let options = zip.Options { max_archive_bytes: MAX_EXTRACT_BYTES, max_entry_bytes: MAX_EXTRACT_BYTES, max_inflated_bytes: MAX_EXTRACT_BYTES, max_inflate_bytes: MAX_EXTRACT_BYTES }
+    let archive = match try zip.Archive.from_bytes_with(data, options) {
+        .Ok(a) => a
+        .Err(e) => return .Err("Invalid zip archive: $e")
+    }
+    let stem = zip_stem(archive_path)
+    let made = try std.sys.Fs.make_dir_all(stem)
+    if made is .Err(e) { return .Err("Could not create folder: ${e.kind.message()}") }
+    let entries = archive.entries()
+    let count: u64 = 0
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        let entry_path = entries[i].path.clone()
+        if entry_path.ends_with("/") || entry_path.ends_with("\\") { continue }
+        let .Some(rel) = safe_zip_entry(entry_path) else { return .Err("Refused unsafe path in archive: $entry_path") }
+        let bytes = match try archive.bytes_at(i, options) {
+            .Ok(b) => b
+            .Err(e) => return .Err("Could not extract $entry_path: $e")
+        }
+        total += bytes.len()
+        if total > MAX_EXTRACT_BYTES { return .Err("Archive exceeds extraction size limit.") }
+        let out_path = std.path.join(stem, rel)
+        if (try std.path.parent(out_path)).ok() is .Some(parent) {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) { return .Err("Could not create folder: ${e.kind.message()}") }
+        }
+        if (try std.sys.Fs.write(out_path, bytes)) is .Err(e) { return .Err("Could not write file: ${e.kind.message()}") }
+        count += 1
+    }
+    .Ok((count, stem))
+}
+
+priv fn zip_stem(path: str) -> str {
+    if is_zip_name(path) { path[0..path.len() - 4].clone() } else { "${path}_extracted" }
+}

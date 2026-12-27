@@ -45,7 +45,7 @@ pub enum Prompt {
 
 /// What the buttons of one download do.
 @derive(Copy, Eq, Show)
-pub enum Deed { Pause, Resume, Relink, OpenPage, OpenFile, OpenFolder, Remove }
+pub enum Deed { Pause, Resume, Relink, OpenPage, OpenFile, OpenFolder, ExtractZip, Remove }
 
 /// The field that a chosen folder goes to.
 @derive(Copy, Eq, Show)
@@ -64,6 +64,12 @@ pub enum Ask {
     StartWithWindows { on: bool }
     /// Launches the verified installer or update archive and quits blood-dm.
     InstallUpdate { path: str }
+    /// Extracts a completed `.zip` archive into a sibling folder.
+    ExtractZip { path: str }
+    /// Writes settings backup JSON to the download folder.
+    ExportSettings
+    /// Reads settings backup JSON from the download folder.
+    ImportSettings
     /// Brings the prompt in front again.
     RaisePrompt
 }
@@ -124,7 +130,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 23
+pub const SETTINGS: u64 = 28
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -145,8 +151,18 @@ pub const LIMITER_ROW: u64 = 20
 pub const CONFIRM_ROW: u64 = 21
 /// Whether blood-dm checks for and downloads updates automatically.
 pub const AUTO_UPDATE_ROW: u64 = 22
+/// Whether blood-dm watches the clipboard for download links (off by default).
+pub const CLIPBOARD_ROW: u64 = 23
+/// Whether the overnight download schedule is active (off by default).
+pub const SCHEDULE_ROW: u64 = 24
+/// Schedule window start time (`HH:MM`).
+pub const SCHED_START_ROW: u64 = 25
+/// Schedule window end time (`HH:MM`).
+pub const SCHED_END_ROW: u64 = 26
+/// What to do when all downloads finish (`"none"` or `"quit"`).
+pub const AFTER_DONE_ROW: u64 = 27
 /// These rows came after the theme, so their texts are behind its two.
-pub const LATE_ROWS: [u64; 5] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW]
+pub const LATE_ROWS: [u64; 10] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW, CLIPBOARD_ROW, SCHEDULE_ROW, SCHED_START_ROW, SCHED_END_ROW, AFTER_DONE_ROW]
 /// Links that may wait for the add dialog.
 const MOST_OFFERED: u64 = 64
 
@@ -174,6 +190,11 @@ pub fn setting_key(row: u64) -> str {
         20 => "speed_limiter_on"
         21 => "confirm_browser"
         22 => "auto_update"
+        23 => "clipboard_watch"
+        24 => "schedule.on"
+        25 => "schedule.start"
+        26 => "schedule.end"
+        27 => "after_done"
         _ => ""
     }
 }
@@ -184,7 +205,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on"]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on", "off", "off", "01:00", "07:00", "none"]
 }
 
 pub struct Model {
@@ -358,6 +379,12 @@ pub enum Msg {
     InstallTools
     CheckUpdate { auto_download: bool, manual: bool }
     InstallUpdate
+    /// Quick speed-limit preset in KB/s (0 = unlimited).
+    SetSpeedPreset(u64)
+    /// Post-completion action (`"none"` or `"quit"`).
+    SetAfterDone(str)
+    ExportSettings
+    ImportSettings
     CloseDialog
     /// Escape, Cancel or the cross of the prompt.
     ClosePrompt
@@ -542,7 +569,7 @@ priv fn whole(text: str) -> Option<u64> {
 pub const HEADERS_ROW: u64 = 5
 
 priv fn is_switch(row: u64) -> bool {
-    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW || row == AUTO_UPDATE_ROW
+    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW || row == AUTO_UPDATE_ROW || row == CLIPBOARD_ROW || row == SCHEDULE_ROW
 }
 
 /// Whether a switch is on, as the queue reads the stored text.
@@ -566,6 +593,10 @@ pub fn setting_problem(m: Model, row: u64) -> str {
     if row == CONCURRENT_ROW {
         if whole(text) is .Some(n) && n <= queue.MAX_CONCURRENT { return "" }
         return "Use a number from 1 to ${queue.MAX_CONCURRENT}."
+    }
+    if row == SCHED_START_ROW || row == SCHED_END_ROW {
+        if parse_hhmm(text).is_some() { return "" }
+        return "Use 24-hour time such as 01:00 or 23:30."
     }
     if row < 1 || row > 3 { return "" }
     let most = engine.ConcurrencyOptions {}.max.to_u64()
@@ -728,6 +759,7 @@ priv fn act(mut m: Model, id: i64, deed: Deed, mut orders: Vec<queue.Order>) {
         .Remove => m.dialog = .Remove { id }
         .OpenFile => if can.open { m.asks.push(.OpenFile { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
         .OpenFolder => if can.open { m.asks.push(.ShowInFolder { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
+        .ExtractZip => if can.open && is_zip_name(m.snapshot.items[at].name) { m.asks.push(.ExtractZip { path: std.path.join(m.snapshot.items[at].dir, m.snapshot.items[at].name) }) }
     }
 }
 
@@ -944,7 +976,13 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         .Subtitle(at) => m.look.subtitle = at
         .MoreOptions => m.more = !m.more
         .Paste => if !m.prompt_active && (m.dialog == .None || m.dialog == .Batch) { m.asks.push(.ReadClipboard) }
-        .Pasted(text) => if m.dialog == .Batch { take_batch(mut m, text) } else if m.dialog == .None {
+        .Pasted(text) => if m.dialog == .Batch { take_batch(mut m, text) } else if m.dialog == .Add {
+            if system.parse_sha256(text) is .Some(hash) {
+                m.add_sum = hash
+                m.more = true
+                tell_user(mut m, "Filled SHA-256 checksum from clipboard.")
+            }
+        } else if m.dialog == .None {
             let link = first_line(text)
             if is_web_link(link) { ask_add(mut m, Offered { url: link }) } else { tell_user(mut m, "There is no web link in the clipboard.") }
         }
@@ -987,6 +1025,28 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
                 m.asks.push(.InstallUpdate { path: u.installer.clone() })
             }
         }
+        .SetSpeedPreset(kbps) => {
+            if kbps == 0 {
+                m.drafts[LIMITER_ROW] = "off"
+                m.saved[LIMITER_ROW] = "off"
+                orders.push(.Setting { key: setting_key(LIMITER_ROW), value: "off" })
+            } else {
+                let text = "$kbps"
+                m.drafts[LIMIT_ROW] = text.clone()
+                m.saved[LIMIT_ROW] = text
+                m.drafts[LIMITER_ROW] = "on"
+                m.saved[LIMITER_ROW] = "on"
+                orders.push(.Limit { id: .None, bps: kbps * 1024 })
+            }
+        }
+        .SetAfterDone(mode) => {
+            let clean = if mode == "quit" { "quit" } else { "none" }
+            m.drafts[AFTER_DONE_ROW] = clean.clone()
+            m.saved[AFTER_DONE_ROW] = clean.clone()
+            orders.push(.Setting { key: setting_key(AFTER_DONE_ROW), value: clean })
+        }
+        .ExportSettings => m.asks.push(.ExportSettings)
+        .ImportSettings => m.asks.push(.ImportSettings)
         .CloseDialog => m.dialog = .None
         .ClosePrompt => if m.prompt is .Intercept { .. } { decide(mut m, .Cancel) } else { m.prompt = .None }
         .PromptActive(active) => m.prompt_active = active

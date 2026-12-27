@@ -1,0 +1,80 @@
+namespace app.core
+
+test "schedule HH:MM parsing and overnight window checks" {
+    assert parse_hhmm("01:00") == .Some(60)
+    assert parse_hhmm("23:30") == .Some(23 * 60 + 30)
+    assert parse_hhmm("0:05") == .Some(5)
+    assert parse_hhmm("24:00") == .None
+    assert parse_hhmm("12:60") == .None
+    assert parse_hhmm("12:5") == .None
+    assert parse_hhmm("bad") == .None
+
+    // Same-day window: 01:00 to 07:00
+    assert in_schedule_window(60, 60, 420)
+    assert in_schedule_window(300, 60, 420)
+    assert !in_schedule_window(420, 60, 420)
+    assert !in_schedule_window(0, 60, 420)
+
+    // Overnight wrapping window: 23:00 to 06:00
+    assert in_schedule_window(23 * 60 + 30, 23 * 60, 6 * 60)
+    assert in_schedule_window(0, 23 * 60, 6 * 60)
+    assert in_schedule_window(5 * 60 + 59, 23 * 60, 6 * 60)
+    assert !in_schedule_window(6 * 60, 23 * 60, 6 * 60)
+    assert !in_schedule_window(12 * 60, 23 * 60, 6 * 60)
+}
+
+test "zip path safety blocks traversal and accepts normal entries" {
+    assert is_zip_name("archive.zip")
+    assert is_zip_name("ARCHIVE.ZIP")
+    assert !is_zip_name("video.mp4")
+
+    assert safe_zip_entry("folder/file.txt").is_some()
+    assert safe_zip_entry("a/./b.txt").is_some()
+    assert safe_zip_entry("../evil.exe") == .None
+    assert safe_zip_entry("a/../../evil.exe") == .None
+    assert safe_zip_entry("/etc/passwd") == .None
+    assert safe_zip_entry("C:\\Windows\\evil.dll") == .None
+}
+
+test "clipboard monitor and scheduler default off and toggle cleanly" {
+    let m = Model {}
+    assert !switch_on(m, CLIPBOARD_ROW)
+    assert !switch_on(m, SCHEDULE_ROW)
+    assert send(mut m, .Flip(CLIPBOARD_ROW)) == [.Setting { key: "clipboard_watch", value: "on" }]
+    assert switch_on(m, CLIPBOARD_ROW)
+    assert send(mut m, .Flip(SCHEDULE_ROW)) == [.Setting { key: "schedule.on", value: "on" }]
+    assert switch_on(m, SCHEDULE_ROW)
+}
+
+test "speed presets and post-completion actions emit the right orders" {
+    let m = Model {}
+    assert send(mut m, .SetSpeedPreset(5120)) == [.Limit { id: .None, bps: 5120 * 1024 }]
+    assert switch_on(m, LIMITER_ROW) && m.saved[LIMIT_ROW] == "5120"
+    assert send(mut m, .SetSpeedPreset(0)) == [.Setting { key: "speed_limiter_on", value: "off" }]
+    assert !switch_on(m, LIMITER_ROW)
+
+    assert send(mut m, .SetAfterDone("quit")) == [.Setting { key: "after_done", value: "quit" }]
+    assert m.saved[AFTER_DONE_ROW] == "quit"
+    assert send(mut m, .SetAfterDone("invalid")) == [.Setting { key: "after_done", value: "none" }]
+    assert m.saved[AFTER_DONE_ROW] == "none"
+}
+
+test "pasting a SHA-256 hash into the Add dialog auto-fills checksum" {
+    let m = Model {}
+    let _ = send(mut m, .AskAdd)
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let _ = send(mut m, .Pasted(hash.clone()))
+    assert m.add_sum == hash && m.more
+}
+
+test "settings export and import round-trips known keys and ignores unknown keys" {
+    let m = Model {}
+    let _ = send(mut m, .Flip(CLIPBOARD_ROW))
+    let json = export_settings_json(m)
+    assert json.contains("clipboard_watch")
+    let pairs = parse_settings_backup(json)
+    assert pairs is .Ok(_)
+    let mixed = "{\"version\":1,\"entries\":[{\"key\":\"clipboard_watch\",\"value\":\"on\"},{\"key\":\"unknown_future_key\",\"value\":\"123\"}]}"
+    assert parse_settings_backup(mixed) == .Ok([(CLIPBOARD_ROW, "on")])
+    assert parse_settings_backup("not json") is .Err(_)
+}

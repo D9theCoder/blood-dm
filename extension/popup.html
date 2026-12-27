@@ -28,6 +28,16 @@
       </div>
     </main>
     <footer>
+      <section id="site-section" hidden>
+        <div class="site-head">
+          <strong id="site-host">This site</strong>
+          <button id="site-reset" type="button" hidden>Reset</button>
+        </div>
+        <label for="site-take-over">Intercept downloads on this site</label>
+        <input id="site-take-over" type="checkbox" role="switch">
+        <label for="site-floating">Show download button on this site</label>
+        <input id="site-floating" type="checkbox" role="switch">
+      </section>
       <label for="take-over">Use blood-dm as default browser downloader</label>
       <input id="take-over" type="checkbox" role="switch" aria-describedby="take-over-help">
       <p id="take-over-help">blood-dm gets the files that you download here. The app has these settings too.</p>
@@ -36,6 +46,10 @@
       <button id="show-again" type="button" hidden>Show the button on this site again</button>
       <details>
         <summary>More options</summary>
+        <div id="site-rules-wrap" hidden>
+          <p class="rules-title">Custom site rules</p>
+          <ul id="site-rules-list"></ul>
+        </div>
         <div class="option">
           <label for="smaller-than">Leave files smaller than</label>
           <input id="smaller-than" type="number" min="0" step="any" placeholder="0" aria-describedby="smaller-than-unit">

@@ -1,0 +1,49 @@
+namespace app.core
+
+/// One exported key/value setting.
+@derive(Eq, Show, std.Json)
+pub struct SettingPair {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// JSON backup format for blood-dm settings.
+@derive(Eq, Show, std.Json)
+pub struct SettingsBackup {
+    pub version: u32 = 1
+    pub entries: Vec<SettingPair> = []
+}
+
+/// Encodes all saved settings into pretty JSON.
+pub fn export_settings_json(m: Model) -> str {
+    let entries: Vec<SettingPair> = []
+    for row in 0..SETTINGS {
+        let key = setting_key(row)
+        if key.is_empty() { continue }
+        entries.push(SettingPair { key, value: m.saved[row].clone() })
+    }
+    let raw = std.json.encode(SettingsBackup { version: 1, entries })
+    (try std.json.format_pretty(raw)).ok() ?? raw
+}
+
+/// Decodes a settings backup JSON string into validated `(row, value)` pairs, ignoring unknown keys.
+pub fn parse_settings_backup(text: str) -> Result<Vec<(u64, str)>, str> {
+    let backup = match try std.json.decode<SettingsBackup>(text) {
+        .Ok(b) => b
+        .Err(_) => return .Err("Settings file is not valid JSON.")
+    }
+    let out: Vec<(u64, str)> = []
+    for pair in backup.entries {
+        if row_for_key(pair.key) is .Some(row) {
+            out.push((row, pair.value.clone()))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn row_for_key(key: str) -> Option<u64> {
+    for row in 0..SETTINGS {
+        if setting_key(row) == key && !key.is_empty() { return .Some(row) }
+    }
+    .None
+}

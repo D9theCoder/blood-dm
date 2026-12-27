@@ -54,6 +54,16 @@ priv struct Desktop {
     copies: Option<str> = .None
     wants_startup: Option<bool> = .None
     wants_update: Option<str> = .None
+    wants_extract: Option<str> = .None
+    wants_export: bool = false
+    wants_import: bool = false
+    /// Last clipboard text seen by the optional Smart Clipboard Monitor.
+    clip_seeded: bool = false
+    last_clip: str = ""
+    /// Whether the overnight schedule paused the queue.
+    sched_paused: bool = false
+    /// Whether any download was active on the previous tick (for post-completion action).
+    had_active: bool = false
     /// Only the icon near the clock is there.
     hidden: bool = false
     /// The window goes away for so many turns and comes back in front. See `reveal`.
@@ -146,6 +156,18 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
         }
         .InstallUpdate { path } => {
             d.wants_update = .Some(path.clone())
+            true
+        }
+        .ExtractZip { path } => {
+            d.wants_extract = .Some(path.clone())
+            true
+        }
+        .ExportSettings => {
+            d.wants_export = true
+            true
+        }
+        .ImportSettings => {
+            d.wants_import = true
             true
         }
         .RaisePrompt => {
@@ -323,6 +345,26 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             on(mut d.model, .CheckUpdate { auto_download: true, manual: false }, mut d.orders)
         }
     }
+    if d.settings_loaded && switch_on(d.model, SCHEDULE_ROW) {
+        let start = parse_hhmm(d.model.saved[SCHED_START_ROW]) ?? 60
+        let end = parse_hhmm(d.model.saved[SCHED_END_ROW]) ?? 420
+        let open_now = in_schedule_window(local_minute_of_day(d.model.now), start, end)
+        if !open_now && can_pause_all(d.model) {
+            d.sched_paused = true
+            on(mut d.model, .PauseAll, mut d.orders)
+        } else if open_now && d.sched_paused {
+            d.sched_paused = false
+            if can_resume_all(d.model) { on(mut d.model, .ResumeAll, mut d.orders) }
+        }
+    } else {
+        d.sched_paused = false
+    }
+    let any_active = d.model.snapshot.items.any({ it => it.status == .Active })
+    let any_queued = d.model.snapshot.items.any({ it => it.status == .Queued })
+    if d.had_active && !any_active && !any_queued && d.model.saved[AFTER_DONE_ROW] == "quit" {
+        d.quits = true
+    }
+    d.had_active = any_active
     on(mut d.model, .Tick, mut d.orders)
     if d.model.dialog != dialog { d.refocus = true }
     // One more that waits: the user has just been in the browser, so the open one is behind it.
@@ -429,6 +471,68 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         if std.mem.replace(mut desktop.wants_update, .None) is .Some(path) {
             launch_update(mut desktop, path)
             r.invalidate(.Main)
+        }
+        if std.mem.replace(mut desktop.wants_extract, .None) is .Some(path) {
+            match extract_zip_here(path) {
+                .Ok((n, dir)) => tell_user(mut desktop.model, "Extracted $n files to $dir")
+                .Err(reason) => tell_user(mut desktop.model, reason)
+            }
+            r.invalidate(.Main)
+        }
+        if std.mem.replace(mut desktop.wants_export, false) {
+            let dir = if desktop.model.saved[0].is_empty() { system.Folders.downloads() ?? "" } else { desktop.model.saved[0].clone() }
+            if dir.is_empty() {
+                tell_user(mut desktop.model, "Choose a download folder before exporting settings.")
+            } else {
+                let target = std.path.join(dir, "blood-dm-settings.json")
+                match try std.sys.write_text(target, export_settings_json(desktop.model)) {
+                    .Ok(_) => tell_user(mut desktop.model, "Exported settings to $target")
+                    .Err(e) => tell_user(mut desktop.model, "Could not export settings: ${e.kind.message()}")
+                }
+            }
+            r.invalidate(.Main)
+        }
+        if std.mem.replace(mut desktop.wants_import, false) {
+            let dir = if desktop.model.saved[0].is_empty() { system.Folders.downloads() ?? "" } else { desktop.model.saved[0].clone() }
+            let target = if dir.is_empty() { "" } else { std.path.join(dir, "blood-dm-settings.json") }
+            if target.is_empty() {
+                tell_user(mut desktop.model, "Choose a download folder before importing settings.")
+            } else {
+                let read_text: Option<str> = try std.sys.Fs.read_text(target)
+                match read_text {
+                    .Some(text) => match parse_settings_backup(text) {
+                        .Ok(pairs) => {
+                            let applied: u64 = 0
+                            for (row, value) in pairs {
+                                desktop.model.drafts[row] = value.clone()
+                                save(mut desktop.model, row, mut desktop.orders)
+                                applied += 1
+                            }
+                            tell_user(mut desktop.model, "Imported $applied settings from $target")
+                        }
+                        .Err(reason) => tell_user(mut desktop.model, reason)
+                    }
+                    .None => tell_user(mut desktop.model, "Could not read $target")
+                }
+            }
+            r.invalidate(.Main)
+        }
+        if desktop.auto_close == 0 && desktop.settings_loaded && switch_on(desktop.model, CLIPBOARD_ROW) && desktop.ticks % 4 == 0 {
+            let clip = ""
+            let _ = r.with_window(.Main, { mut w => clip = (w.clipboard_read() ?? "").trim() })
+            if !desktop.clip_seeded {
+                desktop.clip_seeded = true
+                desktop.last_clip = clip
+            } else if !clip.is_empty() && clip != desktop.last_clip {
+                desktop.last_clip = clip.clone()
+                if is_web_link(clip) {
+                    on(mut desktop.model, .Offer(clip), mut desktop.orders)
+                    r.invalidate(.Main)
+                    r.invalidate(.Prompt)
+                }
+            }
+        } else if !switch_on(desktop.model, CLIPBOARD_ROW) {
+            desktop.clip_seeded = false
         }
         send_orders(mut desktop, mail, bells)
         if asked_to_end() || desktop.quits { break }

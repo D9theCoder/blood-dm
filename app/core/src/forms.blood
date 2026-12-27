@@ -222,6 +222,8 @@ priv fn setting_words(row: u64) -> (str, str) {
         NOT_FROM_ROW => ("Never take files from", "example.com, example.org")
         CONCURRENT_ROW => ("Downloads at the same time", "3")
         HIDDEN_ROW => ("No button on", "example.com, example.org")
+        SCHED_START_ROW => ("Start time (HH:MM)", "01:00")
+        SCHED_END_ROW => ("Stop time (HH:MM)", "07:00")
         _ => ("Limit for all downloads, in KB/s", "No limit")
     }
 }
@@ -292,7 +294,7 @@ priv fn setting(m: Model, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
         if i == 0 {
             v.col("value", ui.Box { w: .Fill }) { mut v => folder_field(p, mut v, "folder", m.drafts[0], .Settings, .ApplySetting(0)) }
         } else {
-            let short = i == LIMIT_ROW || i == SMALLEST_ROW || i == CONCURRENT_ROW || (i > 0 && i <= 3)
+            let short = i == LIMIT_ROW || i == SMALLEST_ROW || i == CONCURRENT_ROW || i == SCHED_START_ROW || i == SCHED_END_ROW || (i > 0 && i <= 3)
             let spec = field_spec(p, mut v, if short { .Fixed { pt: 96.0 } } else { .Fill }, m.drafts[i], !wrong.is_empty())
             v.field("value", hint, m.drafts[i], spec) { move text => .SettingText { row: i, text } }
             v.on_key(.Enter, ui.Mods {}, .ApplySetting(i))

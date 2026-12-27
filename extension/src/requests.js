@@ -3,7 +3,7 @@ import { headersFor } from "./headers.js";
 import { Qualities } from "./qualities.js";
 import { OFTEN } from "./refresh.js";
 import { isWeb, plainName, postOnX, wholeAddress, withoutFragment } from "./rules.js";
-import { isHidden, readSettings, saveSettings, withSite } from "./settings.js";
+import { effectiveFloatingButton, readSettings, saveSettings, withSite } from "./settings.js";
 import { badgeWords, endingOf, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "./words.js";
 
 const MOST_SOURCES = 20;
@@ -204,7 +204,8 @@ export class Requests {
 
   async #showsButton(sender) {
     const settings = await readSettings(this.#browser);
-    return settings.floatingButton && ![this.#siteOf(sender), sender.url].some((address) => isHidden(settings, address));
+    const addresses = [this.#siteOf(sender), sender.url].filter(Boolean);
+    return addresses.length > 0 ? addresses.every((address) => effectiveFloatingButton(settings, address)) : settings.floatingButton;
   }
 
   async #state() {
