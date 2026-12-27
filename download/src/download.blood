@@ -614,6 +614,7 @@ priv fn flush<P>(mut d: Download<P>) needs { disk.Disk } fails { disk.Error } {
     let .Some(file) = d.file else { return }
     for i in 0..d.slots.len() {
         d.slots[i].sink.flush() { from, block => disk.Disk.write(file, from, block)? }?
+        if d.slots[i].request == 0 { d.slots[i].sink.release() }
     }
     disk.Disk.flush(file)?
     d.saved = .Some(Saved {

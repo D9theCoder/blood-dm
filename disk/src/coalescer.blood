@@ -58,6 +58,11 @@ pub fn Coalescer.flush(mut c: Coalescer, write: (u64, [u8]) -> () fails E) fails
     c.held.clear()
 }
 
+/// Frees the backing buffer when nothing is held, so idle worker slots do not retain `block` bytes.
+pub fn Coalescer.release(mut c: Coalescer) {
+    if c.held.len() == 0 { c.held = std.bytes.Bytes.new() }
+}
+
 priv fn coal_write_through(mut c: Coalescer, part: [u8], write: (u64, [u8]) -> () fails E) fails E {
     errdefer c.held.push_bytes(part)
     write(c.at, part)?

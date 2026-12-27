@@ -106,6 +106,7 @@ struct context {
     /* NULL: no proxy of our own. */
     char *proxy;
     CURLM *multi[2];
+    CURLSH *share;
     uint32_t running[2];
     transfer *first;
     uint64_t buffered;
@@ -257,12 +258,16 @@ static int put_direct(transfer *t, const char *data, size_t len) {
     output *out = t->owner->out;
     if (!out || t->held || t->ring_len || out->data_cap - out->data_len < len) return 0;
     if (!t->head_sent && (!t->head_ready || !emit_head(t, out))) return 0;
+    if (t->run_len && t->run_from + t->run_len != out->data_len) {
+        if (out->count + out->runs >= out->cap) return 0;
+        emit_body(out, t, t->run_from, t->run_len);
+        t->run_len = 0;
+        out->runs--;
+    }
     if (!t->run_len) {
         if (out->count + out->runs >= out->cap) return 0;
         out->runs++;
         t->run_from = out->data_len;
-    } else if (t->run_from + t->run_len != out->data_len) {
-        return 0;
     }
     memcpy(out->data + out->data_len, data, len);
     t->run_len += len;
@@ -528,6 +533,7 @@ static int set_options(transfer *t, const char *url, int allow_compression) {
            curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) == CURLE_OK &&
            (!allow_compression || curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "") == CURLE_OK) &&
            curl_easy_setopt(e, CURLOPT_PIPEWAIT, t->pool == BDM_CURL_MULTIPLEXED ? 1L : 0L) == CURLE_OK &&
+           curl_easy_setopt(e, CURLOPT_SHARE, t->owner->share) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_ERRORBUFFER, t->detail) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_PRIVATE, t) == CURLE_OK &&
            curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body) == CURLE_OK &&
@@ -546,9 +552,12 @@ uint64_t bdm_curl_open(void) {
     ctx->has_h3 = (features & CURL_VERSION_HTTP3) != 0;
     ctx->multi[0] = curl_multi_init();
     ctx->multi[1] = curl_multi_init();
-    if (!ctx->multi[0] || !ctx->multi[1] ||
+    ctx->share = curl_share_init();
+    if (!ctx->multi[0] || !ctx->multi[1] || !ctx->share ||
         curl_multi_setopt(ctx->multi[0], CURLMOPT_PIPELINING, (long)CURLPIPE_NOTHING) != CURLM_OK ||
-        curl_multi_setopt(ctx->multi[1], CURLMOPT_PIPELINING, (long)CURLPIPE_MULTIPLEX) != CURLM_OK) {
+        curl_multi_setopt(ctx->multi[1], CURLMOPT_PIPELINING, (long)CURLPIPE_MULTIPLEX) != CURLM_OK ||
+        curl_share_setopt(ctx->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS) != CURLSHE_OK ||
+        curl_share_setopt(ctx->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) != CURLSHE_OK) {
         bdm_curl_close((uint64_t)(uintptr_t)ctx);
         return 0;
     }
@@ -566,6 +575,7 @@ void bdm_curl_close(uint64_t handle) {
     for (int i = 0; i < 2; i++) {
         if (ctx->multi[i]) curl_multi_cleanup(ctx->multi[i]);
     }
+    if (ctx->share) curl_share_cleanup(ctx->share);
     os_timer_close(ctx->timer);
     free(ctx->proxy);
     free(ctx);

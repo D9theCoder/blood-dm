@@ -101,6 +101,7 @@ priv fn work_on(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, sto
         worker_turn(mut w, mut s, mail, bells)
         w.rested = w.q.idle() && !on_the_way(w)
         if w.rested {
+            w.q.trim_idle()
             shifts_end(shifts)
             let _ = await_ring(bells, .Worker, REST_NS)
         }

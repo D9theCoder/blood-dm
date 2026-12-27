@@ -45,10 +45,11 @@ pub struct Relief {
 pub fn Relief.ready(r: Relief) -> bool { r.step >= HILL_STEPS + DIG_STEPS + SLOPE_STEPS }
 
 /// Nobody has called the Blood Moon yet, so it takes no memory.
-pub fn Relief.is_blank(r: Relief) -> bool { r.land.is_empty() }
+pub fn Relief.is_blank(r: Relief) -> bool { r.tone.is_empty() }
 
 pub fn Relief.fill(mut r: Relief) {
-    if !r.land.is_empty() { return }
+    if !r.tone.is_empty() { return }
+    r.step = 0
     r.land = blank(LAND_W * LAND_H)
     r.tone = blank(LAND_W * LAND_H)
     r.east = blank(LAND_W * LAND_H)
@@ -64,7 +65,7 @@ priv fn blank(n: u64) -> Vec<f32> {
 /// Does the next part of the map.
 @budget(max_heap_allocs: 0)
 pub fn Relief.work(mut r: Relief) {
-    if r.land.is_empty() || r.ready() { return }
+    if r.tone.is_empty() || r.ready() { return }
     if r.step < HILL_STEPS {
         let rows = LAND_H / HILL_STEPS
         for row in r.step * rows..(r.step + 1) * rows { r.raise(row) }
@@ -78,6 +79,8 @@ pub fn Relief.work(mut r: Relief) {
         for row in first..first + rows { r.lean(row) }
     }
     r.step += 1
+    // `land` is only used to compute `east` and `north`; release its 512 KiB once done.
+    if r.ready() { r.land = [] }
 }
 
 priv fn row_angle(row: u64) -> f32 { (num(row) + 0.5) / num(LAND_H) * motion.TAU * 0.5 - motion.TAU * 0.25 }

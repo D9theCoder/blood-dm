@@ -669,6 +669,7 @@ priv fn use_news(mut m: Model) {
 priv fn find(m: Model, id: i64) -> Option<u64> { m.snapshot.items.find_index({ item => item.id == id }) }
 
 priv fn remember_speeds(mut m: Model) {
+    if m.histories.is_empty() && m.selected.is_none() && !m.snapshot.items.any({ item => item.status == .Active }) { return }
     let old = std.mem.replace(mut m.histories, [])
     for item in m.snapshot.items {
         if item.status != .Active && m.selected != .Some(item.id) { continue }

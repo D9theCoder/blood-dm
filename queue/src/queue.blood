@@ -549,6 +549,11 @@ pub fn Queue.checkpoint(mut q: Queue, mut s: store.Store)
     report(mut q)?
 }
 
+/// Releases the transport receive buffer while the queue is idle so resting in the tray holds minimal RAM.
+pub fn Queue.trim_idle(mut q: Queue) {
+    if q.idle() && !q.batch.data.is_empty() { q.batch.data = std.bytes.Bytes.new() }
+}
+
 /// Saves and stops everything. What was running goes on after the next `load`.
 pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
     needs { Services } fails { bsqlite.Error } {

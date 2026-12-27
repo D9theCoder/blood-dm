@@ -14,7 +14,7 @@ pub struct SchedulerOptions {
     /// Smaller files stay on worker 0.
     pub small_file: u64 = 2_097_152
     pub min_lease: u64 = 1_048_576
-    pub max_lease: u64 = 33_554_432
+    pub max_lease: u64 = 67_108_864
     pub lease_ms: u64 = 3000
     /// A steal that would give the thief less than this is not worth a request.
     pub min_split: u64 = 262_144

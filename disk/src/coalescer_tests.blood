@@ -146,3 +146,17 @@ test "random pushes and refused writes lose nothing" {
         ok
     }
 }
+
+test "coalescer release frees buffer only when empty" {
+    let c = Coalescer.new(65_536)
+    let writes: Vec<u64> = []
+    c.push(0, [1u8, 2, 3]) { _, _ => writes.push(1) }
+    assert c.pending() == 3
+    // Must not discard unwritten bytes.
+    c.release()
+    assert c.pending() == 3
+    c.flush() { _, data => writes.push(data.len()) }
+    assert c.pending() == 0 && writes == [3]
+    c.release()
+    assert c.pending() == 0
+}

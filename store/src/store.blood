@@ -67,6 +67,7 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
     // A checkpoint then flushes once instead of several times. Each commit still reaches the disk at once.
     let _ = db.exec("PRAGMA journal_mode = WAL")?
     let _ = db.exec("PRAGMA wal_autocheckpoint = 256")?
+    let _ = (try db.exec("PRAGMA cache_size = -1024")).is_ok()
     if version < ST_SCHEMA_VERSION {
         db.transaction_immediate() { mut tx =>
             if version == 1 { let _ = tx.exec(ST_FROM_1)? }
