@@ -160,6 +160,21 @@ pub fn Updater.stop(mut u: Updater) needs { transport.Transport, disk.Disk, std.
     if !u.ended { fail_update(mut u, "stopped") }
 }
 
+/// Deletes the installers of earlier updates from `folder`. Nobody needs them after a new start of the app, because an update
+/// is verified again before it can be installed. A file that Windows still uses stays until the next time.
+pub fn clear_installers(folder: str) needs { std.sys.Fs } {
+    let found = (try std.sys.Fs.list(folder)).ok() ?? return
+    for entry in found { if is_app_asset(entry.name) { let _ = (try std.sys.Fs.remove(std.path.join(folder, entry.name))).is_ok() } }
+}
+
+/// Whether a file has the name of an installer from a release of blood-dm, on any system.
+priv fn is_app_asset(name: str) -> bool {
+    let (start, end) = ("blood-dm-v", "-linux-x64.tar.gz")
+    if name == "blood-dm-setup-x64.exe" { return true }
+    if name.len() <= start.len() + end.len() || !name.starts_with(start) || !name.ends_with(end) { return false }
+    parse_semver(name[start.len()..name.len() - end.len()].clone()).is_some()
+}
+
 /// Platform release asset name for version `version` (without leading `v`).
 pub fn app_asset(version: str) -> str {
     if std.os.target() is .Windows { "blood-dm-setup-x64.exe" } else { "blood-dm-v$version-linux-x64.tar.gz" }
@@ -254,6 +269,7 @@ priv fn on_app_answer(mut u: Updater, now_ns: u64, ev: transport.Event) needs { 
                 u.version = version.clone()
                 if !is_newer(version, u.current) {
                     u.step = .UpToDate
+                    clear_installers(u.folder)
                     finish_update(mut u)
                     return
                 }

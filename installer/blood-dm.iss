@@ -62,6 +62,22 @@ function ShouldRestart: Boolean;
 begin
   Result := ExpandConstant('{param:RESTARTAPP|0}') = '1';
 end;
+
+{ The app starts this setup to update itself. Version 1.0.0 did so before its own end, while it still saved its downloads.
+  This runs before the check for AppMutex, which would end a silent setup at once. }
+function InitializeSetup: Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  Waited := 0;
+  while ShouldRestart and (Waited < 150) and CheckForMutexes('{#SetupSetting("AppMutex")}') do
+  begin
+    Sleep(100);
+    Waited := Waited + 1;
+  end;
+end;
+
 { Another copy of blood-dm can have registered itself after this one. }
 procedure RemoveHost(Browser, Manifest: String);
 var

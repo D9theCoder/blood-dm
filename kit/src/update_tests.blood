@@ -114,3 +114,35 @@ test "updater fails closed when asset is missing from SHA256SUMS.txt" {
         assert st.error.contains("checksums")
     }
 }
+
+priv const OLD_FILES: [str; 3] = ["blood-dm-setup-x64.exe", "blood-dm-v0.8.0-linux-x64.tar.gz", "blood-dm-v0.10.12-linux-x64.tar.gz"]
+priv const OTHER_FILES: [str; 5] = ["notes.txt", "blood-dm-setup-x64.exe.bak", "blood-dm-vX-linux-x64.tar.gz", "blood-dm-v-linux-x64.tar.gz", "my-blood-dm-v0.8.0-linux-x64.tar.gz"]
+
+priv fn fill_updates() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(UPDATE_DIR)?
+    for name in OLD_FILES { std.sys.write_text(std.path.join(UPDATE_DIR, name), "old")? }
+    for name in OTHER_FILES { std.sys.write_text(std.path.join(UPDATE_DIR, name), "mine")? }
+}
+
+test "old installers go when the app is up to date, and other files stay" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        fill_updates()?
+        serve_app_release("0.9.0")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions {})
+        assert drive_updater(mut u, .Ok("")).step == .UpToDate
+        for name in OLD_FILES { assert !std.sys.Fs.exists(std.path.join(UPDATE_DIR, name))? }
+        for name in OTHER_FILES { assert std.sys.Fs.exists(std.path.join(UPDATE_DIR, name))? }
+        // Without the folder there is nothing to do.
+        clear_installers("/data/none")
+    }
+}
+
+test "a newer version leaves the installer that is there" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
+        fill_updates()?
+        serve_app_release("0.10.0")
+        let u = Updater.new(UPDATE_DIR, "0.9.0", 7, UpdateOptions { auto_download: false })
+        assert drive_updater(mut u, .Ok("")).step == .Available
+        for name in OLD_FILES { assert std.sys.Fs.exists(std.path.join(UPDATE_DIR, name))? }
+    }
+}

@@ -9,6 +9,7 @@ priv const KIT_AGAIN_NS: u64 = 100_000_000
 pub fn Queue.use_data(mut q: Queue, folder: str) needs { Services } {
     q.tools.data = folder.clone()
     film.clear_private(folder)
+    kit.clear_installers(updates_folder(folder))
     use_tools(mut q)
 }
 
