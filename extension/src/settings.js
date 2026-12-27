@@ -41,27 +41,40 @@ export function hostOf(address) {
   return host.toLowerCase();
 }
 
+/** The rules for `address`, that of its exact host first and then those of its parent domains. */
+function rulesFor(settings, address) {
+  const rules = settings?.siteRules;
+  const found = [];
+  if (!rules || typeof rules !== "object") return found;
+  for (let host = hostOf(address); host; host = host.includes(".") ? host.slice(host.indexOf(".") + 1) : "") {
+    // Every object also has `constructor` and others, which are names of hosts too.
+    const rule = Object.hasOwn(rules, host) ? rules[host] : null;
+    if (rule && typeof rule === "object") found.push({ ...rule, host });
+  }
+  return found;
+}
+
 /** Most-specific per-site rule matching `address` (exact host first, then parent domains), or null. */
 export function ruleFor(settings, address) {
-  const rules = settings?.siteRules;
-  if (!rules || typeof rules !== "object") return null;
-  let host = hostOf(address);
-  while (host) {
-    const rule = rules[host];
-    if (rule && typeof rule === "object") return { host, ...rule };
-    const dot = host.indexOf(".");
-    if (dot < 0) break;
-    host = host.slice(dot + 1);
-  }
-  return null;
+  return rulesFor(settings, address)[0] ?? null;
+}
+
+const isSwitch = (value) => typeof value === "boolean";
+const isSize = (value) => typeof value === "number" && Number.isFinite(value);
+
+/** What the nearest rule that has a right `key` says about the first of these addresses that has such a rule, or undefined. */
+function ruled(settings, addresses, key, isRight) {
+  return addresses.flatMap((address) => rulesFor(settings, address)).find((rule) => isRight(rule[key]))?.[key];
 }
 
 /** Returns a new `siteRules` object with `patch` merged for `address`. Null/undefined fields revert to inherit. */
 export function setSiteRule(siteRules, address, patch) {
   const host = hostOf(address);
   const next = { ...(siteRules && typeof siteRules === "object" ? siteRules : {}) };
-  if (!host) return next;
-  const merged = { ...(next[host] && typeof next[host] === "object" ? next[host] : {}) };
+  // An object cannot keep this one as a name of its own.
+  if (!host || host === "__proto__") return next;
+  const isKnown = Object.hasOwn(next, host);
+  const merged = { ...(isKnown && typeof next[host] === "object" ? next[host] : {}) };
   for (const [key, value] of Object.entries(patch ?? {})) {
     if (value === null || value === undefined) delete merged[key];
     else merged[key] = value;
@@ -69,7 +82,7 @@ export function setSiteRule(siteRules, address, patch) {
   if (Object.keys(merged).length === 0) {
     delete next[host];
   } else {
-    if (!(host in next) && Object.keys(next).length >= MAX_SITE_RULES) {
+    if (!isKnown && Object.keys(next).length >= MAX_SITE_RULES) {
       delete next[Object.keys(next)[0]];
     }
     next[host] = merged;
@@ -82,6 +95,12 @@ export function removeSiteRule(siteRules, host) {
   const next = { ...(siteRules && typeof siteRules === "object" ? siteRules : {}) };
   delete next[hostOf(host)];
   return next;
+}
+
+/** Returns a new `siteRules` object without the rule that counts at `address`, which can be that of a parent domain. */
+export function resetSite(siteRules, address) {
+  const rule = ruleFor({ siteRules }, address);
+  return rule ? removeSiteRule(siteRules, rule.host) : { ...siteRules };
 }
 
 /** The hosts in a text with one site per line. People also paste whole addresses. */
@@ -100,16 +119,39 @@ function names(text, address) {
 }
 
 export function isHidden(settings, address) {
-  const rule = ruleFor(settings, address);
-  if (rule && typeof rule.floatingButton === "boolean") return !rule.floatingButton;
-  return names(settings?.hiddenOn, address);
+  const isOn = ruled(settings, [address], "floatingButton", isSwitch);
+  return isOn === undefined ? names(settings?.hiddenOn, address) : !isOn;
 }
 
 /** Effective floating-button visibility for `address`, honoring per-site overrides first. */
 export function effectiveFloatingButton(settings, address) {
-  const rule = ruleFor(settings, address);
-  if (rule && typeof rule.floatingButton === "boolean") return rule.floatingButton;
-  return Boolean(settings?.floatingButton) && !names(settings?.hiddenOn, address);
+  return ruled(settings, [address], "floatingButton", isSwitch) ?? (Boolean(settings?.floatingButton) && !names(settings?.hiddenOn, address));
+}
+
+/**
+ * Whether a frame of a page may show the button. People know the site in the address bar, so the page decides. A frame from
+ * another site can only hide the button. One without an address of its own, such as `about:blank`, has no say.
+ */
+export function showsButtonIn(settings, page, frame) {
+  if (isWeb(frame ?? "") && isHidden(settings, frame)) return false;
+  return isWeb(page ?? "") ? effectiveFloatingButton(settings, page) : Boolean(settings.floatingButton);
+}
+
+/** The change that hides the button at this address. */
+export function hideAt(settings, address) {
+  const hiddenOn = withSite(settings.hiddenOn, address);
+  if (isHidden({ ...settings, hiddenOn }, address)) return { hiddenOn };
+  // A rule shows the button here, and it counts more than the list.
+  return { hiddenOn, siteRules: setSiteRule(settings.siteRules, address, { floatingButton: false }) };
+}
+
+/** The change after which nothing hides the button at this address any more: no line of the list, and no rule. */
+export function showAt(settings, address) {
+  let { siteRules } = settings;
+  for (const { host, floatingButton } of rulesFor(settings, address)) {
+    if (floatingButton === false) siteRules = setSiteRule(siteRules, host, { floatingButton: null });
+  }
+  return { hiddenOn: withoutSite(settings.hiddenOn, address), siteRules };
 }
 
 /** The text of `hiddenOn` with the site of this address, and once only. */
@@ -129,14 +171,9 @@ export function withoutSite(hiddenOn, address) {
 /** Whether the settings let the app have a file. `size` is null or negative when nobody knows it. */
 export function letsAppHave(settings, size, addresses) {
   const { takeOver, smallerThan, notFrom } = settings;
-  let rule = null;
-  for (const address of addresses) {
-    rule = ruleFor(settings, address);
-    if (rule) break;
-  }
-  const allowTakeOver = typeof rule?.takeOver === "boolean" ? rule.takeOver : Boolean(takeOver);
-  const minMb = typeof rule?.smallerThan === "number" && Number.isFinite(rule.smallerThan) ? rule.smallerThan : smallerThan;
-  if (!allowTakeOver || (size >= 0 && size !== null && size < minMb * 1024 * 1024)) return false;
-  if (typeof rule?.takeOver === "boolean") return rule.takeOver;
-  return !addresses.some((address) => names(notFrom, address));
+  // Each has a rule of its own: one about the button at the page says nothing about the files of the server.
+  const allowed = ruled(settings, addresses, "takeOver", isSwitch);
+  const minMb = ruled(settings, addresses, "smallerThan", isSize) ?? smallerThan;
+  if (!(allowed ?? takeOver) || (size >= 0 && size !== null && size < minMb * 1024 * 1024)) return false;
+  return allowed ?? !addresses.some((address) => names(notFrom, address));
 }

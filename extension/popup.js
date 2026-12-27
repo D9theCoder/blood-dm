@@ -1,7 +1,7 @@
 import { browser } from "./src/browser.js";
 import { PAGE, showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
-import { effectiveFloatingButton, hostOf, isHidden, letsAppHave, readSettings, removeSiteRule, ruleFor, saveSettings, setSiteRule, withoutSite } from "./src/settings.js";
+import { effectiveFloatingButton, hostOf, isHidden, letsAppHave, readSettings, removeSiteRule, resetSite, ruleFor, saveSettings, setSiteRule, showAt } from "./src/settings.js";
 import { APP_WORDS } from "./src/words.js";
 
 const find = (id) => document.getElementById(id);
@@ -108,7 +108,7 @@ async function showSettings() {
     });
     find("site-reset").addEventListener("click", async () => {
       const cur = await readSettings(browser);
-      await saveSettings(browser, { siteRules: removeSiteRule(cur.siteRules, host) });
+      await saveSettings(browser, { siteRules: resetSite(cur.siteRules, address) });
     });
   }
 
@@ -121,11 +121,9 @@ async function showSettings() {
   list.addEventListener("input", () => void showAgain());
   again.addEventListener("click", async () => {
     const cur = await readSettings(browser);
-    list.value = withoutSite(list.value, address);
-    await saveSettings(browser, {
-      hiddenOn: list.value,
-      siteRules: setSiteRule(cur.siteRules, address, { floatingButton: null }),
-    });
+    const change = showAt({ ...cur, hiddenOn: list.value }, address);
+    list.value = change.hiddenOn;
+    await saveSettings(browser, change);
     await showAgain();
   });
   await showAgain();
