@@ -417,7 +417,14 @@ test "the keyring keeps logins by place, and asks the user when it is locked" {
                 assert waits.join_ok() == .None
             }
             assert std.sys.Clock.now() - from < 5_000 * TEST_MS
-            assert test_ask(mut desk, "log").ends_with("dismissed")
+            // It comes over the bus, so the question for the log can overtake it.
+            let log = test_ask(mut desk, "log")
+            for _ in 0..300 {
+                if log.ends_with("dismissed") { break }
+                test_rest(10)
+                log = "$log${test_ask(mut desk, "log")}"
+            }
+            assert dbg(log).ends_with("dismissed")
         }
         // A desktop without a keyring.
         let plain = test_desk([])?
