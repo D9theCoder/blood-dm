@@ -311,12 +311,12 @@ test "what cannot be downloaded says why" {
     defer test_drop(move m)
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
         std.sys.Fs.make_dir_all(DIR)?
-        serve("live.m3u8", "text/plain", "#EXTM3U\n#EXTINF:4,\na.ts\n")
+        serve("live.mpd", "application/dash+xml", "<MPD type=\"dynamic\"><Period/></MPD>")
         serve("drm.m3u8", "text/plain", "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n")
         serve("bad.m3u8", "text/plain", serve_segments("x", 1))
         serve("page.m3u8", "text/html", "<html>")
         for (name, reason) in [
-            ("live.m3u8", "this is a live stream, which cannot be downloaded before it ends"),
+            ("live.mpd", "this is a live stream, which cannot be downloaded before it ends"),
             ("drm.m3u8", "this video is copy-protected (FairPlay) and cannot be downloaded"),
             ("bad.m3u8", "ffmpeg could not join the parts: bad data"),
             ("page.m3u8", "the server sent no list of video parts"),
@@ -523,7 +523,7 @@ test "a video site goes to yt-dlp at once with the headers, or says which progra
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
         let link = "https://www.youtube.com/watch?v=abcdefghijk&list=PL1&index=3"
         assert looked(link, []).offer() == .Some(.NeedsTools { yt_dlp: true, ffmpeg: true })
-        assert looked("https://www.youtube.com/playlist?list=PL1", []).offer() == .Some(.Failed { reason: PLAYLIST.clone() })
+        assert looked("https://www.youtube.com/playlist?list=PL1", []).offer() == .Some(.NeedsTools { yt_dlp: true, ffmpeg: true })
         m.with({ mut s =>
             s.page = .Some(found_clip("Clip", "${SITE}clip.mp4"))
             s.ffmpeg = true
@@ -738,4 +738,38 @@ test "a click goes before what nobody waits for, also when that runs" {
     assert line_stop(mut line, 8)
     line_done(mut line, mut done, 8, .NotFound { error: .Stopped })
     assert jobs_in(line) == [9] && done.len() == 2
+}
+
+test "a playlist is offered with its videos, and is no film itself" {
+    let videos: Vec<extract.Entry> = [extract.Entry { url: "https://www.youtube.com/watch?v=abcdefghijk", title: "One" }, extract.Entry { url: "https://www.youtube.com/watch?v=abcdefghijl", title: "Two" }]
+    let answer = Answer.Found { found: extract.Found { title: " My list ", headers: [], manifest: media.Manifest {}, videos: videos.clone() } }
+    let m = std.sync.Mutex.new(Memory { page: .Some(answer) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        let link = "https://www.youtube.com/playlist?list=PL1"
+        assert looked(link, []).offer() == .Some(.List { url: link, title: "My list", videos, more: false })
+    }
+}
+
+test "a rule takes the best picture under its height, or the nearest one above" {
+    let m = media.Manifest { tracks: [
+        media.Track { kind: .Video, id: "low", width: 640, height: 360, bandwidth: 1, audio_group: "s" }
+        media.Track { kind: .Video, id: "upright", width: 720, height: 1280, bandwidth: 2, audio_group: "s" }
+        media.Track { kind: .Video, id: "high", width: 1920, height: 1080, bandwidth: 3, audio_group: "s" }
+        media.Track { kind: .Audio, id: "voice", bandwidth: 1, audio_group: "s" }
+    ] }
+    for (height, wanted) in [(0u32, "upright"), (1080, "upright"), (720, "upright"), (480, "low"), (240, "low")] {
+        assert ruled_choice(m, Rule { height }).video is .Some(v) && v.id == wanted
+    }
+    let sound = ruled_choice(m, Rule { sound_only: true })
+    assert sound.video.is_none() && sound.audio.len() == 1 && find_tracks(m, sound) == [3]
+    // A film that has its sound only inside of the picture still comes, with the picture.
+    m.tracks.truncate(3)
+    assert ruled_choice(m, Rule { sound_only: true }).video.is_some()
+}
+
+test "a plan from before the rules has none, and a new one keeps its rule" {
+    assert Plan.decode("{\"source\":\"Page\"}") is .Some(old) && old.rule == Rule {}
+    let plan = Plan { source: .Page, rule: Rule { height: 720 } }
+    assert Plan.decode(plan.encode()) == .Some(plan)
 }

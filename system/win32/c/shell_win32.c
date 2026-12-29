@@ -311,6 +311,58 @@ uint32_t bdm_system_shell_choose(uint64_t handle, const uint8_t *title, size_t t
     return bdm_shell_start(job->shell, job);
 }
 
+/* As the user knows it from Explorer: a list of files that a paste copies. `text` has a line feed between two paths, which
+   no path of Windows can hold. Answers how many files there are, or -1. */
+int64_t bdm_system_shell_copy(const uint8_t *text, size_t len) {
+    wchar_t *all = NULL;
+    if (bdm_wide(text, len, &all) != 0) return -1;
+    size_t room = wcslen(all) + 2;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + room * sizeof(wchar_t));
+    HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    DROPFILES *head = memory != NULL ? GlobalLock(memory) : NULL;
+    DWORD *copy = effect != NULL ? GlobalLock(effect) : NULL;
+    int64_t count = -1;
+    if (head == NULL || copy == NULL) goto done;
+    count = 0;
+    head->pFiles = sizeof(DROPFILES);
+    head->fWide = TRUE;
+    *copy = DROPEFFECT_COPY;
+    wchar_t *to = (wchar_t *)(void *)(head + 1);
+    for (wchar_t *at = all; at != NULL && *at != 0;) {
+        wchar_t *end = wcschr(at, L'\n');
+        if (end != NULL) *end = 0;
+        wchar_t *path = bdm_shell_display_path(at);
+        /* A path with a prefix can be shorter than what came in, and never longer. */
+        if (path != NULL && GetFileAttributesW(at) != INVALID_FILE_ATTRIBUTES) {
+            size_t units = wcslen(path) + 1;
+            memcpy(to, path, units * sizeof(wchar_t));
+            to += units;
+            count++;
+        }
+        free(path);
+        at = end != NULL ? end + 1 : NULL;
+    }
+done:
+    if (head != NULL) GlobalUnlock(memory);
+    if (copy != NULL) GlobalUnlock(effect);
+    if (count > 0) {
+        int open = 0;
+        /* Another program can have it for a moment. */
+        for (int i = 0; i < 10 && !(open = OpenClipboard(NULL)); i++) Sleep(10);
+        if (open && EmptyClipboard() && SetClipboardData(CF_HDROP, memory) != NULL) {
+            memory = NULL;
+            if (SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), effect) != NULL) effect = NULL;
+        } else {
+            count = -1;
+        }
+        if (open) CloseClipboard();
+    }
+    if (memory != NULL) GlobalFree(memory);
+    if (effect != NULL) GlobalFree(effect);
+    free(all);
+    return count;
+}
+
 /* Answers the kind of the oldest event and removes it, or 0. */
 uint32_t bdm_system_shell_event(uint64_t handle, uint8_t *text, size_t room, uint64_t *used) {
     *used = 0;

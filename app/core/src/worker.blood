@@ -57,7 +57,7 @@ pub fn give_way() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(
 /// database and, beside the archives that the window wants extracted, the files. Ring for the worker after `stop`.
 pub fn work(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>, places: Places)
     needs {
-        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark,
+        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark, system.Archives,
         std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
     } {
     let bench = std.sync.Mutex.new(film.Bench.new())
@@ -127,8 +127,10 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
     q.use_data(std.sys.Fs.resolve(places.data) ?? places.data)
     let battery = power.Power.on_battery()
     q.power(battery)
+    q.online(power.Power.online())
     let hours = Hours {}
     for row in SCHEDULE_ROW..=SCHED_END_ROW { hours.take(setting_key(row), s.get_setting(setting_key(row))? ?? "") }
+    hours.take(setting_key(SCHED_DAYS_ROW), s.get_setting(setting_key(SCHED_DAYS_ROW))? ?? "")
     // Before the first step, or a start in the night would load for a moment.
     let off_hours = hours.are_over()
     q.rest_now(off_hours)
@@ -145,7 +147,7 @@ priv fn worker_open(mail: std.sync.Mutex<Mailbox>, mut s: store.Store, places: P
 priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>)
     needs { queue.Services, power.Power } {
     let work = mail.with({ mut m => m.take_work() })
-    let changed = !work.orders.is_empty() || !work.calls.is_empty() || !work.decisions.is_empty()
+    let changed = !work.orders.is_empty() || !work.calls.is_empty() || !work.decisions.is_empty() || work.logins.is_some()
     // After a rest the time is old, and everything that begins now would look late at once. An error comes again below.
     if w.rested && changed && (try w.q.step(mut s, 0)) is .Ok(at) { w.now = at }
     if !work.calls.is_empty() { w.called_ns = .Some(w.now) }
@@ -183,6 +185,7 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
         if battery != w.battery || off_hours != w.off_hours { w.settled = false }
         w.battery = battery
         w.q.power(battery)
+        w.q.online(power.Power.online())
         w.off_hours = off_hours
         w.q.rest_now(off_hours)
     }
@@ -212,7 +215,7 @@ priv fn worker_end(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailb
     ended?
 }
 
-priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
+priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) needs { std.sys.Clock } {
     w.published = .Some(w.now)
     w.settled = w.q.idle()
     let changes = w.q.changes()
@@ -231,6 +234,7 @@ priv fn publish(mut w: Worker, mail: std.sync.Mutex<Mailbox>) {
 priv fn carry_out(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, work: Work) -> Option<str>
     needs { queue.Services } {
     let failure: Option<str> = .None
+    if work.logins is .Some(logins) { w.q.use_logins(mut s, w.now, logins.clone()) }
     for o in work.orders {
         if o is .Setting { key, value } && key.starts_with(BROWSER_KEYS) {
             if change_browser(mut w.browser, key, value) {
@@ -316,8 +320,63 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             }
             .Done { id: 0 }
         }
+        .Downloads => .Downloads { list: entries_of(w.q.snapshot(w.now)) }
+        .Control { order } => if control(mut w, mut s, order)? { .Done { id: 0 } } else { .Refused }
         .GiveBack { id } => if give_back(mut w, mut s, id)? { .Done { id } } else { .Refused }
     }
+}
+
+priv fn entries_of(now: queue.Snapshot) -> Vec<ipc.Entry> {
+    let out: Vec<ipc.Entry> = []
+    for it in now.items {
+        let state = match it.status {
+            .Queued => "queued"
+            .Active => "active"
+            .Paused => "paused"
+            .Complete => "complete"
+            .Failed => "failed"
+            .NeedsRefresh => "needs_refresh"
+        }
+        out.push(ipc.Entry { id: it.id.to_u64(), name: it.name.clone(), url: it.url.clone(), state, done: it.done, size: it.size, speed: it.bps.to_u64(), error: it.error.clone() })
+    }
+    out
+}
+
+/// Does what the command line wants, with the rules of the buttons in the window.
+priv fn control(mut w: Worker, mut s: store.Store, order: ipc.Control) -> bool needs { queue.Services } fails { bsqlite.Error } {
+    let wanted = match order {
+        .PauseAll => 0u64
+        .ResumeAll => 0
+        .Pause { id } => id
+        .Resume { id } => id
+        .Finish { id } => id
+        .Remove { id, .. } => id
+    }
+    if order == .PauseAll || order == .ResumeAll {
+        w.q.order(mut s, w.now, if order == .PauseAll { .PauseAll } else { .ResumeAll })?
+        return true
+    }
+    let id = known_id(wanted) ?? return false
+    let now = w.q.snapshot(w.now)
+    let at = now.items.find_index({ it => it.id == id }) ?? return false
+    let can = item_actions(now.items[at])
+    match order {
+        .Pause { .. } => {
+            if !can.pause { return false }
+            w.q.order(mut s, w.now, .Pause { id })?
+        }
+        .Resume { .. } => {
+            if !can.resume { return false }
+            w.q.order(mut s, w.now, .Resume { id })?
+        }
+        .Finish { .. } => {
+            if !can.finish { return false }
+            w.q.order(mut s, w.now, .Finish { id })?
+        }
+        .Remove { delete_file, .. } => w.q.order(mut s, w.now, .Remove { id, delete_file: delete_file || now.items[at].status != .Complete })?
+        _ => ()
+    }
+    true
 }
 
 /// The browser keeps an unfinished download itself. `false`: unknown id, or complete.
@@ -337,9 +396,14 @@ priv fn continued(mut w: Worker, mut s: store.Store, id: i64, what: queue.Additi
     needs { queue.Services } fails { bsqlite.Error } {
     let state = w.q.state(id) ?? return false
     if !w.q.refresh(mut s, w.now, id, what.url, what.headers)? { return false }
-    w.again.retain({ a => a.0 != id })
-    w.again.push((id, state.received))
+    remember_again(mut w, id, state.received)
     true
+}
+
+/// The user had this download before the browser started it again, so the browser never takes it out of the list.
+priv fn remember_again(mut w: Worker, id: i64, received: u64) {
+    w.again.retain({ a => a.0 != id })
+    w.again.push((id, received))
 }
 
 priv fn had_before(w: Worker, id: i64) -> Option<u64> {

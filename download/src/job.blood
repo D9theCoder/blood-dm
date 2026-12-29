@@ -33,5 +33,7 @@ pub enum End {
     DiskFull
     /// The server refuses the URL. It needs a fresh one.
     NeedsRefresh
+    /// A temporary failure (network error, DNS failure, timeout, HTTP 408/429/5xx). Keep bytes and retry later.
+    Retry { reason: str, retry_after_ms: Option<u64>, offline: bool }
     Failed { reason: str }
 }

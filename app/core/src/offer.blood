@@ -15,6 +15,8 @@ pub struct Look {
     pub quality: Option<u64> = .None
     pub sound: Option<u64> = .None
     pub subtitle: Option<u64> = .None
+    /// For a list of videos.
+    pub chosen: Chosen = Chosen {}
 }
 
 /// One thing to choose. `at` is its place in the list of the offer.
@@ -68,6 +70,7 @@ priv fn follow_link(mut m: Model, at: u64) {
 /// page there, and then the download says so.
 priv fn confirm_add(mut m: Model, mut orders: Vec<queue.Order>) {
     if !adding(m) || !can_add(m) || m.look.wants { return }
+    if duplicate_item(m, m.add_url).is_some() { return }
     if m.look.offer.is_some() || film.is_file_link(webpage.direct_link(m.add_url.trim()) ?? m.add_url.trim()) {
         add_link(mut m, mut orders)
         return
@@ -80,6 +83,11 @@ priv fn confirm_add(mut m: Model, mut orders: Vec<queue.Order>) {
 priv fn add_link(mut m: Model, mut orders: Vec<queue.Order>) {
     // The queue takes the headers of the browser from the question.
     if !m.add_headers.is_empty() && m.look.asked != m.add_url.trim() { ask_queue(mut m, mut orders) }
+    if m.look.offer is .Some(.List { .. }) {
+        add_videos(mut m, mut orders)
+        close_add(mut m)
+        return
+    }
     let typed = m.add_url.trim()
     let url = match m.look.offer {
         .Some(.File { url, .. }) => url.clone()
@@ -127,6 +135,8 @@ priv fn ending_of(file: str) -> str {
 
 /// Whether the chosen tracks have to be joined, and ffmpeg is missing.
 pub fn lacks_ffmpeg(m: Model) -> bool {
+    // Nobody knows yet which of the videos need it. Most do.
+    if m.look.offer is .Some(.List { .. }) { return !m.snapshot.tools.ffmpeg && !is_sound_rule(m) }
     let .Some(.Film { videos, sounds, .. }) = m.look.offer else { return false }
     if m.snapshot.tools.ffmpeg { return false }
     let at = if m.look.quality.is_some() { m.look.quality } else { default_at(videos) }
@@ -139,7 +149,7 @@ pub fn wanted_tools(m: Model) -> (bool, bool) {
     match m.look.offer {
         .Some(.NeedsTools { yt_dlp, ffmpeg }) => (yt_dlp, ffmpeg)
         .Some(.Page { no_yt_dlp, .. }) => (no_yt_dlp, no_yt_dlp && !m.snapshot.tools.ffmpeg)
-        .Some(.Film { .. }) => (false, lacks_ffmpeg(m))
+        .Some(.Film { .. }) | .Some(.List { .. }) => (false, lacks_ffmpeg(m))
         _ => (false, false)
     }
 }
@@ -246,12 +256,14 @@ pub fn offer_line(m: Model) -> (str, bool) {
     }
     match offer {
         .File { name, size, .. } => (if size is .Some(n) { "$name, ${size_text(n)}" } else { name.clone() }, false)
-        .Film { name, videos, .. } => {
+        .Film { name, videos, sounds, .. } => {
             let at = (if m.look.quality.is_some() { m.look.quality } else { default_at(videos) }) ?? 0
             let size: Option<u64> = if at < videos.len() { videos[at].size } else { .None }
             let kind = if videos.is_empty() { "Sound" } else { "Video" }
+            if videos.any({ x => x.live }) || sounds.any({ x => x.live }) { return ("Live stream. blood-dm records it until it ends or you press Stop recording: $name", false) }
             (if size is .Some(n) { "$kind, about ${size_text(n)}: $name" } else { "$kind: $name" }, false)
         }
+        .List { title, videos, more, .. } => (list_text(title, videos.len(), more), false)
         .Page { links, note, .. } => {
             if !links.is_empty() { return (found_text(links.len()), false) }
             if says_more(note) { (without_retry(friendly(note)), true) } else { ("No downloadable files or media found on this page.", false) }

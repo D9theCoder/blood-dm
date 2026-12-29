@@ -36,6 +36,8 @@ const KIND_WORDS = {
   file: "File",
 };
 
+export const fileKindWords = (kind) => KIND_WORDS[kind] ?? KIND_WORDS.file;
+
 export function reasonWords(reason) {
   return REASON_WORDS[reason] ?? "This did not work. Try again.";
 }

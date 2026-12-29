@@ -21,6 +21,30 @@ test "meta content range accepts only valid byte ranges" {
     for s in bad { std.test.assert_eq(s, parse_content_range(s), Option<ContentRange>.None) }
 }
 
+test "meta retry classification and growing jittered delay" {
+    assert is_temporary_status(408)
+    assert is_temporary_status(429)
+    assert is_temporary_status(500)
+    assert is_temporary_status(503)
+    assert !is_temporary_status(404)
+    assert !is_temporary_status(403)
+    assert !is_temporary_status(410)
+    assert is_temporary_failure(.Reset)
+    assert is_temporary_failure(.Busy { retry_after_ms: .None })
+    assert is_temporary_failure(.Rejected { status: 502 })
+    assert !is_temporary_failure(.Expired)
+    assert !is_temporary_failure(.Changed)
+    assert !is_temporary_failure(.Rejected { status: 404 })
+    assert failure_for_status(408, .Some(5000)) == .Some(.Busy { retry_after_ms: .Some(5000) })
+
+    assert retry_delay_ms(0, .None, 0) == 12_000
+    assert retry_delay_ms(0, .None, 255) == 18_000
+    assert retry_delay_ms(1, .None, 128) > retry_delay_ms(0, .None, 128)
+    assert retry_delay_ms(10, .None, 255) <= RETRY_MAX_MS
+    assert retry_delay_ms(0, .Some(120_000), 0) == 120_000
+    assert retry_delay_ms(0, .Some(9_999_999), 0) == 3_600_000
+}
+
 test "meta retry-after reads seconds and dates" {
     let date = "Sun, 06 Nov 1994 08:49:37 GMT"
     let at: i64 = 784111777

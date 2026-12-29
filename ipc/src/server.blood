@@ -296,6 +296,18 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if named.is_some() { 204 } else { 400 }, "", "", now)
         return
     }
+    if c.route is .Downloads {
+        srv_answer(mut c, 200, "", std.json.encode(Inbox.downloads()), now)
+        return
+    }
+    if c.route is .Control {
+        let .Some(wanted) = gate_control(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+            srv_answer(mut c, 400, "", "", now)
+            return
+        }
+        srv_answer(mut c, if Inbox.control(wanted) { 204 } else { 404 }, "", "", now)
+        return
+    }
     if c.route is .Settings {
         srv_settings(mut c, Inbox.settings(), now)
         return

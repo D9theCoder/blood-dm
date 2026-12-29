@@ -26,6 +26,9 @@ pub service Shell {
     /// Shows the folder dialog of Windows in front of the program's window, at the folder `start`. The answer is
     /// `.FolderChosen` or `.FolderNotChosen`. `false` when a dialog is already open.
     fn choose_folder(title: str, start: str) -> bool;
+    /// Puts files into the clipboard, as "Copy" in Explorer does. Files that are gone are left out. Returns how many there
+    /// are now. `.None`: the clipboard is busy, or the desktop has no place for files there, as on Linux.
+    fn copy_files(paths: Vec<str>) -> Option<u64>;
     /// The next event, oldest first.
     fn event() -> Option<ShellEvent>;
 }

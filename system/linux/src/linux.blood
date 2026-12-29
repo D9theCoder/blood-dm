@@ -41,7 +41,19 @@ pub shareable extern service Native {
     /// `args` as for `program_start`.
     fn launch(path: [u8], args: [u8]) -> u32 = "bdm_linux_system_launch";
 
+    /// Answers 0 without the library for archives, 1 when it is open and 2 when it cannot be read.
+    fn archive_open(path: [u8], mut archive: u64) -> u32 = "bdm_linux_system_archive_open";
+    /// Answers 0 at the end, 1 for a file, 2 for a folder, 3 for a second name of the file `other`, 4 for something
+    /// else, 5 for a password, 6 for a broken archive and 7 for a name that cannot be used.
+    fn archive_next(archive: u64, mut name: [u8], mut name_len: u64, mut other: [u8], mut other_len: u64, mut size: u64, mut mode: u32) -> u32 = "bdm_linux_system_archive_next";
+    fn archive_read(archive: u64, mut data: [u8], mut len: u64) -> u32 = "bdm_linux_system_archive_read";
+    fn archive_error(archive: u64, mut text: [u8]) -> u64 = "bdm_linux_system_archive_error";
+    fn archive_close(archive: u64) -> () = "bdm_linux_system_archive_close";
+
     fn say(text: [u8]) -> u32 = "bdm_linux_system_say";
+
+    fn sleep() -> u32 = "bdm_linux_system_sleep";
+    fn shutdown() -> u32 = "bdm_linux_system_shutdown";
 
     /// From here on SIGTERM, SIGINT and SIGHUP do not end the program at once.
     fn listen_for_end() -> () = "bdm_linux_system_listen_for_end";
@@ -116,9 +128,23 @@ pub layer Launcher: system.Launcher needs { Native } {
     fn start(path: str, args: Vec<str>) -> bool { lnx_args(args) is .Some(line) && Native.launch(path, line) == 0 }
 }
 
+/// `Archives` over libarchive, when the PC has it.
+pub layer Archives: system.Archives needs { Native } {
+    fn open(path: str) -> u64 fails { system.ArchiveError } { lnx_archive_open(path)? }
+    fn next(archive: u64) -> Option<system.Packed> fails { system.ArchiveError } { lnx_archive_next(archive)? }
+    fn read(archive: u64, mut out: std.bytes.Bytes) -> bool fails { system.ArchiveError } { lnx_archive_read(archive, mut out)? }
+    fn close(archive: u64) -> () { Native.archive_close(archive) }
+}
+
 /// `Terminal` over the standard output.
 pub layer Terminal: system.Terminal needs { Native } {
     fn say(text: str) -> bool { Native.say("$text\n") != 0 }
+}
+
+/// `PowerAction` over `systemctl suspend` and `systemctl poweroff`.
+pub layer PowerAction: system.PowerAction needs { Native } {
+    fn sleep() -> bool { Native.sleep() != 0 }
+    fn shutdown() -> bool { Native.shutdown() != 0 }
 }
 
 priv fn lnx_message(code: u32) -> str needs { Native } {
@@ -303,4 +329,57 @@ priv fn lnx_program_close(run: u64) -> system.Ran needs { Native } {
     let code = Native.program_close(run, mut errors.slice_mut(0, system.MAX_ERRORS), mut len)
     errors.truncate(len)
     system.Ran { code, errors: std.bytes.Bytes.into_str_lossy(move errors) }
+}
+
+priv const LNX_PACKED_NAME: u64 = 65_536
+priv const LNX_PACKED_PART: u64 = 262_144
+
+priv fn lnx_archive_open(path: str) -> u64 needs { Native } fails { system.ArchiveError } {
+    let archive: u64 = 0
+    match Native.archive_open(path, mut archive) {
+        0 => fail .NoLibrary
+        1 => archive
+        _ => fail .Unknown
+    }
+}
+
+priv fn lnx_archive_trouble(archive: u64) -> system.ArchiveError needs { Native } {
+    let text = std.bytes.Bytes.zeroed(512)
+    let len = Native.archive_error(archive, mut text.slice_mut(0, 512))
+    text.truncate(len)
+    let detail = std.bytes.Bytes.into_str_lossy(move text)
+    let low = std.text.ascii_lower_str(detail)
+    // The library has no other sign for a 7z archive with hidden names.
+    if low.contains("encrypt") || low.contains("passphrase") || low.contains("password") { .Locked } else { .Broken { detail } }
+}
+
+priv fn lnx_archive_next(archive: u64) -> Option<system.Packed> needs { Native } fails { system.ArchiveError } {
+    let name = std.bytes.Bytes.zeroed(LNX_PACKED_NAME)
+    let other = std.bytes.Bytes.zeroed(LNX_PACKED_NAME)
+    let (name_len, other_len, size): (u64, u64, u64) = (0, 0, 0)
+    let mode: u32 = 0
+    let kind = Native.archive_next(archive, mut name.slice_mut(0, LNX_PACKED_NAME), mut name_len, mut other.slice_mut(0, LNX_PACKED_NAME), mut other_len, mut size, mut mode)
+    name.truncate(name_len)
+    other.truncate(other_len)
+    let what: system.PackedKind = match kind {
+        0 => return .None
+        1 => .File
+        2 => .Folder
+        3 => .Same { of: std.bytes.Bytes.into_str_lossy(move other) }
+        4 => .Other
+        5 => fail .Locked
+        7 => fail .BadName
+        _ => fail lnx_archive_trouble(archive)
+    }
+    .Some(system.Packed { name: std.bytes.Bytes.into_str_lossy(move name), kind: what, size, runs: (mode & 0o100) != 0 })
+}
+
+priv fn lnx_archive_read(archive: u64, mut out: std.bytes.Bytes) -> bool needs { Native } fails { system.ArchiveError } {
+    let from = out.len()
+    out.resize(from + LNX_PACKED_PART, 0)
+    let got: u64 = 0
+    let code = Native.archive_read(archive, mut out.slice_mut(from, from + LNX_PACKED_PART), mut got)
+    out.truncate(from + got)
+    if code != 0 { fail lnx_archive_trouble(archive) }
+    got > 0
 }

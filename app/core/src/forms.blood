@@ -80,23 +80,41 @@ priv fn add_form(m: Model, p: Palette, most: f32, move close: Msg, mut v: ui.Vie
             else if wrong && link_problem(m.add_url).is_empty() { copy_row(m, p, mut v, "url-note", note, DIALOG_IN, 6, ink) }
             else { copyable(m, p, mut v, "url-note", note, DIALOG_IN, 3, ink) }
         if can_open_offer(m) { browser_button(p, mut v, .OpenOffer) }
+        let dup = duplicate_item(m, m.add_url)
+        if dup is .Some(existing) {
+            words(mut v, "dup-note", "This link is already in your list (${status_text(existing.status)}).", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
+        }
         let (yt_dlp, ffmpeg) = wanted_tools(m)
-        if m.look.offer is .Some(.Film { .. }) && ffmpeg {
-            words(mut v, "join-note", "This video needs the free program ffmpeg, which joins picture and sound.", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
+        if (m.look.offer is .Some(.Film { .. }) || m.look.offer is .Some(.List { .. })) && ffmpeg {
+            words(mut v, "join-note", "${if m.look.offer is .Some(.List { .. }) { "Most videos need" } else { "This video needs" }} the free program ffmpeg, which joins picture and sound.", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
         }
         if yt_dlp || ffmpeg { tools_part(m, p, "Install ${tool_names(yt_dlp, ffmpeg)}${if m.look.offer is .Some(.Page { .. }) { " for videos on this page" } else { "" }}", DIALOG_IN, mut v) }
         page_links(m, p, mut v)
         quality_choice(m, p, mut v)
+        list_choice(m, p, mut v)
         label(p, mut v, "dir-label", "Save to")
         folder_field(p, mut v, "dir", m.add_dir, .Add, .ConfirmAdd)
-        more_options(m, p, mut v)
+        // Each video of a list has a name of its own.
+        if m.look.offer is .Some(.List { .. }) {} else { more_options(m, p, mut v) }
     }
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
-        if can_add_anyway(m) {
-            button(p, mut v, "anyway", if m.look.offer is .Some(.Page { .. }) { "Download HTML page anyway" } else { "Add anyway" }, .Plain, true, .AddAnyway)
+        let dup = duplicate_item(m, m.add_url)
+        if dup is .Some(existing) {
+            button(p, mut v, "show-existing", "Show existing", .Plain, true, .ShowExisting(existing.id))
+            if existing.status == .Complete {
+                button(p, mut v, "open-existing", "Open file", .Primary, true, .OpenExisting(existing.id))
+            } else if item_actions(existing).resume {
+                button(p, mut v, "resume-existing", "Resume", .Primary, true, .ResumeExisting(existing.id))
+            }
+            button(p, mut v, "cancel", "Cancel", .Plain, true, move close)
+            button(p, mut v, "dup-add", "Download again", .Plain, can_add(m), .AddDuplicate)
+        } else {
+            if can_add_anyway(m) {
+                button(p, mut v, "anyway", if m.look.offer is .Some(.Page { .. }) { "Download HTML page anyway" } else { "Add anyway" }, .Plain, true, .AddAnyway)
+            }
+            button(p, mut v, "cancel", "Cancel", .Plain, true, move close)
+            button(p, mut v, "confirm", add_label(m), .Primary, can_add(m), .ConfirmAdd)
         }
-        button(p, mut v, "cancel", "Cancel", .Plain, true, move close)
-        button(p, mut v, "confirm", "Add Download", .Primary, can_add(m), .ConfirmAdd)
     }
 }
 
@@ -191,7 +209,7 @@ priv fn remove_form(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     line(mut v, "name", title_text(item), DIALOG_IN, font(p, STRONG, 14.0), p.text)
     // Nothing can continue a partial file without its place in the list, so it goes too.
     let note = if done {
-        "You can keep the file on your PC, or delete it as well."
+        "You can keep the file on your PC, or move it to ${bin_text()} as well. A file on a removable or a network drive is deleted for good."
     } else {
         "This download is not complete. The part that is already on your PC is deleted."
     }

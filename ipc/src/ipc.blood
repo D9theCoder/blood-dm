@@ -185,6 +185,33 @@ pub struct BrowserSettings {
     pub hidden_on: str = ""
 }
 
+/// A download as the command line shows it.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub id: u64
+    pub name: str
+    pub url: str
+    /// `queued`, `active`, `paused`, `complete`, `failed` or `needs_refresh`.
+    pub state: str
+    pub done: u64 = 0
+    pub size: Option<u64> = .None
+    /// Bytes per second.
+    pub speed: u64 = 0
+    pub error: str = ""
+}
+
+/// An order from the command line.
+@derive(Copy, Eq, Show)
+pub enum Control {
+    PauseAll
+    ResumeAll
+    Pause { id: u64 }
+    Resume { id: u64 }
+    /// Ends the recording of a live stream.
+    Finish { id: u64 }
+    Remove { id: u64, delete_file: bool }
+}
+
 /// What the listener does with accepted requests. The app implements it.
 /// Calls run on the listener's thread, so an answer that takes long holds up other requests.
 pub service Inbox {
@@ -215,6 +242,10 @@ pub service Inbox {
     fn settings() -> Option<BrowserSettings>;
     /// Keeps `theirs` when they are newer, and returns those that count now.
     fn sync_settings(theirs: BrowserSettings) -> Option<BrowserSettings>;
+    /// The whole list, the oldest first.
+    fn downloads() -> Vec<Entry>;
+    /// `false`: unknown id, or the download cannot do that now.
+    fn control(c: Control) -> bool;
 }
 
 pub struct Options {

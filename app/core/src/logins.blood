@@ -1,0 +1,186 @@
+namespace app.core
+
+/// The longest password that Windows keeps, in bytes.
+priv const LONGEST_SECRET: u64 = 2560
+
+/// What the window wants from the task that knows the passwords.
+@derive(Eq, Show)
+pub enum LoginOrder {
+    Save { login: system.Login }
+    Forget { place: str }
+}
+
+/// What the window may know: places and names, and no password.
+@derive(Eq, Show)
+pub struct LoginNews {
+    pub names: Vec<(str, str)> = []
+    /// Why the last order was not carried out.
+    pub trouble: str = ""
+}
+
+@derive(Eq, Show)
+pub enum LoginMsg {
+    Site(str)
+    User(str)
+    Secret { proxy: bool, text: str, anchor: u64, caret: u64 }
+    ProxyUser(str)
+    Save { proxy: bool }
+    Forget { place: str }
+    News(LoginNews)
+}
+
+/// The logins on the settings page.
+pub struct Safe {
+    pub names: Vec<(str, str)> = []
+    pub site: str = ""
+    pub user: str = ""
+    /// What the user types now. It leaves the window with the order and is empty after that.
+    priv secret: ui.TextField = ui.TextField {}
+    pub proxy_user: str = ""
+    priv proxy_secret: ui.TextField = ui.TextField {}
+    pub trouble: str = ""
+}
+
+/// Under which name the system keeps the logins. Each data folder has its own.
+pub fn login_owner(data: str) -> str { if data.is_empty() { "blood-dm" } else { "blood-dm in ${data.replace("\\", "/")}" } }
+
+/// Reads and changes the logins until `stop`. A task of its own, because the user may have to open the keyring first.
+/// After `stop`, call `system.Logins.stop` and ring for `Sleeper.Logins`.
+pub fn keep_logins(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, stop: std.sync.Atomic<bool>) needs { system.Logins } {
+    show_logins(mail, bells, "")
+    while !stop.load(.Acquire) {
+        while mail.with({ mut m => m.next_login_order() }) is .Some(order) {
+            let done = match order {
+                .Save { login } => system.Logins.save(login)
+                .Forget { place } => system.Logins.forget(place)
+            }
+            show_logins(mail, bells, if done { "" } else { not_kept() })
+        }
+        let _ = await_ring(bells, .Logins, REST_NS * 3600)
+    }
+}
+
+priv fn not_kept() -> str {
+    here("Windows did not take this change, so nothing is saved.", "Your desktop has no keyring, or it stayed locked, so nothing is saved.")
+}
+
+priv fn show_logins(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, trouble: str) needs { system.Logins } {
+    let all = system.Logins.all()
+    mail.with({ mut m => m.show_logins(all.clone(), trouble) })
+    ring(bells, .Worker)
+}
+
+/// `h.example/a` is a site too, and then the usual scheme counts.
+priv fn typed_place(site: str) -> Option<str> {
+    let text = site.trim()
+    if text.is_empty() { .None } else { queue.site_place(if text.contains("://") { text.clone() } else { "https://$text" }) }
+}
+
+/// Why the texts make no login. Empty when they do.
+priv fn login_problem(place: Option<str>, user: str, secret: str) -> str {
+    if place.is_none() { return "Write the address of the site, for example https://files.example.com" }
+    if user.trim().is_empty() { return "Write the name that you log in with." }
+    if user.contains(":") { return "A name with a colon cannot be used here." }
+    if secret.len() > LONGEST_SECRET { return "This password is too long." }
+    ""
+}
+
+priv fn on_login(mut m: Model, msg: LoginMsg) {
+    match msg {
+        .Site(text) => m.safe.site = text.clone()
+        .User(text) => m.safe.user = text.clone()
+        .ProxyUser(text) => m.safe.proxy_user = text.clone()
+        .Secret { proxy, text, anchor, caret } => if proxy { put_secret(mut m.safe.proxy_secret, text, anchor, caret) } else { put_secret(mut m.safe.secret, text, anchor, caret) }
+        .Save { proxy: false } => {
+            let place = typed_place(m.safe.site)
+            m.safe.trouble = login_problem(place, m.safe.user, m.safe.secret.value)
+            if !m.safe.trouble.is_empty() { return }
+            m.asks.push(.Login { order: .Save { login: system.Login { place: place ?? "", user: m.safe.user.trim(), secret: m.safe.secret.value.clone() } } })
+            m.safe.site = ""
+            m.safe.user = ""
+            m.safe.secret = ui.TextField {}
+        }
+        .Save { proxy: true } => {
+            let place = queue.proxy_place(m.saved[PROXY_ROW])
+            m.safe.trouble = login_problem(.Some(place.clone()), m.safe.proxy_user, m.safe.proxy_secret.value)
+            if !m.safe.trouble.is_empty() { return }
+            m.asks.push(.Login { order: .Save { login: system.Login { place, user: m.safe.proxy_user.trim(), secret: m.safe.proxy_secret.value.clone() } } })
+            m.safe.proxy_user = ""
+            m.safe.proxy_secret = ui.TextField {}
+        }
+        .Forget { place } => m.asks.push(.Login { order: .Forget { place: place.clone() } })
+        .News(news) => {
+            m.safe.names = news.names.clone()
+            m.safe.trouble = news.trouble.clone()
+        }
+    }
+}
+
+priv fn put_secret(mut f: ui.TextField, text: str, anchor: u64, caret: u64) {
+    if f.value != text { f.set(text) }
+    f.select(anchor, caret)
+}
+
+/// A field that shows a star for each byte, so that places in the text stay the same. The clipboard gets stars too.
+priv fn secret_field(p: Palette, mut v: ui.View<Msg>, key: str, f: ui.TextField, proxy: bool) {
+    let shown = f.clone()
+    shown.value = "*".repeat(f.value.len())
+    shown.undo_stack = ui.TextField {}.undo_stack
+    shown.redo_stack = ui.TextField {}.redo_stack
+    let spec = field_spec(p, mut v, .Fill, shown.value, false)
+    v.text_field(key, "Password", shown, spec) { move change =>
+        let next = f.clone()
+        // The clipboard already has the stars, and a password that is cut would be lost.
+        if !(change.operation is .Cut) { let _ = next.apply_change(change) }
+        .Login(.Secret { proxy, text: next.value.clone(), anchor: next.selection.anchor, caret: next.selection.caret })
+    }
+    v.on_key(.Enter, ui.Mods {}, .Login(.Save { proxy }))
+}
+
+/// One saved login with a button that forgets it.
+priv fn login_row(p: Palette, mut v: ui.View<Msg>, i: u64, place: str, label: str, user: str, w: f32) {
+    v.row_at("login", i, ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
+        line(mut v, "place", label, (w - 110.0) * 0.6, font(p, WORDS, 14.0), p.text)
+        line(mut v, "user", user, (w - 110.0) * 0.4, font(p, WORDS, 14.0), p.quiet)
+        button(p, mut v, "forget", "Remove", .Plain, true, .Login(.Forget { place: place.clone() }))
+    }
+}
+
+priv fn logins_group(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    group(p, mut v, "logins", "Logins", here("For sites that ask for a name and a password. Windows keeps them, and blood-dm sends them only to their own site.",
+        "For sites that ask for a name and a password. The keyring of your desktop keeps them, and blood-dm sends them only to their own site."), w)
+    for i in 0..m.safe.names.len() {
+        let (place, user) = m.safe.names[i].clone()
+        if !queue.is_proxy_place(place) { login_row(p, mut v, i, place, place, user, w) }
+    }
+    v.row("new-login", ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
+        let site = field_spec(p, mut v, .Fill, m.safe.site, false)
+        v.field("site", "https://files.example.com", m.safe.site, site) { move text => .Login(.Site(text)) }
+        v.on_key(.Enter, ui.Mods {}, .Login(.Save { proxy: false }))
+        let user = field_spec(p, mut v, .Fill, m.safe.user, false)
+        v.field("user", "Name", m.safe.user, user) { move text => .Login(.User(text)) }
+        v.on_key(.Enter, ui.Mods {}, .Login(.Save { proxy: false }))
+        secret_field(p, mut v, "secret", m.safe.secret, false)
+        button(p, mut v, "save", "Save", .Plain, !m.safe.site.trim().is_empty() && !m.safe.user.trim().is_empty(), .Login(.Save { proxy: false }))
+    }
+    if !m.safe.trouble.is_empty() { words(mut v, "login-trouble", m.safe.trouble, w, font(p, WORDS, 13.0), p.wait) }
+}
+
+/// The login of the proxy that is saved now.
+priv fn proxy_login(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
+    let proxy = m.saved[PROXY_ROW].trim()
+    if proxy.is_empty() { return }
+    let place = queue.proxy_place(proxy)
+    if m.safe.names.find_index({ n => n.0 == place }) is .Some(i) {
+        login_row(p, mut v, i, place, "Login of the proxy", m.safe.names[i].1.clone(), w)
+        return
+    }
+    v.row("proxy-login", ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center }) { mut v =>
+        line(mut v, "label", "Login of the proxy", if p.inked() { 274.0 } else { SETTING_LABEL }, font(p, WORDS, 14.0), p.quiet)
+        let user = field_spec(p, mut v, .Fill, m.safe.proxy_user, false)
+        v.field("user", "Name, if it asks", m.safe.proxy_user, user) { move text => .Login(.ProxyUser(text)) }
+        v.on_key(.Enter, ui.Mods {}, .Login(.Save { proxy: true }))
+        secret_field(p, mut v, "secret", m.safe.proxy_secret, true)
+        button(p, mut v, "save", "Save", .Plain, !m.safe.proxy_user.trim().is_empty(), .Login(.Save { proxy: true }))
+    }
+}

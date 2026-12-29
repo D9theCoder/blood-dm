@@ -1,0 +1,84 @@
+namespace queue
+
+priv const PROXY_PLACE: str = "proxy:"
+
+/// What the login of a site is saved under: `https://host`, with the port when it is not the usual one. `.None` when
+/// `url` is no web address.
+pub fn site_place(url: str) -> Option<str> {
+    let at = engine.parse_origin(url)?
+    let usual = if at.scheme == "https" { 443u16 } else { 80 }
+    .Some(if at.port == usual { "${at.scheme}://${at.host}" } else { "${at.scheme}://${at.host}:${at.port}" })
+}
+
+/// What the login of a proxy is saved under.
+pub fn proxy_place(proxy: str) -> str { "$PROXY_PLACE${proxy.trim()}" }
+
+pub fn is_proxy_place(place: str) -> bool { place.starts_with(PROXY_PLACE) }
+
+/// The logins of the user, from now on. They stay in memory. Downloads that had to wait for a new one go on.
+pub fn Queue.use_logins(mut q: Queue, mut s: store.Store, now_ns: u64, move logins: Vec<system.Login>) needs { Services } {
+    let old = std.mem.replace(mut q.logins, move logins)
+    let proxy = proxy_place(q.tools.proxy)
+    if login_at(old, proxy) != login_at(q.logins, proxy) { use_tools(mut q) }
+    for i in 0..q.entries.len() {
+        if q.entries[i].record.status != .NeedsRefresh || has_authorization(q.entries[i].headers) { continue }
+        let place = site_place(q.entries[i].record.source_url) ?? continue
+        let now = login_at(q.logins, place)
+        if now.is_some() && now != login_at(old, place) { enqueue(mut q, mut s, now_ns, i) }
+    }
+}
+
+priv fn login_at(logins: Vec<system.Login>, place: str) -> Option<system.Login> {
+    for l in logins { if l.place == place { return .Some(l.clone()) } }
+    .None
+}
+
+priv fn has_authorization(headers: Vec<engine.Header>) -> bool { headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "authorization") }) }
+
+/// The header with the login for `url`, when the user has saved one.
+priv fn login_header(q: Queue, url: str) -> Option<engine.Header> {
+    let login = login_at(q.logins, site_place(url)?)?
+    .Some(engine.Header { name: "Authorization", value: basic(login) })
+}
+
+priv fn basic(login: system.Login) -> str {
+    let plain = "${login.user}:${login.secret}"
+    let len = std.enc.base64_encoded_len(plain.len(), .Standard)
+    let out = std.bytes.Bytes.zeroed(len)
+    let _ = std.enc.base64_encode_into(std.bytes.of_str(plain).view_of(), .Standard, mut out.slice_mut(0, len))
+    "Basic ${std.bytes.Bytes.into_str_lossy(move out)}"
+}
+
+/// `headers` without what a saved login gave them. A download looks its login up when it starts, so it gets the newest.
+priv fn without_logins(q: Queue, headers: Vec<engine.Header>) -> Vec<engine.Header> {
+    let ours: Vec<str> = [basic(l) for l in q.logins]
+    let out: Vec<engine.Header> = []
+    for h in headers { if !std.text.eq_ignore_ascii_case(h.name, "authorization") || !ours.contains(h.value) { out.push(h.clone()) } }
+    out
+}
+
+/// The settings of the programs, with the login in the address of the proxy.
+priv fn tools_with_login(q: Queue) -> film.Tools {
+    let tools = q.tools.clone()
+    if login_at(q.logins, proxy_place(tools.proxy)) is .Some(login) {
+        let at = tools.proxy.find("://") ?? return tools
+        tools.proxy = "${tools.proxy[..at]}://${percent(login.user)}:${percent(login.secret)}@${tools.proxy[at + 3..]}"
+    }
+    tools
+}
+
+priv fn percent(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

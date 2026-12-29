@@ -1,4 +1,4 @@
-namespace host
+namespace ipc
 
 priv const PROBE_NS: u64 = 1_000_000_000
 priv const PROBE_NAP_MS: i64 = 5
@@ -7,17 +7,17 @@ priv const PROBE_BODY: str = "{\"app\":\"blood-dm\"}"
 priv const PROBE_TOKEN_CHARS: u64 = 64
 
 /// Where the running app listens.
-priv struct Place {
-    port: u16
-    token: str
+pub struct Place {
+    pub port: u16
+    pub token: str
 }
 
 /// The place of the running app. `.None` when the files in `data` are missing or when nobody there answers like the
 /// app: the port file stays behind when the app ends, and another program can have the port now.
-priv fn probe_app(data: str) -> Option<Place> needs { ipc.Vault, std.sys.Net, std.sys.Clock } {
-    let port = probe_port(data)?
-    let token = probe_token(data)?
-    if (try probe_ping(port, token)) != .Ok(true) { return .None }
+pub fn find_app(data: str) -> Option<Place> needs { ipc.Vault, std.sys.Net, std.sys.Clock } {
+    let port = saved_port(data)?
+    let token = saved_token(data)?
+    if (try answers_as_app(port, token)) != .Ok(true) { return .None }
     .Some(Place { port, token })
 }
 
@@ -27,7 +27,7 @@ priv fn probe_file(data: str, name: str) -> Option<str> needs { ipc.Vault } {
     (try std.bytes.to_str(bytes)).ok()
 }
 
-priv fn probe_port(data: str) -> Option<u16> needs { ipc.Vault } {
+pub fn saved_port(data: str) -> Option<u16> needs { ipc.Vault } {
     let text = probe_file(data, "port")?
     let n = (try std.num.parse_u64(text)).ok()?
     if n == 0 || n > 65_535 { .None } else { .Some(n.to_u16()) }
@@ -35,7 +35,7 @@ priv fn probe_port(data: str) -> Option<u16> needs { ipc.Vault } {
 
 /// Only reads. `ipc.load_token` would replace a missing or exposed token, and that would lock us out of an app that
 /// runs with the old one.
-priv fn probe_token(data: str) -> Option<str> needs { ipc.Vault } {
+pub fn saved_token(data: str) -> Option<str> needs { ipc.Vault } {
     let text = probe_file(data, "token")?
     if text.len() != PROBE_TOKEN_CHARS { return .None }
     for i in 0..text.len() {
@@ -46,13 +46,13 @@ priv fn probe_token(data: str) -> Option<str> needs { ipc.Vault } {
 }
 
 /// Whether the app answers on this port of 127.0.0.1.
-priv fn probe_ping(port: u16, token: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    probe_is_app(probe_ask(port, probe_request("GET /v1/ping", port, token, ""))?)
+pub fn answers_as_app(port: u16, token: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    is_app_answer(probe_ask(port, probe_request("GET /v1/ping", port, token, ""), PROBE_MAX_BYTES, PROBE_NS)?)
 }
 
 /// Tells the running app that requests with this origin come from our extension. The app forgets it when it ends.
-priv fn probe_register(p: Place, origin: str) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let answer = (try probe_ask(p.port, probe_request("POST /v1/origins", p.port, p.token, "{\"origin\":\"$origin\"}"))).ok()
+pub fn register_origin(p: Place, origin: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let answer = (try probe_ask(p.port, probe_request("POST /v1/origins", p.port, p.token, "{\"origin\":\"$origin\"}"), PROBE_MAX_BYTES, PROBE_NS)).ok()
     (answer ?? "").starts_with("HTTP/1.1 204 ")
 }
 
@@ -62,9 +62,9 @@ priv fn probe_request(what: str, port: u16, token: str, body: str) -> str {
 }
 
 /// Sends `request` to this port of 127.0.0.1 and gives everything that comes back until the other side closes. Empty
-/// when that takes longer than a second or is too long for an answer of the app.
-priv fn probe_ask(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let end = std.sys.Clock.now() + PROBE_NS
+/// when that takes longer than `limit_ns` or is too long for an answer of the app.
+priv fn probe_ask(port: u16, request: str, most: u64, limit_ns: u64) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + limit_ns
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
@@ -72,11 +72,11 @@ priv fn probe_ask(port: u16, request: str) -> str needs { std.sys.Net, std.sys.C
     tx.push_str(request)
     let sent: u64 = 0
     let rx = std.bytes.Bytes.new()
-    while std.sys.Clock.now() < end && rx.len() <= PROBE_MAX_BYTES {
+    while std.sys.Clock.now() < end && rx.len() <= most {
         let step = try {
             if sent < tx.len() {
                 sent += std.sys.Net.send_from(fd, tx, sent)?
-            } else if std.sys.Net.recv_upto(fd, mut rx, PROBE_MAX_BYTES)? == 0 {
+            } else if std.sys.Net.recv_upto(fd, mut rx, most)? == 0 {
                 return std.bytes.Bytes.into_str_lossy(move rx)
             }
         }
@@ -88,7 +88,21 @@ priv fn probe_ask(port: u16, request: str) -> str needs { std.sys.Net, std.sys.C
     ""
 }
 
-priv fn probe_is_app(text: str) -> bool {
+pub fn is_app_answer(text: str) -> bool {
     let head = text.find("\r\n\r\n") ?? return false
     text.starts_with("HTTP/1.1 200 ") && text[head + 4..] == PROBE_BODY
+}
+
+/// The app itself waits up to 2 seconds for its worker.
+priv const ASK_NS: u64 = 5_000_000_000
+/// The list of the user can have many thousands of downloads.
+priv const LIST_MAX_BYTES: u64 = 67_108_864
+
+/// Sends a request such as `GET /v1/queue` to the running app. Gives the status and the body, or `.None` without an answer.
+pub fn Place.ask(p: Place, what: str, body: str) -> Option<(u16, str)> needs { std.sys.Net, std.sys.Clock } {
+    let text = (try probe_ask(p.port, probe_request(what, p.port, p.token, body), LIST_MAX_BYTES, ASK_NS)).ok()?
+    let head = text.find("\r\n\r\n") ?? return .None
+    if !text.starts_with("HTTP/1.1 ") || head < 12 { return .None }
+    let status = (try std.num.parse_u32(text[9..12])).ok()?
+    .Some((status.to_u16(), text[head + 4..].clone()))
 }

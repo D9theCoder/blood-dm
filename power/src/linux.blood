@@ -10,6 +10,7 @@ pub shareable extern service LinuxNative {
     fn suspend_done(power: u64) -> () = "bdm_power_linux_suspend_done";
     fn close(power: u64) -> () = "bdm_power_linux_close";
     fn on_battery() -> u32 = "bdm_power_linux_on_battery";
+    fn online() -> u32 = "bdm_power_linux_online";
     /// For tests: `on_battery` for another folder than /sys/class/power_supply.
     fn battery_in(folder: [u8]) -> u32 = "bdm_power_linux_battery_in";
     /// For tests: what the latest `open` on this thread answered, to look inside a `Linux` layer.
@@ -33,6 +34,7 @@ pub layer Linux: Power needs { LinuxNative } {
     fn suspending() -> bool { LinuxNative.suspending(power) != 0 }
     fn suspend_done() -> () { LinuxNative.suspend_done(power) }
     fn on_battery() -> bool { LinuxNative.on_battery() != 0 }
+    fn online() -> bool { LinuxNative.online() != 0 }
 }
 
 priv fn lnx_open() -> u64 needs { LinuxNative } { LinuxNative.open() }

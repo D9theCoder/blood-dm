@@ -63,6 +63,8 @@ What differs from Windows:
 - **Chinese, Japanese and Korean** cannot be typed, because the window takes no input method. Such text can be pasted, and file names show it.
 - **Emoji** in file names show as boxes. The files keep their real names.
 - **Screen readers** cannot read the window.
+- **Logins** need a keyring, such as GNOME Keyring or KWallet. Without one, blood-dm cannot save them.
+- **Archives** other than ordinary ZIP files need the library libarchive (`libarchive13t64` on Debian and Ubuntu, `libarchive` on Fedora).
 - **Settings and data** are in `~/.local/share/blood-dm`, and the video tools in its folder `tools`.
 
 Installed copies check for updates automatically (configurable in **Settings → General → Updates**), verify `SHA256SUMS.txt`, and install updates cleanly after blood-dm exits. To update manually, quit blood-dm and run `./install.sh` of the new version. To uninstall, run `~/.local/lib/blood-dm/install.sh --uninstall`. Your downloads and settings stay.
@@ -77,6 +79,29 @@ Download `blood-dm-<version>-windows-x64.zip` from the [latest release](https://
 - `yt-dlp.exe` extracts video formats from pages like YouTube.
 
 You can install or update both in one click inside **blood-dm** (from the Add Download dialog when needed, or in **Settings → Videos**). Managed copies are stored in `%LOCALAPPDATA%\blood-dm\tools\`. You can also set custom paths in Settings or place them on `PATH`.
+
+### Live streams
+
+blood-dm can record a live stream that comes as an HLS playlist (`.m3u8`), also from pages like YouTube. Add its link as usual. The recording ends when the stream ends, or when you press **Stop recording**. blood-dm then makes one video file of it. When you pause a recording, the parts of the stream in the meantime can be lost. Protected streams and live DASH streams (`.mpd`) cannot be recorded.
+
+## Logins
+
+Some sites ask for a name and a password before they send a file. Save them in **Settings → Network**, one login for each site, and one for your proxy if it needs it. Windows keeps them in its Credential Manager, and Linux in the keyring of your desktop. blood-dm sends a login only to its own site. This works for sites that ask with a small window of the browser (HTTP Basic). For sites with a login page, sign in with your browser and start the download there.
+
+## Command line
+
+`blood-dm-cli` is in the folder of blood-dm. These commands control the app that runs:
+
+```text
+blood-dm-cli add URL [--name NAME] [--header "Name: value"]
+blood-dm-cli list [--json]
+blood-dm-cli pause ID|all
+blood-dm-cli resume ID|all
+blood-dm-cli finish ID                    stop the recording of a live stream
+blood-dm-cli remove ID [--delete-file]
+```
+
+`list` shows the number (ID) of each download. `add` starts blood-dm when it does not run. Without `--delete-file`, the file of a complete download stays. `blood-dm-cli URL` downloads in the terminal without the app.
 
 ## Update and uninstall
 

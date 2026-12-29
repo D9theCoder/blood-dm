@@ -116,20 +116,20 @@ priv fn host_is_origin(origin: str) -> bool {
 
 priv fn host_answer(data: str, app: str, request: Request) -> str
     needs { ipc.Vault, system.Launcher, std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    if probe_app(data) is .Some(place) { return host_place(place, request) }
+    if ipc.find_app(data) is .Some(place) { return host_place(place, request) }
     if !request.start { return host_error("not_running") }
     if !((try std.sys.Fs.exists(app)).ok() ?? false) { return host_error("not_installed") }
     let end = std.sys.Clock.now() + HOST_START_NS
     if !system.Launcher.start(app, if request.quiet { ["--tray"] } else { [] }) { return host_error("not_started") }
     while std.sys.Clock.now() < end {
         std.sys.Clock.sleep(std.time.millis(HOST_AGAIN_MS))
-        if probe_app(data) is .Some(place) { return host_place(place, request) }
+        if ipc.find_app(data) is .Some(place) { return host_place(place, request) }
     }
     host_error("not_started")
 }
 
-priv fn host_place(p: Place, request: Request) -> str needs { std.sys.Net, std.sys.Clock } {
-    if !request.origin.is_empty() && !probe_register(p, request.origin) { return host_error("not_started") }
+priv fn host_place(p: ipc.Place, request: Request) -> str needs { std.sys.Net, std.sys.Clock } {
+    if !request.origin.is_empty() && !ipc.register_origin(p, request.origin) { return host_error("not_started") }
     "{\"port\":${p.port},\"token\":\"${p.token}\"}"
 }
 

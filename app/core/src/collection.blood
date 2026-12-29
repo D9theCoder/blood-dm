@@ -1,0 +1,159 @@
+namespace app.core
+
+/// How many videos of a list the dialog shows at once.
+const LIST_ROWS: u64 = 6
+const LIST_ROW_H: f32 = 28.0
+
+const RULES: [(str, film.Rule); 5] = [
+    ("Best", film.Rule {})
+    ("1080p", film.Rule { height: 1080 })
+    ("720p", film.Rule { height: 720 })
+    ("480p", film.Rule { height: 480 })
+    ("Sound only", film.Rule { sound_only: true })
+]
+
+/// What the user chose from a playlist or a channel.
+@derive(Eq, Show)
+pub struct Chosen {
+    /// The places of the videos that the user does not want.
+    pub left_out: Vec<u64> = []
+    /// Place in `RULES`.
+    pub rule: u64 = 0
+    pub numbered: bool = false
+    /// The first video in sight. It can be between two of them, because a touchpad moves in small steps.
+    pub top: f32 = 0.0
+}
+
+priv fn listed(m: Model) -> u64 { if m.look.offer is .Some(.List { videos, .. }) { videos.len() } else { 0 } }
+
+pub fn chosen_count(m: Model) -> u64 { listed(m).saturating_sub(m.look.chosen.left_out.len()) }
+
+priv fn is_sound_rule(m: Model) -> bool {
+    let (_, rule) = RULES[m.look.chosen.rule]
+    rule.sound_only
+}
+
+priv fn flip_video(mut m: Model, at: u64) {
+    if at >= listed(m) { return }
+    if m.look.chosen.left_out.contains(at) { m.look.chosen.left_out.retain({ i => i != at }) } else { m.look.chosen.left_out.push(at) }
+}
+
+priv fn take_videos(mut m: Model, all: bool) {
+    m.look.chosen.left_out = []
+    if !all { for i in 0..listed(m) { m.look.chosen.left_out.push(i) } }
+}
+
+priv fn move_videos(mut m: Model, rows: f32) {
+    let most = num(listed(m).saturating_sub(LIST_ROWS))
+    m.look.chosen.top = std.num.max(std.num.min(m.look.chosen.top + rows, most), 0.0)
+}
+
+/// The name that the video at `at` of `count` gets. `.None`: the site knows it.
+priv fn listed_name(title: str, at: u64, count: u64, numbered: bool) -> Option<str> {
+    if !numbered { return if title.is_empty() { .None } else { .Some(title.clone()) } }
+    let number = "${at + 1}"
+    let digits = std.num.max("$count".len(), 2u64)
+    while number.len() < digits { number = "0$number" }
+    .Some(if title.is_empty() { number } else { "$number - $title" })
+}
+
+/// Orders a download for each chosen video, but not for one that the list has already.
+priv fn add_videos(mut m: Model, mut orders: Vec<queue.Order>) {
+    let .Some(.List { videos, .. }) = m.look.offer else { return }
+    let (added, skipped): (u64, u64) = (0, 0)
+    let (_, rule) = RULES[m.look.chosen.rule]
+    for i in 0..videos.len() {
+        if m.look.chosen.left_out.contains(i) { continue }
+        if duplicate_item(m, videos[i].url).is_some() {
+            skipped += 1
+            continue
+        }
+        orders.push(.Add {
+            url: videos[i].url.clone()
+            dir: m.add_dir.trim()
+            name: listed_name(videos[i].title, i, videos.len(), m.look.chosen.numbered)
+            film: .Some(film.Plan { source: .Page, rule })
+            sha256: ""
+        })
+        added += 1
+    }
+    tell_user(mut m, added_text(added, skipped))
+}
+
+/// What came of an order for many downloads.
+priv fn added_text(added: u64, skipped: u64) -> str {
+    if added == 0 && skipped > 0 { return if skipped == 1 { "Skipped 1 link already in the list." } else { "Skipped $skipped links already in the list." } }
+    let what = if added == 1 { "1 download was added" } else { "$added downloads were added" }
+    if skipped > 0 { "$what. Skipped $skipped already in the list." } else { "$what." }
+}
+
+priv fn add_label(m: Model) -> str {
+    if m.look.offer is .Some(.List { .. }) { return if chosen_count(m) == 1 { "Add 1 video" } else { "Add ${chosen_count(m)} videos" } }
+    "Add Download"
+}
+
+priv fn list_text(title: str, videos: u64, more: bool) -> str {
+    let count = if more { "the first $videos videos" } else if videos == 1 { "1 video" } else { "$videos videos" }
+    if title.is_empty() { "List with $count" } else { "List with $count: $title" }
+}
+
+/// The videos of a playlist with a tick for each, and what counts for all of them.
+priv fn list_choice(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(.List { videos, .. }) = m.look.offer else { return }
+    let count = chosen_count(m)
+    v.row("list-head", ui.Box { w: .Fixed { pt: DIALOG_IN }, gap: 8.0, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        line(mut v, "count", "$count of ${videos.len()} selected", DIALOG_IN - 180.0, font(p, WORDS, 13.0), p.quiet)
+        v.space()
+        button(p, mut v, "all", "All", .Plain, count < videos.len(), .TakeVideos(true))
+        button(p, mut v, "none", "None", .Plain, count > 0, .TakeVideos(false))
+    }
+    let first = m.look.chosen.top.to_u64()
+    let end = std.num.min(first + LIST_ROWS, videos.len())
+    let ground = v.style(ui.Style { bg: .Some(p.ground), border_w: 1.0, border: .Some(p.line), radius: p.round(6.0), clip_children: true, pad: ui.Insets.all(4.0) })
+    v.col("videos", ui.Box { w: .Fixed { pt: DIALOG_IN }, h: .Fixed { pt: num(std.num.min(LIST_ROWS, videos.len())) * LIST_ROW_H + 8.0 }, style: ground }) { mut v =>
+        for i in first..end {
+            let seconds = videos[i].duration_ms / 1000
+            let length = if seconds > 0 { clock_text(seconds) } else { "" }
+            let name = if videos[i].title.is_empty() { videos[i].url } else { videos[i].title }
+            video_row(p, i, name, length, !m.look.chosen.left_out.contains(i), mut v)
+        }
+    }
+    v.on_input() { move e => if e.kind is .Wheel { dy, .. } { .Send(.MoveVideos(dy * WHEEL_GAIN / LIST_ROW_H)) } else { .Pass } }
+    if videos.len() > LIST_ROWS { remark(p, mut v, "place", "Shows ${first + 1} to $end of ${videos.len()}. Scroll for more.", DIALOG_IN, p.quiet) }
+    label(p, mut v, "rule-label", "Quality for all of them, or the nearest one")
+    let labels: Vec<str> = []
+    for (name, _) in RULES { labels.push(name.clone()) }
+    chips(p, mut v, "rule", labels, .Some(m.look.chosen.rule), DIALOG_IN) { i => .VideoRule(i) }
+    switch(p, mut v, "numbered", "Number the names", "\"01 - \" comes first, so the files keep the order of the list", m.look.chosen.numbered, DIALOG_IN, .NumberVideos)
+}
+
+priv fn video_row(p: Palette, i: u64, name: str, length: str, on: bool, mut v: ui.View<Msg>) {
+    let w = DIALOG_IN - 8.0
+    v.stack("video-$i", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LIST_ROW_H } }) { mut v =>
+        let style = v.style(ui.Style { font: font(p, WORDS, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.selected), radius: p.round(4.0) })
+        v.button_box("press", name, .Fill, .Fill, style, .FlipVideo(i))
+        v.describe_switch(on)
+        v.on_key(.Up, ui.Mods {}, .MoveVideos(-1.0))
+        v.on_key(.Down, ui.Mods {}, .MoveVideos(1.0))
+        v.row("over", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            tick_box(p, on, mut v)
+            line(mut v, "name", name, w - 16.0 - 26.0 - 74.0, font(p, WORDS, 14.0), if on { p.text } else { p.quiet })
+            number(p, mut v, "length", length, 64.0, 13.0, p.quiet)
+        }
+    }
+}
+
+priv fn tick_box(p: Palette, on: bool, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(if on { p.blood } else { ui.Color.clear() }), border_w: 1.0, border: .Some(if on { p.blood } else { p.quiet }), radius: p.round(3.0) })
+    v.row("tick", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: box }) { mut v =>
+        if on { icon(mut v, "mark", "checkmark", 9.0, dye(0xFFFFFF, 1.0)) }
+    }
+}
+
+/// `1:02:03` or `4:05`.
+priv fn clock_text(seconds: u64) -> str {
+    let (h, min, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60)
+    if h > 0 { "$h:${two_digits(min)}:${two_digits(s)}" } else { "$min:${two_digits(s)}" }
+}
+

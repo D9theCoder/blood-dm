@@ -92,7 +92,7 @@ priv fn tune(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<Msg>
         plain_fact(p, mut v, "size", "Size", size_text(item.size ?? item.done), rest)
         plain_fact(p, mut v, "added", "Added", when_text(item.created_ms, m.now), rest)
         plain_fact(p, mut v, "finished", "Completed", when_text(item.finished_ms, m.now), rest)
-        if actions(item.status).open && is_zip_name(item.name) {
+        if actions(item.status).open && is_archive_name(item.name) {
             v.row("archive", ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v =>
                 button(p, mut v, "extract", "Extract here", .Plain, true, .Do { id: item.id, deed: .ExtractZip })
             }

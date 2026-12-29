@@ -322,7 +322,7 @@ priv fn after_app_download(mut u: Updater, now_ns: u64) needs { transport.Transp
         }
         .DiskFull => fail_update(mut u, "the disk is full")
         .NeedsRefresh => fail_update(mut u, "the server refused the update download")
-        .Failed { reason } => fail_update(mut u, reason)
+        .Retry { reason, .. } | .Failed { reason } => fail_update(mut u, reason)
         .Paused => fail_update(mut u, "stopped")
     }
 }

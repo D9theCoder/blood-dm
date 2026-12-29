@@ -7,11 +7,11 @@ Package {
     ffi: Ffi {
         symbols: ["bdm_system_*"]
         windows: Link {
-            c_sources: ["c/files_win32.c", "c/instance_win32.c", "c/launcher_win32.c", "c/program_win32.c", "c/shell_win32.c", "c/startup_win32.c", "c/tray_win32.c"]
+            c_sources: ["c/archive_win32.c", "c/files_win32.c", "c/instance_win32.c", "c/launcher_win32.c", "c/logins_win32.c", "c/power_win32.c", "c/program_win32.c", "c/shell_win32.c", "c/startup_win32.c", "c/tray_win32.c"]
             c_flags: ["-Wall", "-Wextra", "-Werror"]
             // `blood-dm-icon` is the icon of the programs, written by `tools/make-icons.py`.
             lib_dirs: ["c"]
-            libs: ["blood-dm-icon", "kernel32", "advapi32", "bcrypt", "ole32", "shell32", "user32", "uuid"]
+            libs: ["blood-dm-icon", "kernel32", "advapi32", "bcrypt", "ole32", "powrprof", "shell32", "user32", "uuid"]
         }
     }
 }

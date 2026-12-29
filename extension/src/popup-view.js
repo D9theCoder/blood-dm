@@ -1,4 +1,5 @@
 import { closeOpenPick, element, makePick } from "./pick.js";
+import { filesOf, showMany } from "./many.js";
 import { kindWords, reasonWords } from "./words.js";
 
 /** The page itself, when no video is known on it. */
@@ -269,14 +270,15 @@ function titleWords(count) {
  * Shows what was found in `list`. The first video gets its qualities at once. The parts of a playlist and a long rest of
  * files wait behind the button `more`. `offer` is a page with files whose videos need another program.
  */
-export function showEntries(document, { title, list, more, empty }, entries, actions, isClick = false, offer = null) {
+export function showEntries(document, parts, entries, actions, isClick = false, offer = null) {
+  const { title, list, more, empty, several } = parts;
   const main = entries.filter((entry) => !entry.extra);
   const late = new Set(main.filter(({ kind }) => kind === "file").slice(MOST_FILES));
   const shown = main.filter((entry) => !late.has(entry));
   const waiting = [...late, ...entries.filter((entry) => entry.extra)];
   const showFiles = (page, files, needsTool) => {
     const others = entries.filter((entry) => entry !== page && !files.some(({ url }) => url === entry.url));
-    showEntries(document, { title, list, more, empty }, [...others, ...files], actions, false, needsTool ? { page, needsTool } : null);
+    showEntries(document, parts, [...others, ...files], actions, false, needsTool ? { page, needsTool } : null);
   };
   const row = (entry) =>
     LISTED.includes(entry.kind) ? listedRow(document, entry, actions, entry === shown[0], isClick, showFiles) : fileRow(document, entry, actions);
@@ -289,6 +291,13 @@ export function showEntries(document, { title, list, more, empty }, entries, act
   const last = offer ? [offerRow(document, offer.page, offer.needsTool, actions)] : [];
   closeOpenPick();
   list.replaceChildren(...shown.map(row), ...last);
+  const files = filesOf(entries);
+  several.hidden = files.length < 2;
+  several.onclick = () => {
+    closeOpenPick();
+    several.hidden = more.hidden = true;
+    showMany(document, list, files, actions.downloadMany, () => showEntries(document, parts, entries, actions, false, offer));
+  };
   more.onclick = () => {
     const rows = waiting.map(row);
     list.append(...rows);

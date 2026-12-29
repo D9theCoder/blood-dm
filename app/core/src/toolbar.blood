@@ -8,6 +8,8 @@ pub fn can_pause_all(m: Model) -> bool { m.snapshot.items.any({ it => actions(it
 
 pub fn can_resume_all(m: Model) -> bool { m.snapshot.items.any({ it => it.status == .Paused }) }
 
+pub fn can_retry_failed(m: Model) -> bool { m.snapshot.items.any({ it => it.status == .Failed }) }
+
 /// The speed that the limiter lets through while it is on. 0: the user has set none.
 pub fn wanted_limit(m: Model) -> u64 { parse_limit(m.saved[LIMIT_ROW]) ?? 0 }
 
@@ -35,8 +37,14 @@ priv fn tools(m: Model) -> Vec<(str, str, str, bool, Msg)> {
 /// The right end of the row with the tabs.
 priv fn toolbar(m: Model, p: Palette, mut v: ui.View<Msg>) {
     v.row("tools", ui.Box { w: .Hug, gap: TOOL_GAP, align: .Center }) { mut v =>
+        if can_retry_failed(m) {
+            let label = if v.width() >= SIDE_ROOM { "Retry all failed" } else { "Retry failed" }
+            button(p, mut v, "retry-failed", label, .Plain, true, .RetryFailed)
+            v.spacer("retry-gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        }
         limit_pill(m, p, mut v)
         v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        sort_button(p, m, mut v)
         for (key, name, symbol, can, press) in tools(m) { tool_button(p, mut v, key, name, symbol, can, press.clone()) }
     }
 }
@@ -45,6 +53,12 @@ priv fn toolbar(m: Model, p: Palette, mut v: ui.View<Msg>) {
 priv fn side_button(m: Model, p: Palette, mut v: ui.View<Msg>) {
     let open = side_open(m, v.width())
     tool_button(p, mut v, "side", side_words(open), "line.3.horizontal", !m.snapshot.items.is_empty(), .OpenSide(!open))
+}
+
+/// Opens the menu under itself.
+priv fn sort_button(p: Palette, m: Model, mut v: ui.View<Msg>) {
+    let x = v.width() - PAD - (CONTROL_H + TOOL_GAP) * 4.0
+    tool_button(p, mut v, "sort", "Sort the list", "chevron.down", !m.snapshot.items.is_empty(), .SortMenu { x, y: HEADER_H + TABS_H })
 }
 
 priv fn side_words(open: bool) -> str { if open { "Hide the sidebar" } else { "Show the sidebar" } }
@@ -95,6 +109,7 @@ priv fn tool_tip(m: Model, mut v: ui.View<Msg>) {
         let text = if switch_on(m, LIMITER_ROW) { "Turn the speed limit off" } else if limit == 0 { "Set a speed limit" } else { "Limit all downloads to ${speed_text(limit.to_f64())}" }
         tip(m, text, w, mut v)
     }
+    if m.menu.is_none() && v.is_hovered(bar.child("tools").child("sort").child("press")) { tip(m, "Sort the list: ${sort_of(m).label()}", w, mut v) }
     for (key, name, _, _, _) in tools(m) { if v.is_hovered(bar.child("tools").child(key).child("press")) { tip(m, name, w, mut v) } }
 }
 

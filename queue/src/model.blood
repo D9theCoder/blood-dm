@@ -40,6 +40,8 @@ pub struct Item {
     pub phase: Phase = .Fetching
     /// A video that comes in segments. Its size is an estimate until it is complete.
     pub film: bool = false
+    /// A live stream that is being recorded, or whose recording waits to go on. It has no size.
+    pub live: bool = false
     /// The expected SHA-256 of the file, if anybody knows it.
     pub sha256: str = ""
     pub checked: store.Checked = .No
@@ -47,6 +49,9 @@ pub struct Item {
     /// Bytes per second this download may use. 0 means no limit.
     pub limit_bps: u64 = 0
     pub error: str = ""
+    pub retry_at_ms: i64 = 0
+    pub retries: u32 = 0
+    pub retry_offline: bool = false
     pub created_ms: i64 = 0
     pub finished_ms: i64 = 0
 }
@@ -126,12 +131,18 @@ pub enum Order {
     CheckUpdate { auto_download: bool, manual: bool }
     Pause { id: i64 }
     Resume { id: i64 }
+    /// Ends the recording of a live stream. What is there becomes the film.
+    Finish { id: i64 }
     /// Pauses everything that runs or waits.
     PauseAll
     /// Goes on with everything that is paused. Failed and expired downloads need the user.
     ResumeAll
+    /// Retries every failed download without touching expired links (`NeedsRefresh`).
+    RetryFailed
     /// Takes the completed downloads out of the list. Their files stay.
     ClearCompleted
+    /// Loads a completed download once more, as a new one.
+    Again { id: i64 }
     /// Forgets the download. `delete_file` also deletes what is on disk.
     Remove { id: i64, delete_file: bool }
     /// Higher numbers start first.

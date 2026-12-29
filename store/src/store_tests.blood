@@ -50,6 +50,54 @@ priv fn st_open_error(path: str) -> Option<bsqlite.Error> needs { std.sys.Fs } {
     .None
 }
 
+test "schema v3 migrates to v4 keeping rows and adding retry fields" {
+    provide { std.sys.MemFs } {
+        {
+            let db = bsqlite.Database.open_rw("/v3.db")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("""
+CREATE TABLE downloads(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_url TEXT NOT NULL,
+  final_url TEXT NOT NULL,
+  page_url TEXT NOT NULL,
+  dir TEXT NOT NULL,
+  name TEXT NOT NULL,
+  part_path TEXT NOT NULL,
+  size INTEGER,
+  etag TEXT,
+  last_modified TEXT,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  error TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  finished_ms INTEGER NOT NULL,
+  film TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  checked TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE ranges(download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE, start INTEGER NOT NULL, end INTEGER NOT NULL);
+CREATE TABLE settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+CREATE TABLE session(id INTEGER PRIMARY KEY, running INTEGER NOT NULL);
+CREATE TABLE hosts(host TEXT PRIMARY KEY NOT NULL, workers INTEGER NOT NULL, refused INTEGER NOT NULL, seen_ms INTEGER NOT NULL);
+INSERT INTO session(id, running) VALUES(1, 0);
+INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, status, priority, error, created_ms, finished_ms) VALUES('https://example.com/a.zip', '', '', '/d', 'a.zip', '', 'queued', 0, '', 1, 0);
+PRAGMA user_version = 3;
+""")?
+        }
+        let s = Store.open("/v3.db")?
+        defer Store.close(move s)
+        let .Some(r) = s.get(1)? else { fail bsqlite.Error.NotFound }
+        assert r.name == "a.zip" && r.retry_at_ms == 0 && r.retries == 0 && !r.retry_offline
+        r.retry_at_ms = 55_000
+        r.retries = 3
+        r.retry_offline = true
+        s.update(r)?
+        let .Some(saved) = s.get(1)? else { fail bsqlite.Error.NotFound }
+        assert saved.retry_at_ms == 55_000 && saved.retries == 3 && saved.retry_offline
+    }
+}
+
 test "every field survives insert, update and get" {
     provide { std.sys.MemFs } {
         let s = Store.open("/data/dm.db")?
@@ -248,7 +296,7 @@ test "reopening keeps everything, and a newer schema is refused" {
             assert s.list()? == [r.clone()]
             assert st_same(s.ranges(r.id)?, spans)
             assert s.get_setting("k")? == .Some("v")
-            let _ = s.db.exec("PRAGMA user_version = 4")?
+            let _ = s.db.exec("PRAGMA user_version = 5")?
         }
         assert st_open_error("/dm.db") == .Some(.Unsupported)
     }
@@ -339,9 +387,13 @@ test "a database of version 1 keeps its downloads" {
         {
             let db = bsqlite.Database.open_rw("/dm.db")?
             defer bsqlite.Database.close(move db)
-            let old = ST_SCHEMA.replace("user_version = 3", "user_version = 1").replace("CREATE TABLE hosts", "CREATE TABLE unused")
+            let old = ST_SCHEMA.replace("user_version = 4", "user_version = 1").replace("CREATE TABLE hosts", "CREATE TABLE unused")
             for column in ["film", "sha256", "checked"] {
                 old = old.replace(",\n  $column TEXT NOT NULL DEFAULT ''", "")
+                assert !old.contains(column)
+            }
+            for column in ["retry_at_ms", "retries", "retry_offline"] {
+                old = old.replace(",\n  $column INTEGER NOT NULL DEFAULT 0", "")
                 assert !old.contains(column)
             }
             let _ = db.exec(old)?

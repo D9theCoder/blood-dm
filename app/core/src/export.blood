@@ -136,7 +136,11 @@ priv fn takes_value(mut m: Model, row: u64, value: str) -> bool {
     let right = if is_switch(row) {
         text == switch_value(row, true) || text == switch_value(row, false)
     } else if row == AFTER_DONE_ROW {
-        text == "none" || text == "quit"
+        is_after_done_mode(text)
+    } else if row == SCHED_DAYS_ROW {
+        parse_schedule_days(text).is_some()
+    } else if row == SORT_ROW {
+        SORTS.any({ s => s.key() == text })
     } else {
         // Only these can have more than one line.
         row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || is_plain_line(text)

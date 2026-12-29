@@ -25,7 +25,7 @@ pub fn focus_id(m: Model) -> ui.Id {
         .Add => dialog_id().child("form").child("url")
         .Batch => dialog_id().child("line").child("url")
         .Relink { .. } => dialog_id().child("fresh")
-        .Remove { .. } => dialog_id().child("buttons").child("cancel")
+        .Remove { .. } | .RemoveMany => dialog_id().child("buttons").child("cancel")
     }
 }
 
@@ -51,6 +51,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
         }
         settings_rail(m, mut v)
         if m.page == .Downloads && m.dialog == .None { tool_tip(m, mut v) }
+        if m.dialog == .None { menu_layer(m, mut v) }
         storm(m, mut v)
         let p = m.eclipse.inks(m.eclipse.h * 0.5)
         match m.dialog {
@@ -59,6 +60,7 @@ pub fn draw(m: Model, mut v: ui.View<Msg>) {
             .Batch => batch_dialog(m, p, mut v)
             .Remove { id } => remove_dialog(m, p, id, mut v)
             .Relink { id } => relink_dialog(m, p, id, mut v)
+            .RemoveMany => remove_many_dialog(m, p, mut v)
         }
     }
 }
@@ -116,13 +118,16 @@ priv fn downloads(m: Model, mut v: ui.View<Msg>) {
     }
     if at is .Some(i) && open > 0.0 {
         v.stack("panel", ui.Box { w: .Fill, h: .Fixed { pt: open }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            detail(m, m.eclipse.inks(v.height() - panel_h / 2.0), m.snapshot.items[i], std.num.max(v.width() - PAD * 2.0, 0.0), panel_h, mut v)
+            let p = m.eclipse.inks(v.height() - panel_h / 2.0)
+            let inner = std.num.max(v.width() - PAD * 2.0, 0.0)
+            if is_many(m) { bulk_bar(m, p, inner, mut v) } else { detail(m, p, m.snapshot.items[i], inner, panel_h, mut v) }
         }
     }
 }
 
 /// Strands and a graph need room, and so does an error text. Without them the panel is short.
 priv fn panel_height(m: Model, window_h: f32) -> f32 {
+    if is_many(m) { return BULK_H }
     let .Some(i) = m.selected_at() else { return 208.0 }
     if m.snapshot.items[i].status == .Active { return std.num.clamp(window_h * 0.42, 252.0, 340.0) }
     if m.snapshot.items[i].error.is_empty() { 208.0 } else { std.num.clamp(window_h * 0.36, 208.0, 296.0) }
@@ -217,7 +222,7 @@ priv fn split_words(p: Palette, on: bool, text: str, w: f32, mut v: ui.View<Msg>
 /// The bold width in both states, so that the neighbours stay where they are.
 priv fn tab_w(p: Palette, mut v: ui.View<Msg>, text: str) -> f32 { v.measure_text(text, font(p, STRONG, 14.0)) + 8.0 }
 
-priv fn notice_text(m: Model) -> str { if m.leaving > 0 { leaving_text(m.leaving) } else if m.notice.is_empty() { short_trouble(m.trouble) } else { m.notice.clone() } }
+priv fn notice_text(m: Model) -> str { if m.leaving > 0 { leaving_text(m.leaving, m.leaving_mode, m.leaving_failed) } else if m.notice.is_empty() { short_trouble(m.trouble) } else { m.notice.clone() } }
 
 /// The settings show a problem in the background at their end.
 priv fn notice_height(m: Model) -> f32 { if notice_text(m).is_empty() || (m.page == .Settings && m.leaving == 0 && m.notice.is_empty()) { 0.0 } else { NOTICE_H } }
@@ -251,6 +256,7 @@ priv fn rows(m: Model, list_w: f32, view_h: f32, short_h: f32, mut v: ui.View<Ms
     let first = (scroll / ROW_H).to_u64()
     let end = std.num.min(first + (view_h / ROW_H).to_u64() + 2, count)
     let clip = v.style(ui.Style { clip_children: true })
+    let picked = picked_set(m)
     let at = ui.ListAt {
         first
         end
@@ -266,21 +272,33 @@ priv fn rows(m: Model, list_w: f32, view_h: f32, short_h: f32, mut v: ui.View<Ms
             v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
                 for i in first..end {
                     let p = m.eclipse.inks(m.eclipse.top + (i.to_f64().to_f32() + 0.5) * ROW_H - scroll)
-                    row(m, p, m.snapshot.items[m.shown[i]], i, list_w, mut v)
+                    {
+                        let item = m.snapshot.items[m.shown[i]]
+                        row(m, p, item, i, list_w, if is_many(m) { picked.contains(item.id) } else { m.selected == .Some(item.id) }, mut v)
+                    }
                 }
             }
             scrollbar(m.eclipse.inks(m.eclipse.h * 0.5), scroll, count, view_h, mut v)
         }
     }
     let hover = m.hover
+    let menu = m.menu.is_some()
     // One handler for the whole list keeps keyboard focus here while rows come and go.
     v.on_input() { move e =>
         let i = (std.num.max(e.y + scroll, 0.0) / ROW_H).to_u64()
         let over: Option<u64> = if i < count { .Some(i) } else { .None }
         match e.kind {
             .Down { button, clicks } => {
-                if button != .Left || i >= count {
+                if i >= count {
                     .Take
+                } else if button == .Right {
+                    .Send(.RowMenu { row: i, x: e.rect.x + e.x, y: e.rect.y + e.y })
+                } else if button != .Left {
+                    .Take
+                } else if e.mods.cmd {
+                    .Send(.PickRow { row: i, how: .Toggle })
+                } else if e.mods.shift {
+                    .Send(.PickRow { row: i, how: .Range })
                 } else if clicks == 2 {
                     // The first click can have moved the rows, and it chose the download.
                     .Send(.Activate)
@@ -291,15 +309,16 @@ priv fn rows(m: Model, list_w: f32, view_h: f32, short_h: f32, mut v: ui.View<Ms
             .Move => if over == hover { .Pass } else { .Send(.Hover(over)) }
             .Leave => if hover.is_none() { .Pass } else { .Send(.Hover(.None)) }
             .Wheel { dy, .. } => .Send(.Scroll { dy: dy * WHEEL_GAIN, view_h })
-            .Key { key, .. } => match key {
-                .Up => .Send(.Move { down: false, view_h: short_h })
-                .Down => .Send(.Move { down: true, view_h: short_h })
+            // The open menu takes the keys, wherever the focus is.
+            .Key { key, .. } => if menu { .Pass } else { match key {
+                .Up => .Send(if e.mods.shift { .Extend { down: false, view_h: short_h } } else { .Move { down: false, view_h: short_h } })
+                .Down => .Send(if e.mods.shift { .Extend { down: true, view_h: short_h } } else { .Move { down: true, view_h: short_h } })
                 .Delete => .Send(.AskRemove)
                 .Space => .Send(.Toggle)
                 .Enter => .Send(.Activate)
-                .Char { ch } => if e.mods.cmd && ch == KEY_V { .Send(.Paste) } else { .Pass }
+                .Char { ch } => if e.mods.cmd && ch == KEY_V { .Send(.Paste) } else if e.mods.cmd && ch == KEY_A { .Send(.PickAll) } else { .Pass }
                 _ => .Pass
-            }
+            } }
             _ => .Pass
         }
     }
@@ -364,8 +383,7 @@ priv fn scrollbar(p: Palette, scroll: f32, count: u64, view_h: f32, mut v: ui.Vi
 
 priv fn deeds_w(p: Palette, item: queue.Item) -> f32 { (if p.inked() { 268.0 } else { DEEDS_W }) + if browser_link(item).is_some() { 40.0 } else { 0.0 } }
 
-priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, list_w: f32, mut v: ui.View<Msg>) {
-    let chosen = m.selected == .Some(item.id)
+priv fn row(m: Model, p: Palette, item: queue.Item, i: u64, list_w: f32, chosen: bool, mut v: ui.View<Msg>) {
     let bg = if chosen { p.selected } else if m.hover == .Some(i) { p.row_hover } else { p.row }
     let style = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.xy(PAD, 0.0), transition: QUICK })
     let mid = std.num.max(list_w - PAD * 2.0 - TILE - GAP - deeds_w(p, item) - GAP, 120.0)
@@ -428,7 +446,7 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
             .Active if item.phase == .Finishing => state(m, p, item, "Putting the video together", rest, mut v)
             .Complete if item.phase == .Checking => line(mut v, "word", "Checking the file", rest, font(p, WORDS, 13.0), p.text)
             .Active => {
-                state(m, p, item, status_text(item.status), if stamped { 104.0 } else { 96.0 }, mut v)
+                state(m, p, item, if item.live { "Recording" } else { status_text(item.status) }, if stamped { 104.0 } else { 96.0 }, mut v)
                 line(mut v, "rate", speed_text(item.bps), rate_w, small, p.text)
                 let left = seconds_left(item.done, item.size, item.bps)
                 if !tight { line(mut v, "time", if left.is_some() { "${time_text(left)} left" } else { "" }, rest - rate_w - (if stamped { 104.0 } else { 96.0 }), small, quiet) }
@@ -444,9 +462,9 @@ priv fn facts_line(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.Vie
                 line(mut v, "when", if when.is_empty() { status_text(item.status) } else { when }, rest - (if stamped { 92.0 } else { 20.0 }), font(p, WORDS, 13.0), quiet)
             }
             .Paused => line(mut v, "word", status_text(item.status), rest, font(p, WORDS, 13.0), p.wait)
-            _ => line(mut v, "word", queued_text(item.status, m.snapshot), rest, font(p, WORDS, 13.0), quiet)
+            _ => line(mut v, "word", queued_item_text(item, m.snapshot, m.now.ms), rest, font(p, WORDS, 13.0), if item.retry_at_ms > 0 { p.wait } else { quiet })
         }
-        number(p, mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else if tight { percent_text(item.done, item.size) } else { done_text(item.done, item.size) }, done_w, 13.0, quiet)
+        number(p, mut v, "done", if item.status == .Complete { size_text(item.size ?? item.done) } else if tight && !item.live { percent_text(item.done, item.size) } else { done_text(item.done, item.size) }, done_w, 13.0, quiet)
     }
 }
 
@@ -493,10 +511,11 @@ priv fn progress(m: Model, p: Palette, item: queue.Item, w: f32, mut v: ui.View<
 
 priv fn deeds(p: Palette, item: queue.Item, mut v: ui.View<Msg>) {
     let id = item.id
-    let can = actions(item.status)
+    let can = item_actions(item)
     v.row("deeds", ui.Box { w: .Fixed { pt: deeds_w(p, item) }, gap: 8.0, align: .Center, justify: .End, style: v.style(ui.Style { snap_children: true }) }) { mut v =>
         if can.pause { button(p, mut v, "pause", "Pause", .Plain, true, .Do { id, deed: .Pause }) }
-        if can.resume { button(p, mut v, "resume", if item.status == .Failed { "Try again" } else { "Resume" }, .Plain, true, .Do { id, deed: .Resume }) }
+        if can.resume { button(p, mut v, "resume", if item.status == .Queued { "Try now" } else if item.status == .Failed { "Try again" } else { "Resume" }, .Plain, true, .Do { id, deed: .Resume }) }
+        if can.finish && browser_link(item).is_none() { button(p, mut v, "finish", "Stop recording", .Plain, true, .Do { id, deed: .Finish }) }
         if browser_link(item).is_some() { button(p, mut v, "web", "Open in browser", .Plain, true, .Do { id, deed: .OpenPage }) }
         if can.refresh { button(p, mut v, "relink", "New link", .Plain, true, .Do { id, deed: .Relink }) }
         if can.open {

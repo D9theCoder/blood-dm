@@ -438,6 +438,44 @@ uint32_t bdm_power_linux_on_battery(void) {
     return on;
 }
 
+/* Returns 1 if /proc/net/route or /proc/net/ipv6_route has a default route with RTF_UP (0x1). */
+uint32_t bdm_power_linux_online(void) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (f == NULL) return 1u;
+    char line[512];
+    uint32_t found = 0u;
+    /* Skip header */
+    if (fgets(line, sizeof(line), f) != NULL) {
+        while (fgets(line, sizeof(line), f) != NULL) {
+            char iface[64];
+            unsigned long dest = 1ul, flags = 0ul;
+            if (sscanf(line, "%63s %lx %*x %lx", iface, &dest, &flags) == 3) {
+                if (dest == 0ul && (flags & 0x1ul) != 0ul) {
+                    found = 1u;
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+    if (found) return 1u;
+    f = fopen("/proc/net/ipv6_route", "r");
+    if (f == NULL) return 0u;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char dest[40];
+        unsigned int prefix = 128u;
+        unsigned long flags = 0ul;
+        if (sscanf(line, "%39s %x %*s %*s %*s %*s %*x %*x %*x %lx", dest, &prefix, &flags) == 3) {
+            if (prefix == 0u && (flags & 0x1ul) != 0ul) {
+                found = 1u;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 /* The functions below are for tests. */
 
 uint64_t bdm_power_linux_latest(void) { return bdm_latest; }

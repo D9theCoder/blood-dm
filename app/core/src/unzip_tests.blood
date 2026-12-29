@@ -115,7 +115,9 @@ test "the same archive is not extracted twice at once" {
 test "the window hands an archive to a task and hears how it ended" {
     let marks = std.sync.Shared.new(std.sync.Mutex.new<Vec<system.Mark>>([]))
     defer std.sync.Shared.release_mutex(move marks)
-    provide { std.sys.Host, std.tasks.PoolTasks, system.WebMark.Memory(marks.share()) } {
+    let packs = std.sync.Shared.new_mutex<Vec<system.PackedFile>>([])
+    defer std.sync.Shared.release_mutex(move packs)
+    provide { std.sys.Host, std.tasks.PoolTasks, system.WebMark.Memory(marks.share()), system.Archives.Memory(packs.share()) } {
         let dir = std.r#test.TempDir.with_prefix("bdm-zip")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(dir.path(), "a.zip")
@@ -146,4 +148,46 @@ test "the window hands an archive to a task and hears how it ended" {
         assert std.sys.Fs.read_text(std.path.join(std.path.join(std.path.join(dir.path(), "a"), "sub"), "a.txt"))? == "one"
     }
     assert marks.with_mutex() { mut m => m.len() } == 1
+}
+
+test "names of archives, also with two endings, and not the parts of one" {
+    for (name, stem) in [("a.ZIP", "a"), ("x.tar.gz", "x"), ("x.y.TGZ", "x.y"), ("a.7z", "a"), ("Film.rar", "Film"), ("a.tar", "a"), ("a.part.rar", "a.part")] {
+        assert packed_stem(name) == .Some(stem.clone())
+    }
+    for name in ["", ".zip", ".7z", "a.gz", "a.part1.rar", "a.part02.RAR", "a.7z.001", "a.r00", "zip", "a.exe"] { assert !is_archive_name(name) }
+}
+
+priv fn packed(name: str, text: str) -> (system.Packed, str) { (system.Packed { name: name.clone(), size: text.len() }, text.clone()) }
+
+/// Extracts one archive with these entries, which `Archives.Memory` has under the name `/dl/a.7z`.
+priv fn unpacked(move entries: Vec<(system.Packed, str)>, ends: Option<system.ArchiveError>, stops: bool) -> str needs { std.sys.Fs, system.WebMark } {
+    let packs = std.sync.Shared.new_mutex<Vec<system.PackedFile>>([system.PackedFile { path: "/dl/a.7z", entries: move entries, ends: ends.clone() }])
+    defer std.sync.Shared.release_mutex(move packs)
+    provide { system.Archives.Memory(packs.share()) } { extract_here(from("/dl/a.7z"), std.sync.Atomic.new(stops)) }
+}
+
+test "other archives go into a new folder, and leave nothing behind when it does not work" {
+    let marks = std.sync.Shared.new_mutex<Vec<system.Mark>>([])
+    defer std.sync.Shared.release_mutex(move marks)
+    provide { std.sys.MemFs, system.WebMark.Memory(marks.share()) } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.write("/dl/a.7z", [1, 2, 3])?
+        let link = (system.Packed { name: "link", kind: .Other }, "")
+        let same = (system.Packed { name: "sub/b.txt", kind: .Same { of: "./a.txt" } }, "")
+        let top = (system.Packed { name: "./", kind: .Folder }, "")
+        let empty = (system.Packed { name: "empty", kind: .Folder }, "")
+        assert unpacked([top, packed("./a.txt", "one"), same, link, empty], .None, false) == "Extracted 2 files to /dl/a. 1 link stayed out"
+        assert std.sys.Fs.read_text(std.path.join("/dl/a", "a.txt"))? == "one" && std.sys.Fs.read_text(std.path.join(std.path.join("/dl/a", "sub"), "b.txt"))? == "one"
+        assert std.sys.Fs.exists(std.path.join("/dl/a", "empty"))?
+        assert marks.with_mutex({ mut m => m.len() }) == 2
+        assert unpacked([packed("日本.txt", "")], .None, false) == "Extracted 1 file to /dl/a (1)"
+        let before = std.sys.Fs.list("/dl")?.len()
+        for bad in ["../x", "/abs", "a/../../x", "c:x"] { assert unpacked([packed("ok.txt", "x"), packed(bad, "x")], .None, false).starts_with("Refused unsafe path in archive: ") }
+        assert unpacked([(system.Packed { name: "x", kind: .Same { of: "../../etc/passwd" } }, "")], .None, false).starts_with("Refused unsafe path")
+        assert unpacked([packed("ok.txt", "x")], .Some(.Locked), false).contains("password")
+        assert unpacked([packed("ok.txt", "x")], .Some(.Broken { detail: "bad CRC" }), false) == "This archive is broken: bad CRC"
+        assert unpacked([packed("ok.txt", "x")], .None, true) == "Stopped before all files were extracted."
+        assert std.sys.Fs.list("/dl")?.len() == before
+        assert !std.sys.Fs.exists("/x")? && !std.sys.Fs.exists("/dl/x")?
+    }
 }

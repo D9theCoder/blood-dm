@@ -40,7 +40,7 @@ priv fn close_mail(move mail: std.sync.Mutex<app.core.Mailbox>) { let _ = std.sy
 
 priv fn download_twice()
     needs {
-        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark
+        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark, system.Archives
         std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
     } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bdm-app")?
@@ -104,6 +104,7 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
             system.win32.Digest
             system.win32.Program
             system.win32.WebMark
+            system.win32.Archives
         } { download_twice()? }
     } else {
         provide {
@@ -121,6 +122,7 @@ test "add, pause, resume and a restart give a byte-exact file over real sockets 
             system.linux.Digest
             system.linux.Program
             system.linux.WebMark
+            system.linux.Archives
         } { download_twice()? }
     }
 }
@@ -150,7 +152,7 @@ priv fn listener_port(data: str) -> u16 needs { std.sys.Fs, std.sys.Clock } {
 
 priv fn hand_over()
     needs {
-        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark, ipc.Vault
+        transport.Transport, transport.Resolver, disk.Disk, power.Power, system.Cipher, system.Digest, system.Program, system.WebMark, system.Archives, ipc.Vault
         std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
     } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bdm-ipc")?
@@ -202,6 +204,7 @@ test "a handoff from the extension becomes a download, and another caller gets n
             system.win32.Digest
             system.win32.Program
             system.win32.WebMark
+            system.win32.Archives
             ipc.win32.Native
             ipc.win32.Win32
         } { hand_over()? }
@@ -221,6 +224,7 @@ test "a handoff from the extension becomes a download, and another caller gets n
             system.linux.Digest
             system.linux.Program
             system.linux.WebMark
+            system.linux.Archives
             ipc.linux.Native
             ipc.linux.Live
         } { hand_over()? }

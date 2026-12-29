@@ -12,6 +12,16 @@ pub enum TrayEvent {
     Look
 }
 
+/// How far all downloads together are, for the button of the app in the taskbar.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    None
+    /// Something runs, and nobody knows how much there is.
+    Unknown
+    /// In thousandths.
+    Part { permille: u32 }
+}
+
 /// The icon of the app near the clock, with its menu. It works on a thread of its own, so no function blocks.
 pub service Tray {
     /// Shows the icon with the text `tip`, or changes the text. The menu always has "Open" and "Quit", and the other
@@ -25,6 +35,9 @@ pub service Tray {
     /// desktop that lets no window come to the front. Windows does, so there this does nothing.
     fn ask(title: str, text: str, yes: str) -> ();
     fn unask() -> ();
+    /// Shows the progress on the button in the taskbar that belongs to the window with this title. Many docks of Linux can do
+    /// that too. Call it from the thread of the window.
+    fn progress(title: str, now: Progress) -> ();
     /// Whether the icon is there now, so that the user can get back to a hidden window.
     fn is_there() -> bool;
     /// The next choice of the user, oldest first. On Windows the calling thread of `show` gets a message when there
@@ -41,16 +54,18 @@ pub struct TrayFace {
     pub said: str = ""
     /// The open question, as "title: text / yes".
     pub asked: str = ""
+    pub progress: Progress = .None
 }
 
 /// `Tray` for tests: keeps what it shows in `face` and answers with `events`, oldest first.
 pub layer Tray.Memory(there: bool, face: view std.sync.Mutex<TrayFace>, events: view std.sync.Mutex<Vec<TrayEvent>>): Tray {
     fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
-        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume, said: f.said.clone(), asked: f.asked.clone() } }
+        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume, said: f.said.clone(), asked: f.asked.clone(), progress: f.progress } }
     }
     fn say(title: str, text: str) -> () { face.with { mut f => f.said = "$title: $text" } }
     fn ask(title: str, text: str, yes: str) -> () { face.with { mut f => f.asked = "$title: $text / $yes" } }
     fn unask() -> () { face.with { mut f => f.asked = "" } }
+    fn progress(_title: str, now: Progress) -> () { face.with { mut f => f.progress = now } }
     fn is_there() -> bool { there }
     fn event() -> Option<TrayEvent> {
         events.with { mut e => try { .Some(e.remove(0)?) } catch { std.NotFound { .. } => .None } }

@@ -77,7 +77,7 @@ priv fn general_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
         "Downloads go on. To quit, right-click the icon near the clock.", switch_on(m, TRAY_ROW), w, .Flip(TRAY_ROW))
     switch(p, mut v, "startup", here("Start blood-dm when Windows starts", "Start blood-dm when you log in"),
         "It starts without a window, as an icon near the clock.", m.startup, w, .FlipStartup)
-    switch(p, mut v, "notify", "Tell me when a download is completed",
+    switch(p, mut v, "notify", "Tell me when downloads finish or fail",
         here("Windows shows a notification and plays its sound.", "Your desktop shows a notification."), switch_on(m, NOTIFY_ROW), w, .Flip(NOTIFY_ROW))
     switch(p, mut v, "clipboard-watch", "Watch clipboard for download links",
         "Off by default. When on, copying a web link opens the Add download prompt.", switch_on(m, CLIPBOARD_ROW), w, .Flip(CLIPBOARD_ROW))
@@ -191,10 +191,37 @@ priv fn queue_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
         "Off by default. Outside the hours below downloads wait, and they go on by themselves later.", switch_on(m, SCHEDULE_ROW), w, .Flip(SCHEDULE_ROW))
     setting(m, p, SCHED_START_ROW, w, mut v)
     setting(m, p, SCHED_END_ROW, w, mut v)
+    v.row("schedule-days", ui.Box { w: .Fixed { pt: w }, gap: 6.0, align: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        line(mut v, "label", "Days", 216.0, font(p, WORDS, 14.0), p.quiet)
+        let mask = parse_schedule_days(m.saved[SCHED_DAYS_ROW]) ?? ALL_DAYS
+        v.row("days", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            for d in 0..7u8 {
+                let on = (mask & (1u8 << d)) != 0
+                let base = face_of(p, .Plain)
+                let style = v.style(ui.Style {
+                    bg: .Some(if on { p.selected } else { p.raised })
+                    border: .Some(if on { p.lit } else { p.line })
+                    hover_border: .Some(if on { p.lit } else { p.line })
+                    color: .Some(if on { p.text } else { p.quiet })
+                    ..base
+                })
+                v.button_box(DAY_LABELS[d.to_u64()], DAY_LABELS[d.to_u64()], .Hug, .Fixed { pt: CONTROL_H }, style, .ToggleSchedDay(d))
+                if on { v.describe(ui.SELECTED, "") }
+                takes_paste(mut v)
+            }
+        }
+    }
     v.row("after-done", ui.Box { w: .Fixed { pt: w }, gap: 12.0, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
         line(mut v, "label", "When all downloads finish", 216.0, font(p, WORDS, 14.0), p.quiet)
-        let cur = if m.saved[AFTER_DONE_ROW] == "quit" { 1u64 } else { 0u64 }
-        choices(p, mut v, "after-choices", ["Do nothing", "Quit app"], .Some(cur)) { i => .SetAfterDone(if i == 1 { "quit" } else { "none" }) }
+        let cur: u64 = match m.saved[AFTER_DONE_ROW].trim() {
+            "quit" => 1
+            "sleep" => 2
+            "shutdown" => 3
+            _ => 0
+        }
+        choices(p, mut v, "after-choices", ["Do nothing", "Quit app", "Sleep", "Shut down"], .Some(cur)) { i =>
+            .SetAfterDone(match i { 1 => "quit", 2 => "sleep", 3 => "shutdown", _ => "none" })
+        }
     }
 }
 
@@ -209,6 +236,8 @@ priv fn network_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     for i in SMALLEST_ROW..=HIDDEN_ROW { setting(m, p, i, w, mut v) }
     group(p, mut v, "network", "Network", "", w)
     setting(m, p, 4, w, mut v)
+    proxy_login(m, p, w, mut v)
+    logins_group(m, p, w, mut v)
     group(p, mut v, "browser", "Requests", "One line that every request sends, for example Referer: https://example.com", w)
     setting(m, p, HEADERS_ROW, w, mut v)
 }

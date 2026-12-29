@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <iphlpapi.h>
 #include <powrprof.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -141,6 +142,12 @@ void bdm_power_close(uint64_t power) {
 uint32_t bdm_power_on_battery(void) {
     SYSTEM_POWER_STATUS status;
     return GetSystemPowerStatus(&status) && status.ACLineStatus == 0;
+}
+
+/* Uses GetBestInterface to check whether Windows has a default route to the internet (1.1.1.1). */
+uint32_t bdm_power_online(void) {
+    DWORD idx = 0;
+    return GetBestInterface(0x01010101u, &idx) == NO_ERROR ? 1u : 0u;
 }
 
 /* The functions below are for tests. */

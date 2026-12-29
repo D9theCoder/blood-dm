@@ -147,6 +147,51 @@ test "a limit holds for a film, and a new question replaces the old one" {
     }
 }
 
+test "the user ends the recording of a live stream while it runs, and while it waits" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(film.Memory.new(true))
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        std.sys.Fs.make_dir_all(DIR)?
+        for name in ["one", "two"] {
+            for i in 0..3 { test_serve("$name-$i.ts", "<$name $i>", 0) }
+            test_serve("$name.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n$name-0.ts\n#EXTINF:4,\n$name-1.ts\n#EXTINF:4,\n$name-2.ts\n", 0)
+        }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let ids: Vec<i64> = []
+        for name in ["one", "two"] { ids.push(q.add(mut s, 0, Addition { url: "https://site.example/v/$name.m3u8", dir: DIR, film: .Some(film.Plan {}) })?) }
+        // Nothing is recorded yet, so there is nothing to end.
+        q.order(mut s, 0, .Finish { id: ids[1] })?
+        for _ in 0..60 { test_step(mut q, mut s, 50)? }
+        for id in ids {
+            let item = test_item(q, id)?
+            assert item.status == .Active && item.live && item.phase == .Fetching && item.size.is_none() && item.done == 21
+        }
+        q.order(mut s, q.now_ns, .Finish { id: ids[0] })?
+        q.order(mut s, q.now_ns, .Pause { id: ids[1] })?
+        let waits = test_item(q, ids[1])?
+        assert waits.status == .Paused && waits.live && waits.size.is_none() && waits.done == 21
+        q.order(mut s, q.now_ns, .Finish { id: ids[1] })?
+        assert !test_item(q, ids[1])?.live
+        test_drain(mut q, mut s)?
+        for (id, name) in [(ids[0], "one"), (ids[1], "two")] {
+            let item = test_item(q, id)?
+            assert item.status == .Complete && !item.live && item.size == .Some(21)
+            assert std.sys.Fs.read_text(std.path.join(DIR, item.name))? == "<$name 0><$name 1><$name 2>"
+        }
+        assert test_file_count()? == 2
+        // A complete one has nothing to end.
+        q.order(mut s, q.now_ns, .Finish { id: ids[0] })?
+        assert test_item(q, ids[0])?.status == .Complete
+        q.shutdown(mut s)?
+    }
+}
+
 priv const WATCH: str = "https://www.youtube.com/watch?v=abcdefghijk"
 priv const SUM: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 

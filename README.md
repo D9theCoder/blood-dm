@@ -35,7 +35,9 @@ Portable builds, SmartScreen info, Linux details, updates and uninstalling: [ins
 - **Crash-safe resume:** `bsqlite` checkpoints and HTTP validators; restarts cleanly if the file changed.
 - **Native GPU UI (`pkg/ui`):** D3D12 on Windows and Vulkan on Linux with tray, compact browser prompt window, auto-start, single instance, battery-saver pause, and sleep prevention.
 - **Browser (MV3):** Chromium and Firefox extension with interception for every file type (including page-made `blob:`/`data:`/`filesystem:` and browser-finished files), page-file discovery, live handoff, and a full Video & Sound format picker.
-- **Video:** non-DRM HLS/DASH, parallel segment fetching, lossless `ffmpeg` remuxing, and one-click setup for `ffmpeg` and `yt-dlp`.
+- **Video:** non-DRM HLS/DASH, recording of live HLS streams, whole playlists, parallel segment fetching, lossless `ffmpeg` remuxing, and one-click setup for `ffmpeg` and `yt-dlp`.
+- **Logins and archives:** passwords for sites and the proxy stay in the Windows Credential Manager or the Linux keyring, and ZIP, 7z, RAR and tar files extract with one click.
+- **Command line:** `blood-dm-cli` adds, lists, pauses, resumes and removes the downloads of the running app.
 
 <details>
 <summary><strong>More screenshots</strong></summary>

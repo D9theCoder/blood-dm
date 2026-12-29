@@ -15,6 +15,8 @@ pub enum Error {
     /// The address stands for many videos.
     Playlist
     Stopped
+    /// A temporary network error (DNS, connection reset/refused, timeout, HTTP 408/429/5xx).
+    Network { detail: str }
     Failed { detail: str }
 }
 
@@ -25,19 +27,71 @@ pub struct Found {
     /// What the servers want to see with every request.
     pub headers: Vec<engine.Header>
     pub manifest: media.Manifest
+    /// The videos of a playlist or a channel. Then there is no film.
+    pub videos: Vec<Entry> = []
+    /// The list goes on after `videos`.
+    pub more: bool = false
 }
+
+/// One video of a list. What the site does not say is empty.
+@derive(Eq, Show)
+pub struct Entry {
+    pub url: str
+    pub title: str = ""
+    pub duration_ms: u64 = 0
+}
+
+/// More videos than this are left out of a list.
+pub const MAX_ENTRIES: u64 = 500
 
 /// Asks the yt-dlp at the full path `program` what is on the page `url`. It downloads nothing and reads no cookies
 /// of a browser. `headers` are those that the page itself may see. Its cookies go through a file in `private_dir`,
 /// because other programs can read a command line. `proxy` is a checked address such as `socks5h://host:port`; when it
-/// is empty, yt-dlp decides itself.
+/// is empty, yt-dlp decides itself. A login in it goes through a file too.
 ///
 /// Cookies can take formats away: for a login, YouTube wants a script to run and yt-dlp asks it in another way. So
 /// YouTube sees them only when it is not enough to be a stranger, and other sites are asked again without them.
 pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir: str, proxy: str, stop: std.sync.Atomic<bool>) -> Found
     needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
     let page = ext_url(url, url) ?? fail ext_failed("the address is not HTTP or HTTPS")
-    if webpage.is_playlist(page) { fail .Playlist }
+    let login = if proxy.contains("@") { jar_file(private_dir, "--proxy \"$proxy\"\n") ?? "" } else { "" }
+    defer jar_remove(login)
+    let through: Vec<str> = []
+    if !login.is_empty() {
+        through = ["--config-locations", login.clone()]
+    } else if !proxy.is_empty() {
+        through = ["--proxy", system.without_login(proxy)]
+    }
+    if webpage.is_playlist(page) { return ext_list(program, page, headers, private_dir, through, stop)? }
+    ext_look(program, page, headers, private_dir, through, stop) catch {
+        Error.Playlist => ext_list(program, page, headers, private_dir, through, stop)?
+        e => fail e
+    }
+}
+
+/// Reads the names and the addresses of a list, and nothing about the videos themselves. A stranger sees most lists.
+priv fn ext_list(program: str, page: str, headers: Vec<engine.Header>, private_dir: str, through: Vec<str>, stop: std.sync.Atomic<bool>) -> Found
+    needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
+    let plain: Vec<str> = [
+        "-J", "--flat-playlist", "--ignore-config", "--no-warnings", "--socket-timeout", "15",
+        // One more than is shown tells whether the list goes on.
+        "--playlist-items", "1:${MAX_ENTRIES + 1}",
+    ]
+    for option in through { plain.push(option.clone()) }
+    ext_option(mut plain, "--referer", ext_header(headers, "referer"))
+    let cookies = ext_header(headers, "cookie")
+    let first = try parse_list(ext_run(program, plain, page, stop)?, page)
+    if cookies.is_empty() || first is .Ok(_) || first is .Err(.Stopped) { return first? }
+    let jar = jar_write(private_dir, page, cookies) ?? return first?
+    defer jar_remove(jar)
+    ext_option(mut plain, "--user-agent", ext_header(headers, "user-agent"))
+    ext_option(mut plain, "--cookies", jar)
+    parse_list(ext_run(program, plain, page, stop)?, page)?
+}
+
+/// `through`: the options for the proxy.
+priv fn ext_look(program: str, page: str, headers: Vec<engine.Header>, private_dir: str, through: Vec<str>, stop: std.sync.Atomic<bool>) -> Found
+    needs { system.Program, std.sys.Fs, std.sys.Random } fails { Error } {
     let plain: Vec<str> = [
         "-J", "--no-playlist", "--ignore-config", "--no-warnings",
         // Asking the server for each format needs seconds, and none of them goes away without it.
@@ -45,10 +99,7 @@ pub fn look_up(program: str, url: str, headers: Vec<engine.Header>, private_dir:
         // A channel can have thousands of films. Two are enough to see that it is not one film.
         "--playlist-items", "1:2",
     ]
-    if !proxy.is_empty() {
-        plain.push("--proxy")
-        plain.push(proxy.clone())
-    }
+    for option in through { plain.push(option.clone()) }
     ext_option(mut plain, "--referer", ext_header(headers, "referer"))
     let as_browser = plain.clone()
     ext_option(mut as_browser, "--user-agent", ext_header(headers, "user-agent"))
@@ -86,6 +137,11 @@ priv fn ext_ask_with(program: str, options: Vec<str>, page: str, private_dir: st
 }
 
 priv fn ext_ask(program: str, options: Vec<str>, page: str, stop: std.sync.Atomic<bool>) -> Found needs { system.Program } fails { Error } {
+    parse_info(ext_run(program, options, page, stop)?)?
+}
+
+/// What yt-dlp writes about `page`.
+priv fn ext_run(program: str, options: Vec<str>, page: str, stop: std.sync.Atomic<bool>) -> str needs { system.Program } fails { Error } {
     let args = options.clone()
     args.push("--")
     args.push(page.clone())
@@ -95,7 +151,7 @@ priv fn ext_ask(program: str, options: Vec<str>, page: str, stop: std.sync.Atomi
         system.ProgramError.TooMuchOutput => fail ext_failed("yt-dlp wrote too much"),
     }
     if out.ran.code != 0 { fail ext_ended(out.ran) }
-    parse_info(out.text)?
+    out.text
 }
 
 /// Nothing for a value that is empty or could end the argument.
@@ -131,7 +187,36 @@ priv fn ext_ended(ran: system.Ran) -> Error {
     let low = std.text.ascii_lower_str(text)
     // The sentence of yt-dlp can go on with the place of a cookie file, so none of it is kept.
     for login in ["sign in to confirm", "private video", "cookies", "members-only", "channel's members"] { if low.contains(login) { return .NeedsLogin } }
+    if is_network_error(low) { return .Network { detail: ext_cut(text, EXT_MAX_DETAIL) } }
     ext_failed(ext_cut(text, EXT_MAX_DETAIL))
+}
+
+priv fn is_network_error(low: str) -> bool {
+    if low.contains("http error 400") || low.contains("http error 401") || low.contains("http error 403")
+        || low.contains("http error 404") || low.contains("http error 410") {
+        return false
+    }
+    for part in [
+        "getaddrinfo failed"
+        "failed to resolve"
+        "temporary failure in name resolution"
+        "nodename nor servname"
+        "name or service not known"
+        "timed out"
+        "connection reset"
+        "connection refused"
+        "connection aborted"
+        "network is unreachable"
+        "no route to host"
+        "remote end closed"
+        "incomplete read"
+        "http error 408"
+        "http error 429"
+        "http error 5"
+    ] {
+        if low.contains(part) { return true }
+    }
+    false
 }
 
 /// Without `[site] id:` at the start and the request for a bug report at the end.

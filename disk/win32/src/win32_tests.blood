@@ -298,3 +298,25 @@ test "one random sequence gives the same results and bytes as the portable layer
         }
     }
 }
+
+test "a file goes to the Recycle Bin, and one that is not there does not" {
+    provide { std.sys.Host, Native, Live } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-win32")?
+        defer dir.close_quiet()
+        assert !disk.Disk.recycle(dir.join("nothing.bin")?)
+        let name = "blood-dm-test-${std.sys.Process.pid()}-ü.bin"
+        let path = dir.join(name)?
+        w32_put(path, "in the bin")?
+        // A drive for which the user turned the bin off deletes the file, and answers the same.
+        if !disk.Disk.recycle(path) {
+            assert std.sys.Fs.exists(path)?
+            return
+        }
+        assert !std.sys.Fs.exists(path)?
+        // Takes only this file out of the bin again, with the note about it.
+        let find = "$$n = 0; foreach ($$i in (New-Object -ComObject Shell.Application).Namespace(10).Items()) { if ($$i.ExtendedProperty('System.ItemNameDisplay') -like 'blood-dm-test-${std.sys.Process.pid()}-*') { $$p = $$i.Path; Remove-Item -LiteralPath $$p; Remove-Item -LiteralPath (Join-Path (Split-Path $$p) ('$$I' + (Split-Path $$p -Leaf).Substring(2))); $$n++ } }; $$n"
+        let command = std.sys.command("powershell.exe")
+        command.args = ["-NoProfile", "-NonInteractive", "-Command", find]
+        assert std.sys.Process.run(command)?.stdout.trim() == "1"
+    }
+}

@@ -16,6 +16,8 @@ pub struct Memory {
     /// Questions before the answer comes.
     pub delay: u64 = 2
     pub joins: Vec<remux.Order> = []
+    /// The job of each entry in `joins`.
+    priv join_jobs: Vec<u64> = []
     pub pages: Vec<str> = []
     /// The headers of each entry in `pages`.
     pub page_headers: Vec<Vec<engine.Header>> = []
@@ -40,6 +42,7 @@ pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.
     fn join(job: u64, order: remux.Order) -> () {
         m.with({ mut s =>
             s.joins.push(order.clone())
+            s.join_jobs.push(job)
             s.open.push((job, s.delay, .Join))
         })
     }
@@ -82,7 +85,11 @@ pub layer Helper.Memory(m: view std.sync.Mutex<Memory>): Helper needs { std.sys.
         }
         let refused = m.with({ mut s => s.refuse.clone() })
         if refused is .Some(error) { return .Some(.NotJoined { error }) }
-        let order = m.with({ mut s => s.joins[s.joins.len() - 1].clone() })
+        let order = m.with({ mut s =>
+            let at = s.joins.len() - 1
+            while at > 0 && s.join_jobs[at] != job { at -= 1 }
+            s.joins[at].clone()
+        })
         .Some(memory_join(order))
     }
     fn stop(job: u64) -> () {

@@ -92,6 +92,7 @@ pub enum ShellCall {
     ShowInFolder { path: str }
     OpenPage { url: str }
     ChooseFolder { title: str, start: str }
+    CopyFiles { paths: Vec<str> }
 }
 
 /// `Shell` for tests: writes each call to `calls` and answers with `events`, oldest first.
@@ -112,6 +113,10 @@ pub layer Shell.Memory(calls: view std.sync.Mutex<Vec<ShellCall>>, events: view 
     fn choose_folder(title: str, start: str) -> bool {
         calls.with { mut c => c.push(ShellCall.ChooseFolder { title: title.clone(), start: start.clone() }) }
         true
+    }
+    fn copy_files(paths: Vec<str>) -> Option<u64> {
+        calls.with { mut c => c.push(ShellCall.CopyFiles { paths: paths.clone() }) }
+        .Some(paths.len())
     }
     fn event() -> Option<ShellEvent> {
         events.with { mut e => try { .Some(e.remove(0)?) } catch { std.NotFound { .. } => .None } }
@@ -151,4 +156,16 @@ pub layer Program.Memory(move calls: std.sync.Shared<std.sync.Mutex<Vec<ProgramC
         false
     }
     fn close(run: u64) -> Ran { state.with { mut s => if run < s.len() { s[run].ran.clone() } else { Ran {} } } }
+}
+
+/// `PowerAction` for tests: records `"sleep"` / `"shutdown"` and never changes the host power state.
+pub layer PowerAction.Memory(calls: view std.sync.Mutex<Vec<str>>, ok: bool): PowerAction {
+    fn sleep() -> bool {
+        calls.with { mut c => c.push("sleep") }
+        ok
+    }
+    fn shutdown() -> bool {
+        calls.with { mut c => c.push("shutdown") }
+        ok
+    }
 }

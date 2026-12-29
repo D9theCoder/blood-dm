@@ -366,3 +366,62 @@ test "a program without a window cannot show one" {
         }
     }
 }
+
+@target(os: "linux")
+test "the desktop hears how far the downloads are" {
+    provide { std.sys.Host, Native } {
+        let desk = test_desk(["watcher", "launcher"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Tray } {
+            system.Tray.show("blood-dm", false, false)
+            assert test_there(true)
+            let _ = test_ask(mut desk, "log")
+            system.Tray.progress("blood-dm", .Part { permille: 500 })
+            assert test_until(mut desk, "progress", "application://blood-dm.desktop 0.5 True")
+            system.Tray.progress("blood-dm", .None)
+            assert test_until(mut desk, "progress", "application://blood-dm.desktop 0.0 False")
+        }
+    }
+}
+
+@target(os: "linux")
+test "the keyring keeps logins by place, and asks the user when it is locked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let desk = test_desk(["secrets"])?
+        defer std.sys.IoChild.abort(move desk)
+        provide { Logins("test") } {
+            assert system.Logins.all() == .Some([])
+            let first = system.Login { place: "https://h.example", user: "ü ser", secret: "p:w \"日本\"" }
+            let empty = system.Login { place: "proxy:http://p.example:80", user: "me", secret: "" }
+            assert system.Logins.save(first) && system.Logins.save(empty)
+            assert test_ask(mut desk, "log").contains("secret test https://h.example ü ser text/plain")
+            first.user = "other"
+            assert system.Logins.save(first)
+            let all = system.Logins.all() ?? []
+            assert all.len() == 2 && all.contains(first) && all.contains(empty)
+            provide { Logins("somebody else") } { assert system.Logins.all() == .Some([]) }
+            assert test_ask(mut desk, "keyring open locked") == "ok"
+            assert (system.Logins.all() ?? []).len() == 2
+            assert test_ask(mut desk, "keyring refuse locked") == "ok"
+            assert system.Logins.all() == .None && !system.Logins.save(first)
+            assert test_ask(mut desk, "keyring open") == "ok"
+            assert system.Logins.forget(empty.place) && system.Logins.forget(empty.place)
+            assert system.Logins.all() == .Some([first.clone()])
+            // The end of the app does not wait for the user.
+            assert test_ask(mut desk, "keyring nothing locked") == "ok"
+            let from = std.sys.Clock.now()
+            scope {
+                let waits = fork { system.Logins.all() }
+                test_rest(500)
+                system.Logins.stop()
+                assert waits.join_ok() == .None
+            }
+            assert std.sys.Clock.now() - from < 5_000 * TEST_MS
+            assert test_ask(mut desk, "log").ends_with("dismissed")
+        }
+        // A desktop without a keyring.
+        let plain = test_desk([])?
+        defer std.sys.IoChild.abort(move plain)
+        provide { Logins("test") } { assert system.Logins.all() == .None && !system.Logins.save(system.Login { place: "a", user: "b", secret: "c" }) }
+    }
+}

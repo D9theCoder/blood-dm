@@ -97,6 +97,14 @@ test "a video without a choice gets the best tracks, and a choice names all its 
     assert orders == [.Add { url: SHOW, dir: "", name: .None, film: .Some(plan), sha256: "" }, .ForgetQuestion]
 }
 
+test "the dialog says that a live stream is recorded until somebody ends it" {
+    let video = picture(1080, 25.0, 5_000_000, false)
+    video.live = true
+    let offer: film.Offer = .Film { url: SHOW, name: "The show", source: .Manifest, videos: [video], sounds: [], subtitles: [] }
+    let (text, wrong) = offer_line(offered(SHOW, offer))
+    assert !wrong && text.starts_with("Live stream.") && text.contains("Stop recording") && text.ends_with("The show")
+}
+
 test "a playlist is a video, also before the answer comes" {
     for link in ["https://h/a.m3u8", "https://h/A.MPD?x=1", "https://h/a.m3u8#t"] {
         assert film_of(Model { add_url: link.clone() }) == .Some(film.Plan {})

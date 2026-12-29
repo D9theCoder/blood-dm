@@ -5,7 +5,7 @@
 
 It starts a bus of its own and writes the address as its first line. After that it reads one command per line and
 answers each with one line. It ends, together with the bus, when its input ends. Roles: login, power, session,
-watcher, notes, portal and files. Needs the Ubuntu packages dbus, python3-dbus and python3-gi.
+watcher, notes, portal, files, launcher and secrets. Needs the Ubuntu packages dbus, python3-dbus and python3-gi.
 """
 
 import glob
@@ -202,6 +202,123 @@ class Files(Role):
         note("show", *items)
 
 
+class Launcher(Role):
+    """A dock that shows the progress of programs."""
+
+    NAME = "com.canonical.Unity"
+    PATH = "/com/canonical/Unity"
+    last = "nothing"
+
+    def __init__(self, bus):
+        super().__init__(bus)
+        bus.add_signal_receiver(self.update, "Update", "com.canonical.Unity.LauncherEntry")
+
+    def update(self, app, entry):
+        self.last = f"{app} {float(entry['progress'])} {bool(entry['progress-visible'])}"
+
+
+class SecretItem(dbus.service.Object):
+    """One password of the keyring."""
+
+    def __init__(self, keyring, path, attributes, secret):
+        self.keyring, self.path, self.attributes, self.secret = keyring, path, attributes, secret
+        super().__init__(keyring.bus, path)
+
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, _interface, name):
+        return dbus.Dictionary(self.attributes, signature="ss") if name == "Attributes" else ""
+
+    @dbus.service.method("org.freedesktop.Secret.Item", in_signature="o", out_signature="(oayays)")
+    def GetSecret(self, session):
+        if self.keyring.locked:
+            raise dbus.exceptions.DBusException("locked", name="org.freedesktop.Secret.Error.IsLocked")
+        return (session, dbus.ByteArray(b""), dbus.ByteArray(self.secret), "text/plain")
+
+    @dbus.service.method("org.freedesktop.Secret.Item", out_signature="o")
+    def Delete(self):
+        del self.keyring.items[self.path]
+        self.remove_from_connection()
+        return "/"
+
+
+class SecretCollection(dbus.service.Object):
+    def __init__(self, keyring):
+        self.keyring = keyring
+        super().__init__(keyring.bus, Secrets.PATH + "/collection/login")
+
+    @dbus.service.method("org.freedesktop.Secret.Collection", in_signature="a{sv}(oayays)b", out_signature="oo", byte_arrays=True)
+    def CreateItem(self, properties, secret, _replace):
+        attributes = {str(k): str(v) for k, v in properties["org.freedesktop.Secret.Item.Attributes"].items()}
+        note("secret", attributes["application"], attributes["place"], attributes["user"], secret[3])
+        self.keyring.made += 1
+        path = f"{Secrets.PATH}/collection/login/{self.keyring.made}"
+        self.keyring.items[path] = SecretItem(self.keyring, path, attributes, bytes(secret[2]))
+        return path, "/"
+
+
+class SecretPrompt(dbus.service.Object):
+    """The dialog for the password of the keyring. `keyring` says what the user does: open, refuse or nothing."""
+
+    def __init__(self, keyring):
+        self.keyring = keyring
+        super().__init__(keyring.bus, Secrets.PATH + "/prompt/1")
+
+    @dbus.service.method("org.freedesktop.Secret.Prompt", in_signature="s")
+    def Prompt(self, _window):
+        note("prompt")
+        if self.keyring.user != "nothing":
+            GLib.timeout_add(20, self.finish)
+
+    @dbus.service.method("org.freedesktop.Secret.Prompt")
+    def Dismiss(self):
+        note("dismissed")
+
+    @dbus.service.signal("org.freedesktop.Secret.Prompt", signature="bv")
+    def Completed(self, dismissed, result):
+        pass
+
+    def finish(self):
+        self.keyring.locked = self.keyring.user != "open"
+        self.Completed(self.keyring.locked, dbus.Array([], signature="o"))
+        return False
+
+
+class Secrets(Role):
+    """The keyring of a desktop."""
+
+    NAME = "org.freedesktop.secrets"
+    PATH = "/org/freedesktop/secrets"
+
+    def __init__(self, bus):
+        self.items = {}
+        self.made = 0
+        self.locked = False
+        self.user = "open"
+        super().__init__(bus)
+        self.parts = [SecretCollection(self), SecretPrompt(self)]
+
+    @dbus.service.method("org.freedesktop.Secret.Service", in_signature="sv", out_signature="vo")
+    def OpenSession(self, way, _input):
+        note("session", way)
+        return dbus.String("", variant_level=1), self.PATH + "/session/1"
+
+    @dbus.service.method("org.freedesktop.Secret.Service", in_signature="a{ss}", out_signature="aoao")
+    def SearchItems(self, wanted):
+        found = dbus.Array([p for p, i in self.items.items() if all(i.attributes.get(k) == v for k, v in wanted.items())], signature="o")
+        nothing = dbus.Array([], signature="o")
+        return (nothing, found) if self.locked else (found, nothing)
+
+    @dbus.service.method("org.freedesktop.Secret.Service", in_signature="ao", out_signature="aoo")
+    def Unlock(self, objects):
+        if self.locked:
+            return dbus.Array([], signature="o"), self.PATH + "/prompt/1"
+        return objects, "/"
+
+    @dbus.service.method("org.freedesktop.Secret.Service", in_signature="s", out_signature="o")
+    def ReadAlias(self, _name):
+        return self.PATH + "/collection/login"
+
+
 class Portal(Role):
     """The desktop portal: settings, the folder dialog and opening. `folder` is what the user chooses: an address, or
     1 for "Cancel" and 2 for a portal that cannot show the dialog."""
@@ -276,6 +393,8 @@ ROLES = {
     "notes": Notes,
     "files": Files,
     "portal": Portal,
+    "launcher": Launcher,
+    "secrets": Secrets,
 }
 
 
@@ -286,6 +405,8 @@ def answer(roles, words):
         text = " | ".join(LOG)
         LOG.clear()
         return text
+    if verb == "progress":
+        return roles["launcher"].last
     if verb == "own":
         roles[rest[0]].own()
     elif verb == "drop":
@@ -319,6 +440,10 @@ def answer(roles, words):
         roles["watcher"].ask("/MenuBar", "com.canonical.dbusmenu", "Event", int(rest[0]), "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
     elif verb == "action":
         roles["notes"].ActionInvoked(int(rest[0]), rest[1] if rest[1:] else "default")
+    elif verb == "keyring":
+        # What the user will do, and whether the keyring is locked.
+        roles["secrets"].user = rest[0]
+        roles["secrets"].locked = rest[1:] == ["locked"]
     elif verb == "folder":
         roles["portal"].folder = rest[0]
     elif verb == "setting":

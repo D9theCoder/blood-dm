@@ -111,6 +111,14 @@ priv layer TestInbox: Inbox needs { TestProbe } {
         TestProbe.look()
         .Some(TEST_SETTINGS)
     }
+    fn downloads() -> Vec<Entry> {
+        TestProbe.look()
+        [Entry { id: 3, name: "a \"b\".zip", url: "https://a.example/f", state: "active", done: 5, size: .Some(10), speed: 2 }]
+    }
+    fn control(c: Control) -> bool {
+        TestProbe.look()
+        c == .PauseAll || c == .Resume { id: 3 } || c == .Remove { id: 3, delete_file: true }
+    }
     fn sync_settings(theirs: BrowserSettings) -> Option<BrowserSettings> {
         TestProbe.look()
         if theirs.not_from == "busy" { .None } else if theirs.changed > 5 { .Some(theirs.clone()) } else { .Some(TEST_SETTINGS) }
@@ -810,4 +818,28 @@ test "a head without an end is refused at the limit" {
     let head = "GET /v1/ping HTTP/1.1\r\nA: ${"a".repeat(GATE_MAX_HEAD)}"
     let verdict = gate_decide(head, mut scan_at, 9, test_options(), [])
     assert verdict == Verdict.Refuse { status: 431, allow: "" }
+}
+
+priv fn queue_verdict(first: str, more: str) -> Verdict {
+    let at: u64 = 0
+    let head = "$first HTTP/1.1\r\nHost: 127.0.0.1:5\r\n$more\r\n"
+    gate_decide(head, mut at, 5, test_options(), [])
+}
+
+test "the command line reads the list and gives orders, and nobody else does" {
+    for (body, wanted) in [
+        ("{\"action\":\"pause\"}", Option.Some(Control.PauseAll)), ("{\"action\":\"resume\"}", .Some(.ResumeAll))
+        ("{\"action\":\"pause\",\"id\":2}", .Some(.Pause { id: 2 })), ("{\"action\":\"resume\",\"id\":3}", .Some(.Resume { id: 3 })), ("{\"action\":\"finish\",\"id\":4}", .Some(.Finish { id: 4 })), ("{\"action\":\"finish\"}", .None)
+        ("{\"action\":\"remove\",\"id\":3,\"delete_file\":true}", .Some(.Remove { id: 3, delete_file: true }))
+        ("{\"action\":\"remove\"}", .None), ("{\"action\":\"quit\"}", .None), ("{}", .None), ("[]", .None), ("{\"action\":\"pause\",\"id\":-1}", .None)
+    ] { assert gate_control(std.bytes.of_str(body)) == wanted }
+    let json = "Content-Type: application/json\r\nContent-Length: 2\r\n"
+    let auth = test_auth()
+    assert queue_verdict("GET /v1/queue", auth) is .Accept { route: .Downloads, .. }
+    assert queue_verdict("POST /v1/queue", "$auth$json") is .Accept { route: .Control, .. }
+    assert queue_verdict("DELETE /v1/queue", auth) == .Refuse { status: 405, allow: "GET, POST" }
+    // The extension has the token too, and a page could ask through it.
+    let extension = "Origin: chrome-extension://$TEST_ID\r\n"
+    assert queue_verdict("GET /v1/queue", "$auth$extension") == gate_refuse(403) && queue_verdict("POST /v1/queue", "$auth$extension$json") == gate_refuse(403)
+    assert queue_verdict("GET /v1/queue", "") == gate_refuse(401) && queue_verdict("GET /v1/queue", "${auth}Origin: https://a.example\r\n") == gate_refuse(403)
 }

@@ -67,7 +67,7 @@ test "every error text of the engine becomes a sentence" {
         ("yt-dlp could not read this page: x", "The video on this page could not be read. Check that it still plays in your browser.")
         ("yt-dlp found no version of this video that it can load", "yt-dlp found no version of this video that it can load. Update yt-dlp in Settings, or send the video from your browser.")
         ("yt-dlp needs the login of the browser for this video", "This site wants to see your login. Open the video in your browser and send it from there with the extension.")
-        ("this link is a whole playlist", "This link is a whole playlist. Open one video of it and use that link.")
+        ("this link is a whole playlist", "This link is a list of videos. Paste it into Add download to choose from it.")
         ("this video is copy-protected (Widevine) and cannot be downloaded", "This video is copy-protected and cannot be downloaded.")
         ("the server sent no list of video parts", SAYS_WRONG)
         ("the list of video parts is broken in line 3: x", SAYS_WRONG)

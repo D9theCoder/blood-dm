@@ -19,10 +19,11 @@ const activeTab = async () => (await browser.tabs.query({ active: true, currentW
 async function showFound() {
   const tab = await activeTab();
   const entries = tab ? await ask({ type: "list", tabId: tab.id }) : [];
-  const parts = { title: find("found"), list: find("list"), more: find("more"), empty: find("empty") };
+  const parts = { title: find("found"), list: find("list"), more: find("more"), empty: find("empty"), several: find("several") };
   const about = ({ kind, url }, message) => ask({ ...message, tabId: tab.id, url: kind === PAGE ? undefined : url });
   const actions = {
     download: (entry, pick) => about(entry, { type: "download", ...pick }),
+    downloadMany: (chosen) => ask({ type: "download-many", tabId: tab.id, urls: chosen.map(({ url }) => url) }),
     choose: (entry) => about(entry, { type: "choose" }),
     // Only a click may start a closed app.
     qualities: async (entry, isClick) => (isClick || (await ready) === "ready" ? about(entry, { type: "qualities", start: isClick }) : null),

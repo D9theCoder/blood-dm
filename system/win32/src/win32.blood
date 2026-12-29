@@ -38,6 +38,8 @@ pub shareable extern service Native {
     /// Starts to open a file, or to select it in its folder. `show` is an `SW_` value. Answers 1 when it started.
     fn shell_file(shell: u64, folder: u32, show: u32, path: [u8]) -> u32 = "bdm_system_shell_file";
     fn shell_choose(shell: u64, title: [u8], start: [u8]) -> u32 = "bdm_system_shell_choose";
+    /// `paths` has a line feed between two of them. Answers how many files are in the clipboard now, or -1.
+    fn shell_copy(paths: [u8]) -> i64 = "bdm_system_shell_copy";
     /// Takes the oldest event. Answers its kind, or 0.
     fn shell_event(shell: u64, mut text: [u8], mut len: u64) -> u32 = "bdm_system_shell_event";
     fn reduced_motion() -> u32 = "bdm_system_reduced_motion";
@@ -64,6 +66,9 @@ pub shareable extern service Native {
     fn tray_event(tray: u64) -> u32 = "bdm_system_tray_event";
     fn tray_close(tray: u64) -> () = "bdm_system_tray_close";
 
+    /// `state` is 0 for none, 1 for an unknown part and 2 for `permille`. Answers 0 or an error code.
+    fn progress(title: [u8], state: u32, permille: u32) -> u32 = "bdm_system_progress";
+
     /// Text values under `HKEY_CURRENT_USER`. These answer 0 or a Win32 error code.
     fn registry_read(key: [u8], name: [u8], mut text: [u8], mut len: u64) -> u32 = "bdm_system_registry_read";
     fn registry_write(key: [u8], name: [u8], text: [u8]) -> u32 = "bdm_system_registry_write";
@@ -71,7 +76,24 @@ pub shareable extern service Native {
     /// 1 when Task Manager keeps the program `name` from starting.
     fn startup_blocked(key: [u8], name: [u8]) -> u32 = "bdm_system_startup_blocked";
 
+    /// Logins whose name starts with `prefix`, for `system.read_logins`. These answer 0 or a Win32 error code.
+    fn logins_all(prefix: [u8], mut data: [u8], mut len: u64) -> u32 = "bdm_system_logins_all";
+    fn logins_save(name: [u8], user: [u8], secret: [u8]) -> u32 = "bdm_system_logins_save";
+    fn logins_forget(name: [u8]) -> u32 = "bdm_system_logins_forget";
+
+    /// Answers 0 without the library for archives, 1 when it is open and 2 when it cannot be read.
+    fn archive_open(path: [u8], mut archive: u64) -> u32 = "bdm_system_archive_open";
+    /// Answers 0 at the end, 1 for a file, 2 for a folder, 3 for a second name of the file `other`, 4 for something
+    /// else, 5 for a password, 6 for a broken archive and 7 for a name that cannot be used.
+    fn archive_next(archive: u64, mut name: [u8], mut name_len: u64, mut other: [u8], mut other_len: u64, mut size: u64, mut mode: u32) -> u32 = "bdm_system_archive_next";
+    fn archive_read(archive: u64, mut data: [u8], mut len: u64) -> u32 = "bdm_system_archive_read";
+    fn archive_error(archive: u64, mut text: [u8]) -> u64 = "bdm_system_archive_error";
+    fn archive_close(archive: u64) -> () = "bdm_system_archive_close";
+
     fn say(text: [u8]) -> u32 = "bdm_system_say";
+
+    fn sleep() -> u32 = "bdm_system_sleep";
+    fn shutdown() -> u32 = "bdm_system_shutdown";
 
     /// For tests: a minimized window on the calling thread.
     fn test_window(title: [u8]) -> u64 = "bdm_system_test_window";
@@ -107,7 +129,10 @@ priv const W32_FILE_NOT_FOUND: u32 = 2
 priv const W32_PATH_NOT_FOUND: u32 = 3
 priv const W32_ACCESS_DENIED: u32 = 5
 priv const W32_SHARING_VIOLATION: u32 = 32
+priv const W32_INSUFFICIENT_BUFFER: u32 = 122
 priv const W32_NAME_TOO_LONG: u32 = 206
+/// Room for many logins. Windows says when they need more.
+priv const W32_LOGINS_ROOM: u64 = 65_536
 
 /// `Instance` over the mutex `Local\blood-dm-instance` and a named pipe for the current user only.
 pub layer Instance: system.Instance needs { Native } {
@@ -153,6 +178,11 @@ pub layer Shell: system.Shell needs { Native } {
     fn show_in_folder(path: str) -> bool { Native.shell_file(shell, 1, W32_SHOW_NORMAL, path) != 0 }
     fn open_page(url: str) -> bool { system.is_page(url) && Native.shell_file(shell, 2, W32_SHOW_NORMAL, url) != 0 }
     fn choose_folder(title: str, start: str) -> bool { Native.shell_choose(shell, title, start) != 0 }
+    fn copy_files(paths: Vec<str>) -> Option<u64> {
+        if paths.is_empty() { return .Some(0) }
+        let count = Native.shell_copy(std.text.join(paths, "\n"))
+        if count < 0 { .None } else { .Some(count.to_u64()) }
+    }
     fn event() -> Option<system.ShellEvent> { w32_shell_event(shell) }
 }
 
@@ -192,6 +222,14 @@ pub layer Tray: system.Tray needs { Native } {
     // Windows lets our windows come to the front, so nobody has to ask here.
     fn ask(_title: str, _text: str, _yes: str) -> () {}
     fn unask() -> () {}
+    fn progress(title: str, now: system.Progress) -> () {
+        let (state, permille): (u32, u32) = match now {
+            .None => (0, 0)
+            .Unknown => (1, 0)
+            .Part { permille } => (2, permille)
+        }
+        let _ = Native.progress(title, state, permille)
+    }
     fn is_there() -> bool { Native.tray_there(tray) != 0 }
     fn event() -> Option<system.TrayEvent> { w32_tray_event(tray) }
 }
@@ -202,9 +240,47 @@ pub layer Startup: system.Startup needs { Native } {
     fn turn(on: bool) -> bool { w32_startup_turn(W32_RUN_KEY, W32_APPROVED_KEY, on) }
 }
 
+/// `Logins` over the Credential Manager. `owner` keeps the logins of other programs, and of tests, apart.
+pub layer Logins(move owner: str): system.Logins needs { Native } {
+    let off: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn all() -> Option<Vec<system.Login>> { if off.load(.Acquire) { .None } else { w32_logins("$owner/") } }
+    fn save(login: system.Login) -> bool { !off.load(.Acquire) && Native.logins_save("$owner/${login.place}", login.user, login.secret) == 0 }
+    fn forget(place: str) -> bool { !off.load(.Acquire) && Native.logins_forget("$owner/$place") == 0 }
+    fn stop() -> () { off.store(true, .Release) }
+}
+
+/// `Archives` over libarchive, which is a part of Windows.
+pub layer Archives: system.Archives needs { Native } {
+    fn open(path: str) -> u64 fails { system.ArchiveError } { w32_archive_open(path)? }
+    fn next(archive: u64) -> Option<system.Packed> fails { system.ArchiveError } { w32_archive_next(archive)? }
+    fn read(archive: u64, mut out: std.bytes.Bytes) -> bool fails { system.ArchiveError } { w32_archive_read(archive, mut out)? }
+    fn close(archive: u64) -> () { Native.archive_close(archive) }
+}
+
 /// `Terminal` over the standard output or the console of the parent process.
 pub layer Terminal: system.Terminal needs { Native } {
     fn say(text: str) -> bool { Native.say("$text\r\n") != 0 }
+}
+
+/// `PowerAction` over Win32 `SetSuspendState` and `ExitWindowsEx`.
+pub layer PowerAction: system.PowerAction needs { Native } {
+    fn sleep() -> bool { Native.sleep() != 0 }
+    fn shutdown() -> bool { Native.shutdown() != 0 }
+}
+
+priv fn w32_logins(prefix: str) -> Option<Vec<system.Login>> needs { Native } {
+    let room = W32_LOGINS_ROOM
+    // Another program can add one between two calls, so this is a loop with an end.
+    for _ in 0..4 {
+        let data = std.bytes.Bytes.zeroed(room)
+        let len: u64 = 0
+        let code = Native.logins_all(prefix, mut data.slice_mut(0, room), mut len)
+        if code == 0 { return .Some(system.read_logins(data.view_of()[0..len])) }
+        if code != W32_INSUFFICIENT_BUFFER { return .None }
+        room = len
+    }
+    .None
 }
 
 priv fn w32_tray() -> u64 needs { Native } { Native.tray_open() }
@@ -400,4 +476,57 @@ priv fn w32_program_close(run: u64) -> system.Ran needs { Native } {
     let code = Native.program_close(run, mut errors.slice_mut(0, system.MAX_ERRORS), mut len)
     errors.truncate(len)
     system.Ran { code, errors: std.bytes.Bytes.into_str_lossy(move errors) }
+}
+
+priv const W32_PACKED_NAME: u64 = 65_536
+priv const W32_PACKED_PART: u64 = 262_144
+
+priv fn w32_archive_open(path: str) -> u64 needs { Native } fails { system.ArchiveError } {
+    let archive: u64 = 0
+    match Native.archive_open(path, mut archive) {
+        0 => fail .NoLibrary
+        1 => archive
+        _ => fail .Unknown
+    }
+}
+
+priv fn w32_archive_trouble(archive: u64) -> system.ArchiveError needs { Native } {
+    let text = std.bytes.Bytes.zeroed(512)
+    let len = Native.archive_error(archive, mut text.slice_mut(0, 512))
+    text.truncate(len)
+    let detail = std.bytes.Bytes.into_str_lossy(move text)
+    let low = std.text.ascii_lower_str(detail)
+    // The library has no other sign for a 7z archive with hidden names.
+    if low.contains("encrypt") || low.contains("passphrase") || low.contains("password") { .Locked } else { .Broken { detail } }
+}
+
+priv fn w32_archive_next(archive: u64) -> Option<system.Packed> needs { Native } fails { system.ArchiveError } {
+    let name = std.bytes.Bytes.zeroed(W32_PACKED_NAME)
+    let other = std.bytes.Bytes.zeroed(W32_PACKED_NAME)
+    let (name_len, other_len, size): (u64, u64, u64) = (0, 0, 0)
+    let mode: u32 = 0
+    let kind = Native.archive_next(archive, mut name.slice_mut(0, W32_PACKED_NAME), mut name_len, mut other.slice_mut(0, W32_PACKED_NAME), mut other_len, mut size, mut mode)
+    name.truncate(name_len)
+    other.truncate(other_len)
+    let what: system.PackedKind = match kind {
+        0 => return .None
+        1 => .File
+        2 => .Folder
+        3 => .Same { of: std.bytes.Bytes.into_str_lossy(move other) }
+        4 => .Other
+        5 => fail .Locked
+        7 => fail .BadName
+        _ => fail w32_archive_trouble(archive)
+    }
+    .Some(system.Packed { name: std.bytes.Bytes.into_str_lossy(move name), kind: what, size, runs: (mode & 0o100) != 0 })
+}
+
+priv fn w32_archive_read(archive: u64, mut out: std.bytes.Bytes) -> bool needs { Native } fails { system.ArchiveError } {
+    let from = out.len()
+    out.resize(from + W32_PACKED_PART, 0)
+    let got: u64 = 0
+    let code = Native.archive_read(archive, mut out.slice_mut(from, from + W32_PACKED_PART), mut got)
+    out.truncate(from + got)
+    if code != 0 { fail w32_archive_trouble(archive) }
+    got > 0
 }

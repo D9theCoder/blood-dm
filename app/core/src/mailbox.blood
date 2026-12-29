@@ -18,6 +18,9 @@ pub enum Wish {
     State { id: i64 }
     /// The browser keeps this unfinished download itself.
     GiveBack { id: i64 }
+    /// From the command line.
+    Control { order: ipc.Control }
+    Downloads
     /// The settings that the extension has.
     Browser { theirs: ipc.BrowserSettings }
 }
@@ -33,6 +36,7 @@ pub enum Reply {
     Done { id: i64 }
     State { state: ipc.State }
     Probe { found: ipc.Probe }
+    Downloads { list: Vec<ipc.Entry> }
 }
 
 /// What the worker has to do next.
@@ -40,6 +44,8 @@ pub struct Work {
     pub orders: Vec<queue.Order>
     pub calls: Vec<Call>
     pub decisions: Vec<Decision> = []
+    /// All logins, when they were read again.
+    pub logins: Option<Vec<system.Login>> = .None
 }
 
 /// How far a download of the browser is on its way to the user.
@@ -83,6 +89,7 @@ pub struct News {
     pub kept: Vec<str> = []
     /// How the extraction of archives ended.
     pub told: Vec<str> = []
+    pub logins: Option<LoginNews> = .None
 }
 
 /// Pages that may wait for the window.
@@ -111,6 +118,11 @@ pub struct Mailbox {
     /// The path of the one that it works on.
     priv unzipping: str = ""
     priv told: Vec<str> = []
+    priv login_orders: Vec<LoginOrder> = []
+    /// For the worker, with the passwords.
+    priv logins: Option<Vec<system.Login>> = .None
+    priv login_news: Option<LoginNews> = .None
+    priv known_names: Vec<(str, str)> = []
     priv newest: Option<queue.Snapshot> = .None
     priv running: Option<queue.Snapshot> = .None
     priv refreshes: Vec<queue.Stale> = []
@@ -256,6 +268,25 @@ pub fn Mailbox.unzipped(mut m: Mailbox, text: str) {
     m.told.push(text.clone())
 }
 
+/// From the window.
+pub fn Mailbox.order_login(mut m: Mailbox, move order: LoginOrder) { if !m.closed { m.login_orders.push(move order) } }
+
+pub fn Mailbox.next_login_order(mut m: Mailbox) -> Option<LoginOrder> { (try m.login_orders.remove(0)).ok() }
+
+/// `all`: `.None` when nobody can read them now, and then those from before still count.
+pub fn Mailbox.show_logins(mut m: Mailbox, move all: Option<Vec<system.Login>>, trouble: str) {
+    let news = m.login_news.clone() ?? LoginNews {}
+    if all is .Some(logins) {
+        news.names = [(l.place.clone(), l.user.clone()) for l in logins]
+        m.known_names = news.names.clone()
+        m.logins = .Some(logins)
+    } else {
+        news.names = m.known_names.clone()
+    }
+    news.trouble = trouble.clone()
+    m.login_news = .Some(news)
+}
+
 pub fn Mailbox.is_closed(m: Mailbox) -> bool { m.closed }
 
 /// The answer to call `no`, once.
@@ -273,7 +304,7 @@ pub fn Mailbox.abandon(mut m: Mailbox, no: u64) {
 }
 
 pub fn Mailbox.take_work(mut m: Mailbox) -> Work {
-    Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []), decisions: std.mem.replace(mut m.decisions, []) }
+    Work { orders: std.mem.replace(mut m.orders, []), calls: std.mem.replace(mut m.calls, []), decisions: std.mem.replace(mut m.decisions, []), logins: std.mem.replace(mut m.logins, .None) }
 }
 
 pub fn Mailbox.answer(mut m: Mailbox, no: u64, move reply: Reply) {
@@ -319,6 +350,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         gone: std.mem.replace(mut m.gone, [])
         kept: std.mem.replace(mut m.kept, [])
         told: std.mem.replace(mut m.told, [])
+        logins: std.mem.replace(mut m.login_news, .None)
     }
     for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }

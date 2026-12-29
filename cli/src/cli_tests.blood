@@ -286,3 +286,41 @@ test "a changed file leaves no old ranges in the store, also when the new downlo
         assert r.status == .Failed && r.etag.is_none() && r.size.is_none()
     }
 }
+
+test "a command line can hold an order for the app" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH").is_some()
+        let cases: Vec<(str, Wanted)> = [
+            ("list", .List { json: false })
+            ("list --json", .List { json: true })
+            ("add https://a/b --name n --header X:1", .Add { url: "https://a/b", name: .Some("n"), headers: [engine.Header { name: "X", value: "1" }] })
+            ("pause 5", .Pause { id: .Some(5) })
+            ("pause all", .Pause { id: .None })
+            ("resume all", .Resume { id: .None }), ("finish 7", .Finish { id: 7 })
+            ("remove 7 --delete-file", .Remove { id: 7, delete_file: true })
+        ]
+        for (line, wanted) in cases {
+            let words: Vec<str> = [w.clone() for w in line.split(" ")]
+            assert Order.parse(words)? == .Some(Order { command: wanted.clone() })
+        }
+        assert Order.parse(["list", "--data", "D:\\x"])? == .Some(Order { command: .List { json: false }, data: .Some("D:\\x") })
+        // Everything else is a link, as before.
+        assert Order.parse(["https://a/list"])?.is_none() && Order.parse([])?.is_none()
+        for line in ["pause", "remove", "remove all", "finish", "finish all", "resume x", "pause 1 2", "list 5", "add", "add --name", "pause 1 --json", "list --delete-file", "remove -1"] {
+            let words: Vec<str> = [w.clone() for w in line.split(" ")]
+            assert (try Order.parse(words)) is .Err(_)
+        }
+    }
+}
+
+test "the list has one line for each download, and no name can move the cursor" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH").is_some()
+        let one = ipc.Entry { id: 3, name: "a\u{1b}[2J.zip", url: "u", state: "active", done: 512, size: .Some(1024), speed: 2048 }
+        let two = ipc.Entry { id: 4, name: "", url: "https://a/b", state: "complete", done: 9 }
+        assert list_text([one, two]) == "3\tactive\t50%\t2 KiB/s\ta [2J.zip\n4\tcomplete\t100%\t-\thttps://a/b"
+        assert list_text([]) == ""
+        assert request_of(.Pause { id: .None }) == ("POST /v1/queue", "{\"action\":\"pause\",\"delete_file\":false}")
+        assert request_of(.Remove { id: 4, delete_file: true }) == ("POST /v1/queue", "{\"action\":\"remove\",\"id\":4,\"delete_file\":true}")
+    }
+}

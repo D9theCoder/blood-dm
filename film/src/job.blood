@@ -27,11 +27,15 @@ pub struct Plan {
     pub source: Source = .Manifest
     /// `.None`: the best tracks.
     pub choice: Option<Choice> = .None
+    /// What the best tracks are while there is no `choice`.
+    pub rule: Rule = Rule {}
     /// How many segments each chosen track had when `parts` were saved.
     pub segments: Vec<u64> = []
     pub parts: Vec<stream.SavedPart> = []
     /// How many part files each chosen track has, complete or not.
     pub part_counts: Vec<u64> = []
+    /// Only for a live stream, once its recording has begun.
+    pub live: Option<Recording> = .None
 }
 
 pub fn Plan.encode(p: Plan) -> str { std.json.encode(p) }
@@ -46,6 +50,8 @@ pub enum Offer {
     /// An ordinary file. `name` is what the server, the page or the address calls it.
     File { url: str, name: str, size: Option<u64> }
     Film { url: str, name: str, source: Source, videos: Vec<Version>, sounds: Vec<Version>, subtitles: Vec<Version> }
+    /// A playlist or a channel. Each video has a page of its own. `more`: the list goes on after these.
+    List { url: str, title: str, videos: Vec<extract.Entry>, more: bool }
     /// A web page that shows nothing to download. `links` are files that it links to. `no_yt_dlp`: yt-dlp is missing and
     /// could find more. `note` is why yt-dlp found nothing, if it said so.
     Page { title: str, links: Vec<webpage.Link>, no_yt_dlp: bool, note: str }

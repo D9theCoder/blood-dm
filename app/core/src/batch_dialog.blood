@@ -54,14 +54,25 @@ priv fn read_batch(mut m: Model) {
 
 priv fn empty_batch(mut m: Model) { m.batch = BatchForm { dir: m.batch.dir.clone() } }
 
-/// Orders a download for each link, and closes the dialog.
+/// Orders a download for each link not already in the list, and closes the dialog.
 priv fn add_batch(mut m: Model, mut orders: Vec<queue.Order>) {
     if m.dialog != .Batch || m.batch.found.urls.is_empty() { return }
+    let added: u64 = 0
+    let skipped: u64 = 0
+    let seen: Vec<str> = []
     for url in m.batch.found.urls {
-        orders.push(.Add { url: webpage.direct_link(url) ?? url.clone(), dir: m.batch.dir.trim(), name: .None, film: batch_film(url), sha256: "" })
+        let target = webpage.direct_link(url) ?? url.clone()
+        let already = duplicate_item(m, url).is_some() || duplicate_item(m, target).is_some()
+            || seen.any({ s => queue.same_link(s, target) })
+        if already {
+            skipped += 1
+            continue
+        }
+        seen.push(target.clone())
+        orders.push(.Add { url: target, dir: m.batch.dir.trim(), name: .None, film: batch_film(url), sha256: "" })
+        added += 1
     }
-    let n = m.batch.found.urls.len()
-    tell_user(mut m, if n == 1 { "1 download was added." } else { "$n downloads were added." })
+    tell_user(mut m, added_text(added, skipped))
     m.batch = BatchForm {}
     m.dialog = .None
 }

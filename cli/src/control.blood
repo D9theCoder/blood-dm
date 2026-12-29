@@ -1,0 +1,180 @@
+namespace cli
+
+priv const START_NS: u64 = 15_000_000_000
+priv const AGAIN_MS: i64 = 100
+priv const NOT_RUNNING: str = "blood-dm is not running"
+
+/// What the user wants from the app that runs.
+@derive(Eq, Show)
+pub enum Wanted {
+    List { json: bool }
+    /// Starts the app when it does not run.
+    Add { url: str, name: Option<str>, headers: Vec<engine.Header> }
+    /// `.None`: all downloads.
+    Pause { id: Option<u64> }
+    Resume { id: Option<u64> }
+    /// Ends the recording of a live stream.
+    Finish { id: u64 }
+    Remove { id: u64, delete_file: bool }
+}
+
+/// The program for the running app. `data` is its data folder.
+@derive(Eq, Show)
+pub struct Order {
+    pub command: Wanted
+    pub data: Option<str> = .None
+}
+
+/// `.None` when the first word is no command, so it is a link to download here.
+pub fn Order.parse(args: Vec<str>) -> Option<Order> fails { UsageError } {
+    if args.is_empty() { return .None }
+    let word = args[0].clone()
+    if word != "list" && word != "add" && word != "pause" && word != "resume" && word != "finish" && word != "remove" { return .None }
+    let plain: Vec<str> = []
+    let (json, delete_file) = (false, false)
+    let (name, data): (Option<str>, Option<str>) = (.None, .None)
+    let headers: Vec<engine.Header> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") {
+            plain.push(arg)
+            continue
+        }
+        if arg == "--json" && word == "list" {
+            json = true
+            continue
+        }
+        if arg == "--delete-file" && word == "remove" {
+            delete_file = true
+            continue
+        }
+        if arg != "--data" && !(word == "add" && (arg == "--name" || arg == "--header")) { fail UsageError { reason: "$word has no option $arg" } }
+        if i == args.len() { fail UsageError { reason: "$arg needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--data" => data = .Some(value)
+            "--name" => name = .Some(value)
+            _ => headers.push(opt_header(value)?)
+        }
+    }
+    if plain.len() > if word == "list" { 0 } else { 1 } { fail UsageError { reason: "$word takes no more than one value" } }
+    let given: Option<str> = if plain.is_empty() { .None } else { .Some(plain[0].clone()) }
+    let command: Wanted = match word {
+        "list" => .List { json }
+        "add" => .Add { url: given ?? fail UsageError { reason: "the URL is missing" }, name, headers }
+        "remove" => {
+            let id = download_id(given ?? "")? ?? fail UsageError { reason: "remove needs the number of one download" }
+            .Remove { id, delete_file }
+        }
+        "finish" => .Finish { id: download_id(given ?? "")? ?? fail UsageError { reason: "finish needs the number of one recording" } }
+        _ => {
+            let id = download_id(given ?? fail UsageError { reason: "$word needs the number of a download, or all" })?
+            if word == "pause" { .Pause { id } } else { .Resume { id } }
+        }
+    }
+    .Some(Order { command, data })
+}
+
+/// `.None` for `all`.
+priv fn download_id(text: str) -> Option<u64> fails { UsageError } {
+    if text == "all" || text.is_empty() { return .None }
+    .Some((try std.num.parse_u64(text)).ok() ?? fail UsageError { reason: "$text is not the number of a download" })
+}
+
+/// Hands the order to the app and says what came of it: the exit code, and a text for the user. `app` is its program.
+pub fn Order.run(o: Order, app: str) -> (u8, str)
+    needs { ipc.Vault, system.Folders, system.Launcher, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let data = o.data.clone() ?? if system.Folders.local_app_data() is .Some(dir) { std.path.join(dir, "blood-dm") } else { "" }
+    let may_start = o.command is .Add { .. } && o.data.is_none()
+    let place = running(data, if may_start { app } else { "" }) ?? return (3, NOT_RUNNING.clone())
+    let (what, body) = request_of(o.command)
+    let .Some((status, text)) = place.ask(what, body) else { return (1, "blood-dm did not answer") }
+    match status {
+        200 => {
+            if o.command is .List { json: true } { return (0, text) }
+            let entries = (try std.json.decode<Vec<ipc.Entry>>(text)).ok() ?? return (1, "blood-dm gave an answer that this program does not know")
+            (0, list_text(entries))
+        }
+        201 | 204 => (0, "")
+        400 => (2, "blood-dm refuses this order. Check the link.")
+        // A version from before these orders knows no such address.
+        404 if o.command is .List { .. } => (1, "this blood-dm is too old for this order")
+        404 if o.command is .Remove { .. } => (1, "there is no download with this number")
+        404 => (1, "there is no download with this number, or it cannot do this now")
+        405 => (1, "this blood-dm is too old for this order")
+        503 => (1, "blood-dm is busy")
+        _ => (1, "blood-dm answered with $status")
+    }
+}
+
+/// The app that runs, or after a start of `app` the new one. An empty `app` starts nothing.
+priv fn running(data: str, app: str) -> Option<ipc.Place>
+    needs { ipc.Vault, system.Launcher, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if ipc.find_app(data) is .Some(place) { return .Some(place) }
+    if app.is_empty() || !((try std.sys.Fs.exists(app)).ok() ?? false) || !system.Launcher.start(app, ["--tray"]) { return .None }
+    let end = std.sys.Clock.now() + START_NS
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(AGAIN_MS))
+        if ipc.find_app(data) is .Some(place) { return .Some(place) }
+    }
+    .None
+}
+
+/// The first line of the request, and its body.
+priv fn request_of(command: Wanted) -> (str, str) {
+    match command {
+        .List { .. } => ("GET /v1/queue", "")
+        .Pause { id } => ("POST /v1/queue", order_text("pause", id, false))
+        .Resume { id } => ("POST /v1/queue", order_text("resume", id, false))
+        .Finish { id } => ("POST /v1/queue", order_text("finish", .Some(id), false))
+        .Remove { id, delete_file } => ("POST /v1/queue", order_text("remove", .Some(id), delete_file))
+        .Add { url, name, headers } => ("POST /v1/downloads", std.json.encode(NewDownload { url: url.clone(), file_name: name.clone(), headers: [NewHeader { name: h.name.clone(), value: h.value.clone() } for h in headers] }))
+    }
+}
+
+@derive(std.Json)
+priv struct NewHeader {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct NewDownload {
+    url: str
+    page_url: str = ""
+    file_name: Option<str>
+    headers: Vec<NewHeader>
+}
+
+priv fn order_text(action: str, id: Option<u64>, delete_file: bool) -> str {
+    let which = if id is .Some(n) { ",\"id\":$n" } else { "" }
+    "{\"action\":\"$action\"$which,\"delete_file\":$delete_file}"
+}
+
+/// One line for each download: number, state, progress, speed and name, with tabs between them.
+priv fn list_text(entries: Vec<ipc.Entry>) -> str {
+    let lines: Vec<str> = []
+    for e in entries {
+        let part = if e.state == "complete" { "100%" } else if e.size is .Some(size) && size > 0 { "${(e.done.to_f64() / size.to_f64() * 100.0).to_u64()}%" } else { "${e.done / 1_048_576} MiB" }
+        let speed = if e.speed > 0 { "${e.speed / 1024} KiB/s" } else { "-" }
+        lines.push("${e.id}\t${e.state}\t$part\t$speed\t${plain_text(if e.name.is_empty() { e.url } else { e.name })}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// A name from a server must not move the cursor of the terminal.
+priv fn plain_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(if text.byte(i) < 0x20 || text.byte(i) == 0x7f { ' ' } else { text.byte(i) }) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The app beside this program.
+pub fn app_beside(own: str) -> str {
+    let name = if std.os.target() is .Windows { "blood-dm.exe" } else { "blood-dm" }
+    let here = std.path.host_flavor()
+    std.path.join_in(here, std.path.parent_in(here, own) ?? "", name)
+}

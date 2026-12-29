@@ -89,7 +89,7 @@ function fakeDocument() {
 }
 
 const page = { createElement: (name) => new Element(name) };
-const parts = () => ({ title: new Element("h2"), list: new Element("ul"), more: new Element("button"), empty: new Element("p") });
+const parts = () => ({ title: new Element("h2"), list: new Element("ul"), more: new Element("button"), empty: new Element("p"), several: new Element("button") });
 const actions = (more = {}) => ({ download: async () => ({}), choose: async () => ({}), qualities: async () => null, ...more });
 const NASTY = "<img src=x onerror=alert(1)>";
 

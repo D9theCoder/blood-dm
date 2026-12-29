@@ -28,6 +28,9 @@ priv struct HlsState {
     gap: bool = false
     discontinuity: bool = false
     ended: bool = false
+    numbers: Vec<u64> = []
+    target_ms: u64 = 0
+    total: f64 = 0.0
 }
 
 @derive(Copy)
@@ -52,6 +55,18 @@ pub fn parse_hls(text: str, url: str) -> Manifest fails { Error } {
 /// Returns the length of the track in milliseconds.
 pub fn read_hls_segments(mut t: Track, text: str, url: str) -> u64 fails { Error } {
     hls_media(mut t, hls_lines(text)?, url)?
+}
+
+/// Whether `text` is an HLS playlist with segments, and not one that lists other playlists.
+pub fn is_hls_media(text: str) -> bool {
+    let lines = hls_lines(text) ?? return false
+    !lines.any({ line => hls_tag(line, "#EXT-X-STREAM-INF").is_some() })
+}
+
+/// Like `read_hls_segments`, for a stream that can still run. It may have no segments yet.
+pub fn read_hls_live(mut t: Track, text: str, url: str) -> LiveList fails { Error } {
+    let s = hls_read(mut t, hls_lines(text)?, url)?
+    LiveList { numbers: s.numbers.clone(), target_ms: s.target_ms, ended: s.ended }
 }
 
 priv fn hls_lines(text: str) -> Vec<str> fails { Error } {
@@ -198,16 +213,22 @@ priv fn hls_read_map(mut s: HlsState, mut t: Track, attrs: Vec<HlsAttr>, url: st
 }
 
 priv fn hls_media(mut t: Track, lines: Vec<str>, url: str) -> u64 fails { Error } {
+    let s = hls_read(mut t, lines, url)?
+    if !s.ended { fail Error.Live }
+    if t.segments.is_empty() { fail hls_bad(0, "a playlist without segments") }
+    (s.total * 1000.0).to_u64()
+}
+
+priv fn hls_read(mut t: Track, lines: Vec<str>, url: str) -> HlsState fails { Error } {
     let s = HlsState {}
     t.segments.clear()
     t.inits.clear()
-    let total = 0.0
     for i in 0..lines.len() {
         s.line = i + 1
         let line: str = lines[i]
         if line.is_empty() { continue }
         if !line.starts_with("#") {
-            total += hls_segment(mut s, mut t, line, url)?
+            s.total += hls_segment(mut s, mut t, line, url)?
         } else if hls_tag(line, "#EXTINF") is .Some(value) {
             let digits = value[..std.text.find_byte_in(value, 0, value.len(), ',')].trim()
             let seconds = (try std.num.parse_f64(digits)).ok() ?? -1.0
@@ -221,6 +242,9 @@ priv fn hls_media(mut t: Track, lines: Vec<str>, url: str) -> u64 fails { Error 
             hls_read_map(mut s, mut t, hls_attrs(value, s.line)?, url)?
         } else if hls_tag(line, "#EXT-X-MEDIA-SEQUENCE") is .Some(value) {
             s.number = hls_number(value, s.line)?
+        } else if hls_tag(line, "#EXT-X-TARGETDURATION") is .Some(value) {
+            // Only live streams need it, so a wrong one breaks nothing.
+            s.target_ms = ((try std.num.parse_u64(value)).ok() ?? 0).saturating_mul(1000)
         } else if hls_tag(line, "#EXT-X-DISCONTINUITY").is_some() {
             s.discontinuity = true
         } else if hls_tag(line, "#EXT-X-GAP").is_some() {
@@ -231,9 +255,7 @@ priv fn hls_media(mut t: Track, lines: Vec<str>, url: str) -> u64 fails { Error 
             fail Error.Unsupported { what: "$line" }
         }
     }
-    if !s.ended { fail Error.Live }
-    if t.segments.is_empty() { fail hls_bad(0, "a playlist without segments") }
-    (total * 1000.0).to_u64()
+    s
 }
 
 /// Adds the segment at `address` and returns its length in seconds.
@@ -271,6 +293,7 @@ priv fn hls_segment(mut s: HlsState, mut t: Track, address: str, url: str) -> f6
         duration_ms: (seconds * 1000.0).to_u64()
         discontinuity: s.discontinuity
     })
+    s.numbers.push(number)
     s.discontinuity = false
     seconds
 }

@@ -13,6 +13,8 @@ pub enum Sleeper {
     Hashes
     /// Extracts archives for the window.
     Zips
+    /// Reads and changes the saved logins.
+    Logins
 }
 
 /// Who wakes whom, beside the `Mailbox`. Each flag is good for one ring, so the sleeper then puts up a new one. A
@@ -23,7 +25,7 @@ pub linear struct Bells {
 
 pub fn Bells.new() -> std.sync.Mutex<Bells> {
     let flags = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
-    for _ in 0..place_of(.Zips) + 1 { flags.push_linear(new_flag()) }
+    for _ in 0..place_of(.Logins) + 1 { flags.push_linear(new_flag()) }
     std.sync.Mutex.new(Bells { flags: move flags })
 }
 
@@ -37,6 +39,7 @@ priv fn place_of(who: Sleeper) -> u64 {
         .Pages => 3
         .Hashes => 4
         .Zips => 5
+        .Logins => 6
     }
 }
 
@@ -86,7 +89,7 @@ priv fn shift_start(shifts: Shifts, bells: std.sync.Mutex<Bells>, who: Sleeper) 
         .Joins => shifts.joins.store(false, .Release)
         .Pages => shifts.pages.store(false, .Release)
         .Hashes => shifts.hashes.store(false, .Release)
-        .Worker | .Listener | .Zips => ()
+        .Worker | .Listener | .Zips | .Logins => ()
     }
     ring(bells, who)
 }

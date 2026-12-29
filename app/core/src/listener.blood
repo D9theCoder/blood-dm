@@ -49,6 +49,8 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
         ask(mail, bells, .Refresh { id: known, what: addition(h) }, ANSWER_NS) is .Done { .. }
     }
     fn settings() -> Option<ipc.BrowserSettings> { mail.with({ mut m => m.browser() }) }
+    fn downloads() -> Vec<ipc.Entry> { if ask(mail, bells, .Downloads, ANSWER_NS) is .Downloads { list } { list } else { [] } }
+    fn control(c: ipc.Control) -> bool { ask(mail, bells, .Control { order: c }, ANSWER_NS) is .Done { .. } }
     fn sync_settings(theirs: ipc.BrowserSettings) -> Option<ipc.BrowserSettings> {
         if !(ask(mail, bells, .Browser { theirs: theirs.clone() }, ANSWER_NS) is .Done { .. }) { return .None }
         mail.with({ mut m => m.browser() })

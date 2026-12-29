@@ -11,6 +11,8 @@ pub service Power {
     fn suspend_done() -> ();
     /// Whether the PC runs on battery now. `false` when the system does not know.
     fn on_battery() -> bool;
+    /// Whether the PC appears to have network connectivity (a default route). `true` when unknown.
+    fn online() -> bool;
 }
 
 /// `open` answers 0 when Windows is out of resources. The other calls then do nothing.
@@ -23,6 +25,7 @@ pub shareable extern service Native {
     fn suspend_done(power: u64) -> () = "bdm_power_suspend_done";
     fn close(power: u64) -> () = "bdm_power_close";
     fn on_battery() -> u32 = "bdm_power_on_battery";
+    fn online() -> u32 = "bdm_power_online";
     /// For tests: what the latest `open` on this thread answered, to look inside a `Win32` layer.
     fn latest() -> u64 = "bdm_power_latest";
     /// For tests: whether the power request is set at the moment.
@@ -45,6 +48,7 @@ pub layer Win32: Power needs { Native } {
     fn suspending() -> bool { Native.suspending(power) != 0 }
     fn suspend_done() -> () { Native.suspend_done(power) }
     fn on_battery() -> bool { Native.on_battery() != 0 }
+    fn online() -> bool { Native.online() != 0 }
 }
 
 priv fn w32_open() -> u64 needs { Native } { Native.open() }
@@ -61,6 +65,7 @@ pub layer Memory: Power {
     fn suspending() -> bool { false }
     fn suspend_done() -> () {}
     fn on_battery() -> bool { false }
+    fn online() -> bool { true }
 }
 
 priv fn mem_close(move holds: std.sync.Shared<std.sync.Mutex<u64>>) {

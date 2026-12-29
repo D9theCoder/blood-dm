@@ -10,6 +10,8 @@ pub shareable extern service Native {
     fn close(file: u64, size: u64) -> u32 = "bdm_disk_close";
     fn move_file(from: [u8], to: [u8]) -> u32 = "bdm_disk_move";
     fn remove(path: [u8]) -> u32 = "bdm_disk_remove";
+    /// Answers 0 when the file is in the Recycle Bin.
+    fn recycle(path: [u8]) -> u32 = "bdm_disk_recycle";
     fn free_space(dir: [u8], mut free: u64) -> u32 = "bdm_disk_free_space";
     fn allocated(path: [u8], mut bytes: u64) -> u32 = "bdm_disk_allocated";
     fn message(code: u32, mut text: [u8]) -> u64 = "bdm_disk_message";
@@ -62,6 +64,7 @@ pub layer Live: disk.Disk needs { Native } {
         let code = Native.remove(path)
         if code != 0 { fail w32_error(code, path) }
     }
+    fn recycle(path: str) -> bool { Native.recycle(path) == 0 }
     fn free_space(dir: str) -> Option<u64> { w32_free_space(dir) }
 }
 

@@ -207,6 +207,17 @@ button:hover { background: var(--line); }
 #allow { margin-top: 10px; }
 #check { margin: 8px 16px 0; }
 #more { margin: 8px 16px 0; padding: 4px 12px; }
+#several { margin: 0 16px 8px; padding: 4px 12px; }
+
+.many-label { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; cursor: pointer; }
+.many-box { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--red); cursor: pointer; }
+.many-head { justify-content: space-between; }
+.many-filter { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); font: inherit; font-size: 13px; }
+.many-all, .many-back { padding: 5px 12px; }
+.many-all { margin-left: auto; font-size: 13px; }
+/* The button stays in sight under a long list. */
+.many-foot { position: sticky; bottom: 0; flex-wrap: wrap; justify-content: flex-end; background: var(--ground); }
+.many-foot .reason { flex-basis: 100%; }
 
 :focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
 .row :focus-visible { outline-offset: 1px; }

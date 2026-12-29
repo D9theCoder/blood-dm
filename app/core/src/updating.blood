@@ -16,6 +16,8 @@ pub struct Ended {
     /// `0` after a clean close, `2` when no window opened.
     pub status: u8 = 0
     pub update: Option<Update> = .None
+    /// True when the post-queue shutdown countdown finished and the PC should power off after clean store close.
+    pub shutdown: bool = false
 }
 
 /// Whether the update replaces the program in `dir`. The setup and `install.ps1` both use the usual folder, and the

@@ -1,5 +1,10 @@
 namespace app.core
 
+/// All seven days enabled (`mon..sun`).
+pub const ALL_DAYS: u8 = 0x7F
+pub const DAY_NAMES: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+pub const DAY_LABELS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
 /// Parses `HH:MM` (24-hour clock) into minutes since midnight (`0..1440`).
 pub fn parse_hhmm(text: str) -> Option<u64> {
     let t = text.trim()
@@ -21,30 +26,88 @@ pub fn parse_hhmm(text: str) -> Option<u64> {
     .Some(h * 60 + m)
 }
 
+/// Parses a comma-separated list of weekday names (`mon..sun`) into a 7-bit mask (bit 0 = Monday, bit 6 = Sunday).
+/// Also accepts `"all"`, `"weekdays"`, and `"weekends"`. Returns `.None` for empty or invalid input.
+pub fn parse_schedule_days(text: str) -> Option<u8> {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t.is_empty() { return .None }
+    if t == "all" { return .Some(ALL_DAYS) }
+    if t == "weekdays" { return .Some(0x1F) }
+    if t == "weekends" { return .Some(0x60) }
+    let mask: u8 = 0
+    for part in t.split(",") {
+        let name = part.trim()
+        let found = for i in 0..7u64 {
+            if name == DAY_NAMES[i] {
+                mask |= (1u8 << i.to_u8())
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return .None }
+    }
+    if mask == 0 { .None } else { .Some(mask) }
+}
+
+/// Formats a weekday bitmask into canonical comma-separated form (`mon,tue,...`).
+pub fn format_schedule_days(mask: u8) -> str {
+    let parts: Vec<str> = []
+    for i in 0..7u64 {
+        if (mask & (1u8 << i.to_u8())) != 0 { parts.push(DAY_NAMES[i].clone()) }
+    }
+    std.text.join(parts, ",")
+}
+
 /// Whether `minute` (`0..1440`) lies inside `[start, end)`. Handles overnight ranges such as `23:00` to `06:00`.
 pub fn in_schedule_window(minute: u64, start: u64, end: u64) -> bool {
     if start == end { return true }
     if start < end { minute >= start && minute < end } else { minute >= start || minute < end }
 }
 
-/// When the user wants downloads, from the settings of `SCHEDULE_ROW` and the two rows after it.
+/// Local weekday where 0 = Monday .. 6 = Sunday.
+pub fn local_weekday(now: Now) -> u8 {
+    let local_sec = now.ms / 1000 + now.zone
+    let rem = local_sec / 86_400
+    // Unix epoch (1970-01-01) was Thursday (index 3 in Mon=0..Sun=6).
+    let day = (rem + 3) % 7
+    (if day < 0 { day + 7 } else { day }).to_u8()
+}
+
+/// Whether `now` falls inside the schedule window on an enabled weekday.
+/// An overnight window (`start > end`) belongs to the day on which it starts.
+pub fn in_schedule(now: Now, start: u64, end: u64, days: u8) -> bool {
+    if days == 0 { return false }
+    let today = local_weekday(now)
+    let minute = local_minute_of_day(now)
+    if start == end { return (days & (1u8 << today)) != 0 }
+    if start < end {
+        return (days & (1u8 << today)) != 0 && minute >= start && minute < end
+    }
+    let yesterday = (today + 6) % 7
+    (minute >= start && (days & (1u8 << today)) != 0) || (minute < end && (days & (1u8 << yesterday)) != 0)
+}
+
+/// When the user wants downloads, from the settings of `SCHEDULE_ROW`, the two time rows, and `SCHED_DAYS_ROW`.
 @derive(Copy, Eq, Show)
 pub struct Hours {
     on: bool = false
     start: u64 = 60
     end: u64 = 420
+    days: u8 = ALL_DAYS
 }
 
-/// A text that is no time leaves the old one.
+/// A text that is no time or day list leaves the old one.
 pub fn Hours.take(mut h: Hours, key: str, value: str) {
     let text = value.trim()
     if key == setting_key(SCHEDULE_ROW) { h.on = !text.is_empty() && text != "off" }
     if key == setting_key(SCHED_START_ROW) { h.start = parse_hhmm(text) ?? h.start }
     if key == setting_key(SCHED_END_ROW) { h.end = parse_hhmm(text) ?? h.end }
+    if key == setting_key(SCHED_DAYS_ROW) { h.days = parse_schedule_days(text) ?? h.days }
 }
 
 /// Whether the clock on the wall is outside of these hours now.
-pub fn Hours.are_over(h: Hours) -> bool needs { std.sys.Clock } { h.on && !in_schedule_window(local_minute_of_day(clock_now()), h.start, h.end) }
+pub fn Hours.are_over(h: Hours) -> bool needs { std.sys.Clock } { h.on && !in_schedule(clock_now(), h.start, h.end, h.days) }
 
 priv fn clock_now() -> Now needs { std.sys.Clock } {
     let wall = std.sys.Clock.wall()

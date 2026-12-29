@@ -76,6 +76,17 @@ pub struct Manifest {
     pub duration_ms: u64 = 0
 }
 
+/// What the playlist of a live stream says besides its segments. It has only the newest ones, and mostly grows.
+@derive(Eq, Show)
+pub struct LiveList {
+    /// The number of each segment of the track. The server counts them, so a number tells which ones are new.
+    pub numbers: Vec<u64> = []
+    /// How often a new segment comes.
+    pub target_ms: u64 = 0
+    /// Nothing comes after these.
+    pub ended: bool = false
+}
+
 @derive(Eq, Show)
 pub enum Error {
     /// Neither an HLS playlist nor a DASH manifest.
@@ -84,7 +95,7 @@ pub enum Error {
     Malformed { line: u64, what: str }
     /// Protected by a DRM system, which blood-dm does not touch.
     Drm { system: str }
-    /// The stream is still running, so it has no end to download to.
+    /// The stream still runs. `read_hls_live` reads one that is HLS.
     Live
     Unsupported { what: str }
 }

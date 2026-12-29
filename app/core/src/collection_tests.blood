@@ -1,0 +1,66 @@
+namespace app.core
+
+const LIST_LINK: str = "https://www.youtube.com/playlist?list=PL1"
+
+priv fn list_offer(count: u64) -> film.Offer {
+    let videos: Vec<extract.Entry> = []
+    for i in 0..count { videos.push(extract.Entry { url: "https://www.youtube.com/watch?v=$i", title: if i == 2 { "" } else { "Video $i" }, duration_ms: i * 1_000_000 }) }
+    .List { url: LIST_LINK, title: "My list", videos, more: false }
+}
+
+priv fn with_tools(move m: Model) -> Model {
+    m.snapshot.tools.ffmpeg = true
+    m
+}
+
+test "the videos of a playlist go into the queue with one rule, numbered names and without those that are there" {
+    let m = with_tools(offered(LIST_LINK, list_offer(12)))
+    m.snapshot.items = [queue.Item { id: 1, name: "x", url: "https://www.youtube.com/watch?v=4", dir: "D:\\d", status: .Complete }]
+    assert offer_line(m) == ("List with 12 videos: My list", false) && add_label(m) == "Add 12 videos" && can_add(m)
+    let _ = send(mut m, .TakeVideos(false))
+    assert !can_add(m) && chosen_count(m) == 0
+    for i in [1u64, 2, 4, 99] { let _ = send(mut m, .FlipVideo(i)) }
+    let _ = send(mut m, .VideoRule(2))
+    let _ = send(mut m, .VideoRule(99))
+    let _ = send(mut m, .NumberVideos)
+    assert add_label(m) == "Add 3 videos"
+    let orders = send(mut m, .ConfirmAdd)
+    orders.retain({ o => o is .Add { .. } })
+    let plan = film.Plan { source: .Page, rule: film.Rule { height: 720 } }
+    assert orders == [
+        .Add { url: "https://www.youtube.com/watch?v=1", dir: "", name: .Some("02 - Video 1"), film: .Some(plan.clone()), sha256: "" }
+        .Add { url: "https://www.youtube.com/watch?v=2", dir: "", name: .Some("03"), film: .Some(plan.clone()), sha256: "" }
+    ]
+    assert m.dialog == .None && m.notice == "2 downloads were added. Skipped 1 already in the list."
+}
+
+test "a list waits for ffmpeg, but not when only its sound is wanted" {
+    let m = offered(LIST_LINK, list_offer(3))
+    m.snapshot.tools.ffmpeg = false
+    assert !can_add(m) && wanted_tools(m) == (false, true)
+    let _ = send(mut m, .VideoRule(4))
+    assert can_add(m) && wanted_tools(m) == (false, false)
+}
+
+test "names without numbers stay as they are, and a number is as long as the last one" {
+    assert listed_name("A", 0, 5, false) == .Some("A") && listed_name("", 0, 5, false) == .None
+    assert listed_name("A", 6, 120, true) == .Some("007 - A") && listed_name("A", 0, 1, true) == .Some("01 - A")
+    assert clock_text(59) == "0:59" && clock_text(3725) == "1:02:05"
+}
+
+test "a long playlist fits into the smallest window, and its videos scroll and flip" {
+    let b = open_bench(820.0, 480.0, queue.Snapshot {})
+    b.rig.model = with_tools(offered(LIST_LINK, list_offer(500)))
+    settle(mut b)
+    let panel = rect(b, dialog_id())
+    assert panel.y >= 0.0 && panel.bottom() <= 480.0
+    let rows = dialog_id().child("form").child("videos")
+    assert rect(b, rows).h <= LIST_ROW_H * 6.0 + 9.0 && b.scene.rect_of(rows.child("video-6")).is_none()
+    let _ = send(mut b.rig.model, .MoveVideos(10_000.0))
+    redraw(mut b)
+    assert b.scene.rect_of(rows.child("video-499")).is_some() && b.scene.rect_of(rows.child("video-0")).is_none()
+    let _ = send(mut b.rig.model, .MoveVideos(-10_000.0))
+    redraw(mut b)
+    let _ = send(mut b.rig.model, .FlipVideo(0))
+    assert chosen_count(b.rig.model) == 499
+}

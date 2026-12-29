@@ -170,3 +170,16 @@ test "random text never breaks the parser" {
         true
     }
 }
+
+test "the playlist of a live stream says which segments are new and when it ends" {
+    let t = Track { kind: .Video, id: "v0" }
+    let lines: Vec<str> = ["#EXT-X-TARGETDURATION:6", "#EXT-X-MEDIA-SEQUENCE:41", "#EXTINF:6,", "a.ts", "#EXT-X-GAP", "#EXTINF:6,", "b.ts", "#EXTINF:5,", "c.ts"]
+    assert is_hls_media(hls_text(lines)) && !is_hls_media("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n") && !is_hls_media("<MPD/>")
+    assert read_hls_live(mut t, hls_text(lines), HLS_URL)? == LiveList { numbers: [41, 43], target_ms: 6000 }
+    assert t.segments.len() == 2 && t.segments[1].duration_ms == 5000
+    lines.push("#EXT-X-ENDLIST")
+    assert read_hls_live(mut t, hls_text(lines), HLS_URL)?.ended
+    assert read_hls_live(mut t, "#EXTM3U\n#EXT-X-TARGETDURATION:x\n", HLS_URL)? == LiveList {}
+    assert t.segments.is_empty()
+    assert (try read_hls_live(mut t, "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n#EXTINF:4,\na.ts\n", HLS_URL)) is .Err(.Drm { .. })
+}

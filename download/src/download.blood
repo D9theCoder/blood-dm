@@ -64,6 +64,9 @@ pub struct Download<P> {
     /// How long all earlier holds took together.
     priv skipped_ns: u64 = 0
     priv last_error: str = ""
+    priv last_offline: bool = false
+    priv last_retry_after_ms: Option<u64> = .None
+    priv in_tick: bool = false
     priv end: Option<End> = .None
 }
 
@@ -94,6 +97,9 @@ pub fn Download.new<P: engine.Policy>(move job: Job, move policy: P, lane: u32) 
 pub fn Download.owns<P>(d: Download<P>, id: u64) -> bool { id >> REQUEST_BITS == d.lane }
 
 pub fn Download.ended<P>(d: Download<P>) -> Option<End> { d.end.clone() }
+
+/// What went wrong last, also when the download went on after it.
+pub fn Download.last_error<P>(d: Download<P>) -> str { d.last_error.clone() }
 
 pub fn Download.policy<P>(d: Download<P>) -> view P { d.policy }
 
@@ -145,7 +151,11 @@ pub fn Download.on_time<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
     needs { transport.Transport, disk.Disk } {
     if d.end.is_some() { return }
     if d.begin_due { d.begin(now_ns) }
-    if d.deadline_ns() is .Some(due) && now_ns >= due { tell(mut d, now_ns, .Tick) }
+    if d.deadline_ns() is .Some(due) && now_ns >= due {
+        d.in_tick = true
+        tell(mut d, now_ns, .Tick)
+        d.in_tick = false
+    }
 }
 
 /// `true` stops the arrival of new bytes until `false`, for a bandwidth cap. Connections stay open.
@@ -238,13 +248,25 @@ priv fn carry_out<P: engine.Policy>(mut d: Download<P>, commands: Vec<engine.Com
         match cmd {
             .Start { worker, span, open_ended } => start(mut d, worker.to_u64(), span, open_ended)
             .Shrink { worker, end } | .Extend { worker, end } => { d.slots[worker].end = end }
-            .Cancel { worker } => drop_request(mut d, worker.to_u64())
+            .Cancel { worker } => {
+                if d.in_tick {
+                    d.last_error = "the server stopped answering"
+                    d.last_offline = false
+                    d.last_retry_after_ms = .None
+                }
+                drop_request(mut d, worker.to_u64())
+            }
             .Restart => restart(mut d)
             .Refresh => refresh(mut d)
             .Complete => complete(mut d)
             .Abort { cause } => {
                 let reason = if d.last_error.is_empty() { "$cause" } else { d.last_error.clone() }
-                stop(mut d, .Failed { reason })
+                if engine.is_temporary_failure(cause) {
+                    let retry_after_ms = if cause is .Busy { retry_after_ms } { retry_after_ms } else { d.last_retry_after_ms }
+                    stop(mut d, .Retry { reason, retry_after_ms, offline: d.last_offline })
+                } else {
+                    stop(mut d, .Failed { reason })
+                }
             }
         }
     }
@@ -333,6 +355,8 @@ priv fn on_head<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, head:
     }
     if !empty && engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
         d.last_error = "the server answered HTTP ${head.status}"
+        d.last_offline = false
+        d.last_retry_after_ms = retry_ms
         // A server that is only broken for a moment can still send parts later.
         if d.plain && !d.pinned && head.status >= 500 { d.plain = false }
         // With more requests on the way, fewer connections are enough, and those are faster.
@@ -548,6 +572,8 @@ priv fn on_done<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64)
         d.size = .Some(d.slots[i].pos)
     } else if d.slots[i].pos < d.slots[i].end {
         d.last_error = "the server closed the connection too early"
+        d.last_offline = false
+        d.last_retry_after_ms = .None
         tell(mut d, now_ns, .Failed { worker, cause: .Reset })
         return
     }
@@ -558,6 +584,8 @@ priv fn on_lost<P: engine.Policy>(mut d: Download<P>, i: u64, now_ns: u64, error
     needs { transport.Transport, disk.Disk } {
     d.slots[i].request = 0
     d.last_error = if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() }
+    d.last_offline = error.kind == .Resolve || error.kind == .Connect
+    d.last_retry_after_ms = .None
     match error.kind {
         // Another try cannot repair a bad address or a certificate that fails its check.
         .BadUrl | .Tls => {

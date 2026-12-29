@@ -279,7 +279,7 @@ priv fn after_download(mut i: Installer, now_ns: u64) needs { transport.Transpor
         }
         .DiskFull => give_up(mut i, "the disk is full")
         .NeedsRefresh => give_up(mut i, "the server refuses the download of ${tool_name(i.tools[i.at])}")
-        .Failed { reason } => give_up(mut i, reason)
+        .Retry { reason, .. } | .Failed { reason } => give_up(mut i, reason)
         .Paused => give_up(mut i, "stopped")
     }
 }

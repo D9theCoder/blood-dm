@@ -19,6 +19,8 @@ pub enum Choice {
     Start
     /// The download waits in the list until the user starts it.
     Later
+    /// Resumes an existing non-complete download with this handoff's fresh URL and headers.
+    ResumeExisting(i64)
     Cancel
 }
 
@@ -89,6 +91,10 @@ priv fn intercept_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
             }
         }
         copy_row(m, p, mut v, "address", what.url, DIALOG_IN, 1, p.quiet)
+        let dup = if what.here { Option<queue.Item>.None } else { duplicate_item(m, what.url) }
+        if dup is .Some(existing) {
+            words(mut v, "dup-note", "This link is already in your list (${status_text(existing.status)}).", DIALOG_IN, font(p, WORDS, 13.0), p.wait)
+        }
         if what.here { words(mut v, "here", "Your browser has loaded this file. blood-dm only moves it.", DIALOG_IN, font(p, WORDS, 14.0), p.text) }
         label(p, mut v, "name-label", "File name")
         let spec = field_spec(p, mut v, .Fill, m.hand.name, false)
@@ -100,9 +106,21 @@ priv fn intercept_form(m: Model, p: Palette, mut v: ui.View<Msg>) {
         if !m.arrivals.is_empty() { line(mut v, "waiting", "${m.arrivals.len()} more waiting", DIALOG_IN, font(p, WORDS, 13.0), p.quiet) }
     }
     v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
-        button(p, mut v, "cancel", if what.here { "Leave in Browser" } else { "Cancel" }, .Plain, true, .Decide(.Cancel))
-        // Nothing of a complete file is left for later.
-        if !what.here { button(p, mut v, "later", "Download Later", .Plain, true, .Decide(.Later)) }
-        button(p, mut v, "confirm", if what.here { "Move File" } else { "Start Download" }, .Primary, true, .Decide(.Start))
+        let dup = if what.here { Option<queue.Item>.None } else { duplicate_item(m, what.url) }
+        if dup is .Some(existing) {
+            button(p, mut v, "show-existing", "Show existing", .Plain, true, .ShowExisting(existing.id))
+            if existing.status == .Complete {
+                button(p, mut v, "open-existing", "Open file", .Primary, true, .OpenExisting(existing.id))
+            } else if item_actions(existing).resume {
+                button(p, mut v, "resume-existing", "Resume", .Primary, true, .ResumeExisting(existing.id))
+            }
+            button(p, mut v, "cancel", "Cancel", .Plain, true, .Decide(.Cancel))
+            button(p, mut v, "confirm", "Download again", .Plain, true, .Decide(.Start))
+        } else {
+            button(p, mut v, "cancel", if what.here { "Leave in Browser" } else { "Cancel" }, .Plain, true, .Decide(.Cancel))
+            // Nothing of a complete file is left for later.
+            if !what.here { button(p, mut v, "later", "Download Later", .Plain, true, .Decide(.Later)) }
+            button(p, mut v, "confirm", if what.here { "Move File" } else { "Start Download" }, .Primary, true, .Decide(.Start))
+        }
     }
 }

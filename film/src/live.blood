@@ -1,0 +1,288 @@
+namespace film
+
+/// A track without a new segment for this long, or for ten segments, has ended. Some servers never say so.
+priv const QUIET_NS: u64 = 120_000_000_000
+/// So many playlists in a row may be missing.
+priv const MOST_BAD_LISTS: u32 = 3
+priv const NEWS_MIN_NS: u64 = 500_000_000
+priv const NEWS_MAX_NS: u64 = 15_000_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// A live stream that is being recorded.
+@derive(Eq, Show, std.Json)
+pub struct Recording {
+    /// The stream or the user has ended it, so what is there only has to become one file.
+    pub done: bool = false
+    pub tracks: Vec<Recorded> = []
+}
+
+/// What the end needs to know of a track, when the stream itself is gone.
+@derive(Eq, Show, std.Json)
+pub struct Recorded {
+    pub is_audio: bool = false
+    pub codecs: str = ""
+    pub language: str = ""
+    pub name: str = ""
+    pub is_default: bool = false
+    /// The number of the first segment that is missing.
+    pub next: Option<u64> = .None
+}
+
+/// Asks for the newest playlist of one chosen track again and again.
+priv struct News {
+    /// Place in `Film.tracks`.
+    priv track: u64
+    priv fetch: Fetch
+    priv url: str = ""
+    priv headers: Vec<engine.Header> = []
+    /// The numbers of the segments that went into the stream in this run.
+    priv taken: Vec<u64> = []
+    priv next: Option<u64> = .None
+    /// When something new came last.
+    priv news_ns: u64 = 0
+    priv target_ns: u64 = 0
+    priv bad: u32 = 0
+    priv ended: bool = false
+}
+
+/// The film is a live stream that is being recorded, or was one.
+pub fn Film.is_live(f: Film) -> bool { f.live }
+
+/// New parts of the live stream still come in, until it ends or somebody ends it.
+pub fn Film.is_recording(f: Film) -> bool {
+    if !f.live || f.look || f.end.is_some() || f.stage != .Fetching { return false }
+    if f.job.plan.live is .Some(rec) { !rec.done } else { false }
+}
+
+/// Whether the plan has parts of a recording.
+pub fn Plan.has_recording(p: Plan) -> bool { p.live.is_some() && !p.parts.is_empty() }
+
+/// The user wants no more of a live stream. What is there becomes the film.
+pub fn Film.end_live(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    if !f.live || f.end.is_some() || f.stage == .Joining { return }
+    let rec = f.job.plan.live.clone() ?? Recording {}
+    rec.done = true
+    f.job.plan.live = .Some(rec)
+    for n in mut f.news { end_news(mut n) }
+    if f.stage == .Fetching && !f.s.is_empty() {
+        f.s[0].close(now_ns, true)
+        after_stream(mut f, now_ns)
+        return
+    }
+    if f.stage == .Asking { Helper.stop(f.job.id) }
+    finish_recording(mut f, now_ns)
+}
+
+priv fn end_news(mut n: News) needs { transport.Transport } {
+    fetch_stop(mut n.fetch)
+    n.ended = true
+}
+
+/// The text of a playlist of one live track, as if a list of tracks had named it.
+priv fn live_manifest(url: str) -> media.Manifest {
+    media.Manifest { tracks: [media.Track { kind: .Video, id: "v0", playlist: .Some(url.clone()) }] }
+}
+
+/// Takes the first playlist of a chosen track.
+priv fn first_news(mut f: Film, now_ns: u64, track: u64, text: str, url: str) fails { media.Error } {
+    let list = media.read_hls_live(mut f.tracks[track], text, url)?
+    let known: Option<u64> = .None
+    if f.job.plan.live is .Some(rec) && track < rec.tracks.len() { known = rec.tracks[track].next }
+    let address = f.tracks[track].playlist.clone() ?? url
+    let n = News { track, url: address.clone(), headers: engine.redirect_headers(f.headers, f.job.url, address), next: known, news_ns: now_ns, fetch: Fetch { url: address, headers: [] } }
+    // Nothing on the way until the stream begins.
+    n.fetch.time_ns = std.u64.MAX
+    n.taken = list.numbers.clone()
+    n.target_ns = list.target_ms.saturating_mul(NS_PER_MS)
+    n.ended = list.ended
+    f.news.push(n)
+}
+
+priv fn start_live(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    if needs_ffmpeg(f) && !Helper.has_ffmpeg() {
+        stop(mut f, .Failed { reason: "${kit.tool_file(.Ffmpeg)} is needed to join picture and sound and was not found" })
+        return
+    }
+    // A track without a list of its own never changes. Live subtitles are one tiny file for each segment and never fit.
+    let fresh: Vec<media.Track> = f.tracks.clone()
+    let start: u64 = 0
+    for n in f.news { if n.next.is_none() && !n.taken.is_empty() { start = std.num.max(start, n.taken[0]) } }
+    // Picture and sound have to begin together, when the server counts both in the same way.
+    for n in f.news { if n.taken.is_empty() || n.taken[n.taken.len() - 1] < start { start = 0 } }
+    if f.job.plan.live.is_none() {
+        let rec = Recording {}
+        for t in f.tracks { rec.tracks.push(Recorded { is_audio: t.kind == .Audio, codecs: t.codecs.clone(), language: t.language.clone(), name: t.name.clone(), is_default: t.is_default }) }
+        f.job.plan.live = .Some(rec)
+        f.job.plan.parts.clear()
+        f.job.plan.part_counts.clear()
+    }
+    for t in mut f.tracks {
+        t.segments.clear()
+        t.inits.clear()
+    }
+    f.stage = .Fetching
+    f.s.clear()
+    f.s.push(live_stream(f))
+    f.s[0].begin(now_ns)
+    for i in 0..f.news.len() {
+        let numbers = std.mem.replace(mut f.news[i].taken, [])
+        if f.news[i].next.is_none() && start > 0 { f.news[i].next = .Some(start) }
+        if f.tracks[f.news[i].track].kind == .Subtitle { f.news[i].ended = true } else {
+            take_news(mut f, i, now_ns, fresh[f.news[i].track], numbers)
+        }
+        plan_news(mut f.news[i], now_ns, true)
+    }
+    f.job.plan.part_counts = f.s[0].part_counts()
+    if f.news.all({ n => n.ended }) { f.s[0].close(now_ns, false) }
+    after_stream(mut f, now_ns)
+}
+
+priv fn live_stream(f: Film) -> stream.Stream {
+    stream.Stream.new(stream.Job {
+        id: f.job.id
+        url: f.job.url.clone()
+        headers: f.headers.clone()
+        dir: f.job.dir.clone()
+        name: f.job.name.clone()
+        tracks: f.tracks.clone()
+        resume: f.job.plan.parts.clone()
+        live: true
+        kept: f.job.plan.part_counts.clone()
+    }, f.workers, f.lane)
+}
+
+/// Gives the stream what it does not have yet. Returns whether there was something.
+priv fn take_news(mut f: Film, i: u64, now_ns: u64, list: media.Track, numbers: Vec<u64>) -> bool needs { transport.Transport } {
+    if numbers.is_empty() { return false }
+    let last = numbers[numbers.len() - 1]
+    let from = f.news[i].next ?? numbers[0]
+    // The server has begun to count again.
+    let restarted = last.saturating_add(1) < from
+    if restarted { from = numbers[0] }
+    let some = media.Track { kind: list.kind, id: list.id.clone(), inits: list.inits.clone() }
+    for k in 0..numbers.len() {
+        if numbers[k] < from { continue }
+        let segment = list.segments[k].clone()
+        if restarted && some.segments.is_empty() { segment.discontinuity = true }
+        some.segments.push(segment)
+        f.news[i].taken.push(numbers[k])
+    }
+    if some.segments.is_empty() { return false }
+    f.news[i].next = .Some(last + 1)
+    f.news[i].news_ns = now_ns
+    f.s[0].append(now_ns, f.news[i].track, some)
+    true
+}
+
+/// When the playlist is worth another look.
+priv fn plan_news(mut n: News, now_ns: u64, fresh: bool) {
+    if n.ended { return }
+    let target = if n.target_ns == 0 { NEWS_MAX_NS / 3 } else { n.target_ns }
+    if now_ns.saturating_sub(n.news_ns) > std.num.max(QUIET_NS, target.saturating_mul(10)) {
+        n.ended = true
+        return
+    }
+    let wait = std.num.clamp(if fresh { target } else { target / 2 }, NEWS_MIN_NS, NEWS_MAX_NS)
+    n.fetch = Fetch { url: n.url.clone(), headers: n.headers.clone(), time_ns: now_ns + wait }
+}
+
+priv fn news_deadline_ns(f: Film) -> Option<u64> {
+    let due: Option<u64> = .None
+    for n in f.news {
+        if n.ended { continue }
+        let .Some(at) = fetch_deadline_ns(n.fetch) else { continue }
+        due = .Some(std.num.min(due ?? at, at))
+    }
+    due
+}
+
+priv fn news_on_time(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    for i in 0..f.news.len() {
+        if f.news[i].ended { continue }
+        let id = next_id(f)
+        if fetch_on_time(mut f.news[i].fetch, now_ns, id) { f.fetches += 1 }
+    }
+    after_news(mut f, now_ns)
+}
+
+/// Playlists may have come.
+priv fn after_news(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    if f.news.is_empty() || f.s.is_empty() || f.s[0].ended().is_some() { return }
+    for i in 0..f.news.len() {
+        let end = std.mem.replace(mut f.news[i].fetch.end, .None)
+        let .Some(got) = move end else { continue }
+        if f.news[i].ended { continue }
+        let read = false
+        match move got {
+            .Text { url, text } => {
+                let track = f.tracks[f.news[i].track].clone()
+                if (try media.read_hls_live(mut track, text, url)) is .Ok(list) {
+                    read = true
+                    f.news[i].bad = 0
+                    if list.target_ms > 0 { f.news[i].target_ns = list.target_ms.saturating_mul(NS_PER_MS) }
+                    let fresh = take_news(mut f, i, now_ns, track, list.numbers)
+                    if list.ended { f.news[i].ended = true }
+                    plan_news(mut f.news[i], now_ns, fresh)
+                }
+            }
+            .Refused => if new_addresses(mut f, now_ns) {
+                for n in mut f.news { end_news(mut n) }
+                f.news.clear()
+                return
+            }
+            .Retry { reason, retry_after_ms, offline } => {
+                stop(mut f, .Retry { reason, retry_after_ms, offline })
+                return
+            }
+            _ => ()
+        }
+        if !read {
+            f.news[i].bad += 1
+            if f.news[i].bad >= MOST_BAD_LISTS { f.news[i].ended = true }
+            plan_news(mut f.news[i], now_ns, true)
+        }
+    }
+    f.job.plan.part_counts = f.s[0].part_counts()
+    if f.news.all({ n => n.ended }) { f.s[0].close(now_ns, false) }
+}
+
+/// Makes the film of what earlier runs have, without the server.
+priv fn finish_recording(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    let rec = f.job.plan.live.clone() ?? Recording {}
+    if !f.job.plan.has_recording() {
+        stop(mut f, .Failed { reason: "nothing of this live stream was recorded" })
+        return
+    }
+    rec.done = true
+    // The files have the name of the film in theirs.
+    if f.job.name.is_empty() { f.job.name = name_for(f, f.job.url) }
+    fetch_stop(mut f.first)
+    for l in mut f.lists { fetch_stop(mut l.fetch) }
+    f.lists.clear()
+    for n in mut f.news { end_news(mut n) }
+    f.news.clear()
+    f.asks_again = false
+    f.tracks = [media.Track {
+        kind: if t.is_audio { .Audio } else { .Video }, id: "", codecs: t.codecs.clone(), language: t.language.clone(), name: t.name.clone(), is_default: t.is_default
+    } for t in rec.tracks]
+    f.job.plan.live = .Some(rec)
+    f.stage = .Fetching
+    f.s.clear()
+    f.s.push(live_stream(f))
+    f.s[0].begin(now_ns)
+    f.s[0].close(now_ns, true)
+    after_stream(mut f, now_ns)
+}
+
+/// Writes down which segments the files have.
+priv fn note_recording(mut f: Film) {
+    if f.s.is_empty() || f.news.is_empty() { return }
+    f.job.plan.part_counts = f.s[0].part_counts()
+    let rec = f.job.plan.live.clone() ?? return
+    for n in f.news {
+        if n.track >= rec.tracks.len() { continue }
+        let done = f.s[0].done_segments(n.track)
+        rec.tracks[n.track].next = if done < n.taken.len() { .Some(n.taken[done]) } else { n.next }
+    }
+    f.job.plan.live = .Some(rec)
+}

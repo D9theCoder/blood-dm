@@ -1,0 +1,55 @@
+namespace system
+
+/// A name and a password for one place, such as `https://host`. Nobody may print or store the secret.
+@derive(Eq, Show)
+pub struct Login {
+    pub place: str
+    pub user: str
+    pub secret: str
+}
+
+/// Where the system keeps passwords. A call can wait for the user, who may have to open the keyring first, so it
+/// belongs in a task of its own.
+pub shareable service Logins {
+    /// `.None` when there is no keyring, or when the user does not open it.
+    fn all() -> Option<Vec<Login>>;
+    /// Replaces the login of the same place. `false` when it is not saved.
+    fn save(login: Login) -> bool;
+    /// A place without a login counts as forgotten.
+    fn forget(place: str) -> bool;
+    /// From another task: ends a call that waits for the user, and every call after it.
+    fn stop() -> ();
+}
+
+/// `Logins` for tests. `open`: whether the user opens the keyring.
+pub layer Logins.Memory(move kept: std.sync.Shared<std.sync.Mutex<Vec<Login>>>, open: bool): Logins {
+    fn all() -> Option<Vec<Login>> { if open { .Some(kept.with_mutex({ mut k => k.clone() })) } else { .None } }
+    fn save(login: Login) -> bool {
+        if !open { return false }
+        kept.with_mutex() { mut k =>
+            k.retain({ l => l.place != login.place })
+            k.push(login.clone())
+        }
+        true
+    }
+    fn forget(place: str) -> bool {
+        if open { kept.with_mutex({ mut k => k.retain({ l => l.place != place }) }) }
+        open
+    }
+    fn stop() -> () {}
+}
+
+/// Reads what the C code of `Logins` writes: place, name and password, each with a NUL behind it.
+pub fn read_logins(data: [u8]) -> Vec<Login> {
+    let texts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..data.len {
+        if data[i] == 0 {
+            texts.push(std.text.from_utf8_lossy(data[from..i]))
+            from = i + 1
+        }
+    }
+    let out: Vec<Login> = []
+    for i in 0..texts.len() / 3 { out.push(Login { place: texts[i * 3].clone(), user: texts[i * 3 + 1].clone(), secret: texts[i * 3 + 2].clone() }) }
+    out
+}

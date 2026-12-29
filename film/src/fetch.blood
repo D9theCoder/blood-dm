@@ -20,6 +20,7 @@ priv enum Fetched {
     Other { url: str, head: transport.Head }
     /// The server wants another login or a fresh address.
     Refused
+    Retry { reason: str, retry_after_ms: Option<u64>, offline: bool }
     Failed { reason: str }
 }
 
@@ -43,6 +44,8 @@ priv struct Fetch {
     sure: bool = false
     /// The body is a web page.
     html: bool = false
+    offline: bool = false
+    retry_after_ms: Option<u64> = .None
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     end: Option<Fetched> = .None
 }
@@ -57,6 +60,8 @@ priv fn fetch_on_time(mut f: Fetch, now_ns: u64, id: u64) -> bool needs { transp
     if f.end.is_some() { return false }
     if f.request != 0 {
         if now_ns.saturating_sub(f.time_ns) < STALL_NS { return false }
+        f.offline = false
+        f.retry_after_ms = .None
         fetch_again(mut f, now_ns, "the server sent nothing for ${STALL_NS / 1_000_000_000} s")
         return false
     }
@@ -86,7 +91,11 @@ priv fn fetch_on_event(mut f: Fetch, now_ns: u64, ev: transport.Event, data: [u8
             let reason = if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() }
             match error.kind {
                 .BadUrl | .Tls => f.end = .Some(.Failed { reason })
-                _ => fetch_again(mut f, now_ns, reason)
+                _ => {
+                    f.offline = error.kind == .Resolve || error.kind == .Connect
+                    f.retry_after_ms = .None
+                    fetch_again(mut f, now_ns, reason)
+                }
             }
         }
     }
@@ -108,7 +117,7 @@ priv fn fetch_again(mut f: Fetch, now_ns: u64, reason: str) needs { transport.Tr
     fetch_stop(mut f)
     f.tries += 1
     if f.tries >= MAX_TRIES {
-        f.end = .Some(.Failed { reason: reason.clone() })
+        f.end = .Some(.Retry { reason: reason.clone(), retry_after_ms: f.retry_after_ms, offline: f.offline })
         return
     }
     f.time_ns = now_ns + (250_000_000u64 << f.tries.to_u64())
@@ -138,7 +147,11 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
         fetch_send(mut f, now_ns, next)
         return true
     }
-    if engine.failure_for_status(head.status, .None) is .Some(cause) {
+    let retry_ms: Option<u64> = .None
+    if header(head, "retry-after") is .Some(value) {
+        retry_ms = engine.parse_retry_after_ms(value, engine.parse_http_date(header(head, "date") ?? "") ?? 0)
+    }
+    if engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
         let reason = "the server answered HTTP ${head.status}"
         match cause {
             .Expired => {
@@ -154,7 +167,11 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
                 fetch_stop(mut f)
                 f.end = .Some(.Failed { reason })
             }
-            _ => fetch_again(mut f, now_ns, reason)
+            _ => {
+                f.offline = false
+                f.retry_after_ms = retry_ms
+                fetch_again(mut f, now_ns, reason)
+            }
         }
         return false
     }

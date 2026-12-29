@@ -1,0 +1,214 @@
+namespace app.core
+
+priv fn mixed() -> queue.Snapshot {
+    let s = list([(1, .Active), (2, .Complete), (3, .Paused), (4, .Failed)])
+    for (i, name, size) in [(0u64, "delta.iso", 40u64), (1, "Alpha.zip", 900), (2, "charlie.mp4", 7), (3, "bravo.pdf", 900)] {
+        s.items[i].name = name.clone()
+        s.items[i].size = .Some(size)
+    }
+    s
+}
+
+priv fn mixed_model() -> Model {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(mixed()))
+    m
+}
+
+test "the list has the order that the user chose, and keeps it" {
+    let m = mixed_model()
+    assert shown_ids(m) == [1, 2, 3, 4]
+    for (how, wanted) in [(Sort.Newest, [4i64, 3, 2, 1]), (.Name, [2, 4, 3, 1]), (.Size, [4, 2, 1, 3]), (.Oldest, [1, 2, 3, 4])] {
+        assert send(mut m, .SortBy(how)) == [.Setting { key: "list.sort", value: how.key() }]
+        assert shown_ids(m) == wanted
+        let _ = send(mut m, .Arrived(mixed()))
+        assert shown_ids(m) == wanted
+    }
+    assert send(mut m, .SortBy(.Oldest)).is_empty()
+}
+
+test "an order that nobody knows counts as the usual one, and an import refuses it" {
+    let m = mixed_model()
+    m.saved[SORT_ROW] = "sideways"
+    assert sort_of(m) == .Oldest
+    m.saved[SORT_ROW] = "name"
+    assert !takes_value(mut m, SORT_ROW, "sideways") && m.drafts[SORT_ROW] == "name"
+    assert takes_value(mut m, SORT_ROW, "size")
+}
+
+test "ctrl adds and takes out rows, and shift takes all between" {
+    let m = mixed_model()
+    let _ = send(mut m, .Select { row: 0, view_h: 600.0 })
+    let _ = send(mut m, .PickRow { row: 2, how: .Toggle })
+    assert chosen_ids(m) == [1, 3] && is_many(m) && m.panel
+    let _ = send(mut m, .PickRow { row: 0, how: .Toggle })
+    assert chosen_ids(m) == [3] && !is_many(m) && m.selected == .Some(3)
+    let _ = send(mut m, .PickRow { row: 2, how: .Toggle })
+    assert chosen_ids(m).is_empty() && m.selected.is_none()
+
+    let _ = send(mut m, .Select { row: 1, view_h: 600.0 })
+    let _ = send(mut m, .PickRow { row: 3, how: .Range })
+    assert chosen_ids(m) == [2, 3, 4]
+    let _ = send(mut m, .PickRow { row: 0, how: .Range })
+    assert chosen_ids(m) == [1, 2]
+    let _ = send(mut m, .Select { row: 1, view_h: 600.0 })
+    let _ = send(mut m, .Extend { down: true, view_h: 600.0 })
+    let _ = send(mut m, .Extend { down: true, view_h: 600.0 })
+    assert chosen_ids(m) == [2, 3, 4]
+    let _ = send(mut m, .Extend { down: false, view_h: 600.0 })
+    assert chosen_ids(m) == [2, 3]
+    let _ = send(mut m, .PickAll)
+    assert chosen_ids(m) == [1, 2, 3, 4]
+    let _ = send(mut m, .ClosePanel)
+    assert !is_many(m)
+}
+
+test "what the user cannot see is not selected any more" {
+    let m = mixed_model()
+    let _ = send(mut m, .PickAll)
+    let _ = send(mut m, .Show(.Completed))
+    assert chosen_ids(m) == [2] && !is_many(m)
+    let m = mixed_model()
+    let _ = send(mut m, .PickAll)
+    let _ = send(mut m, .AskRemove)
+    assert m.dialog == .RemoveMany
+    let _ = send(mut m, .Arrived(list([(1, .Active)])))
+    assert chosen_ids(m) == [1] && m.dialog == .None
+}
+
+test "an order for many goes to each one that can do it" {
+    let m = mixed_model()
+    let _ = send(mut m, .PickAll)
+    assert send(mut m, .Bulk(.Pause)) == [.Pause { id: 1 }]
+    let _ = send(mut m, .PickAll)
+    assert send(mut m, .Bulk(.Resume)) == [.Resume { id: 3 }, .Resume { id: 4 }]
+    let _ = send(mut m, .Bulk(.CopyFile))
+    assert m.asks == [.CopyFiles { paths: [std.path.join(m.snapshot.items[1].dir, "Alpha.zip")] }]
+    m.asks = []
+    let _ = send(mut m, .Bulk(.CopyLink))
+    assert m.asks.len() == 1 && m.asks[0] is .WriteClipboard { text } && std.text.lines(text).len() == 4
+}
+
+test "many are removed after one question, and the rest of one that is not complete goes in every case" {
+    for whole in [false, true] {
+        let m = mixed_model()
+        let _ = send(mut m, .PickAll)
+        assert send(mut m, .AskRemove).is_empty() && m.dialog == .RemoveMany
+        assert send(mut m, .Remove { delete_file: whole }) == [
+            .Remove { id: 1, delete_file: true }, .Remove { id: 2, delete_file: whole }
+            .Remove { id: 3, delete_file: true }, .Remove { id: 4, delete_file: true }
+        ]
+        assert m.dialog == .None && send(mut m, .Remove { delete_file: true }).is_empty()
+    }
+}
+
+test "the menu has only what the download can do" {
+    let m = mixed_model()
+    for (row, wanted) in [
+        (0u64, "Pause,Copy link,Remove")
+        (1, "Open file,Open folder,Extract here,${here("Copy file", "Copy file path")},Copy link,Download again,Remove")
+        (2, "Resume,Copy link,Remove")
+    ] {
+        let _ = send(mut m, .RowMenu { row, x: 100.0, y: 200.0 })
+        let labels: Vec<str> = [item.label.clone() for item in menu_items(m)]
+        assert std.text.join(labels, ",") == wanted
+        assert m.selected == .Some(row.to_i64() + 1) && !m.panel
+    }
+    // Only a recording can be ended, whether it runs or waits.
+    let live = mixed_model()
+    for i in [0u64, 2] {
+        live.snapshot.items[i].live = true
+        let _ = send(mut live, .RowMenu { row: i, x: 100.0, y: 200.0 })
+        let stop = menu_items(live).find_index({ item => item.label == "Stop recording" }) ?? 99
+        assert send(mut live, .TakeMenu(stop)) == [.Finish { id: i.to_i64() + 1 }]
+    }
+    let _ = send(mut m, .RowMenu { row: 1, x: 100.0, y: 200.0 })
+    let at = menu_items(m).find_index({ item => item.label == "Download again" }) ?? 0
+    assert send(mut m, .TakeMenu(at)) == [.Again { id: 2 }] && m.menu.is_none()
+
+    // The right button on one of many keeps them all, and on another row takes only that one.
+    let _ = send(mut m, .Select { row: 0, view_h: 600.0 })
+    let _ = send(mut m, .PickRow { row: 2, how: .Range })
+    let _ = send(mut m, .RowMenu { row: 1, x: 0.0, y: 0.0 })
+    assert !menu_items(m).any({ item => item.label == "Stop recordings" })
+    assert chosen_ids(m) == [1, 2, 3] && menu_items(m).any({ item => item.label == "Remove 3 downloads" })
+    let _ = send(mut m, .RowMenu { row: 3, x: 0.0, y: 0.0 })
+    assert chosen_ids(m) == [4]
+}
+
+test "the taskbar shows all running downloads together" {
+    assert taskbar_progress(queue.Snapshot {}) == .None
+    let s = list([(1, .Active), (2, .Active), (3, .Paused)])
+    for i in 0u64..3 {
+        s.items[i].size = .Some(1000)
+        s.items[i].done = i * 500
+    }
+    assert taskbar_progress(s) == .Part { permille: 250 }
+    s.items[0].size = .None
+    assert taskbar_progress(s) == .Unknown
+    s.items[0].status = .Paused
+    s.items[1].status = .Complete
+    assert taskbar_progress(s) == .None
+}
+
+const CTRL_LEFT: u32 = 1
+
+/// A press as the window gives it: the button and the keys are in `bits`.
+priv fn press_with(mut b: Bench, bits: u32, x: f32, y: f32) {
+    input(mut b, .Move { x, y })
+    for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent { kind, mods: bits, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1 }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut b.scene, mut b.rig, paint, { mut r, move msg, move cmds =>
+            on(mut r.model, move msg, mut r.orders)
+            cmds
+        })
+        redraw(mut b)
+    }
+}
+
+test "the mouse and the keys work with rows and menus in the window" {
+    for (w, h) in [(820.0f32, 480.0f32), (1100.0, 680.0)] {
+        let b = open_bench(w, h, mixed())
+        let r = rect(b, list_id())
+        click_row(mut b, 0)
+        press_with(mut b, CTRL_LEFT, r.x + 60.0, r.y + 1.5 * ROW_H)
+        assert chosen_ids(b.rig.model) == [1, 2]
+        settle(mut b)
+        let bar = main_id().child("panel").child("bulk")
+        assert crowded(b, bar, ["text", "pause", "links", "remove", "close"], 0.0, w) == ""
+        input(mut b, .Key { key: .Char { ch: KEY_A }, mods: ui.Mods { cmd: true } })
+        assert chosen_ids(b.rig.model) == [1, 2, 3, 4]
+        // The buttons slide to their new places.
+        for i in 1..=20 { input(mut b, .Tick { now_ns: 2_000_000_000 + i * 50_000_000 }) }
+        assert crowded(b, bar, ["text", "pause", "resume", "links", "remove", "close"], 0.0, w) == ""
+        input(mut b, .Key { key: .Escape })
+        assert !is_many(b.rig.model)
+
+        // In the corner the menu still is wholly in the window.
+        press_with(mut b, 1u32 << ui.engine.BUTTON_SHIFT, w - 90.0, r.y + 1.5 * ROW_H)
+        assert b.rig.model.menu is .Some(_)
+        let menu = ui.key("root").child("menu").child("box")
+        let place = rect(b, menu)
+        assert place.x >= 0.0 && place.right() <= w && place.y >= 0.0 && place.bottom() <= h
+        input(mut b, .Key { key: .Down })
+        assert b.rig.model.menu is .Some(open) && open.at == .Some(0)
+        input(mut b, .Key { key: .Enter })
+        assert b.rig.model.menu.is_none() && b.rig.model.asks.any({ ask => ask is .OpenFile { .. } })
+
+        // A click beside the menu only closes it.
+        b.rig.model.asks = []
+        click(mut b, main_id().child("tabs").child("tools").child("sort").child("press"))
+        assert b.rig.model.menu is .Some(open) && open.of == .Sorts
+        let place = rect(b, menu)
+        assert place.right() <= w && place.bottom() <= h
+        input(mut b, .Key { key: .Escape })
+        assert b.rig.model.menu.is_none()
+        click(mut b, main_id().child("tabs").child("tools").child("sort").child("press"))
+        press(mut b, r.x + 40.0, r.y + 2.5 * ROW_H)
+        assert b.rig.model.menu == .None
+        assert b.rig.model.selected == .Some(2)
+        click(mut b, main_id().child("tabs").child("tools").child("sort").child("press"))
+        click(mut b, menu.child("item-1").child("press"))
+        assert b.rig.model.menu.is_none() && sort_of(b.rig.model) == .Newest && shown_ids(b.rig.model) == [4, 3, 2, 1]
+    }
+}

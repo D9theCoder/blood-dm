@@ -1,6 +1,6 @@
 namespace store
 
-priv const ST_SCHEMA_VERSION: i64 = 3
+priv const ST_SCHEMA_VERSION: i64 = 4
 /// What a host showed may have changed after this long, and nobody needs an older list of hosts.
 priv const ST_HOST_MS: i64 = 7 * 24 * 3_600_000
 
@@ -23,7 +23,10 @@ CREATE TABLE downloads(
   finished_ms INTEGER NOT NULL,
   film TEXT NOT NULL DEFAULT '',
   sha256 TEXT NOT NULL DEFAULT '',
-  checked TEXT NOT NULL DEFAULT ''
+  checked TEXT NOT NULL DEFAULT '',
+  retry_at_ms INTEGER NOT NULL DEFAULT 0,
+  retries INTEGER NOT NULL DEFAULT 0,
+  retry_offline INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE ranges(
   download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
@@ -35,7 +38,7 @@ CREATE TABLE settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE session(id INTEGER PRIMARY KEY, running INTEGER NOT NULL);
 CREATE TABLE hosts(host TEXT PRIMARY KEY NOT NULL, workers INTEGER NOT NULL, refused INTEGER NOT NULL, seen_ms INTEGER NOT NULL);
 INSERT INTO session(id, running) VALUES(1, 0);
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 """
 
 priv const ST_FROM_1: str = """
@@ -46,10 +49,16 @@ ALTER TABLE downloads ADD COLUMN checked TEXT NOT NULL DEFAULT '';
 
 priv const ST_FROM_2: str = """
 CREATE TABLE hosts(host TEXT PRIMARY KEY NOT NULL, workers INTEGER NOT NULL, refused INTEGER NOT NULL, seen_ms INTEGER NOT NULL);
-PRAGMA user_version = 3;
 """
 
-priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked FROM downloads"
+priv const ST_FROM_3: str = """
+ALTER TABLE downloads ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE downloads ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE downloads ADD COLUMN retry_offline INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 4;
+"""
+
+priv const ST_SELECT: str = "SELECT id, source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked, retry_at_ms, retries, retry_offline FROM downloads"
 
 /// The download database. It holds the file exclusively until `Store.close`.
 pub linear struct Store {
@@ -70,8 +79,13 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error
     let _ = (try db.exec("PRAGMA cache_size = -1024")).is_ok()
     if version < ST_SCHEMA_VERSION {
         db.transaction_immediate() { mut tx =>
-            if version == 1 { let _ = tx.exec(ST_FROM_1)? }
-            let _ = tx.exec(if version == 0 { ST_SCHEMA } else { ST_FROM_2 })?
+            if version == 0 {
+                let _ = tx.exec(ST_SCHEMA)?
+            } else {
+                if version == 1 { let _ = tx.exec(ST_FROM_1)? }
+                if version <= 2 { let _ = tx.exec(ST_FROM_2)? }
+                if version <= 3 { let _ = tx.exec(ST_FROM_3)? }
+            }
         }?
     }
     Store { db: move db }
@@ -88,7 +102,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 /// Stores `r` under a new id, which is returned. `r.id` is ignored.
 pub fn Store.insert(mut s: Store, r: Record) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = s.db.exec_params(
-        "INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO downloads(source_url, final_url, page_url, dir, name, part_path, size, etag, last_modified, status, priority, error, created_ms, finished_ms, film, sha256, checked, retry_at_ms, retries, retry_offline) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         st_values(r)?,
     )?
     s.db.last_insert_rowid()
@@ -99,7 +113,7 @@ pub fn Store.update(mut s: Store, r: Record) needs { std.sys.Fs } fails { bsqlit
     let values = st_values(r)?
     values.push(.Int(r.id))
     let changed = s.db.exec_params(
-        "UPDATE downloads SET source_url = ?, final_url = ?, page_url = ?, dir = ?, name = ?, part_path = ?, size = ?, etag = ?, last_modified = ?, status = ?, priority = ?, error = ?, created_ms = ?, finished_ms = ?, film = ?, sha256 = ?, checked = ? WHERE id = ?",
+        "UPDATE downloads SET source_url = ?, final_url = ?, page_url = ?, dir = ?, name = ?, part_path = ?, size = ?, etag = ?, last_modified = ?, status = ?, priority = ?, error = ?, created_ms = ?, finished_ms = ?, film = ?, sha256 = ?, checked = ?, retry_at_ms = ?, retries = ?, retry_offline = ? WHERE id = ?",
         values,
     )?
     if changed == 0 { fail .NotFound }
@@ -285,6 +299,9 @@ priv fn st_values(r: Record) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
             .Right => "right"
             .Wrong => "wrong"
         }),
+        .Int(r.retry_at_ms),
+        .Int(r.retries.to_i64()),
+        .Int(if r.retry_offline { 1 } else { 0 }),
     ]
 }
 
@@ -339,6 +356,9 @@ priv fn st_record(rows: bsqlite.RowSet, row: u64) -> Record fails { bsqlite.Erro
             "wrong" => .Wrong
             _ => .No
         }
+        retry_at_ms: st_int(rows, row, 18)?
+        retries: std.num.max(st_int(rows, row, 19)?, 0).to_u32()
+        retry_offline: st_int(rows, row, 20)? != 0
     }
 }
 

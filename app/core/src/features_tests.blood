@@ -144,11 +144,47 @@ test "only a completed download ends the queue, not a pause, a failure or a list
         let _ = send(mut m, .Arrived(list(after)))
         assert m.leaving == 0 && wait_out(mut m).0 == 0 && m.saved[AFTER_DONE_ROW] == "quit"
     }
-    // The other one completed first, and then this one was paused.
+    // When one completed in this run and the last active download ends as failed, the countdown starts.
     let m = quitter([(1, .Active), (2, .Active)])
     let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Active)])))
-    let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Paused)])))
     assert m.leaving == 0
+    let _ = send(mut m, .Arrived(list([(1, .Complete), (2, .Failed)])))
+    assert m.leaving == LEAVE_TICKS && m.leaving_failed
+    assert notice_text(m).starts_with("The queue finished (some downloads failed).")
+    // The order does not matter, and the text stays the same while the seconds go by.
+    let late = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut late, .Arrived(list([(1, .Failed), (2, .Active)])))
+    let _ = send(mut late, .Arrived(list([(1, .Failed), (2, .Complete)])))
+    let _ = send(mut late, .Arrived(list([(1, .Failed), (2, .Complete)])))
+    assert late.leaving == LEAVE_TICKS && late.leaving_failed
+    // One that failed and was completed by a new try counts as completed.
+    let mended = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut mended, .Arrived(list([(1, .Failed), (2, .Active)])))
+    let _ = send(mut mended, .Arrived(list([(1, .Active), (2, .Active)])))
+    let _ = send(mut mended, .Arrived(list([(1, .Complete), (2, .Complete)])))
+    assert mended.leaving == LEAVE_TICKS && !mended.leaving_failed
+    // A failure of an earlier run says nothing about the next one.
+    let next = quitter([(1, .Active)])
+    let _ = send(mut next, .Arrived(list([(1, .Failed)])))
+    let _ = send(mut next, .Arrived(list([(1, .Failed), (2, .Active)])))
+    let _ = send(mut next, .Arrived(list([(1, .Failed), (2, .Complete)])))
+    assert next.leaving == LEAVE_TICKS && !next.leaving_failed
+    // A waiting-for-retry item stays Queued, so the countdown does not start.
+    let r = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut r, .Arrived(list([(1, .Complete), (2, .Active)])))
+    let waiting = list([(1, .Complete), (2, .Queued)])
+    waiting.items[1].retry_at_ms = 999_999
+    let _ = send(mut r, .Arrived(waiting))
+    assert r.leaving == 0
+    // Pausing (or disk-full pause) or removing the last open download never starts the countdown.
+    let paused = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut paused, .Arrived(list([(1, .Complete), (2, .Active)])))
+    let _ = send(mut paused, .Arrived(list([(1, .Complete), (2, .Paused)])))
+    assert paused.leaving == 0 && !paused.all_done
+    let removed = quitter([(1, .Active), (2, .Active)])
+    let _ = send(mut removed, .Arrived(list([(1, .Complete), (2, .Active)])))
+    let _ = send(mut removed, .Arrived(list([(1, .Complete)])))
+    assert removed.leaving == 0 && !removed.all_done
     // Without the setting nothing happens.
     let stays = quitter([(1, .Active)])
     let _ = send(mut stays, .SetAfterDone("none"))
@@ -162,7 +198,8 @@ test "after the last download the app counts down, quits and forgets the setting
     for after in ends {
         let m = quitter([(1, .Active)])
         let _ = send(mut m, .Arrived(list(after)))
-        assert m.leaving == LEAVE_TICKS && notice_text(m) == "All downloads are complete. blood-dm quits in 20 seconds." && notice_height(m) > 0.0
+        let head = if after.any({ pair => pair.1 == .Failed }) { "The queue finished (some downloads failed)." } else { "All downloads are complete." }
+        assert m.leaving == LEAVE_TICKS && notice_text(m) == "$head blood-dm quits in 20 seconds." && notice_height(m) > 0.0
         // Later news of the same list do not begin it again.
         for _ in 0..4 { let _ = send(mut m, .Tick) }
         let _ = send(mut m, .Arrived(list(after)))
@@ -170,7 +207,10 @@ test "after the last download the app counts down, quits and forgets the setting
         assert wait_out(mut m) == (LEAVE_TICKS - 4, [.Setting { key: "after_done", value: "none" }])
         assert m.saved[AFTER_DONE_ROW] == "none" && m.drafts[AFTER_DONE_ROW] == "none"
     }
-    assert leaving_text(4).contains("in 1 second.")
+    assert leaving_text(4, "quit", false).contains("in 1 second.")
+    assert leaving_text(4, "sleep", false) == "All downloads are complete. Your PC sleeps in 1 second."
+    assert leaving_text(8, "shutdown", false) == "All downloads are complete. Your PC shuts down in 2 seconds."
+    assert leaving_text(8, "shutdown", true) == "The queue finished (some downloads failed). Your PC shuts down in 2 seconds."
 }
 
 test "a cancel, a new start or another setting ends the countdown" {

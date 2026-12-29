@@ -6,6 +6,7 @@ priv fn here(windows: str, linux: str) -> str { if std.os.target() is .Linux { l
 const WRITE_AGAIN: str = "The connection broke off. Check your internet connection, then press Try again."
 const WRONG_DATA: str = "The server sent wrong data. Press Try again."
 const BUSY: str = "The server is busy. Wait a few minutes, then press Try again."
+const WANTS_LOGIN: str = "This site asks for a login. Save it in Settings, Network & browser, or start the download from your browser."
 const EXPIRED: str = "Link expired. Refresh from browser or paste a new link"
 
 /// What happened and what to do, for an error text of the engine. The raw text belongs in the detail
@@ -33,7 +34,7 @@ pub fn friendly(error: str) -> str {
         ("ffmpeg could not join", "The parts of the video could not be joined. Press Try again.")
         ("yt-dlp found no version", "yt-dlp found no version of this video that it can load. Update yt-dlp in Settings, or send the video from your browser.")
         ("needs the login of the browser", "This site wants to see your login. Open the video in your browser and send it from there with the extension.")
-        ("a whole playlist", "This link is a whole playlist. Open one video of it and use that link.")
+        ("a whole playlist", "This link is a list of videos. Paste it into Add download to choose from it.")
         ("more than one film", "This page has more than one video. Open one of them and use that link.")
         ("yt-dlp could not read", "The video on this page could not be read. Check that it still plays in your browser.")
         ("there is no video on this page", "There is no video on this page any more.")
@@ -46,6 +47,7 @@ pub fn friendly(error: str) -> str {
         // Servers and links.
         ("a web page instead of the file", "The server sent a web page instead of the file. Open the link in your browser and start the download there.")
         ("the server refuses the url", EXPIRED)
+        (queue.LOGIN_WANTED, WANTS_LOGIN)
         ("without saying which one", WRONG_DATA)
         ("another part than requested", WRONG_DATA)
         ("moved the file during", "The file moved to another place on the server. Press Try again.")
@@ -82,13 +84,14 @@ pub fn friendly(error: str) -> str {
 
 /// Whether the server wants a login, a page before the file or a new link: things that a browser has.
 pub fn is_refusal(error: str) -> bool {
-    for part in ["http 401", "http 403", "needs the login of the browser", "the server refuses the url", "a web page instead of the file", "expired"] { if contains_folded(error, part) { return true } }
+    for part in ["http 401", "http 403", "needs the login of the browser", "the server refuses the url", queue.LOGIN_WANTED, "a web page instead of the file", "expired"] { if contains_folded(error, part) { return true } }
     false
 }
 
 priv fn answered(status: str) -> str {
     match std.num.parse_u64(status.trim()) ?? 0 {
-        401 | 407 => "The server asks for a login. Sign in with your browser and copy a new link."
+        407 => "The proxy asks for a login. Save it in Settings, Network & browser."
+        401 => "The server asks for a login. Sign in with your browser and copy a new link."
         403 => "The server refused this link. Open the page again and copy a new link."
         404 | 410 => "The file is no longer on the server. Look for a new link."
         408 | 429 => BUSY.clone()
@@ -104,30 +107,76 @@ pub fn short_trouble(text: str) -> str {
     "${text[0..at]}."
 }
 
-/// The sentence under the name of a download that needs the user. Empty when it needs nobody.
+/// The sentence under the name of a download that needs the user or waits to retry. Empty when it needs nobody.
 pub fn sentence(item: queue.Item) -> str {
     match item.status {
-        .NeedsRefresh => EXPIRED.clone()
+        .NeedsRefresh => if item.error == queue.LOGIN_WANTED { WANTS_LOGIN.clone() } else { EXPIRED.clone() }
         .Failed => friendly(item.error)
         .Paused => if item.error.is_empty() { "" } else { friendly(item.error) }
         _ => ""
     }
 }
 
-/// `on_battery`: the user wants no downloads until the PC is plugged in.
+/// Short wait label for an automatic retry countdown, such as `"30 s"` or `"2 min"`.
+pub fn retry_wait_text(retry_at_ms: i64, now_ms: i64) -> str {
+    if retry_at_ms <= now_ms || retry_at_ms > now_ms.saturating_add(engine.RETRY_MAX_WALL_MS.to_i64()) { return "now" }
+    let secs = ((retry_at_ms - now_ms) + 999) / 1000
+    if secs < 60 { return "$secs s" }
+    let mins = (secs + 59) / 60
+    "$mins min"
+}
+
+/// Short label for what a download waiting to retry is waiting for.
+pub fn retry_reason_text(item: queue.Item) -> str {
+    if item.retry_offline { return "Waiting for the network" }
+    let e = item.error.trim()
+    if e.starts_with("the server answered HTTP ") {
+        let code = std.num.parse_u64(e["the server answered HTTP ".len()..].trim()) ?? 0
+        if code == 408 || code == 429 { return "The server is busy" }
+        if code >= 500 { return "The server has a problem" }
+    }
+    if contains_folded(e, "timeout") || contains_folded(e, "timed out") || contains_folded(e, "sent nothing") {
+        return "The server took too long"
+    }
+    "Connection lost"
+}
+
+/// What a download that waits is waiting for.
 pub fn waiting_text(status: store.Status, on_battery: bool) -> str {
     if status == .Queued && on_battery { "Waits until the PC is plugged in" } else { status_text(status) }
 }
 
 /// `ticks` are quarters of a second.
-pub fn leaving_text(ticks: u64) -> str {
+pub fn leaving_text(ticks: u64, mode: str, any_failed: bool) -> str {
     let left = (ticks + TICKS_A_SECOND - 1) / TICKS_A_SECOND
-    "All downloads are complete. blood-dm quits in $left ${if left == 1 { "second" } else { "seconds" }}."
+    let unit = if left == 1 { "second" } else { "seconds" }
+    let verb = match mode {
+        "sleep" => "Your PC sleeps"
+        "shutdown" => "Your PC shuts down"
+        _ => "blood-dm quits"
+    }
+    let head = if any_failed { "The queue finished (some downloads failed)." } else { "All downloads are complete." }
+    "$head $verb in $left $unit."
 }
 
 /// What a download that waits is waiting for.
 pub fn queued_text(status: store.Status, now: queue.Snapshot) -> str {
     if status == .Queued && now.off_hours && !now.on_battery { "Waits for the hours of your schedule" } else { waiting_text(status, now.on_battery) }
+}
+
+/// Full waiting line for an item, including automatic retry status and countdown.
+pub fn queued_item_text(item: queue.Item, now: queue.Snapshot, now_ms: i64) -> str {
+    if item.status == .Queued && now.on_battery { return "Waits until the PC is plugged in" }
+    if item.status == .Queued && now.off_hours { return "Waits for the hours of your schedule" }
+    if item.status == .Queued && item.retry_at_ms > 0 {
+        let reason = retry_reason_text(item)
+        if item.retry_offline {
+            if item.retry_at_ms > now_ms { return "$reason. Next try in ${retry_wait_text(item.retry_at_ms, now_ms)}" }
+            return reason
+        }
+        return "$reason. Next try in ${retry_wait_text(item.retry_at_ms, now_ms)}"
+    }
+    queued_text(item.status, now)
 }
 
 /// `version` is empty when blood-dm has not installed the program itself.

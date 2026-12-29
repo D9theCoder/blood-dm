@@ -49,10 +49,6 @@ priv fn visit(mut f: Film, now_ns: u64, url: str, headers: Vec<engine.Header>) n
 }
 
 priv fn ask_site(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
-    if webpage.is_playlist(f.job.url) {
-        f.offer = .Some(.Failed { reason: PLAYLIST.clone() })
-        return
-    }
     if !Helper.has_yt_dlp() {
         f.offer = .Some(.NeedsTools { yt_dlp: true, ffmpeg: !Helper.has_ffmpeg() })
         return

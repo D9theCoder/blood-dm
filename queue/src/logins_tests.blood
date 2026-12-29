@@ -1,0 +1,76 @@
+namespace queue
+
+priv fn login(place: str, user: str, secret: str) -> system.Login { system.Login { place: place.clone(), user: user.clone(), secret: secret.clone() } }
+
+/// The values of `Authorization` that `url` has seen, in order. Empty: a request without one.
+priv fn shown_to(url: str) -> Vec<str> needs { transport.scripted.Script } {
+    let out: Vec<str> = []
+    for seen in transport.scripted.Script.seen() {
+        if seen.request.url != url { continue }
+        let value = ""
+        for h in seen.request.headers { if h.name == "Authorization" { value = h.value.clone() } }
+        out.push(value)
+    }
+    out
+}
+
+test "a site is known by its scheme, its host and an unusual port" {
+    for (url, place) in [
+        ("https://H.example/a?b", "https://h.example"), ("https://h.example:443/a", "https://h.example"), ("http://h.example:80", "http://h.example")
+        ("http://h.example:8080/x", "http://h.example:8080"), ("https://[::1]:81/", "https://[::1]:81")
+    ] { assert site_place(url) == .Some(place.clone()) }
+    for bad in ["", "h.example", "ftp://h.example", "https://"] { assert site_place(bad) == .None }
+    assert basic(login("x", "Aladdin", "open sesame")) == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    assert percent("a@b:c/ü%") == "a%40b%3Ac%2F%C3%BC%25"
+}
+
+test "a saved login goes to its site only, and a download that waits for one goes on" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let url = "https://h.example/a.bin"
+        transport.scripted.Script.page(transport.scripted.Page { url: url.clone(), status: 401, uses: 1 })
+        transport.scripted.Script.page(transport.scripted.Page { url: url.clone(), status: 302, headers: [engine.Header { name: "Location", value: "https://cdn.example/a.bin" }] })
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://cdn.example/a.bin", size: 1000 })
+        let id = q.add(mut s, 0, Addition { url: url.clone(), dir: DIR })?
+        for _ in 0..400 { if test_status(q, id) == .Some(.NeedsRefresh) { break }; test_step(mut q, mut s, 10)? }
+        assert test_item(q, id)?.error == LOGIN_WANTED
+        // The login of another site changes nothing.
+        q.use_logins(mut s, 0, [login("http://h.example", "me", "pw")])
+        assert test_status(q, id) == .Some(.NeedsRefresh)
+        q.use_logins(mut s, 0, [login("https://h.example", "me", "pw")])
+        assert test_status(q, id) == .Some(.Queued)
+        for _ in 0..400 { if test_status(q, id) == .Some(.Complete) { break }; test_step(mut q, mut s, 10)? }
+        assert test_status(q, id) == .Some(.Complete)
+        let ours = basic(login("", "me", "pw"))
+        let seen = shown_to(url)
+        assert seen[0] == "" && seen[seen.len() - 1] == ours
+        for value in shown_to("https://cdn.example/a.bin") { assert value == "" }
+        assert without_logins(q, [engine.Header { name: "authorization", value: ours }, engine.Header { name: "Authorization", value: "Bearer x" }]).len() == 1
+        q.shutdown(mut s)?
+    }
+}
+
+test "the login of a proxy goes to the transport and to yt-dlp, and only for that proxy" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Setting { key: "proxy", value: "http://p.example:80" })?
+        q.use_logins(mut s, 0, [login(proxy_place("http://p.example:80"), "me@work", "p:w")])
+        assert transport.scripted.Script.proxy() == "http://me%40work:p%3Aw@p.example:80"
+        assert tools_with_login(q).proxy == "http://me%40work:p%3Aw@p.example:80"
+        assert s.get_setting("proxy")? == .Some("http://p.example:80")
+        q.order(mut s, 0, .Setting { key: "proxy", value: "http://other.example:80" })?
+        assert transport.scripted.Script.proxy() == "http://other.example:80"
+        q.order(mut s, 0, .Setting { key: "proxy", value: "http://p.example:80" })?
+        q.use_logins(mut s, 0, [])
+        assert transport.scripted.Script.proxy() == "http://p.example:80"
+        q.shutdown(mut s)?
+    }
+}

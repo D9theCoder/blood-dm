@@ -66,7 +66,9 @@ pub fn bench_entry_of_500(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_wait_ms_500(mut b: std.perf.Bencher) -> u64 {
     let q = bench_queue(500)
     let sum: u64 = 0
-    while b.step() { sum = sum.wrapping_add(wait_ms(q, 100u64.black_box())) }
+    provide { std.sys.Clock.Fixed } {
+        while b.step() { sum = sum.wrapping_add(wait_ms(q, 100u64.black_box())) }
+    }
     sum
 }
 

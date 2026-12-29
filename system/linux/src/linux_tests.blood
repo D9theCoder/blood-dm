@@ -428,3 +428,27 @@ test "a signal to end only asks" {
         assert Native.asked_to_end() == 1
     }
 }
+
+@target(os: "linux")
+test "libarchive reads what tar packs, with foreign names" {
+    provide { std.sys.Host, Native, Archives, Program } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dm-archive")?
+        defer dir.close_quiet()
+        std.sys.write_text(dir.join("日本 ü.txt")?, "one")?
+        let stop = std.sync.Atomic.new(false)
+        let path = dir.join("a.tar.gz")?
+        let tar = system.Program.find("tar") ?? "/usr/bin/tar"
+        assert system.run_text(tar, ["-C", dir.path().clone(), "-czf", path.clone(), "日本 ü.txt"], stop, 1000)?.ran.code == 0
+        let archive = system.Archives.open(path) catch {
+            // Not every PC has it, and then the user reads why.
+            system.ArchiveError.NoLibrary => return
+            e => fail e
+        }
+        defer system.Archives.close(archive)
+        assert system.Archives.next(archive)? is .Some(entry) && entry.name == "日本 ü.txt" && entry.kind is .File && !entry.runs
+        let data = std.bytes.Bytes.new()
+        while system.Archives.read(archive, mut data)? {}
+        assert std.bytes.Bytes.into_str_lossy(move data) == "one" && system.Archives.next(archive)?.is_none()
+        assert (try system.Archives.open("/etc/hostname")) != .Err(system.ArchiveError.NoLibrary)
+    }
+}

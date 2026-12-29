@@ -266,7 +266,7 @@ test "a final error names the HTTP status" {
         gone.status = 404
         transport.scripted.Script.page(gone)
         assert run(job(CDN), fast()) == .Failed { reason: "the server answered HTTP 404" }
-        assert run(job("https://nowhere.example/"), fast()) is .Failed { reason } && reason.contains("no scripted page")
+        assert run(job("https://nowhere.example/"), fast()) is .Retry { reason, offline: true, .. } && reason.contains("no scripted page")
     }
 }
 
@@ -416,6 +416,7 @@ priv layer Tight: disk.Disk needs { std.sys.Fs } {
     fn close(file: u64) -> () {}
     fn commit(path: str, dir: str, name: str) -> str fails { disk.Error } { fail disk.Error.Full }
     fn remove(path: str) -> () fails { disk.Error } {}
+    fn recycle(path: str) -> bool { false }
     fn free_space(dir: str) -> Option<u64> { .Some(10 * MIB) }
 }
 
@@ -745,7 +746,7 @@ test "a server that is broken for a moment is tried again, and still sends parts
     }
     provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net } {
         transport.scripted.Script.page(transport.scripted.Page { url: CDN, status: 500 })
-        assert run(job(CDN), fast()) is .Failed { reason } && reason.ends_with("HTTP 500")
+        assert run(job(CDN), fast()) is .Retry { reason, offline: false, .. } && reason.ends_with("HTTP 500")
         // Exactly one more request than the retries.
         assert transport.scripted.Script.seen().count({ s => s.request.range.is_none() }) == 1
     }

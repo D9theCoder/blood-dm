@@ -33,7 +33,7 @@ test "the icon says what runs and brings the window back" {
     d.model.away = true
     d.model.snapshot = busy(.Active, 2_097_152.0)
     let face = turn_with(mut d, true, [.Open], true)
-    assert face == system.TrayFace { tip: "blood-dm ${engine.VERSION} — 1 active, 2.0 MB/s", can_pause: true, can_resume: true }
+    assert face == system.TrayFace { tip: "blood-dm ${engine.VERSION} — 1 active, 2.0 MB/s", can_pause: true, can_resume: true, progress: .Unknown }
     assert !d.hidden && !d.model.away && d.refocus && !d.quits
     assert tray_tip(busy(.Active, 0.0)) == "blood-dm ${engine.VERSION} — 1 active"
     assert tray_tip(busy(.Queued, 0.0)) == "blood-dm ${engine.VERSION}"

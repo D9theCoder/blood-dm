@@ -45,6 +45,10 @@ typedef struct {
     char *ask_text;
     char *ask_yes;
     int unasked;
+    /* What `progress` said last: `state` as in desktop.blood, and whether the thread has told the desktop. */
+    uint32_t state;
+    uint32_t permille;
+    int moved;
     const char *address;
     /* For the thread only. */
     DBusConnection *bus;
@@ -573,6 +577,23 @@ static void bdm_heard(bdm_tray *t, DBusMessage *signal) {
     }
 }
 
+/* The launcher of Unity, which KDE and the usual docks of GNOME and others understand too. It has no unknown part. */
+static void bdm_send_progress(bdm_tray *t, uint32_t state, uint32_t permille) {
+    DBusMessage *signal = dbus_message_new_signal("/com/canonical/unity/launcherentry/1", "com.canonical.Unity.LauncherEntry", "Update");
+    if (signal == NULL) return;
+    const char *app = "application://blood-dm.desktop";
+    double part = permille / 1000.0;
+    dbus_bool_t visible = state == 2;
+    DBusMessageIter out, all;
+    dbus_message_iter_init_append(signal, &out);
+    dbus_message_iter_append_basic(&out, DBUS_TYPE_STRING, &app);
+    dbus_message_iter_open_container(&out, DBUS_TYPE_ARRAY, "{sv}", &all);
+    bdm_add_entry(&all, "progress", DBUS_TYPE_DOUBLE, &part);
+    bdm_add_entry(&all, "progress-visible", DBUS_TYPE_BOOLEAN, &visible);
+    dbus_message_iter_close_container(&out, &all);
+    bdm_send(t, signal);
+}
+
 /* Tells the desktop what is new since the last turn. */
 static void bdm_update(bdm_tray *t) {
     pthread_mutex_lock(&t->lock);
@@ -587,7 +608,11 @@ static void bdm_update(bdm_tray *t) {
     int unasked = t->unasked;
     t->ask_title = t->ask_text = t->ask_yes = NULL;
     t->unasked = 0;
+    int moved = t->moved;
+    uint32_t state = t->state, permille = t->permille;
+    t->moved = 0;
     pthread_mutex_unlock(&t->lock);
+    if (moved) bdm_send_progress(t, state, permille);
     uint32_t offers = bdm_tray_offers(t);
     if (changed) bdm_send(t, dbus_message_new_signal(BDM_ITEM_PATH, BDM_ITEM, "NewToolTip"));
     if (offers != t->menu) {
@@ -705,6 +730,18 @@ void bdm_linux_desktop_tray_show(uint64_t tray, const uint8_t *tip, size_t len, 
     if (!t->started) t->started = bdm_thread(&t->thread, bdm_tray_run, t) == 0;
     pthread_mutex_unlock(&t->lock);
     free(text);
+    if (new) bdm_wake(t->wake);
+}
+
+void bdm_linux_desktop_tray_progress(uint64_t tray, uint32_t state, uint32_t permille) {
+    bdm_tray *t = bdm_tray_of(tray);
+    if (t == NULL) return;
+    pthread_mutex_lock(&t->lock);
+    int new = t->state != state || t->permille != permille;
+    t->state = state;
+    t->permille = permille;
+    t->moved |= new;
+    pthread_mutex_unlock(&t->lock);
     if (new) bdm_wake(t->wake);
 }
 

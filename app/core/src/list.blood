@@ -1,0 +1,419 @@
+namespace app.core
+
+const BULK_H: f32 = 56.0
+const MENU_W: f32 = 236.0
+const MENU_ROW_H: f32 = 30.0
+const MENU_PAD: f32 = 6.0
+/// A mark between two groups of a menu.
+const MENU_GAP: f32 = 9.0
+
+/// The order of the list.
+@derive(Copy, Eq, Show)
+pub enum Sort { Newest, Oldest, Name, Size }
+
+const SORTS: [Sort; 4] = [.Oldest, .Newest, .Name, .Size]
+
+/// What the store keeps.
+pub fn Sort.key(s: Sort) -> str {
+    match s {
+        .Newest => "newest"
+        .Oldest => "oldest"
+        .Name => "name"
+        .Size => "size"
+    }
+}
+
+pub fn Sort.label(s: Sort) -> str {
+    match s {
+        .Newest => "Newest first"
+        .Oldest => "Oldest first"
+        .Name => "Name"
+        .Size => "Largest first"
+    }
+}
+
+/// The order that the settings have. Text that is none counts as the usual one.
+pub fn sort_of(m: Model) -> Sort {
+    for s in SORTS { if m.saved[SORT_ROW].trim() == s.key() { return s } }
+    .Oldest
+}
+
+/// What a click with a key held down does to the selection.
+@derive(Copy, Eq, Show)
+pub enum Pick {
+    /// Adds the row, or takes it out again.
+    Toggle
+    /// Everything from the last clicked row to this one.
+    Range
+}
+
+@derive(Copy, Eq, Show)
+pub enum MenuOf {
+    /// What can be done with the selected downloads.
+    Rows
+    /// The order of the list.
+    Sorts
+}
+
+/// An open menu. `x` and `y` are where it begins in the window.
+@derive(Copy, Eq, Show)
+pub struct Menu {
+    pub of: MenuOf
+    pub x: f32
+    pub y: f32
+    /// The entry that Enter takes. `.None` until the user moves there.
+    pub at: Option<u64> = .None
+}
+
+pub struct MenuItem {
+    pub label: str
+    pub press: Msg
+    /// It has a mark, because it is what counts now.
+    pub on: bool = false
+    /// It belongs to another group than the one before.
+    pub apart: bool = false
+}
+
+/// `m.shown` has the order of the queue, the oldest first.
+priv fn sort_shown(mut m: Model) {
+    let how = sort_of(m)
+    if how == .Oldest { return }
+    m.shown.reverse()
+    if how == .Newest { return }
+    let shown = std.mem.replace(mut m.shown, [])
+    let items = m.snapshot.items
+    if how == .Size {
+        shown.sort_by { a, b =>
+            let (x, y) = (items[a].size ?? items[a].done, items[b].size ?? items[b].done)
+            if x > y { .Less } else if x < y { .Greater } else if a > b { .Less } else if a < b { .Greater } else { .Equal }
+        }
+    } else {
+        let names: Vec<str> = []
+        for item in items { names.push(std.text.ascii_lower_str(title_text(item))) }
+        shown.sort_by { a, b => if names[a] < names[b] { .Less } else if names[a] > names[b] { .Greater } else if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    }
+    m.shown = shown
+}
+
+/// Whether more than one download is selected.
+pub fn is_many(m: Model) -> bool { m.picked.len() > 1 }
+
+/// Every selected download, in the order of the list.
+pub fn chosen_ids(m: Model) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !is_many(m) {
+        if m.selected is .Some(id) { out.push(id) }
+        return out
+    }
+    let picked = picked_set(m)
+    for i in m.shown { if picked.contains(m.snapshot.items[i].id) { out.push(m.snapshot.items[i].id) } }
+    out
+}
+
+priv fn picked_set(m: Model) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for id in m.picked { let _ = out.insert(id) }
+    out
+}
+
+priv fn chosen_items(m: Model) -> Vec<queue.Item> {
+    let out: Vec<queue.Item> = []
+    for id in chosen_ids(m) { if find(m, id) is .Some(at) { out.push(m.snapshot.items[at].clone()) } }
+    out
+}
+
+/// A list of one is an ordinary selection, so the panel shows its details.
+priv fn use_picks(mut m: Model, move ids: Vec<i64>) {
+    if ids.len() > 1 {
+        if m.selected.is_none() || !ids.contains(m.selected ?? 0) { m.selected = .Some(ids[ids.len() - 1]) }
+        m.picked = ids
+        m.panel = true
+        return
+    }
+    m.picked = []
+    if ids.is_empty() { clear_selection(mut m) } else {
+        m.selected = .None
+        select(mut m, ids[0])
+    }
+}
+
+/// Nothing that the user does with the selection may hit a download that is not in sight.
+priv fn drop_hidden_picks(mut m: Model) {
+    if m.picked.is_empty() { return }
+    let kept = chosen_ids(m)
+    if kept.len() != m.picked.len() { use_picks(mut m, kept) }
+}
+
+priv fn pick_row(mut m: Model, row: u64, how: Pick) {
+    if row >= m.shown.len() { return }
+    let id = m.snapshot.items[m.shown[row]].id
+    if how == .Toggle {
+        let ids = chosen_ids(m)
+        if ids.contains(id) { ids.retain({ other => other != id }) } else {
+            ids.push(id)
+            m.selected = .Some(id)
+        }
+        m.anchor = .Some(id)
+        use_picks(mut m, ids)
+        return
+    }
+    let from = shown_row(m, m.anchor ?? m.selected ?? id) ?? row
+    let ids: Vec<i64> = []
+    for i in std.num.min(from, row)..=std.num.max(from, row) { ids.push(m.snapshot.items[m.shown[i]].id) }
+    if m.anchor.is_none() { m.anchor = m.selected }
+    m.selected = .Some(id)
+    use_picks(mut m, ids)
+}
+
+priv fn pick_all(mut m: Model) {
+    let ids: Vec<i64> = []
+    for i in m.shown { ids.push(m.snapshot.items[i].id) }
+    if !ids.is_empty() { use_picks(mut m, ids) }
+}
+
+priv fn shown_row(m: Model, id: i64) -> Option<u64> { m.shown.find_index({ i => m.snapshot.items[i].id == id }) }
+
+/// The selection grows or shrinks by one row, from the last clicked one.
+priv fn extend(mut m: Model, down: bool, view_h: f32) {
+    let row = if m.selected is .Some(id) { shown_row(m, id) ?? 0 } else { return step(mut m, down, view_h) }
+    if !down && row == 0 { return }
+    let next = if down { std.num.min(row + 1, m.shown.len() - 1) } else { row - 1 }
+    pick_row(mut m, next, .Range)
+    scroll_to(mut m, next, view_h)
+}
+
+/// Whether any of the selected downloads can do this now.
+priv fn any_can(items: Vec<queue.Item>, deed: Deed) -> bool {
+    items.any({ it =>
+        let can = item_actions(it)
+        match deed {
+            .Pause => can.pause
+            .Resume => can.resume
+            .Finish => can.finish
+            .CopyFile | .Again => can.open
+            _ => true
+        }
+    })
+}
+
+/// Does the same with every selected download that can do it.
+priv fn act_all(mut m: Model, deed: Deed, mut orders: Vec<queue.Order>) {
+    let ids = chosen_ids(m)
+    if ids.is_empty() { return }
+    if ids.len() == 1 {
+        act(mut m, ids[0], deed, mut orders)
+        return
+    }
+    match deed {
+        .Remove => m.dialog = .RemoveMany
+        .CopyFile => copy_files(mut m, chosen_items(m))
+        .CopyLink => copy_links(mut m, chosen_items(m))
+        .Pause | .Resume | .Finish | .Again => for id in ids { act(mut m, id, deed, mut orders) }
+        _ => {}
+    }
+}
+
+priv fn copy_files(mut m: Model, items: Vec<queue.Item>) {
+    let paths: Vec<str> = []
+    for it in items { if actions(it.status).open { paths.push(std.path.join(it.dir, it.name)) } }
+    if !paths.is_empty() { m.asks.push(.CopyFiles { paths }) }
+}
+
+priv fn copy_links(mut m: Model, items: Vec<queue.Item>) {
+    let links: Vec<str> = []
+    for it in items { links.push(it.url.clone()) }
+    if links.is_empty() { return }
+    m.asks.push(.WriteClipboard { text: std.text.join(links, "\n") })
+    tell_user(mut m, if links.len() == 1 { "Copied the link." } else { "Copied ${links.len()} links." })
+}
+
+/// Takes the selected downloads out of the list. The rest of one that is not complete goes in every case.
+priv fn remove_many(mut m: Model, delete_file: bool, mut orders: Vec<queue.Order>) {
+    if m.dialog != .RemoveMany { return }
+    for it in chosen_items(m) { orders.push(.Remove { id: it.id, delete_file: delete_file || it.status != .Complete }) }
+    m.dialog = .None
+}
+
+priv fn open_menu(mut m: Model, of: MenuOf, x: f32, y: f32) {
+    m.menu = if m.menu is .Some(old) && old.of == of && of == .Sorts { .None } else { .Some(Menu { of, x, y }) }
+    m.hover = .None
+}
+
+priv fn open_row_menu(mut m: Model, row: u64, x: f32, y: f32) {
+    if row >= m.shown.len() { return }
+    let id = m.snapshot.items[m.shown[row]].id
+    if !m.picked.contains(id) {
+        m.picked = []
+        m.anchor = .Some(id)
+        // The panel would move the row away from under the menu.
+        let open = m.panel
+        select(mut m, id)
+        m.panel = open
+    }
+    open_menu(mut m, .Rows, x, y)
+}
+
+priv fn move_in_menu(mut m: Model, down: bool) {
+    let .Some(menu) = m.menu else { return }
+    let count = menu_items(m).len()
+    if count == 0 { return }
+    let at = if menu.at is .Some(i) { if down { (i + 1) % count } else { (i + count - 1) % count } } else if down { 0 } else { count - 1 }
+    m.menu = .Some(Menu { at: .Some(at), ..menu })
+}
+
+priv fn take_menu(mut m: Model, at: u64, mut orders: Vec<queue.Order>) {
+    let items = menu_items(m)
+    m.menu = .None
+    if at < items.len() { apply(mut m, items[at].press.clone(), mut orders) }
+}
+
+/// The entries of the open menu. What the selected download cannot do now is not there.
+pub fn menu_items(m: Model) -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    let .Some(menu) = m.menu else { return out }
+    if menu.of == .Sorts {
+        let now = sort_of(m)
+        for s in SORTS { out.push(MenuItem { label: s.label(), press: .SortBy(s), on: s == now }) }
+        return out
+    }
+    let items = chosen_items(m)
+    if items.is_empty() { return out }
+    let many = items.len() > 1
+    let first = items[0]
+    let can = item_actions(first)
+    if !many && can.open {
+        out.push(MenuItem { label: "Open file", press: .Bulk(.OpenFile) })
+        out.push(MenuItem { label: "Open folder", press: .Bulk(.OpenFolder) })
+        if is_archive_name(first.name) { out.push(MenuItem { label: "Extract here", press: .Bulk(.ExtractZip) }) }
+    }
+    if any_can(items, .Pause) { out.push(MenuItem { label: "Pause", press: .Bulk(.Pause) }) }
+    if any_can(items, .Resume) {
+        let label = if many { "Resume or try again" } else if first.status == .Queued { "Try now" } else if first.status == .Failed { "Try again" } else { "Resume" }
+        out.push(MenuItem { label, press: .Bulk(.Resume) })
+    }
+    if any_can(items, .Finish) { out.push(MenuItem { label: if many { "Stop recordings" } else { "Stop recording" }, press: .Bulk(.Finish) }) }
+    if !many && browser_link(first).is_some() { out.push(MenuItem { label: "Open in browser", press: .Bulk(.OpenPage) }) }
+    if !many && can.refresh { out.push(MenuItem { label: "New link", press: .Bulk(.Relink) }) }
+    if any_can(items, .CopyFile) {
+        // The clipboard of Linux takes only the place of the file from here.
+        let label = if many { here("Copy files", "Copy file paths") } else { here("Copy file", "Copy file path") }
+        out.push(MenuItem { label, press: .Bulk(.CopyFile), apart: !out.is_empty() })
+    }
+    out.push(MenuItem { label: if many { "Copy links" } else { "Copy link" }, press: .Bulk(.CopyLink), apart: !out.is_empty() && !any_can(items, .CopyFile) })
+    if any_can(items, .Again) { out.push(MenuItem { label: "Download again", press: .Bulk(.Again) }) }
+    out.push(MenuItem { label: if many { "Remove ${items.len()} downloads" } else { "Remove" }, press: .Bulk(.Remove), apart: true })
+    out
+}
+
+priv fn menu_height(items: Vec<MenuItem>) -> f32 { MENU_PAD * 2.0 + num(items.len()) * MENU_ROW_H + num(items.count({ it => it.apart })) * MENU_GAP }
+
+/// The open menu over the whole window. A click beside it only closes it.
+priv fn menu_layer(m: Model, mut v: ui.View<Msg>) {
+    let .Some(menu) = m.menu else { return }
+    let items = menu_items(m)
+    if items.is_empty() { return }
+    let h = menu_height(items)
+    let left = std.num.max(std.num.min(menu.x, v.width() - MENU_W - 8.0), 8.0)
+    let top = std.num.max(if menu.y + h + 8.0 > v.height() { std.num.min(menu.y, v.height() - 8.0) - h } else { menu.y }, 8.0)
+    let p = m.eclipse.inks(top + h / 2.0)
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }), pad: ui.Insets { left, top } }) { mut v =>
+        // Keys that are bound outside of a layer over the whole window do nothing while it is there.
+        v.key(.Up, ui.Mods {}, .MoveMenu { down: false })
+        v.key(.Down, ui.Mods {}, .MoveMenu { down: true })
+        for key in [ui.KeyIn.Enter, .Space] { v.key(key, ui.Mods {}, if menu.at is .Some(at) { .TakeMenu(at) } else { .MoveMenu { down: true } }) }
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        let ground = v.style(ui.Style { overlay: true, bg: .Some(p.raised.with_alpha(1.0)), border_w: 1.0, border: .Some(p.line), radius: p.round(6.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.45, pad: ui.Insets.xy(MENU_PAD, MENU_PAD) })
+        v.col("box", ui.Box { w: .Fixed { pt: MENU_W }, h: .Fixed { pt: h }, style: ground }) { mut v =>
+            for i in 0..items.len() {
+                if items[i].apart {
+                    v.row_at("line", i, ui.Box { w: .Fill, h: .Fixed { pt: MENU_GAP } }) { mut v =>
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 4.0, MENU_W - MENU_PAD * 2.0, 1.0), fill: p.line })
+                    }
+                }
+                menu_row(p, items[i], i, menu.at == .Some(i), mut v)
+            }
+        }
+        v.on_input() { move e => if e.kind is .Key { .. } { .Pass } else { .Take } }
+    }
+    v.on_input() { move e => match e.kind {
+        .Down { .. } => .Send(.CloseMenu)
+        .Key { .. } => .Pass
+        _ => .Take
+    } }
+}
+
+priv fn menu_row(p: Palette, item: MenuItem, i: u64, at: bool, mut v: ui.View<Msg>) {
+    let w = MENU_W - MENU_PAD * 2.0
+    v.stack("item-$i", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: MENU_ROW_H } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: font(p, WORDS, 0.0)
+            bg: .Some(if at { p.hover } else { ui.Color.clear() })
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.selected)
+            radius: p.round(4.0)
+        })
+        v.button_box("press", item.label, .Fill, .Fill, style, .TakeMenu(i))
+        if item.on { v.describe(ui.SELECTED, "") }
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            line(mut v, "label", item.label, w - 44.0, font(p, WORDS, 14.0), p.text)
+            if item.on { icon(mut v, "on", "checkmark", 12.0, p.lit) }
+        }
+    }
+}
+
+/// What can be done with all selected downloads, in the place of the details of one.
+priv fn bulk_bar(m: Model, p: Palette, inner: f32, mut v: ui.View<Msg>) {
+    let items = chosen_items(m)
+    let style = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.xy(PAD, 0.0) })
+    v.row("bulk", ui.Box { w: .Fill, h: .Fixed { pt: BULK_H }, gap: 8.0, align: .Center, style }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, v.width(), 1.0), fill: p.line })
+        let size: u64 = 0
+        for it in items { size = size.saturating_add(it.size ?? it.done) }
+        line(mut v, "text", "${items.len()} selected, ${size_text(size)}", std.num.max(inner - 440.0, 120.0), font(p, STRONG, 14.0), p.text)
+        v.space()
+        if any_can(items, .Pause) { button(p, mut v, "pause", "Pause", .Plain, true, .Bulk(.Pause)) }
+        if any_can(items, .Resume) { button(p, mut v, "resume", "Resume", .Plain, true, .Bulk(.Resume)) }
+        button(p, mut v, "links", "Copy links", .Plain, true, .Bulk(.CopyLink))
+        button(p, mut v, "remove", "Remove", .Danger, true, .Bulk(.Remove))
+        icon_button(p, mut v, "close", "Clear the selection", "xmark", .ClosePanel)
+    }
+}
+
+/// Where a deleted file goes.
+priv fn bin_text() -> str { here("the Recycle Bin", "the trash") }
+
+priv fn remove_many_dialog(m: Model, p: Palette, mut v: ui.View<Msg>) {
+    let items = chosen_items(m)
+    let done = items.count({ it => it.status == .Complete })
+    let open = items.len() - done
+    dialog(p, mut v, "Remove ${items.len()} downloads?") { mut v =>
+        let note = if open == 0 { "You can keep the files on your PC, or move them to ${bin_text()} as well." }
+            else if done == 0 { "They are not complete. The parts that are already on your PC are deleted." }
+            else { "$open of them ${if open == 1 { "is" } else { "are" }} not complete, and the parts that are already on your PC are deleted. You can keep the other files, or move them to ${bin_text()}." }
+        if done > 0 { note = "$note Files on a removable or a network drive are deleted for good." }
+        words(mut v, "note", note, DIALOG_IN, font(p, WORDS, 14.0), p.quiet)
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 16.0 } }) { mut v =>
+            button(p, mut v, "cancel", "Cancel", .Plain, true, .CloseDialog)
+            if done > 0 { button(p, mut v, "delete", "Delete the files too", .Danger, true, .Remove { delete_file: true }) }
+            button(p, mut v, "forget", "Remove from list", if done > 0 { .Primary } else { .Danger }, true, .Remove { delete_file: false })
+        }
+    }
+}
+
+/// What the button in the taskbar shows: everything that runs now, together.
+pub fn taskbar_progress(s: queue.Snapshot) -> system.Progress {
+    let (got, all): (u64, u64) = (0, 0)
+    let runs = false
+    for it in s.items {
+        if it.status != .Active { continue }
+        runs = true
+        // One without a size would make the whole look further than it is.
+        let size = it.size ?? return .Unknown
+        got = got.saturating_add(std.num.min(it.done, size))
+        all = all.saturating_add(size)
+    }
+    if !runs { return .None }
+    if all == 0 { return .Unknown }
+    .Part { permille: (got.to_f64() / all.to_f64() * 1000.0).to_u64().to_u32() }
+}

@@ -1,0 +1,119 @@
+namespace stream
+
+/// The segments of `t` from `from` to `to`, as a playlist would bring them.
+priv fn fresh(t: media.Track, from: u64, to: u64) -> media.Track {
+    let out = media.Track { kind: t.kind, id: t.id.clone(), inits: t.inits.clone() }
+    for i in from..to { out.segments.push(t.segments[i].clone()) }
+    out
+}
+
+priv fn live_job(tracks: Vec<media.Track>) -> Job {
+    let j = job([])
+    for t in tracks { j.tracks.push(media.Track { kind: t.kind, id: t.id.clone() }) }
+    j.live = true
+    j
+}
+
+/// Runs on for `ms`, after `begin`.
+priv fn go_on(mut s: Stream, ms: u64) needs { transport.Transport, disk.Disk, system.Cipher } {
+    let batch = transport.Batch {}
+    let stop_ns = std.u64.MAX
+    while s.ended().is_none() && batch.now_ns < stop_ns {
+        transport.Transport.poll(20, mut batch)
+        if stop_ns == std.u64.MAX { stop_ns = batch.now_ns + ms * 1_000_000 }
+        for ev in batch.events { s.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        s.on_time(batch.now_ns)
+    }
+}
+
+test "a live stream grows, goes on in a new file after a restart, and ends when it is closed" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let (picture, sound) = (serve_track(0, 6), serve_track(1, 6))
+        let s = stream(live_job([picture.clone(), sound.clone()]))
+        s.begin(0)
+        go_on(mut s, 1000)
+        assert s.ended().is_none() && s.active_workers() == 0
+        s.append(0, 0, fresh(picture, 0, 2))
+        s.append(0, 1, fresh(sound, 0, 1))
+        go_on(mut s, 3000)
+        s.append(0, 1, fresh(sound, 1, 2))
+        go_on(mut s, 3000)
+        assert s.ended().is_none() && s.done_segments(0) == 2 && s.done_segments(1) == 2
+        s.pause()
+        let saved = s.checkpoint()
+        assert saved.len() == 2 && s.part_counts() == [1, 1]
+
+        let j = live_job([picture.clone(), sound.clone()])
+        j.resume = saved
+        j.kept = [1, 1]
+        let again = stream(move j)
+        again.begin(0)
+        assert again.received() == s.received()
+        again.append(0, 0, fresh(picture, 3, 5))
+        go_on(mut again, 3000)
+        again.close(0, false)
+        assert again.ended() == .Some(.Complete { parts: [
+            Part { track: 0, path: "/dl/film (7).0.0.bloodpart" }, Part { track: 1, path: "/dl/film (7).1.0.bloodpart" }, Part { track: 0, path: "/dl/film (7).0.1.bloodpart" }
+        ] })
+        assert holds("/dl/film (7).0.0.bloodpart", 0, [0, 1]) && holds("/dl/film (7).1.0.bloodpart", 1, [0, 1]) && holds("/dl/film (7).0.1.bloodpart", 0, [3, 4])
+    }
+}
+
+test "a live stream goes on without a segment that is gone, and gives up when all are" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let t = serve_track(0, 4)
+        for i in 4u64..20 { t.segments.push(segment("gone-$i.ts")) }
+        for i in 4u64..20 { transport.scripted.Script.page(transport.scripted.Page { url: url_of("gone-$i.ts"), status: 403 }) }
+        let s = stream(live_job([t.clone()]))
+        s.begin(0)
+        s.append(0, 0, fresh(t, 0, 1))
+        s.append(0, 0, fresh(t, 4, 6))
+        s.append(0, 0, fresh(t, 1, 3))
+        go_on(mut s, 5000)
+        assert s.ended().is_none() && s.done_segments(0) == 5
+        s.append(0, 0, fresh(t, 6, 20))
+        go_on(mut s, 5000)
+        assert s.ended() == .Some(.NeedsRefresh)
+        assert s.checkpoint().len() == 1
+        let j = live_job([t.clone()])
+        j.resume = s.checkpoint()
+        j.kept = s.part_counts()
+        let last = stream(move j)
+        last.begin(0)
+        last.close(0, true)
+        assert last.ended() is .Some(.Complete { parts }) && parts.len() == 1
+        assert holds("/dl/film (7).0.0.bloodpart", 0, [0, 1, 2])
+    }
+}
+
+test "a stop does not wait for segments that nobody has asked for, and a new header opens a new file" {
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let t = serve_track(0, 40)
+        for name in ["one", "two"] {
+            transport.scripted.Script.page(page("$name.mp4", 100, 9))
+            t.inits.push(media.Init { data: media.Resource { url: url_of("$name.mp4") } })
+        }
+        for i in 0u64..40 { t.segments[i].init = .Some(if i < 2 { 0 } else { 1 }) }
+        let s = stream(live_job([t.clone()]))
+        s.begin(0)
+        s.append(0, 0, fresh(t, 0, 2))
+        s.append(0, 0, fresh(t, 2, 3))
+        go_on(mut s, 5000)
+        assert s.part_counts() == [2]
+        s.append(0, 0, fresh(t, 3, 40))
+        s.close(0, true)
+        go_on(mut s, 20_000)
+        assert s.ended() is .Some(.Complete { parts }) && parts.len() == 2
+        assert s.received() < 40 * 200_000
+        let bytes = std.sys.Fs.read("/dl/film (7).0.0.bloodpart")?
+        assert bytes.len() == 100 + size_of(0, 0) + size_of(0, 1)
+        // Nothing at all came, so there is no file.
+        let empty = stream(live_job([t.clone()]))
+        empty.begin(0)
+        empty.close(0, true)
+        assert empty.ended() == .Some(.Complete { parts: [] })
+    }
+}

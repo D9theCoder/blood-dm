@@ -1,0 +1,277 @@
+namespace app.core
+
+test "retry wait and reason text reflect offline, server states, and clock rollback" {
+    let busy = item(1, "big.iso", .Queued)
+    busy.retry_at_ms = 120_000
+    busy.error = "the server answered HTTP 429"
+    assert queued_item_text(busy, queue.Snapshot {}, 0) == "The server is busy. Next try in 2 min"
+    assert item_actions(busy).resume && item_actions(busy).pause
+
+    let offline = item(2, "doc.pdf", .Queued)
+    offline.retry_at_ms = 30_000
+    offline.retry_offline = true
+    assert queued_item_text(offline, queue.Snapshot {}, 0) == "Waiting for the network. Next try in 30 s"
+    // Far-future due time after a wall-clock rollback shows "now" instead of a huge wait.
+    offline.retry_at_ms = engine.RETRY_MAX_WALL_MS.to_i64() + 5_000
+    assert retry_wait_text(offline.retry_at_ms, 0) == "now"
+
+    let battery = queue.Snapshot { on_battery: true }
+    assert queued_item_text(offline, battery, 0) == "Waits until the PC is plugged in"
+
+    let off_hours = queue.Snapshot { off_hours: true }
+    assert queued_item_text(offline, off_hours, 0) == "Waits for the hours of your schedule"
+}
+
+test "failure notifications group final failures and ignore retrying items" {
+    let m = Model {}
+    let _ = send(mut m, .Arrived(list([(1, .Active), (2, .Active), (3, .Active)])))
+    assert m.failed.is_empty()
+
+    let next = list([(1, .Failed), (2, .Failed), (3, .Queued)])
+    next.items[2].retry_at_ms = 60_000
+    let _ = send(mut m, .Arrived(next))
+    assert m.failed.len() == 2
+    assert failed_words(m.failed) == ("2 downloads failed", "1.bin, 2.bin")
+    assert failed_words(["one.zip"]) == ("Download failed", "one.zip")
+
+    let off = Model {}
+    let _ = send(mut off, .Flip(NOTIFY_ROW))
+    let _ = send(mut off, .Arrived(list([(1, .Active)])))
+    let _ = send(mut off, .Arrived(list([(1, .Failed)])))
+    assert off.failed.is_empty()
+}
+
+test "retry all failed emits RetryFailed only when a failed item exists" {
+    let none = Model {}
+    let _ = send(mut none, .Arrived(list([(1, .NeedsRefresh), (2, .Paused)])))
+    assert !can_retry_failed(none)
+    assert send(mut none, .RetryFailed).is_empty()
+
+    let some = Model {}
+    let _ = send(mut some, .Arrived(list([(1, .Failed), (2, .NeedsRefresh)])))
+    assert can_retry_failed(some)
+    assert send(mut some, .RetryFailed) == [.RetryFailed]
+}
+
+test "duplicate check matches URLs without fragments, direct links, and deduplicates inside a batch" {
+    let m = Model {}
+    let snap = queue.Snapshot {
+        items: [
+            queue.Item { id: 1, name: "a.zip", url: "https://h.example/a.zip#part1", dir: "D:\\d", status: .Complete }
+            queue.Item { id: 2, name: "b.zip", url: "https://h.example/b.zip", dir: "D:\\d", status: .Paused }
+        ]
+    }
+    let _ = send(mut m, .Arrived(snap))
+    assert duplicate_item(m, "https://h.example/a.zip#other") is .Some(d) && d.id == 1
+    assert duplicate_item(m, "https://h.example/c.zip") is .None
+
+    let _ = send(mut m, .AskAdd)
+    let _ = send(mut m, .AddUrl("https://h.example/a.zip"))
+    assert send(mut m, .ConfirmAdd).is_empty()
+    assert send(mut m, .AddDuplicate).len() == 1
+
+    // ShowExisting scrolls to the row and raises the main window.
+    let _ = send(mut m, .ShowExisting(2))
+    assert m.selected == .Some(2) && m.asks.contains(.ShowMain)
+
+    // OpenExisting closes an intercept prompt cleanly and opens the file.
+    m.prompt = .Intercept { no: 7 }
+    m.hand = Hand { what: Arrival { no: 7, url: "https://h.example/a.zip", name: "a.zip" } }
+    let _ = send(mut m, .OpenExisting(1))
+    assert m.prompt == .None && m.decisions.len() == 1 && m.decisions[0].choice == .Cancel
+
+    // Batch deduplicates both against the existing list AND within the same batch.
+    let _ = send(mut m, .AskBatch)
+    m.batch.found = engine.Batch {
+        urls: ["https://h.example/a.zip#frag", "https://h.example/new.zip", "https://h.example/new.zip#dup"]
+    }
+    let orders = send(mut m, .ConfirmBatch)
+    assert orders.len() == 1
+    assert m.notice == "1 download was added. Skipped 2 already in the list."
+}
+
+test "post-queue sleep and shutdown actions reset setting and use fake PowerAction" {
+    let s = Model {}
+    let _ = send(mut s, .SetAfterDone("sleep"))
+    let _ = send(mut s, .Arrived(list([(1, .Active)])))
+    let _ = send(mut s, .Arrived(list([(1, .Complete)])))
+    assert s.leaving == LEAVE_TICKS && s.leaving_mode == "sleep"
+    for _ in 0..LEAVE_TICKS { let _ = send(mut s, .Tick) }
+    assert s.leave_action == "sleep" && !s.leaves && s.saved[AFTER_DONE_ROW] == "none"
+
+    let p = Model {}
+    let _ = send(mut p, .SetAfterDone("shutdown"))
+    let _ = send(mut p, .Arrived(list([(1, .Active)])))
+    let _ = send(mut p, .Arrived(list([(1, .Complete)])))
+    assert p.leaving == LEAVE_TICKS && p.leaving_mode == "shutdown"
+    for _ in 0..LEAVE_TICKS { let _ = send(mut p, .Tick) }
+    assert p.leave_action == "shutdown" && p.leaves && p.saved[AFTER_DONE_ROW] == "none"
+
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { system.PowerAction.Memory(calls, true) } {
+        assert system.PowerAction.sleep()
+        assert system.PowerAction.shutdown()
+    }
+    assert std.sync.Mutex.into_inner(move calls) == ["sleep", "shutdown"]
+}
+
+test "schedule days validate and assign overnight windows to start day" {
+    assert parse_schedule_days("all") == .Some(ALL_DAYS)
+    assert parse_schedule_days("weekdays") == .Some(0x1F)
+    assert parse_schedule_days("weekends") == .Some(0x60)
+    assert parse_schedule_days("mon,wed,fri") == .Some(0x15)
+    assert format_schedule_days(0x15) == "mon,wed,fri"
+    assert parse_schedule_days("") is .None
+    assert parse_schedule_days("funday") is .None
+
+    // 1970-01-01 is Thursday (weekday 3). 1970-01-05 is Monday (weekday 0).
+    let mon_2330 = Now { ms: (4 * 86_400 + 23 * 3600 + 30 * 60) * 1000, zone: 0 }
+    let tue_0200 = Now { ms: (5 * 86_400 + 2 * 3600) * 1000, zone: 0 }
+    let tue_2330 = Now { ms: (5 * 86_400 + 23 * 3600 + 30 * 60) * 1000, zone: 0 }
+    assert local_weekday(mon_2330) == 0 && local_weekday(tue_0200) == 1
+    let mon_only: u8 = 1
+    assert in_schedule(mon_2330, 23 * 60, 6 * 60, mon_only)
+    assert in_schedule(tue_0200, 23 * 60, 6 * 60, mon_only)
+    assert !in_schedule(tue_2330, 23 * 60, 6 * 60, mon_only)
+    assert !in_schedule(mon_2330, 23 * 60, 6 * 60, 0)
+}
+
+test "toggling schedule days keeps at least one weekday enabled" {
+    let m = Model {}
+    m.saved[SCHED_DAYS_ROW] = "mon"
+    m.drafts[SCHED_DAYS_ROW] = "mon"
+    assert send(mut m, .ToggleSchedDay(0)).is_empty()
+    assert m.saved[SCHED_DAYS_ROW] == "mon"
+    let orders = send(mut m, .ToggleSchedDay(1))
+    assert orders == [.Setting { key: "schedule.days", value: "mon,tue" }]
+    assert m.saved[SCHED_DAYS_ROW] == "mon,tue"
+}
+
+/// Which of these controls is not wholly between `left` and `right`, or lies over the one before it. Empty: none.
+priv fn crowded(b: Bench, parent: ui.Id, names: Vec<str>, left: f32, right: f32) -> str {
+    let end = left
+    for name in names {
+        let r = b.scene.rect_of(parent.child(name)) ?? return "$name is not there"
+        if r.w <= 0.0 || r.x < end - 0.5 || r.right() > right + 0.5 { return "$name is from ${r.x} to ${r.right()}, and there is room from $end to $right" }
+        end = r.right()
+    }
+    ""
+}
+
+test "in the smallest window every new control has its own place" {
+    for awake in [false, true] {
+        let snap = list([(1, .Active), (2, .Failed), (3, .Complete)])
+        let b = open_bench(820.0, 480.0, snap)
+        b.rig.model.eclipse.awake = awake
+        redraw(mut b)
+        let bar = main_id().child("tabs")
+        assert crowded(b, bar, ["side", "all", "active", "completed", "total", "tools"], 0.0, 820.0) == ""
+        assert crowded(b, bar.child("tools"), ["retry-failed", "limit", "sort", "pause-all", "resume-all", "clear"], 0.0, 820.0) == ""
+
+        on(mut b.rig.model, .OpenTab(.Queue), mut b.rig.orders)
+        redraw(mut b)
+        for row in ["schedule-days", "after-done"] { assert rect(b, main_id().child("settings").child(row)).right() <= 820.0 }
+
+        // The add dialog for a link that the list has, once for each set of buttons.
+        for (at, more) in [(0u64, ""), (1, "resume-existing"), (2, "open-existing")] {
+            on(mut b.rig.model, .Open(.Downloads), mut b.rig.orders)
+            on(mut b.rig.model, .AskAdd, mut b.rig.orders)
+            let url = b.rig.model.snapshot.items[at].url.clone()
+            on(mut b.rig.model, .AddUrl(url.clone()), mut b.rig.orders)
+            settle(mut b)
+            let panel = rect(b, dialog_id())
+            let names: Vec<str> = if more.is_empty() { ["show-existing", "cancel", "dup-add"] } else { ["show-existing", more.clone(), "cancel", "dup-add"] }
+            assert crowded(b, dialog_id().child("buttons"), names, panel.x + 24.0, panel.right() - 24.0) == ""
+            assert panel.y >= 0.0 && panel.bottom() <= 480.0
+
+            let m = Model {}
+            let _ = send(mut m, .Arrived(list([(1, .Active), (2, .Failed), (3, .Complete)])))
+            m.eclipse.awake = awake
+            let _ = send(mut m, .Intercept(Arrival { no: 7, url, name: "a.zip" }))
+            let popup = open_popup(m, 640.0)
+            names[names.len() - 1] = "confirm"
+            assert crowded(popup, prompt_id().child("buttons"), names, PROMPT_PAD, DIALOG_W - PROMPT_PAD) == ""
+        }
+    }
+}
+
+/// What a browser sends for a link that the list has already.
+priv fn cookie_takeover() -> ipc.Takeover {
+    let what = takeover("a.zip", .Some(MIB))
+    what.headers = [engine.Header { name: "Cookie", value: "fresh=1" }]
+    what
+}
+
+priv fn sent_cookie(url: str) -> bool needs { transport.scripted.Script } {
+    transport.scripted.Script.seen().any({ seen => seen.request.url == url && seen.request.headers.any({ h => h.name == "Cookie" && h.value == "fresh=1" }) })
+}
+
+test "a browser download that the list has goes on with its new cookies, and the browser never removes it" {
+    let hosts: Vec<str> = []
+    for asks in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+            for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+            transport.scripted.Script.page(page("a.zip", 1, 64 * MIB))
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            let bells = Bells.new()
+            defer close_bells(move bells)
+            defer close_mail(move mail)
+            let s = store.Store.open("/data/blood-dm.db")?
+            defer store.Store.close(move s)
+            let w = worker_open(mail, mut s, test_places())?
+            if !asks { put(mail, .Setting { key: "confirm_browser", value: "off" }) }
+            let id = w.q.add(mut s, 0, queue.Addition { url: "https://cdn.example/a.zip", dir: "/dl", paused: true })?
+            let what = cookie_takeover()
+            what.size_bytes = .Some(64 * MIB)
+            let no = hand_over(mail, what)
+            turns(mut w, mut s, mail, bells, 30)
+            if asks {
+                assert news(mail).arrivals.len() == 1
+                decide_as(mail, no, .ResumeExisting(id), "", "a.zip")
+                turns(mut w, mut s, mail, bells, 5)
+            }
+            assert items(w).len() == 1 && items(w)[0].status == .Active && sent_cookie("https://cdn.example/a.zip")
+            assert w.handed.all({ h => h.headers.is_empty() })
+            // The browser takes its own start back, and the download of the user stays.
+            assert grant(mut w, mut s, mail, .DropHandoff { no })? is .Done { .. }
+            assert items(w).len() == 1 && items(w)[0].status == .Paused
+            worker_end(mut w, mut s, mail, bells)?
+        }
+    }
+}
+
+test "without the question a link of the list starts once, whatever its download does" {
+    let hosts: Vec<str> = []
+    let cases: [(store.Status, bool, u64); 6] = [(.Active, false, 1), (.Queued, false, 1), (.Queued, true, 1), (.Paused, false, 1), (.Failed, false, 1), (.Complete, false, 2)]
+    for (status, waits, count) in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+            for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+            transport.scripted.Script.page(page("a.zip", 1, 64 * MIB))
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            let bells = Bells.new()
+            defer close_bells(move bells)
+            defer close_mail(move mail)
+            let s = store.Store.open("/data/blood-dm.db")?
+            defer store.Store.close(move s)
+            let record = store.Record { source_url: "https://cdn.example/a.zip", dir: "/dl", name: "a.zip", status: if status == .Active { .Queued } else { status } }
+            if waits { record.retry_at_ms = std.sys.Clock.wall().ns / 1_000_000 + 600_000 }
+            record.id = s.insert(record)?
+            s.update(record)?
+            // Another one is before it, so it has to wait for its turn.
+            if status == .Queued && !waits { s.set_setting("max_concurrent", "1")? }
+            let w = worker_open(mail, mut s, test_places())?
+            put(mail, .Setting { key: "confirm_browser", value: "off" })
+            turns(mut w, mut s, mail, bells, 3)
+            let what = cookie_takeover()
+            what.size_bytes = .Some(64 * MIB)
+            let no = hand_over(mail, what)
+            turns(mut w, mut s, mail, bells, 40)
+            assert way_of(mail, no) == .Some(.Taken) && items(w).len() == count
+            assert items(w).any({ it => it.status == .Active })
+            assert grant(mut w, mut s, mail, .DropHandoff { no })? is .Done { .. }
+            // What the list had before stays in it.
+            assert items(w).len() == 1 && items(w)[0].id == record.id
+            worker_end(mut w, mut s, mail, bells)?
+        }
+    }
+}

@@ -85,11 +85,14 @@ test "pages without a film that can be loaded" {
     for field in ["\"is_live\": true", "\"live_status\": \"is_live\"", "\"live_status\": \"is_upcoming\""] {
         assert (try parse_info("{$field, \"formats\": [$good]}")) is .Err(.Failed { .. })
     }
+    // A live page keeps only the forms with a playlist, which goes on as long as the stream.
+    let live = parse_info("{\"title\": \"x\", \"live_status\": \"is_live\", \"formats\": [$good, {\"format_id\": \"9\", \"protocol\": \"m3u8_native\", \"vcodec\": \"avc1\", \"acodec\": \"mp4a\", \"url\": \"https://a.b/live.m3u8\"}]}")?
+    assert live.manifest.tracks.len() == 1 && live.manifest.tracks[0].playlist == .Some("https://a.b/live.m3u8")
     // A page with one film inside a list is fine, a list of films is not.
     let one = "{\"title\": \"x\", \"formats\": [$good]}"
     assert parse_info("{\"_type\": \"playlist\", \"entries\": [null, $one]}")?.title == "x"
-    assert (try parse_info("{\"_type\": \"multi_video\", \"entries\": [$one, $one]}")) is .Err(.Failed { .. })
-    assert (try parse_info("{\"entries\": [{\"entries\": [$one]}]}")) is .Err(.Failed { .. })
+    assert (try parse_info("{\"_type\": \"multi_video\", \"entries\": [$one, $one]}")) == .Err(Error.Playlist)
+    assert (try parse_info("{\"entries\": [{\"entries\": [$one]}]}")) == .Err(Error.Playlist)
     // Without a list of formats the film itself is the format.
     assert parse_info(r#"{"protocol": "https", "url": "http://a.b/c", "ext": "mp4"}"#)?.manifest.tracks.len() == 1
 }
@@ -185,6 +188,39 @@ test "cookies go through a file that is gone afterwards, and nowhere else" {
     }
 }
 
+test "the login of a proxy goes through a file that is gone afterwards" {
+    let seen = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let proxy = "http://me%40work:hunter2@p.example:80"
+    provide { std.sys.MemFs, std.sys.Random.Fixed, ConfigReader(seen.share()) } {
+        let stop = std.sync.Atomic.new(false)
+        assert (try look_up("y.exe", "https://a.b/c", [], "/private", proxy, stop)).is_ok()
+        assert std.sys.Fs.list("/private")?.is_empty()
+        // Without a folder for the file, the proxy itself refuses.
+        assert (try look_up("y.exe", "https://a.b/c", [], "", proxy, stop)).is_ok()
+    }
+    let all: Vec<str> = seen.with_mutex() { mut s => s.clone() }
+    assert all.len() == 4 && all[1] == "--proxy \"$proxy\"\n" && all[3] == "none"
+    assert !all[0].contains("hunter2") && !all[2].contains("hunter2") && all[2].contains("--proxy http://p.example:80")
+}
+
+/// Keeps the command line and the text of the configuration file.
+priv layer ConfigReader(move seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): system.Program needs { std.sys.Fs } {
+    fn find(_name: str) -> Option<str> { .None }
+    fn start(_path: str, args: Vec<str>) -> u64 fails { system.ProgramError } {
+        let at = args.find_index({ a => a == "--config-locations" }) ?? args.len()
+        let text = if at < args.len() { std.sys.Fs.read_text(args[at + 1]) ?? "unreadable" } else { "none" }
+        seen.with_mutex({ mut s => s.push(std.text.join(args, " ")) })
+        seen.with_mutex({ mut s => s.push(text.clone()) })
+        0
+    }
+    fn read(_run: u64, _wait_ms: u32, mut out: std.bytes.Bytes) -> bool {
+        out.push_str(TEST_FILM)
+        false
+    }
+    fn close(_run: u64) -> system.Ran { system.Ran {} }
+}
+
 @target(os: "linux")
 test "only the user can read the cookie file" {
     provide { std.sys.Host } {
@@ -275,9 +311,38 @@ test "YouTube sees cookies only when it wants a login or gives no formats, and o
     assert test_tries(site, "", [formats.clone()]) == (.Err(Error.NoFormats), "-B")
 }
 
-test "a whole playlist is refused before yt-dlp starts" {
-    let (r, calls) = test_look("https://www.youtube.com/playlist?list=PL123", "", [])
-    assert r == .Err(Error.Playlist) && calls.is_empty()
+priv const TEST_LIST: str = r#"{"_type": "playlist", "title": "My list", "entries": [
+ {"_type": "url", "url": "https://www.youtube.com/watch?v=a", "title": "One", "duration": 61.0},
+ {"_type": "url", "url": "https://www.youtube.com/watch?v=b", "title": "[Private video]"},
+ {"_type": "url", "url": "12345", "title": "Only a number"}, {"url": "file:///C:/x"}, null, 5,
+ {"_type": "url", "url": "https://www.youtube.com/watch?v=a", "title": "One again"},
+ {"_type": "playlist", "title": "Shorts", "entries": [{"url": "https://www.youtube.com/shorts/c", "title": null, "duration": null}]}
+]}"#
+
+test "a playlist gives the names and the addresses of its videos, with one call that reads no video" {
+    let answer = system.Output { ran: system.Ran {}, text: TEST_LIST }
+    let (r, calls) = test_look("https://www.youtube.com/playlist?list=PL123", "", [answer])
+    let found = r?
+    assert found.title == "My list" && !found.more && found.manifest.tracks.is_empty()
+    assert found.videos == [
+        Entry { url: "https://www.youtube.com/watch?v=a", title: "One", duration_ms: 61_000 }
+        Entry { url: "https://www.youtube.com/shorts/c" }
+    ]
+    assert calls.len() == 1 && calls[0].args == ["-J", "--flat-playlist", "--ignore-config", "--no-warnings", "--socket-timeout", "15", "--playlist-items", "1:501", "--", "https://www.youtube.com/playlist?list=PL123"]
+}
+
+test "a page with more than one film is asked again as a list" {
+    let two = "{\"_type\": \"playlist\", \"entries\": [{\"title\": \"a\", \"formats\": []}, {\"title\": \"b\"}]}"
+    let (r, calls) = test_look("https://site.example/album", "", [system.Output { ran: system.Ran {}, text: two }, system.Output { ran: system.Ran {}, text: TEST_LIST }])
+    assert r?.videos.len() == 2 && calls.len() == 2 && calls[1].args.contains("--flat-playlist")
+}
+
+test "a list that is too long or has nothing says so" {
+    let all: Vec<str> = []
+    for i in 0..MAX_ENTRIES + 1 { all.push("{\"url\": \"https://a.b/$i\"}") }
+    let long = parse_list("{\"entries\": [${std.text.join(all, ",")}]}", "https://a.b/")?
+    assert long.more && long.videos.len() == MAX_ENTRIES
+    for text in ["{}", "[]", "{\"entries\": []}", "{\"entries\": [{\"url\": \"javascript:1\"}]}"] { assert (try parse_list(text, "https://a.b/")) == .Err(Error.NotFound) }
 }
 
 test "the call of yt-dlp" {
@@ -316,4 +381,18 @@ test "the errors of yt-dlp" {
     }
     let long = system.Ran { code: 1, errors: "ERROR: ${"ü".repeat(1000)}" }
     assert ext_ended(long) == ext_failed("ü".repeat(250))
+}
+
+test "yt-dlp network errors classify as Network instead of permanent Failed" {
+    for msg in [
+        "ERROR: [youtube] abc: Unable to download webpage: [Errno 11001] getaddrinfo failed"
+        "ERROR: [generic] page: HTTP Error 503: Service Unavailable"
+        "ERROR: [generic] page: HTTP Error 429: Too Many Requests"
+        "ERROR: [generic] page: timed out"
+        "ERROR: [generic] page: Connection reset by peer"
+    ] {
+        assert ext_ended(system.Ran { code: 1, errors: msg.clone() }) is .Network { .. }
+    }
+    assert ext_ended(system.Ran { code: 1, errors: "ERROR: [generic] x: Unsupported URL: https://x" }) == .NotFound
+    assert ext_ended(system.Ran { code: 1, errors: "ERROR: [generic] x: DRM protected" }) == .Drm
 }

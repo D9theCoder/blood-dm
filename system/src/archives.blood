@@ -1,0 +1,87 @@
+namespace system
+
+@derive(Eq, Show)
+pub enum ArchiveError {
+    /// This system has no library for archives.
+    NoLibrary
+    /// No archive, or one of a kind that the library does not know.
+    Unknown
+    /// It wants a password.
+    Locked
+    /// A name inside that this system cannot write.
+    BadName
+    Broken { detail: str }
+}
+
+@derive(Eq, Show)
+pub enum PackedKind {
+    File
+    Folder
+    /// A second name of a file that came before.
+    Same { of: str }
+    /// A link or a device.
+    Other
+}
+
+/// One entry of an archive. Nobody has checked its name.
+@derive(Eq, Show)
+pub struct Packed {
+    pub name: str
+    pub kind: PackedKind = .File
+    /// 0 when the archive does not say.
+    pub size: u64 = 0
+    /// The mark for a program, which only Linux knows.
+    pub runs: bool = false
+}
+
+/// Reads archives such as ZIP, 7z, RAR and tar from the front to the back. One task has one archive.
+pub shareable service Archives {
+    /// Every `open` needs a `close`.
+    fn open(path: str) -> u64 fails { ArchiveError };
+    /// `.None` at the end.
+    fn next(archive: u64) -> Option<Packed> fails { ArchiveError };
+    /// Adds the next bytes of the file from `next` to `out`. `false` when there are no more.
+    fn read(archive: u64, mut out: std.bytes.Bytes) -> bool fails { ArchiveError };
+    fn close(archive: u64) -> ();
+}
+
+/// What `Archives.Memory` gives. The end of `entries` can be an error.
+pub struct PackedFile {
+    pub path: str
+    pub entries: Vec<(Packed, str)>
+    pub ends: Option<ArchiveError> = .None
+    pub at: u64 = 0
+    pub sent: bool = false
+}
+
+/// `Archives` for tests. The number of an archive is its place in `files`, counted from 1.
+pub layer Archives.Memory(move files: std.sync.Shared<std.sync.Mutex<Vec<PackedFile>>>): Archives {
+    fn open(path: str) -> u64 fails { ArchiveError } {
+        let at = files.with_mutex({ mut f => f.find_index({ one => one.path == path }) })
+        (at ?? fail .Unknown) + 1
+    }
+    fn next(archive: u64) -> Option<Packed> fails { ArchiveError } {
+        let found: Result<Option<Packed>, ArchiveError> = files.with_mutex() { mut f =>
+            let at = f[archive - 1].at
+            if at >= f[archive - 1].entries.len() {
+                if f[archive - 1].ends is .Some(e) { .Err(e.clone()) } else { .Ok(.None) }
+            } else {
+                f[archive - 1].at = at + 1
+                f[archive - 1].sent = false
+                .Ok(.Some(f[archive - 1].entries[at].0.clone()))
+            }
+        }
+        found?
+    }
+    fn read(archive: u64, mut out: std.bytes.Bytes) -> bool fails { ArchiveError } {
+        let text: Option<str> = files.with_mutex() { mut f =>
+            if f[archive - 1].sent { .None } else {
+                f[archive - 1].sent = true
+                .Some(f[archive - 1].entries[f[archive - 1].at - 1].1.clone())
+            }
+        }
+        if text is .Some(part) { out.push_str(part) }
+        text.is_some()
+    }
+    fn close(_archive: u64) -> () {}
+}

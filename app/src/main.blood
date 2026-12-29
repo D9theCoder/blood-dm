@@ -15,6 +15,7 @@ pub fn main() -> u8
                 return 0
             }
             provide {
+                system.win32.Logins(app.core.login_owner(flags.data))
                 std.tasks.PoolTasks
                 ui.WindowHost
                 system.win32.Folders
@@ -24,6 +25,7 @@ pub fn main() -> u8
                 system.win32.Digest
                 system.win32.Program
                 system.win32.WebMark
+                system.win32.Archives
                 disk.win32.Native
                 disk.win32.Live
                 transport.curl.Native
@@ -36,6 +38,7 @@ pub fn main() -> u8
                 ipc.win32.Win32
                 system.win32.Tray
                 system.win32.Startup
+                system.win32.PowerAction
             } { run(flags) { false } }
         }
     } else {
@@ -61,10 +64,13 @@ pub fn main() -> u8
                     system.linux.Digest
                     system.linux.Program
                     system.linux.WebMark
+                    system.linux.Archives
                     system.linux.Startup
+                    system.linux.PowerAction
                     system.linux.desktop.Raise
                     system.linux.desktop.Shell
                     system.linux.desktop.Tray
+                    system.linux.desktop.Logins(app.core.login_owner(flags.data))
                     disk.linux.Native
                     disk.linux.Live
                     transport.curl.Native
@@ -82,6 +88,22 @@ pub fn main() -> u8
                 }
             }
         }
+    }
+    if ended.shutdown {
+        let ok = if std.os.target() is .Windows {
+            provide { system.win32.Native, system.win32.PowerAction } { system.PowerAction.shutdown() }
+        } else {
+            provide { system.linux.Native, system.linux.PowerAction } { system.PowerAction.shutdown() }
+        }
+        if !ok {
+            if std.os.target() is .Windows {
+                provide { system.win32.Native, system.win32.Terminal } { let _ = system.Terminal.say("blood-dm: could not shut down the PC") }
+            } else {
+                provide { system.linux.Native, system.linux.Terminal } { let _ = system.Terminal.say("blood-dm: could not shut down the PC") }
+            }
+            return 4
+        }
+        return ended.status
     }
     let .Some(update) = ended.update else { return ended.status }
     // Everything is saved now, and `system.Instance` is closed. An installer that finds the running app does nothing.
@@ -107,8 +129,8 @@ priv fn initial_handoff_no() -> u64 needs { std.sys.Clock, std.sys.Random } {
 priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> app.core.Ended
     needs {
         transport.Transport, transport.Resolver, disk.Disk, power.Power, ipc.Vault, ui.WindowHost
-        system.Instance, system.Folders, system.Shell, system.Look, system.Cipher, system.Digest, system.Program, system.WebMark
-        system.Tray, system.Startup
+        system.Instance, system.Folders, system.Shell, system.Look, system.Cipher, system.Digest, system.Program, system.WebMark, system.Archives
+        system.Tray, system.Startup, system.PowerAction, system.Logins
         std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
     } {
     let ids: Vec<str> = [ipc.EXTENSION_ID.clone()]
@@ -121,12 +143,16 @@ priv fn run(flags: app.core.Flags, asked_to_end: () -> bool) -> app.core.Ended
     scope {
         let worker = fork { app.core.work(mail, bells, stop, places) }
         let listener = fork { app.core.listen(mail, bells, stop, places.data, ids) }
+        let logins = fork { app.core.keep_logins(mail, bells, stop) }
         app.core.give_way()
         ended = app.core.show(mail, bells, flags, asked_to_end)
         stop.store(true, .Release)
         app.core.ring(bells, .Worker)
+        system.Logins.stop()
+        app.core.ring(bells, .Logins)
         std.tasks.Task.cancel(move listener)
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move logins)
     }
     app.core.close_bells(move bells)
     let _ = std.sync.Mutex.into_inner(move mail)

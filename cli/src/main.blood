@@ -9,9 +9,24 @@ priv fn print_progress(p: Progress) needs { std.sys.Stdio } {
     let _ = (try std.sys.Stdio.write_err_bytes(line)).is_ok()
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
     if std.os.args().contains("--version") {
         return if (try std.sys.Stdio.write_out("blood-dm ${engine.VERSION}\n")).is_ok() { 0 } else { 1 }
+    }
+    let order = try { Order.parse(std.os.args())? } catch {
+        UsageError { reason } => {
+            std.sys.Stdio.eprintln("$reason\n$USAGE")
+            return 2
+        }
+    }
+    if order is .Some(wanted) {
+        let app = app_beside((try std.sys.Process.self_path()).ok() ?? "")
+        let (code, text) = if std.os.target() is .Windows {
+            provide { system.win32.Native, system.win32.Folders, system.win32.Launcher, ipc.win32.Native, ipc.win32.Win32 } { wanted.run(app) }
+        } else {
+            provide { system.linux.Native, system.linux.Folders, system.linux.Launcher, ipc.linux.Native, ipc.linux.Live } { wanted.run(app) }
+        }
+        return told(code, text)
     }
     let o = try { Options.parse(std.os.args())? } catch {
         UsageError { reason } => {
@@ -52,6 +67,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
 }
 
+/// Shows what came of an order, and gives the exit code.
+priv fn told(code: u8, text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() { return code }
+    if code != 0 {
+        std.sys.Stdio.eprintln(text)
+        return code
+    }
+    if (try std.sys.Stdio.write_out("$text\n")).is_ok() { 0 } else { 1 }
+}
+
 priv fn run(mut o: Options) -> u8
     needs { transport.Transport, transport.Resolver, disk.Disk, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { bsqlite.Error, std.sys.IoError } {
@@ -66,7 +91,7 @@ priv fn run(mut o: Options) -> u8
         .Paused => std.sys.Stdio.eprintln("paused")
         .DiskFull => std.sys.Stdio.eprintln("the disk is full")
         .NeedsRefresh => std.sys.Stdio.eprintln("the server refuses the URL, a fresh one is needed")
-        .Failed { reason } => std.sys.Stdio.eprintln("failed: $reason")
+        .Retry { reason, .. } | .Failed { reason } => std.sys.Stdio.eprintln("failed: $reason")
     }
     exit_code(end)
 }

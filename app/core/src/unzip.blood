@@ -17,6 +17,30 @@ pub fn is_zip_name(name: str) -> bool {
     n >= 4 && std.text.eq_ignore_ascii_case(name[n - 4..].clone(), ".zip")
 }
 
+/// The ends of the names that the library for archives can read. The parts of an archive in many files are not here.
+priv const PACKED_ENDS: [str; 14] = [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lzma", ".tgz", ".txz", ".tbz2", ".tbz", ".tzst", ".tar", ".7z", ".rar", ".zip"]
+
+/// The name without the end that makes it an archive. `.None`: it is none.
+priv fn packed_stem(name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(name)
+    for end in PACKED_ENDS {
+        if !low.ends_with(end) || low.len() == end.len() { continue }
+        let stem = name[..name.len() - end.len()].clone()
+        // `film.part2.rar` needs the other parts, and the library reads one file.
+        if end == ".rar" && is_part(low[..stem.len()].clone()) { return .None }
+        return .Some(stem)
+    }
+    .None
+}
+
+priv fn is_part(low: str) -> bool {
+    let end = low.len()
+    while end > 0 && std.text.is_ascii_digit(low.byte(end - 1)) { end -= 1 }
+    end < low.len() && low[..end].ends_with(".part")
+}
+
+pub fn is_archive_name(name: str) -> bool { packed_stem(name).is_some() }
+
 /// Safe relative path check for ZIP extraction: rejects absolute paths, drive letters, `..` segments and names that the
 /// file system reads in another way.
 pub fn safe_zip_entry(name: str) -> Option<str> { safe_entry(name, std.os.target() is .Windows) }
@@ -98,14 +122,141 @@ priv fn zip_stem(path: str) -> str {
     if is_zip_name(path) { path[0..path.len() - 4].clone() } else { "${path}_extracted" }
 }
 
+/// So much more than the archive itself may come out of it, when it is over `FREE_BYTES`. A normal archive never has
+/// so much, and one that is made to fill the disk has.
+priv const MOST_TIMES: u64 = 1000
+priv const FREE_BYTES: u64 = 1024 * 1024 * 1024
+
+/// How an extraction ended well.
+@derive(Eq, Show)
+priv struct Extracted {
+    priv dir: str
+    priv files: u64 = 0
+    /// Links and devices, which stay out.
+    priv others: u64 = 0
+}
+
+/// Extracts any archive that the library of the system can read, of any size, into a new folder beside it. The folder
+/// goes away again when it does not work.
+priv fn extract_packed(what: Unzip, stop: std.sync.Atomic<bool>) -> Result<Extracted, str> needs { std.sys.Fs, system.WebMark, system.Archives } {
+    let stat = (try std.sys.Fs.stat(what.path)).ok() ?? return .Err("The archive is no longer there. It was moved or deleted.")
+    let archive = match try system.Archives.open(what.path) {
+        .Ok(a) => a
+        .Err(e) => return .Err(packed_trouble(e))
+    }
+    defer system.Archives.close(archive)
+    let dir = match try fresh_dir(packed_stem(what.path) ?? "${what.path}_extracted") {
+        .Ok(d) => d
+        .Err(e) => return .Err("Could not create folder: ${e.kind.message()}")
+    }
+    let most = std.num.max(FREE_BYTES, stat.len.saturating_mul(MOST_TIMES))
+    let done = unpack_into(archive, dir, what, most, stop)
+    if done.is_err() { let _ = (try std.sys.Fs.remove_tree(dir)).is_ok() }
+    done
+}
+
+/// Makes a folder that was not there. A second archive with the same name gets a number.
+priv fn fresh_dir(stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = stem.clone()
+    for n in 1u64..1000 {
+        if !std.sys.Fs.exists(dir)? { break }
+        dir = "$stem ($n)"
+    }
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+
+priv fn unpack_into(archive: u64, dir: str, what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> Result<Extracted, str>
+    needs { std.sys.Fs, system.WebMark, system.Archives } {
+    let out = Extracted { dir: dir.clone() }
+    let total: u64 = 0
+    while true {
+        if stop.load(.Acquire) { return .Err("Stopped before all files were extracted.") }
+        let entry = match try system.Archives.next(archive) {
+            .Ok(.Some(e)) => e
+            .Ok(.None) => break
+            .Err(e) => return .Err(packed_trouble(e))
+        }
+        // The folder of the archive itself.
+        if entry.kind is .Folder && entry.name.replace("/", "").replace("\\", "") == "." { continue }
+        let .Some(rel) = safe_entry(entry.name, std.os.target() is .Windows) else { return .Err("Refused unsafe path in archive: ${entry.name}") }
+        let path = std.path.join(dir, rel)
+        let made = try {
+            match entry.kind {
+                .Folder => std.sys.Fs.make_dir_all(path)?
+                .Other => out.others += 1
+                .Same { of } => {
+                    let .Some(first) = safe_entry(of, std.os.target() is .Windows) else { return .Err("Refused unsafe path in archive: $of") }
+                    make_parent(path)?
+                    let _ = std.sys.Fs.copy_file(std.path.join(dir, first), path)?
+                    out.files += 1
+                }
+                .File => {
+                    make_parent(path)?
+                    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, if entry.runs { 0o755 } else { 0o644 })?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let data = std.bytes.Bytes.new()
+                    while true {
+                        if stop.load(.Acquire) { return .Err("Stopped before all files were extracted.") }
+                        data.clear()
+                        let more = match try system.Archives.read(archive, mut data) {
+                            .Ok(m) => m
+                            .Err(e) => return .Err(packed_trouble(e))
+                        }
+                        if !more { break }
+                        total += data.len()
+                        if total > most { return .Err("Refused: this archive is made to fill the disk.") }
+                        std.sys.Fs.write_all(fd, data.view_of())?
+                    }
+                    out.files += 1
+                }
+            }
+        }
+        if made is .Err(e) { return .Err("Could not write $rel: ${e.kind.message()}") }
+        // Volumes such as FAT32 have no place for it, and the archive has the same mark or none.
+        if what.mark && (entry.kind is .File || entry.kind is .Same { .. }) { let _ = system.WebMark.mark(path, what.url, what.page_url) }
+    }
+    .Ok(out)
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent_in(std.path.host_flavor(), path)).ok() is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+}
+
+priv fn packed_trouble(e: system.ArchiveError) -> str {
+    match e {
+        .NoLibrary => here("This version of Windows cannot open this archive. Use another program.", "This needs the library libarchive. Install the package libarchive13 or libarchive, and try again.")
+        .Unknown => "This file is not an archive that blood-dm can read. Open it with another program."
+        .Locked => "This archive has a password. Open it with another program."
+        .BadName => "A name in this archive cannot be used on this PC. Open it with another program."
+        .Broken { detail } => if detail.is_empty() { "This archive is broken." } else { "This archive is broken: $detail" }
+    }
+}
+
+/// Extracts any archive that `is_archive_name` knows, and gives the sentence for the user.
+priv fn extract_here(what: Unzip, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Fs, system.WebMark, system.Archives } {
+    let done: Result<Extracted, str> = .Err(TOO_LARGE.clone())
+    if is_zip_name(what.path) {
+        done = match extract_zip_here(what, MAX_EXTRACT_BYTES, stop) {
+            .Ok((files, dir)) => .Ok(Extracted { dir, files })
+            .Err(why) => .Err(why)
+        }
+    }
+    if done == .Err(TOO_LARGE) { done = extract_packed(what, stop) }
+    match done {
+        .Ok(it) => {
+            let left = if it.others == 0 { "" } else { ". ${it.others} ${if it.others == 1 { "link" } else { "links" }} stayed out" }
+            "Extracted ${it.files} ${if it.files == 1 { "file" } else { "files" }} to ${it.dir}$left"
+        }
+        .Err(reason) => reason
+    }
+}
+
 /// The task for archives, beside the worker and the window: extracts everything that waits, and tells the user.
-priv fn unzip_all(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, system.WebMark } {
+priv fn unzip_all(mail: std.sync.Mutex<Mailbox>, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, system.WebMark, system.Archives } {
     while !stop.load(.Acquire) {
         let .Some(what) = mail.with({ mut m => m.next_unzip() }) else { return }
-        let told = match extract_zip_here(what, MAX_EXTRACT_BYTES, stop) {
-            .Ok((count, dir)) => "Extracted $count ${if count == 1 { "file" } else { "files" }} to $dir"
-            .Err(reason) => reason
-        }
+        let told = extract_here(what, stop)
         mail.with({ mut m => m.unzipped(told) })
     }
 }

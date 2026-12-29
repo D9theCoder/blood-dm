@@ -31,6 +31,7 @@ priv layer FakePower: power.Power, PowerLog {
         })
     }
     fn on_battery() -> bool { state.with({ mut s => s.battery }) }
+    fn online() -> bool { true }
     fn unplug(yes: bool) -> () { state.with({ mut s => s.battery = yes }) }
     fn announce() -> () { state.with({ mut s => s.suspending = true }) }
     fn held() -> u64 { state.with({ mut s => s.held }) }
@@ -77,7 +78,7 @@ test "an order downloads into the default folder, and a call gets the new id" {
         let s = store.Store.open("/data/blood-dm.db")?
         defer store.Store.close(move s)
         let w = worker_open(mail, mut s, test_places())?
-        assert news(mail).settings == .Some(["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""])
+        assert news(mail).settings == .Some(["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""])
         put(mail, .Add { url: "https://cdn.example/a.bin", dir: "", name: .None, film: .None, sha256: "" })
         let no = mail.with({ mut m => m.call(add("https://cdn.example/b.bin")) }) ?? 0
         let nobody = mail.with({ mut m => m.call(.Refresh { id: 99, what: wish("https://cdn.example/b.bin") }) }) ?? 0
@@ -419,6 +420,68 @@ test "a queue that waits for power rests, and the power shows" {
         w.rested = false
         worker_turn(mut w, mut s, mail, bells)
         assert w.q.busy()
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "worker releases power hold while waiting for retry and starts again when due" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        std.sys.Fs.make_dir_all("/dl")?
+        std.sys.Fs.make_dir_all("/data")?
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://cdn.example/flaky.bin", status: 500, uses: 100, first_byte_ms: 10 })
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        put(mail, .Add { url: "https://cdn.example/flaky.bin", dir: "", name: .None, film: .None, sha256: "" })
+        worker_turn(mut w, mut s, mail, bells)
+        let until = w.now + 60_000_000_000
+        while w.q.busy() && w.now < until { worker_turn(mut w, mut s, mail, bells) }
+        assert !w.q.busy() && w.q.idle() && PowerLog.held() == 0
+        let snap = w.q.snapshot(w.now)
+        assert snap.items.len() == 1 && snap.items[0].status == .Queued && snap.items[0].retry_at_ms > 0
+        // Advance past the retry due time: the worker wakes and starts the download again.
+        let delta = (snap.items[0].retry_at_ms - (std.sys.Clock.wall().ns / 1_000_000) + 1000).to_u64() * 1_000_000
+        std.sys.Clock.Test.advance(std.time.nanos(delta))
+        worker_turn(mut w, mut s, mail, bells)
+        assert w.q.busy() && PowerLog.held() == 1
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
+test "the command line has the rules of the buttons" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        transport.scripted.Script.page(page("a.bin", 1, 64 * MIB))
+        transport.scripted.Script.page(page("b.bin", 2, MIB))
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        for name in ["a.bin", "b.bin"] { let _ = w.q.add(mut s, 0, queue.Addition { url: "https://cdn.example/$name", dir: "/dl" })? }
+        for _ in 0..400 {
+            if items(w)[1].status == .Complete { break }
+            turns(mut w, mut s, mail, bells, 1)
+        }
+        assert items(w)[0].status == .Active && items(w)[1].status == .Complete
+        assert grant(mut w, mut s, mail, .Downloads)? is .Downloads { list } && list.len() == 2 && list[0].state == "active" && list[1].state == "complete" && list[1].id == 2
+        for (order, works) in [
+            (ipc.Control.Pause { id: 2 }, false), (.Resume { id: 1 }, false), (.Pause { id: 9 }, false), (.Pause { id: std.u64.MAX }, false), (.Finish { id: 1 }, false)
+            (.Pause { id: 1 }, true), (.Resume { id: 1 }, true), (.PauseAll, true), (.Remove { id: 9, delete_file: true }, false)
+        ] { assert (grant(mut w, mut s, mail, .Control { order })? == .Done { id: 0 }) == works }
+        assert items(w)[0].status == .Paused
+        // The parts of a download that is not complete go in every case, and a complete file stays.
+        assert grant(mut w, mut s, mail, .Control { order: .Remove { id: 1, delete_file: false } })? == .Done { id: 0 }
+        assert grant(mut w, mut s, mail, .Control { order: .Remove { id: 2, delete_file: false } })? == .Done { id: 0 }
+        assert items(w).is_empty() && std.sys.Fs.list("/dl")?.len() == 1
         worker_end(mut w, mut s, mail, bells)?
     }
 }

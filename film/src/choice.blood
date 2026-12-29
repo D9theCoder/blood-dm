@@ -21,6 +21,15 @@ pub struct Choice {
     pub merge: bool = true
 }
 
+/// A choice for a film that nobody has looked at yet, for example one of a whole playlist.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rule {
+    /// The highest picture that the user wants. 0: any.
+    pub height: u32 = 0
+    /// No picture, when the film has its sound as a track of its own.
+    pub sound_only: bool = false
+}
+
 /// A track that the user can choose.
 @derive(Eq, Show)
 pub struct Version {
@@ -38,6 +47,8 @@ pub struct Version {
     pub joins: bool = false
     /// An estimate from the bandwidth and the length.
     pub size: Option<u64> = .None
+    /// Of a stream that runs now, so nobody knows its length.
+    pub live: bool = false
 }
 
 priv fn pick_of(t: media.Track) -> Pick {
@@ -45,9 +56,16 @@ priv fn pick_of(t: media.Track) -> Pick {
 }
 
 /// The largest picture, then the most bits, with the sound that the manifest prefers and no subtitles.
-pub fn best_choice(m: media.Manifest) -> Choice {
+pub fn best_choice(m: media.Manifest) -> Choice { ruled_choice(m, Rule {}) }
+
+/// The best tracks that `rule` allows. When it allows none, the picture that is nearest to it.
+pub fn ruled_choice(m: media.Manifest, rule: Rule) -> Choice {
     let c = Choice {}
-    let best = best_video(m)
+    if rule.sound_only && best_sound(m, .None) is .Some(a) {
+        c.audio.push(pick_of(m.tracks[a]))
+        return c
+    }
+    let best = best_video(m, rule.height)
     if best is .Some(v) {
         c.video = .Some(pick_of(m.tracks[v]))
         if m.tracks[v].audio_group.is_empty() { return c }
@@ -77,16 +95,24 @@ priv fn best_sound(m: media.Manifest, group: Option<str>) -> Option<u64> {
     sound
 }
 
-priv fn best_video(m: media.Manifest) -> Option<u64> {
+/// The short side, because people call an upright video of 1080 x 1920 also 1080p.
+priv fn lines_of(t: media.Track) -> u32 { if t.width > 0 && t.width < t.height { t.width } else { t.height } }
+
+/// `most`: how high the picture may be, or 0.
+priv fn best_video(m: media.Manifest, most: u32) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..m.tracks.len() {
         let t = m.tracks[i]
         if t.kind != .Video { continue }
-        let better = if best is .Some(b) {
-            t.height > m.tracks[b].height || (t.height == m.tracks[b].height && t.bandwidth > m.tracks[b].bandwidth)
-        } else {
-            true
+        let .Some(b) = best else {
+            best = .Some(i)
+            continue
         }
+        let old = m.tracks[b]
+        let (new_high, old_high) = (most > 0 && lines_of(t) > most, most > 0 && lines_of(old) > most)
+        let better = if new_high != old_high { old_high }
+            else if new_high && lines_of(t) != lines_of(old) { lines_of(t) < lines_of(old) }
+            else { t.height > old.height || (t.height == old.height && t.bandwidth > old.bandwidth) }
         if better { best = .Some(i) }
     }
     best

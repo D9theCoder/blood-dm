@@ -1,6 +1,15 @@
 namespace cli
 
-pub const USAGE: str = "usage: cli URL [--dir DIR] [--name NAME] [--header \"Name: value\"]... [--db FILE] | --version"
+pub const USAGE: str = """
+usage:
+  blood-dm-cli URL [--dir DIR] [--name NAME] [--header "Name: value"]... [--db FILE]   download here, without the app
+  blood-dm-cli add URL [--name NAME] [--header "Name: value"]...                       give a link to the app
+  blood-dm-cli list [--json]                                                           show the downloads of the app
+  blood-dm-cli pause | resume ID|all
+  blood-dm-cli finish ID                                                               stop the recording of a live stream
+  blood-dm-cli remove ID [--delete-file]
+  blood-dm-cli --version
+"""
 
 @derive(Eq, Show)
 pub struct Options {

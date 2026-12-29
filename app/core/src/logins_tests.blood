@@ -1,0 +1,107 @@
+namespace app.core
+
+priv fn typed(mut b: Bench, text: str) { for ch in text.chars() { input(mut b, .Key { key: .Char { ch } }) } }
+
+priv fn kept_login(place: str, user: str, secret: str) -> system.Login { system.Login { place: place.clone(), user: user.clone(), secret: secret.clone() } }
+
+test "a site may be a whole address, and a wrong login says why" {
+    for (site, place) in [("Files.example.com", "https://files.example.com"), ("http://h.example:8080/a/b?c", "http://h.example:8080"), (" https://h.example/ ", "https://h.example")] {
+        assert typed_place(site) == .Some(place.clone())
+    }
+    for bad in ["", "  ", "ftp://h.example", "https://"] { assert typed_place(bad) == .None }
+    assert login_problem(.Some("https://h"), "me", "") == ""
+    for (place, user, secret) in [(Option<str>.None, "me", "x"), (.Some("https://h"), " ", "x"), (.Some("https://h"), "a:b", "x"), (.Some("https://h"), "me", "x".repeat(2561))] {
+        assert login_problem(place, user, secret) != ""
+    }
+    assert login_owner("") == "blood-dm" && login_owner("D:\\x") == login_owner("D:/x") && login_owner("D:/x") != "blood-dm"
+}
+
+test "the password shows as stars, and leaves the window only with the order" {
+    let b = open_bench(1100.0, 1600.0, samples())
+    on(mut b.rig.model, .OpenTab(.Network), mut b.rig.orders)
+    settle(mut b)
+    let row = main_id().child("settings").child("new-login")
+    click(mut b, row.child("site"))
+    typed(mut b, "h.example/a")
+    click(mut b, row.child("user"))
+    typed(mut b, "me")
+    click(mut b, row.child("secret"))
+    typed(mut b, "hunterü2")
+    input(mut b, .Key { key: .Left })
+    input(mut b, .Key { key: .Backspace })
+    assert b.rig.model.safe.secret.value == "hunter2"
+    assert !shows(b, "hunter2") && shows(b, "*******") && !b.scene.a11y.speak(row.child("secret")).contains("hunter")
+    input(mut b, .Key { key: .Char { ch: 'x' }, mods: ui.Mods { cmd: true } })
+    assert b.rig.model.safe.secret.value == "hunter2"
+    input(mut b, .Key { key: .Enter })
+    assert b.rig.model.asks == [.Login { order: .Save { login: kept_login("https://h.example", "me", "hunter2") } }]
+    assert b.rig.model.safe.secret.value == "" && b.rig.model.safe.site == "" && b.rig.model.safe.user == ""
+
+    b.rig.model.asks = []
+    on(mut b.rig.model, .Login(.News(LoginNews { names: [("https://h.example", "me")], trouble: "It is locked." })), mut b.rig.orders)
+    redraw(mut b)
+    assert shows(b, "https://h.example") && shows(b, "It is locked.")
+    click(mut b, main_id().child("settings").child("login").index(0).child("forget"))
+    assert b.rig.model.asks == [.Login { order: .Forget { place: "https://h.example" } }]
+}
+
+test "the proxy has its own login, and only while there is one" {
+    let b = open_bench(820.0, 1600.0, samples())
+    on(mut b.rig.model, .OpenTab(.Network), mut b.rig.orders)
+    settle(mut b)
+    let page = main_id().child("settings")
+    assert b.scene.rect_of(page.child("proxy-login")).is_none()
+    b.rig.model.saved[PROXY_ROW] = "http://p.example:80"
+    redraw(mut b)
+    click(mut b, page.child("proxy-login").child("user"))
+    typed(mut b, "me")
+    click(mut b, page.child("proxy-login").child("secret"))
+    typed(mut b, "pw")
+    assert crowded(b, page.child("proxy-login"), ["label", "user", "secret", "save"], 0.0, 820.0) == ""
+    assert crowded(b, page.child("new-login"), ["site", "user", "secret", "save"], 0.0, 820.0) == ""
+    click(mut b, page.child("proxy-login").child("save"))
+    assert b.rig.model.asks == [.Login { order: .Save { login: kept_login("proxy:http://p.example:80", "me", "pw") } }]
+    on(mut b.rig.model, .Login(.News(LoginNews { names: [("proxy:http://p.example:80", "me")] })), mut b.rig.orders)
+    redraw(mut b)
+    assert b.scene.rect_of(page.child("proxy-login")).is_none() && shows(b, "Login of the proxy")
+}
+
+test "the task for logins tells the worker everything and the window only names" {
+    let safe = std.sync.Shared.new_mutex<Vec<system.Login>>([kept_login("https://a.example", "one", "s1")])
+    defer std.sync.Shared.release_mutex(move safe)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for opens in [true, false] {
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            defer close_mail(move mail)
+            let bells = Bells.new()
+            defer close_bells(move bells)
+            let stop = std.sync.Atomic.new(false)
+            provide { system.Logins.Memory(safe.share(), opens) } {
+                scope {
+                    let task = fork { keep_logins(mail, bells, stop) }
+                    let _ = await_ring(bells, .Worker, 5_000_000_000)
+                    assert mail.with({ mut m => m.take_work() }).logins == (if opens { .Some([kept_login("https://a.example", "one", "s1")]) } else { .None })
+                    let _ = news(mail)
+                    let b = kept_login("https://b.example", "two", "s2")
+                    mail.with({ mut m => m.order_login(.Save { login: b.clone() }) })
+                    ring(bells, .Logins)
+                    let _ = await_ring(bells, .Worker, 5_000_000_000)
+                    let shown = news(mail).logins ?? LoginNews {}
+                    if opens {
+                        assert shown == LoginNews { names: [("https://a.example", "one"), ("https://b.example", "two")] }
+                        assert (mail.with({ mut m => m.take_work() }).logins ?? []).len() == 2
+                        mail.with({ mut m => m.order_login(.Forget { place: "https://b.example" }) })
+                        ring(bells, .Logins)
+                        let _ = await_ring(bells, .Worker, 5_000_000_000)
+                        assert (news(mail).logins ?? LoginNews {}).names.len() == 1
+                    } else {
+                        assert shown.names.is_empty() && shown.trouble == not_kept()
+                    }
+                    stop.store(true, .Release)
+                    ring(bells, .Logins)
+                    std.tasks.Task.join_ok(move task)
+                }
+            }
+        }
+    }
+}

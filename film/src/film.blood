@@ -60,6 +60,10 @@ pub struct Film {
     /// The chosen tracks with their segments.
     priv tracks: Vec<media.Track> = []
     priv lists: Vec<List> = []
+    /// The stream still runs, or did when the recording began.
+    priv live: bool = false
+    /// The playlists of a live stream, one for each chosen track.
+    priv news: Vec<News> = []
     /// None or one. As a list, it can change in place.
     priv s: Vec<stream.Stream> = []
     /// The part files, once all of them are complete.
@@ -72,7 +76,8 @@ pub struct Film {
 pub fn Film.new(move job: Job, workers: engine.ConcurrencyOptions, lane: u32) -> Film {
     let headers = job.headers.clone()
     let first = Fetch { url: job.url.clone(), headers: headers.clone(), peek: true }
-    Film { job: move job, look: false, workers, lane, stage: .Loading, first, headers }
+    let live = job.plan.live.is_some()
+    Film { job: move job, look: false, workers, lane, stage: .Loading, first, headers, live }
 }
 
 /// Finds out what is behind an address. `offer` has the answer.
@@ -118,8 +123,8 @@ pub fn Film.stage(f: Film) -> Stage { f.stage }
 /// The name of the finished file without its extension, once it is known.
 pub fn Film.name(f: Film) -> str { f.job.name.clone() }
 
-/// An estimate that gets better with every segment.
-pub fn Film.size(f: Film) -> Option<u64> { if f.s.is_empty() { .None } else { f.s[0].size_guess() } }
+/// An estimate that gets better with every segment. A live stream has none.
+pub fn Film.size(f: Film) -> Option<u64> { if f.s.is_empty() || f.live { .None } else { f.s[0].size_guess() } }
 
 /// What a restart needs, without a flush first. `checkpoint` is newer.
 pub fn Film.plan(f: Film) -> Plan { f.job.plan.clone() }
@@ -139,6 +144,10 @@ pub fn Film.active_workers(f: Film) -> u32 {
 }
 
 pub fn Film.begin(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, Helper } {
+    if f.job.plan.live is .Some(rec) && rec.done {
+        finish_recording(mut f, now_ns)
+        return
+    }
     if f.look {
         let (url, headers) = (f.job.url.clone(), f.job.headers.clone())
         visit(mut f, now_ns, url, headers)
@@ -153,7 +162,12 @@ pub fn Film.deadline_ns(f: Film) -> Option<u64> {
     if f.end.is_some() || f.offer.is_some() { return .None }
     match f.stage {
         .Asking | .Joining => return .Some(f.next_ask_ns)
-        .Fetching => return if f.s.is_empty() { .None } else { f.s[0].deadline_ns() }
+        .Fetching => {
+            if f.s.is_empty() { return .None }
+            let of_stream = f.s[0].deadline_ns() ?? std.u64.MAX
+            let due = std.num.min(of_stream, news_deadline_ns(f) ?? std.u64.MAX)
+            return if due == std.u64.MAX { .None } else { .Some(due) }
+        }
         _ => ()
     }
     let due: Option<u64> = if f.stage == .Loading { fetch_deadline_ns(f.first) } else { .None }
@@ -179,6 +193,7 @@ pub fn Film.on_time(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
         }
         .Fetching => {
             for s in mut f.s { s.on_time(now_ns) }
+            news_on_time(mut f, now_ns)
             after_stream(mut f, now_ns)
         }
         .Loading => {
@@ -209,7 +224,12 @@ pub fn Film.on_event(mut f: Film, now_ns: u64, ev: transport.Event, data: [u8])
     let next = next_id(f)
     match f.stage {
         .Fetching => {
-            for s in mut f.s { s.on_event(now_ns, ev, data) }
+            if f.news.find_index({ n => n.fetch.request == id }) is .Some(i) {
+                if fetch_on_event(mut f.news[i].fetch, now_ns, ev, data, next) { f.fetches += 1 }
+                after_news(mut f, now_ns)
+            } else {
+                for s in mut f.s { s.on_event(now_ns, ev, data) }
+            }
             after_stream(mut f, now_ns)
         }
         .Loading => {
@@ -241,6 +261,7 @@ pub fn Film.use_workers(mut f: Film, now_ns: u64, max: u32) needs { transport.Tr
 /// Flushes the files and says what a restart needs to go on from there.
 pub fn Film.checkpoint(mut f: Film) -> Plan needs { transport.Transport, disk.Disk } {
     for s in mut f.s { f.job.plan.parts = s.checkpoint() }
+    note_recording(mut f)
     f.job.plan.clone()
 }
 
@@ -269,18 +290,25 @@ priv fn stop(mut f: Film, move end: download.End) needs { transport.Transport, d
         s.pause()
         f.job.plan.parts = s.checkpoint()
     }
+    for n in mut f.news { fetch_stop(mut n.fetch) }
+    note_recording(mut f)
     if f.stage == .Asking || f.stage == .Joining { Helper.stop(f.job.id) }
     f.end = .Some(end)
 }
 
 /// The film cannot be had. A look goes on with the next place where one can be, or says so in its offer.
 priv fn give_up(mut f: Film, now_ns: u64, move end: download.End) needs { transport.Transport, disk.Disk, Helper } {
+    // The live stream is over since the last run, and what was recorded is all that there will be.
+    if !f.look && f.job.plan.has_recording() && (end is .NeedsRefresh || end is .Failed { .. }) {
+        finish_recording(mut f, now_ns)
+        return
+    }
     if f.look {
         if look_on(mut f, now_ns, end) { return }
         f.offer = .Some(if !f.hunt.note.is_empty() { .Failed { reason: f.hunt.note.clone() } } else {
             match end {
                 .NeedsRefresh => .Refused
-                .Failed { reason } => .Failed { reason: reason.clone() }
+                .Retry { reason, .. } | .Failed { reason } => .Failed { reason: reason.clone() }
                 _ => .Failed { reason: "" }
             }
         })
@@ -308,6 +336,13 @@ priv fn on_answer(mut f: Film, now_ns: u64, move answer: Answer) needs { transpo
                 .Failed { detail } => stop(mut f, .Failed { reason: "ffmpeg could not join the parts: $detail" })
             }
         }
+        .Found { found } if !found.videos.is_empty() => {
+            if !f.look {
+                give_up(mut f, now_ns, .Failed { reason: PLAYLIST.clone() })
+                return
+            }
+            f.offer = .Some(.List { url: f.job.url.clone(), title: found.title.trim(), videos: found.videos.clone(), more: found.more })
+        }
         .Found { found } => {
             f.job.plan.source = .Page
             f.headers = found.headers.clone()
@@ -326,6 +361,11 @@ priv fn on_answer(mut f: Film, now_ns: u64, move answer: Answer) needs { transpo
                 .NoFormats => give_up(mut f, now_ns, .Failed { reason: "yt-dlp found no version of this video that it can load" })
                 .NeedsLogin => give_up(mut f, now_ns, .Failed { reason: "yt-dlp needs the login of the browser for this video" })
                 .Playlist => give_up(mut f, now_ns, .Failed { reason: PLAYLIST.clone() })
+                .Network { detail } => {
+                    let low = std.text.ascii_lower_str(detail)
+                    let offline = low.contains("resolve") || low.contains("name resolution") || low.contains("nodename") || low.contains("name or service") || low.contains("unreachable") || low.contains("no route") || low.contains("connection refused")
+                    give_up(mut f, now_ns, .Retry { reason: "yt-dlp could not reach the server: $detail", retry_after_ms: .None, offline })
+                }
                 .Failed { detail } => give_up(mut f, now_ns, .Failed { reason: "yt-dlp could not read this page: $detail" })
             }
         }
@@ -394,11 +434,19 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
     let .Some(got) = move end else { return }
     match move got {
         .Refused => give_up(mut f, now_ns, .NeedsRefresh)
+        .Retry { reason, retry_after_ms, offline } => give_up(mut f, now_ns, .Retry { reason, retry_after_ms, offline })
         .Failed { reason } => give_up(mut f, now_ns, .Failed { reason })
         .Page { url, html } => on_page(mut f, now_ns, url, html)
         .Other { url, head } => on_other(mut f, now_ns, url, head)
         .Text { url, text } => {
             let read = try media.parse(text, url)
+            if media.is_hls_media(text) && (f.live || read is .Err(.Live)) {
+                f.live = true
+                f.headers = f.first.headers.clone()
+                if f.job.name.is_empty() { f.job.name = name_for(f, f.job.url) }
+                on_manifest(mut f, now_ns, live_manifest(url))
+                return
+            }
             match move read {
                 .Err(e) => give_up(mut f, now_ns, .Failed { reason: media_reason(e) })
                 .Ok(m) => {
@@ -433,8 +481,7 @@ priv fn on_other(mut f: Film, now_ns: u64, url: str, head: transport.Head)
 /// Chooses the tracks and asks for the segment lists that are still missing.
 priv fn on_manifest(mut f: Film, now_ns: u64, m: media.Manifest) needs { transport.Transport, disk.Disk, Helper } {
     f.manifest = m.clone()
-    let best = best_choice(m)
-    let choice = f.job.plan.choice.clone() ?? best
+    let choice = f.job.plan.choice.clone() ?? ruled_choice(m, f.job.plan.rule)
     let places = find_tracks(m, choice)
     if places.is_empty() {
         give_up(mut f, now_ns, .Failed { reason: "the list of video parts has no tracks" })
@@ -470,13 +517,24 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
                 give_up(mut f, now_ns, .NeedsRefresh)
                 return
             }
+            .Retry { reason, retry_after_ms, offline } => {
+                give_up(mut f, now_ns, .Retry { reason, retry_after_ms, offline })
+                return
+            }
             .Failed { reason } => {
                 give_up(mut f, now_ns, .Failed { reason })
                 return
             }
             .Other { .. } | .Page { .. } => ()
             .Text { url, text } => {
-                let read = try media.read_hls_segments(mut f.tracks[track], text, url)
+                let read: Result<u64, media.Error> = if f.live { .Err(.Live) } else { try media.read_hls_segments(mut f.tracks[track], text, url) }
+                if read is .Err(.Live) {
+                    f.live = true
+                    read = match try first_news(mut f, now_ns, track, text, url) {
+                        .Ok(_) => .Ok(0)
+                        .Err(e) => .Err(e)
+                    }
+                }
                 match read {
                     .Ok(ms) => f.manifest.duration_ms = std.num.max(f.manifest.duration_ms, ms)
                     .Err(e) => {
@@ -488,18 +546,24 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
         }
     }
     if !f.lists.is_empty() { return }
-    if f.look { make_offer(mut f) } else { start_stream(mut f, now_ns) }
+    if f.look { make_offer(mut f) } else if f.live { start_live(mut f, now_ns) } else { start_stream(mut f, now_ns) }
 }
 
 priv fn make_offer(mut f: Film) {
     let best = best_choice(f.manifest)
+    let videos = versions(f.manifest, .Video, best)
+    let sounds = versions(f.manifest, .Audio, best)
+    if f.live {
+        for v in mut videos { v.live = true }
+        for v in mut sounds { v.live = true }
+    }
     f.offer = .Some(.Film {
         url: f.job.url.clone()
         name: f.job.name.clone()
         source: f.job.plan.source
-        videos: versions(f.manifest, .Video, best)
-        sounds: versions(f.manifest, .Audio, best)
-        subtitles: versions(f.manifest, .Subtitle, best)
+        videos
+        sounds
+        subtitles: if f.live { [] } else { versions(f.manifest, .Subtitle, best) }
     })
 }
 
@@ -540,13 +604,27 @@ priv fn after_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk
     let end: Option<stream.End> = if f.s.is_empty() { .None } else { f.s[0].ended() }
     let .Some(over) = end else { return }
     match over {
+        .Complete { parts } if parts.is_empty() && f.live => stop(mut f, .Failed { reason: "nothing of this live stream was recorded" })
         .Complete { parts } => {
             f.parts = parts
+            if f.live {
+                // A later try only has to join.
+                f.job.plan.parts = f.s[0].checkpoint()
+                note_recording(mut f)
+                let rec = f.job.plan.live.clone() ?? Recording {}
+                rec.done = true
+                f.job.plan.live = .Some(rec)
+            }
             join(mut f, now_ns)
         }
         .Paused => stop(mut f, .Paused)
         .DiskFull => stop(mut f, .DiskFull)
-        .NeedsRefresh => if !new_addresses(mut f, now_ns) { stop(mut f, .NeedsRefresh) }
+        .NeedsRefresh => if !new_addresses(mut f, now_ns) {
+            for s in mut f.s { f.job.plan.parts = s.checkpoint() }
+            note_recording(mut f)
+            give_up(mut f, now_ns, .NeedsRefresh)
+        }
+        .Retry { reason, retry_after_ms, offline } => stop(mut f, .Retry { reason: reason.clone(), retry_after_ms, offline })
         .Failed { reason } => stop(mut f, .Failed { reason: reason.clone() })
     }
 }
@@ -562,8 +640,12 @@ priv fn new_addresses(mut f: Film, now_ns: u64) -> bool needs { transport.Transp
     f.next_ask_ns = now_ns + f.refusals.to_u64() * REFUSAL_WAIT_NS
     f.refusals += 1
     for s in mut f.s { f.job.plan.parts = s.checkpoint() }
+    note_recording(mut f)
     for l in mut f.lists { fetch_stop(mut l.fetch) }
     f.lists.clear()
+    for n in mut f.news { fetch_stop(mut n.fetch) }
+    f.news.clear()
+    if f.live { f.s.clear() }
     f.tracks.clear()
     f.asks_again = true
     f.stage = .Asking
@@ -582,6 +664,8 @@ priv fn join(mut f: Film, now_ns: u64) needs { transport.Transport, disk.Disk, H
         let t = f.tracks[i]
         let paths: Vec<str> = []
         for p in f.parts { if p.track.to_u64() == i { paths.push(p.path.clone()) } }
+        // A live stream can end before a track has something.
+        if paths.is_empty() { continue }
         inputs.push(remux.Input {
             kind: t.kind
             codecs: t.codecs.clone()
@@ -643,6 +727,10 @@ priv fn commit(mut f: Film, path: str, extension: str) needs { transport.Transpo
                 if p.path == path { continue }
                 // The film is complete, so a part that cannot be deleted is only wasted space.
                 let _ = (try disk.Disk.remove(p.path)).is_ok()
+            }
+            if f.live {
+                // A part with a header and nothing else is no input for ffmpeg.
+                for left in leftovers(f.job.id, f.job.dir, f.job.name, f.job.plan) { if left != path { let _ = (try disk.Disk.remove(left)).is_ok() } }
             }
             f.job.plan.parts.clear()
             f.s.clear()

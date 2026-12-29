@@ -1,5 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <winioctl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -226,6 +228,36 @@ uint32_t bdm_disk_remove(const uint8_t *path, size_t path_len) {
     wchar_t *wide = NULL;
     uint32_t code = bdm_path(path, path_len, &wide);
     if (code == 0 && !DeleteFileW(wide)) code = GetLastError();
+    free(wide);
+    return code;
+}
+
+/* Only a drive inside of the PC has a Recycle Bin. On any other one Windows would delete the file for good and say that all
+   went well. The shell takes no path with a `\\\\?\\` in front, so a very long one stays too. */
+uint32_t bdm_disk_recycle(const uint8_t *path, size_t path_len) {
+    wchar_t *wide = NULL;
+    uint32_t code = bdm_path(path, path_len, &wide);
+    if (code != 0) return code;
+    size_t units = wcslen(wide);
+    wchar_t root[MAX_PATH] = {0};
+    SHQUERYRBINFO bin = {.cbSize = sizeof(bin)};
+    wchar_t *list = NULL;
+    if (units >= BDM_LONG_PATH || bdm_starts(wide, L"\\\\") || !GetVolumePathNameW(wide, root, MAX_PATH) ||
+        GetDriveTypeW(root) != DRIVE_FIXED || FAILED(SHQueryRecycleBinW(root, &bin))) {
+        code = ERROR_NOT_SUPPORTED;
+    } else if (GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES) {
+        code = GetLastError();
+    } else if ((list = calloc(units + 2, sizeof(wchar_t))) == NULL) {
+        code = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+        memcpy(list, wide, units * sizeof(wchar_t));
+        HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = list, .fFlags = FOF_ALLOWUNDO | FOF_NO_UI};
+        int failed = SHFileOperationW(&op);
+        if (failed != 0 || op.fAnyOperationsAborted) code = ERROR_CANCELLED;
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+    free(list);
     free(wide);
     return code;
 }

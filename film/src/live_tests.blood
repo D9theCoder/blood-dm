@@ -1,0 +1,133 @@
+namespace film
+
+/// The playlist of a live stream with the segments `from..to`, for one request or, without `once`, from then on.
+priv fn serve_list(name: str, from: u64, to: u64, ended: bool, once: bool) needs { transport.scripted.Script } {
+    let list = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:$from\n"
+    for i in from..to { list.push("#EXTINF:4,\n$name-$i.ts\n") }
+    if ended { list.push("#EXT-X-ENDLIST\n") }
+    transport.scripted.Script.page(transport.scripted.Page {
+        url: "$SITE$name.m3u8", body: bytes_of(list), headers: [engine.Header { name: "Content-Type", value: "application/vnd.apple.mpegurl" }], ranges: false, uses: if once { 1 } else { 0 }
+    })
+}
+
+priv fn serve_parts(name: str, count: u64) needs { transport.scripted.Script } { for i in 0..count { serve("$name-$i.ts", "video/mp2t", "<$name $i>") } }
+
+/// Runs a film that has begun for `ms` more.
+priv fn go_on(mut f: Film, ms: u64) needs { transport.Transport, disk.Disk, system.Cipher, Helper } {
+    let batch = transport.Batch {}
+    let stop_ns = std.u64.MAX
+    while f.ended().is_none() && batch.now_ns < stop_ns {
+        transport.Transport.poll(100, mut batch)
+        if stop_ns == std.u64.MAX { stop_ns = batch.now_ns.saturating_add(ms.saturating_mul(1_000_000)) }
+        for ev in batch.events { f.on_event(batch.now_ns, ev, batch.data.view_of()) }
+        f.on_time(batch.now_ns)
+    }
+}
+
+test "a live stream is recorded until its server says that it ends" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_parts("news", 9)
+        // The app asks twice at the start: what it is, and then for the segments.
+        for (from, to) in [(2u64, 4u64), (2, 4), (3, 5), (3, 5), (6, 8)] { serve_list("news", from, to, false, true) }
+        serve_list("news", 7, 9, true, false)
+        let f = film(job("news.m3u8", Plan {}))
+        drive(mut f, 1000)
+        assert f.ended().is_none() && f.is_live() && f.size().is_none() && f.stage() == .Fetching
+        go_on(mut f, std.u64.MAX)
+        assert f.ended() == .Some(.Complete { path: "/dl/news.mp4" })
+        assert text_at("/dl/news.mp4") == "<news 2><news 3><news 4><news 6><news 7><news 8>"
+        assert files()? == ["news.mp4"]
+    }
+}
+
+test "a look says that a stream is live, and the user can end the recording" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve("show.m3u8", "application/vnd.apple.mpegurl", MASTER)
+        for name in ["high", "en"] {
+            serve_parts(name, 6)
+            serve_list(name, 0, 2, false, true)
+        }
+        // The sound is one segment behind at the start.
+        serve_list("high", 1, 4, false, false)
+        serve_list("en", 0, 3, false, false)
+        let look = Film.look(9, "${SITE}show.m3u8", [], 4)
+        drive(mut look, std.u64.MAX)
+        assert look.offer() is .Some(.Film { videos, sounds, subtitles, .. }) && videos[0].live && sounds[0].live && subtitles.is_empty() && videos[0].size.is_none()
+
+        let f = film(job("show.m3u8", Plan {}))
+        drive(mut f, 3000)
+        f.end_live(0)
+        go_on(mut f, 60_000)
+        assert f.ended() == .Some(.Complete { path: "/dl/show.mp4" })
+        assert text_at("/dl/show.mp4") == "<high 1><high 2><high 3><en 1>"
+        assert files()? == ["show.mp4"]
+    }
+}
+
+test "a recording goes on after a restart, without a segment twice, and ends when the stream is gone" {
+    let m = std.sync.Mutex.new(Memory {})
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_parts("news", 9)
+        for _ in 0..2 { serve_list("news", 0, 3, false, true) }
+        for _ in 0..2 { serve_list("news", 2, 5, false, true) }
+        transport.scripted.Script.page(transport.scripted.Page { url: "${SITE}news.m3u8", status: 404 })
+        let f = film(job("news.m3u8", Plan {}))
+        drive(mut f, 1000)
+        f.pause()
+        assert f.ended() == .Some(.Paused)
+        let plan = Plan.decode(f.checkpoint().encode()) ?? Plan {}
+        assert plan == f.checkpoint() && plan.has_recording()
+        assert (plan.live ?? Recording {}).tracks[0].next == .Some(3)
+
+        let again = film(job("news.m3u8", plan))
+        drive(mut again, 1000)
+        assert again.ended().is_none()
+        again.pause()
+        // The server has nothing any more, so this run only joins.
+        let last = film(job("news.m3u8", again.checkpoint()))
+        drive(mut last, std.u64.MAX)
+        assert last.ended() == .Some(.Complete { path: "/dl/news.mp4" })
+        assert text_at("/dl/news.mp4") == "<news 0><news 1><news 2><news 3><news 4>"
+        assert files()? == ["news.mp4"]
+    }
+}
+
+test "a recording that is over is joined without the server, also after a failure of ffmpeg" {
+    let m = std.sync.Mutex.new(Memory { refuse: .Some(.Failed { detail: "bad data" }) })
+    defer test_drop(move m)
+    provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+        std.sys.Fs.make_dir_all(DIR)?
+        serve_parts("news", 3)
+        serve_list("news", 0, 3, false, false)
+        let f = film(job("news.m3u8", Plan {}))
+        drive(mut f, 1000)
+        f.end_live(0)
+        go_on(mut f, 60_000)
+        assert f.ended() is .Some(.Failed { .. })
+        m.with({ mut s => s.refuse = .None })
+        let before = transport.scripted.Script.seen().len()
+        let again = film(job("news.m3u8", f.checkpoint()))
+        drive(mut again, std.u64.MAX)
+        assert again.ended() == .Some(.Complete { path: "/dl/news.mp4" }) && transport.scripted.Script.seen().len() == before
+        assert text_at("/dl/news.mp4") == "<news 0><news 1><news 2>"
+
+        // Nothing was there when the user ended it.
+        serve_list("none", 0, 0, false, false)
+        let empty = film(job("none.m3u8", Plan {}))
+        drive(mut empty, 1000)
+        empty.end_live(0)
+        assert empty.ended() is .Some(.Failed { .. })
+        // A stream that brings nothing new for long is over, whatever its server says.
+        let quiet = film(job("news.m3u8", Plan {}))
+        drive(mut quiet, std.u64.MAX)
+        assert quiet.ended() is .Some(.Complete { .. })
+    }
+}

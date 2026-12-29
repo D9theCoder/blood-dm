@@ -22,6 +22,7 @@ priv fn probe_answer(offer: Option<film.Offer>, tools: queue.Tools, title: str) 
             let shown = if name.is_empty() || (source == .Manifest && !title.is_empty()) { title.clone() } else { name.clone() }
             film_answer(url, shown, source, videos, sounds, tools)
         }
+        .List { title: own, .. } => ipc.Probe { status: "error", title: if own.is_empty() { title.clone() } else { own.clone() }, error: "This is a list of videos. Open it in blood-dm to choose from it." }
         .NeedsTools { yt_dlp, ffmpeg } => ipc.Probe { status: "needs_tool", title: title.clone(), needs_tool: tool_names(yt_dlp, ffmpeg) }
         .Page { title: own, links, no_yt_dlp, note } => {
             let out = ipc.Probe { status: "empty", kind: "page", title: if title.is_empty() { own.clone() } else { title.clone() } }

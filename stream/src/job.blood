@@ -13,6 +13,10 @@ pub struct Job {
     /// With their segments.
     pub tracks: Vec<media.Track>
     pub resume: Vec<SavedPart> = []
+    /// The stream still runs: `tracks` have no segments yet, `Stream.append` brings them, and `Stream.close` ends it.
+    pub live: bool = false
+    /// Only with `live`: how many part files each track has from earlier runs. They stay as they are.
+    pub kept: Vec<u64> = []
 }
 
 /// A file with consecutive segments of one track. A track has more than one when its header or its
@@ -58,5 +62,7 @@ pub enum End {
     DiskFull
     /// The server refuses the addresses. The manifest has to be loaded again.
     NeedsRefresh
+    /// A temporary failure. Keep completed segments and retry later.
+    Retry { reason: str, retry_after_ms: Option<u64>, offline: bool }
     Failed { reason: str }
 }

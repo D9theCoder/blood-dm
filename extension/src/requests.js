@@ -94,6 +94,7 @@ export class Requests {
     if (type === "list") return this.#list(tabId);
     if (type === "qualities") return this.#find(tabId, url, start === true);
     if (type === "download") return this.#download(tabId, url, message);
+    if (type === "download-many") return this.#downloadMany(tabId, message.urls);
     if (type === "choose") return this.#choose(tabId, url);
     return Promise.resolve(null);
   }
@@ -324,6 +325,18 @@ export class Requests {
         });
       }
     }, tab.url ?? "");
+  }
+
+  /** One after the other, so the app keeps their order. After an error the rest waits for another click. */
+  async #downloadMany(tabId, urls) {
+    let sent = 0;
+    for (const url of Array.isArray(urls) ? urls.slice(0, MOST_FILES) : []) {
+      if (typeof url !== "string") return { sent, error: "gone" };
+      const { error } = await this.#download(tabId, url, {});
+      if (error) return { sent, error };
+      sent += 1;
+    }
+    return { sent };
   }
 
   /** The user decides in the app, where the folders are. */

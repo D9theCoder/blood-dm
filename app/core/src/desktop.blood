@@ -59,8 +59,10 @@ priv struct Desktop {
     /// The program ends for this one.
     update: Option<Update> = .None
     wants_extract: Option<Unzip> = .None
+    login_orders: Vec<LoginOrder> = []
     wants_export: bool = false
     wants_import: bool = false
+    wants_reveal: bool = false
     /// Last clipboard text seen by the optional Smart Clipboard Monitor.
     clip_seeded: bool = false
     last_clip: str = ""
@@ -71,11 +73,15 @@ priv struct Desktop {
     closing: bool = false
     /// The user quits, whatever the settings say about closing.
     quits: bool = false
+    /// Power off the PC after the worker shuts down cleanly.
+    shutdown: bool = false
     /// Only `update` can move the focus. The window needs a first one, and a dialog can open outside of `update`.
     refocus: bool = true
     popup: Popup = Popup {}
     /// A link started the app, so its window stays away while the icon near the clock can bring it back.
     by_link: bool = false
+    /// What the button in the taskbar shows.
+    progress: system.Progress = .None
     /// Settings have been loaded from the store, so we know whether auto-update is enabled.
     settings_loaded: bool = false
     /// Tick when the next background update check should fire.
@@ -110,6 +116,7 @@ pub fn parse_flags(args: Vec<str>) -> Flags {
 priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, move msg: Msg, mut cmds: ui.Cmds<Msg>)
     needs { system.Shell } {
     let was = d.model.dialog
+    let menu = d.model.menu.is_some()
     let (prompt, no) = (d.model.prompt, d.model.prompt_no)
     // A click on the logo takes the focus, and nothing there needs it.
     let clicked = msg is .LetGo
@@ -120,7 +127,7 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mu
     if d.model.dialog != was && (d.model.prompt != prompt || d.model.prompt_no != no) {
         // The message came from the prompt, and `cmds` reaches only its window.
         d.refocus = true
-    } else if d.model.dialog != was || settles || clicked {
+    } else if d.model.dialog != was || settles || clicked || (!menu && d.model.menu.is_some()) {
         d.refocus = false
         cmds.focus(focus_id(d.model))
     }
@@ -129,6 +136,10 @@ priv fn update(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mu
 }
 
 priv fn send_orders(mut d: Desktop, mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>) {
+    if !d.login_orders.is_empty() {
+        for order in std.mem.replace(mut d.login_orders, []) { mail.with({ mut m => m.order_login(order.clone()) }) }
+        ring(bells, .Logins)
+    }
     if d.orders.is_empty() && d.model.decisions.is_empty() { return }
     for choice in std.mem.replace(mut d.model.decisions, []) { mail.with({ mut m => m.decide(choice.clone()) }) }
     for o in d.orders { mail.with({ mut m => m.order(o.clone()) }) }
@@ -142,6 +153,10 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
         .ShowInFolder { path } => system.Shell.show_in_folder(path)
         .OpenPage { url } => system.Shell.open_page(url)
         .ChooseFolder { start } => system.Shell.choose_folder("Choose a folder for downloads", start)
+        .CopyFiles { paths } => {
+            copy_out(mut d, paths)
+            true
+        }
         .ReadClipboard => {
             d.wants_clipboard = true
             true
@@ -162,6 +177,10 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
             d.wants_extract = .Some(what.clone())
             true
         }
+        .Login { order } => {
+            d.login_orders.push(order.clone())
+            true
+        }
         .ExportSettings => {
             d.wants_export = true
             true
@@ -174,10 +193,29 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
             d.popup.raise = true
             true
         }
+        .ShowMain => {
+            d.wants_reveal = true
+            true
+        }
     }
     if taken { return }
     if ask is .ChooseFolder { .. } { d.model.picking = .None }
     tell_user(mut d.model, busy_words())
+}
+
+/// Where the clipboard takes no files, it gets their paths.
+priv fn copy_out(mut d: Desktop, paths: Vec<str>) needs { system.Shell } {
+    let copied = system.Shell.copy_files(paths)
+    let text = match copied {
+        .Some(0) => if paths.len() == 1 { "The file is no longer there. It was moved or deleted." } else { "The files are no longer there. They were moved or deleted." }
+        .Some(1) => "Copied the file. Paste it into a folder."
+        .Some(n) => "Copied $n files. Paste them into a folder."
+        .None => if std.os.target() is .Linux {
+            d.copies = .Some(std.text.join(paths, "\n"))
+            if paths.len() == 1 { "Copied the path of the file." } else { "Copied the paths of ${paths.len()} files." }
+        } else { busy_words() }
+    }
+    tell_user(mut d.model, text)
 }
 
 /// Hands an archive to the task that extracts it, because a large one takes long.
@@ -218,12 +256,22 @@ priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Insta
     if fresh {
         system.Tray.show(tray_tip(d.model.snapshot), items.any({ it => actions(it.status).pause }), items.any({ it => it.status == .Paused }))
     }
+    let progress = taskbar_progress(d.model.snapshot)
+    if progress != d.progress || (fresh && progress != .None) {
+        d.progress = progress
+        system.Tray.progress(TITLE, progress)
+    }
     if !d.model.completed.is_empty() {
         let (title, text) = completed_words(d.model.completed)
         // Nobody sees the countdown in a window that is away.
-        if d.model.leaving > 0 && d.model.away { text = "$text ${leaving_text(d.model.leaving)}" }
+        if d.model.leaving > 0 && d.model.away { text = "$text ${leaving_text(d.model.leaving, d.model.leaving_mode, d.model.leaving_failed)}" }
         system.Tray.say(title, text)
         d.model.completed.clear()
+    }
+    if !d.model.failed.is_empty() {
+        let (title, text) = failed_words(d.model.failed)
+        system.Tray.say(title, text)
+        d.model.failed.clear()
     }
     if !d.model.kept.is_empty() {
         let (title, text) = kept_words(d.model.kept)
@@ -317,8 +365,9 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     if d.ticks % 4 == 0 {
         d.model.still = system.Look.reduced_motion()
         let now = clock_now()
-        // The list says "Today" and "Yesterday".
-        changed = now.zone != d.model.now.zone || now.ms / 60_000 != d.model.now.ms / 60_000
+        // The list says "Today", "Yesterday", and "Next try in ...".
+        let retrying = d.model.snapshot.items.any({ it => it.status == .Queued && it.retry_at_ms > 0 })
+        changed = now.zone != d.model.now.zone || now.ms / 60_000 != d.model.now.ms / 60_000 || retrying
         d.model.now = now
     }
     d.ticks += 1
@@ -333,7 +382,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             changed = true
         }
     }
-    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone, kept, told } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone, kept, told, logins } = mail.with({ mut m => m.take_news() })
     for page in pages {
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
         changed = true
@@ -349,6 +398,10 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
     for name in kept { d.model.kept.push(name.clone()) }
     for text in told {
         tell_user(mut d.model, text)
+        changed = true
+    }
+    if logins is .Some(news) {
+        on(mut d.model, .Login(.News(news)), mut d.orders)
         changed = true
     }
     if settings is .Some(values) {
@@ -394,7 +447,7 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
 
 /// Shows the window until the user closes it. `asked_to_end` says each turn whether the system wants the program to end.
 pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: Flags, asked_to_end: () -> bool) -> Ended
-    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, std.sys.Clock, std.sys.Fs } {
+    needs { ui.WindowHost, system.Folders, system.Instance, system.Shell, system.Look, system.Tray, system.Startup, system.PowerAction, std.sys.Clock, std.sys.Fs } {
     let desktop = Desktop { auto_close: flags.auto_close, guarded: flags.data.is_empty(), hidden: flags.tray || !flags.link.is_empty(), by_link: !flags.link.is_empty() && !flags.tray }
     desktop.model.startup = system.Startup.is_on()
     desktop.model.still = system.Look.reduced_motion()
@@ -496,6 +549,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             if desktop.auto_close > 0 && desktop.ticks >= desktop.auto_close { break }
         }
         let was_hidden = desktop.hidden
+        if std.mem.replace(mut desktop.wants_reveal, false) { reveal(mut desktop) }
         tray_turn(mut desktop, false)
         if (was_hidden && !desktop.hidden) || startup_turn(mut desktop, false) { r.invalidate(.Main) }
         if std.mem.replace(mut desktop.wants_update, .None) is .Some(path) {
@@ -516,12 +570,24 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             r.invalidate(.Main)
         }
         send_orders(mut desktop, mail, bells)
+        if !desktop.model.leave_action.is_empty() {
+            let action = std.mem.replace(mut desktop.model.leave_action, "")
+            if action == "sleep" {
+                if !system.PowerAction.sleep() {
+                    tell_user(mut desktop.model, "Could not put your PC to sleep.")
+                    r.invalidate(.Main)
+                }
+            } else if action == "shutdown" {
+                desktop.shutdown = true
+                desktop.quits = true
+            }
+        }
         if asked_to_end() || desktop.quits { break }
         drawn = desktop.refocus
         r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now - turned, due - now) })
         turned = now
     }
-    Ended { status: if !opened || r.open_error_count() > 0 { 2 } else { 0 }, update: desktop.update.clone() }
+    Ended { status: if !opened || r.open_error_count() > 0 { 2 } else { 0 }, update: desktop.update.clone(), shutdown: desktop.shutdown }
 }
 
 /// Windows 10 has no Variable faces.

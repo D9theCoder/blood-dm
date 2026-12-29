@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BDM_MAX_CHUNK (1u << 30)
@@ -301,6 +302,95 @@ uint32_t bdm_linux_disk_remove(const uint8_t *text, size_t len) {
     char path[PATH_MAX];
     uint32_t code = bdm_path(text, len, path);
     return code == 0 && unlink(path) != 0 ? (uint32_t)errno : code;
+}
+
+/* The trash of freedesktop.org in `top`, which has a folder for the files and one for the notes about them. `top` has to
+   exist, or be made by the caller. The note comes first and is made only once, so it also takes the name. */
+static uint32_t bdm_trash_in(const char *top, const char *path, const char *from) {
+    char files[PATH_MAX], notes[PATH_MAX], note[PATH_MAX], target[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    const char *name = slash == NULL ? path : slash + 1;
+    if (snprintf(files, sizeof(files), "%s/files", top) >= (int)sizeof(files) ||
+        snprintf(notes, sizeof(notes), "%s/info", top) >= (int)sizeof(notes)) return ENAMETOOLONG;
+    if ((mkdir(files, 0700) != 0 && errno != EEXIST) || (mkdir(notes, 0700) != 0 && errno != EEXIST)) return (uint32_t)errno;
+    int fd = -1;
+    for (int i = 1; i < 10000 && fd < 0; i++) {
+        char number[16] = "";
+        if (i > 1) snprintf(number, sizeof(number), ".%d", i);
+        if (snprintf(note, sizeof(note), "%s/%s%s.trashinfo", notes, name, number) >= (int)sizeof(note) ||
+            snprintf(target, sizeof(target), "%s/%s%s", files, name, number) >= (int)sizeof(target)) return ENAMETOOLONG;
+        struct stat old;
+        if (lstat(target, &old) == 0) continue;
+        fd = open(note, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0 && errno != EEXIST) return (uint32_t)errno;
+    }
+    if (fd < 0) return EEXIST;
+    char when[32] = "";
+    time_t now = time(NULL);
+    struct tm local;
+    if (localtime_r(&now, &local) != NULL) strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%S", &local);
+    int bad = dprintf(fd, "[Trash Info]\nPath=") < 0;
+    for (const char *at = from; !bad && *at != 0; at++) {
+        unsigned char c = (unsigned char)*at;
+        int plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("/-_.~", c) != NULL;
+        bad = plain ? dprintf(fd, "%c", c) < 0 : dprintf(fd, "%%%02X", c) < 0;
+    }
+    if (!bad) bad = dprintf(fd, "\nDeletionDate=%s\n", when) < 0;
+    uint32_t code = bad ? EIO : 0;
+    if (close(fd) != 0 && code == 0) code = (uint32_t)errno;
+    if (code == 0 && rename(path, target) != 0) code = (uint32_t)errno;
+    if (code != 0) (void)unlink(note);
+    return code;
+}
+
+/* The trash in the home folder for files on the same file system, and else `.Trash-<user>` at the top of the other one. */
+uint32_t bdm_linux_disk_recycle(const uint8_t *text, size_t len) {
+    char given[PATH_MAX], path[PATH_MAX], top[PATH_MAX];
+    uint32_t code = bdm_path(text, len, given);
+    if (code != 0) return code;
+    struct stat file, folder;
+    /* A link goes to the trash itself, and not what it points to. */
+    if (lstat(given, &file) != 0) return (uint32_t)errno;
+    if (given[0] == '/') strcpy(path, given);
+    else {
+        char here[PATH_MAX];
+        if (getcwd(here, sizeof(here)) == NULL) return (uint32_t)errno;
+        if (snprintf(path, sizeof(path), "%s/%s", here, given) >= (int)sizeof(path)) return ENAMETOOLONG;
+    }
+    const char *data = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    int made = data != NULL && data[0] == '/' ? snprintf(top, sizeof(top), "%s/Trash", data)
+               : home != NULL && home[0] == '/' ? snprintf(top, sizeof(top), "%s/.local/share/Trash", home) : 0;
+    if (made >= (int)sizeof(top)) return ENAMETOOLONG;
+    if (made > 0) {
+        for (char *at = top + 1; ; at++) {
+            if (*at != '/' && *at != 0) continue;
+            char kept = *at;
+            *at = 0;
+            int failed = mkdir(top, 0700) != 0 && errno != EEXIST;
+            *at = kept;
+            if (failed || kept == 0) break;
+        }
+        if (stat(top, &folder) == 0 && folder.st_dev == file.st_dev) return bdm_trash_in(top, path, path);
+    }
+    strcpy(top, path);
+    size_t end = 0;
+    for (;;) {
+        char *slash = strrchr(top, '/');
+        if (slash == NULL) return EXDEV;
+        *slash = 0;
+        if (stat(top[0] == 0 ? "/" : top, &folder) != 0) return (uint32_t)errno;
+        if (folder.st_dev != file.st_dev) break;
+        end = strlen(top);
+        if (end == 0) break;
+    }
+    if (end == 0) return EXDEV;
+    char trash[PATH_MAX];
+    if (snprintf(trash, sizeof(trash), "%.*s/.Trash-%u", (int)end, path, (unsigned)getuid()) >= (int)sizeof(trash)) return ENAMETOOLONG;
+    if (mkdir(trash, 0700) != 0 && errno != EEXIST) return (uint32_t)errno;
+    /* Somebody else could have put a link there. */
+    if (lstat(trash, &folder) != 0 || !S_ISDIR(folder.st_mode) || folder.st_uid != getuid()) return EPERM;
+    return bdm_trash_in(trash, path, path + end + 1);
 }
 
 uint32_t bdm_linux_disk_free_space(const uint8_t *text, size_t len, uint64_t *out) {

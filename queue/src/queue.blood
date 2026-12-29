@@ -69,6 +69,8 @@ priv struct Run {
     priv saved_ns: u64
     priv saved_total: u64
     priv seen_total: u64
+    /// Bytes already received when this run started, used to reset retry counts after progress.
+    priv start_total: u64 = 0
     /// The store knows the file name and the validator.
     priv known: bool
     priv restarted: bool = false
@@ -82,6 +84,9 @@ priv struct Question {
     priv page_url: str
     priv film: film.Film
 }
+
+/// The error of a download whose site wants a name and a password.
+pub const LOGIN_WANTED: str = "the server asks for a login"
 
 /// All downloads, and the ones that run now. Every function that `fails` has done its work on the
 /// transfers anyway: the error only says that the store is behind, and `step` tries again.
@@ -126,11 +131,17 @@ pub struct Queue {
     priv auto_sort: bool = false
     priv workers: engine.ConcurrencyOptions = engine.ConcurrencyOptions {}
     priv headers: Vec<engine.Header> = []
+    /// Of sites and of the proxy. They are never in the store.
+    priv logins: Vec<system.Login> = []
     /// Tell Windows that a finished file comes from the internet.
     priv mark: bool = true
     /// No downloads while the PC runs on battery.
     priv saver: bool = false
     priv battery: bool = false
+    /// Whether the PC appears to have network connectivity (default route).
+    priv online: bool = true
+    /// Consecutive offline wait counts per download id (not persisted, drives growing offline backoff).
+    priv offline_waits: Map<i64, u32> = Map.new()
     /// The hours that the user wants no downloads in.
     priv off_hours: bool = false
     /// Removed downloads that the store still has.
@@ -183,7 +194,7 @@ pub fn Queue.add(mut q: Queue, mut s: store.Store, _now_ns: u64, a: Addition) ->
     if headers.is_empty() && !q.questions.is_empty() {
         // The user chose from the answer to this question, so what the browser sent with it counts here too.
         if question_loan(q.questions[0], a.url) is .Some((lent, page_url)) {
-            headers = lent.clone()
+            headers = without_logins(q, lent)
             if r.page_url.is_empty() { r.page_url = page_url.clone() }
         }
     }
@@ -248,6 +259,9 @@ priv fn list_file(mut q: Queue, mut s: store.Store, a: Addition, dir: str, targe
 /// The headers and the page for a download from the answer to `question`.
 priv fn question_loan(question: Question, url: str) -> Option<(Vec<engine.Header>, str)> {
     if same_address(question.url, url) { return .Some((question.headers.clone(), question.page_url.clone())) }
+    if question.film.offer() is .Some(.List { url: list, videos, .. }) && videos.any({ video => video.url == url }) {
+        return .Some((engine.redirect_headers(question.film.headers(), list, url), list.clone()))
+    }
     if offered_url(question.film.offer()) != url { return .None }
     .Some((question.film.headers(), if question.page_url.is_empty() { question.film.page() } else { question.page_url.clone() }))
 }
@@ -268,7 +282,7 @@ priv fn telling_name(q: Queue, a: Addition) -> str {
         if q.questions[0].url != a.url && offered_url(offer) != a.url { offer = .None }
     }
     if a.film is .Some(plan) {
-        let silent = if plan.choice is .Some(c) { c.video.is_none() && !c.audio.is_empty() } else if offer is .Some(.Film { videos, sounds, .. }) { videos.is_empty() && !sounds.is_empty() } else { false }
+        let silent = if plan.rule.sound_only { true } else if plan.choice is .Some(c) { c.video.is_none() && !c.audio.is_empty() } else if offer is .Some(.Film { videos, sounds, .. }) { videos.is_empty() && !sounds.is_empty() } else { false }
         return if silent { "a.m4a" } else { "a.mp4" }
     }
     if a.name is .Some(name) && engine.Category.of(name) != .Other { return name.clone() }
@@ -306,7 +320,7 @@ priv fn begin_question(mut q: Queue, now_ns: u64, url: str, headers: Vec<engine.
     q.lane += 1
     // The numbers of downloads are positive `i64`, so these are free.
     let job = ASK_JOB | q.asked
-    let own = with_defaults(q, headers)
+    let own = with_defaults(q, url, headers)
     let look = if way == .Open { film.Film.look(job, url, own, q.lane) } else { film.Film.check(job, url, own, q.lane, way == .File) }
     look.wait_as(urgency)
     look.begin(now_ns)
@@ -332,9 +346,12 @@ pub fn Queue.order(mut q: Queue, mut s: store.Store, now_ns: u64, o: Order)
         .CheckUpdate { auto_download, manual } => check_update(mut q, now_ns, auto_download, manual)
         .Pause { id } => pause(mut q, mut s, now_ns, id)
         .Resume { id } => resume(mut q, mut s, now_ns, id)
+        .Finish { id } => finish_live(mut q, mut s, now_ns, id)
         .PauseAll => for id in ids_of(q, { status => status == .Active || status == .Queued }) { pause(mut q, mut s, now_ns, id) }
         .ResumeAll => for id in ids_of(q, { status => status == .Paused }) { resume(mut q, mut s, now_ns, id) }
+        .RetryFailed => for id in ids_of(q, { status => status == .Failed }) { resume(mut q, mut s, now_ns, id) }
         .ClearCompleted => for id in ids_of(q, { status => status == .Complete }) { remove(mut q, mut s, now_ns, id, false) }
+        .Again { id } => again(mut q, mut s, id)?
         .Remove { id, delete_file } => remove(mut q, mut s, now_ns, id, delete_file)
         .Prioritize { id, priority } => {
             if entry_of(q, id) is .Some(i) {
@@ -381,6 +398,27 @@ pub fn Queue.refresh(
     true
 }
 
+/// Resumes a paused, failed, expired, or retry-waiting download with a fresh URL and in-memory headers.
+/// `false`: unknown id or already active/complete/normally queued.
+pub fn Queue.resume_with(
+    mut q: Queue,
+    mut s: store.Store,
+    now_ns: u64,
+    id: i64,
+    url: str,
+    headers: Vec<engine.Header>,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(i) = entry_of(q, id) else { return false }
+    let status = q.entries[i].record.status
+    let waiting_retry = status == .Queued && q.entries[i].record.retry_at_ms > 0
+    if !(status == .Paused || status == .Failed || status == .NeedsRefresh || waiting_retry) { return false }
+    if !url.is_empty() { q.entries[i].record.source_url = url.clone() }
+    if !headers.is_empty() { q.entries[i].headers = headers.clone() }
+    enqueue(mut q, mut s, now_ns, i)
+    report(mut q)?
+    true
+}
+
 /// The download that waits for a new address and gets one with `a`: the same link, or the same file started again from
 /// the same page.
 pub fn Queue.expired_for(q: Queue, a: Addition) -> Option<i64> {
@@ -398,6 +436,19 @@ pub fn Queue.expired_for(q: Queue, a: Addition) -> Option<i64> {
             name == engine.filename_from_url(e.record.source_url) && engine.sanitize_filename(name ?? "") == e.record.name
         }
         if same { return .Some(e.record.id) }
+    }
+    .None
+}
+
+/// Whether two URLs refer to the same link (ignoring the `#fragment`).
+pub fn same_link(a: str, b: str) -> bool { without_fragment(a.trim()) == without_fragment(b.trim()) }
+
+/// Finds an existing download with the same link (ignoring `#fragment`).
+pub fn Queue.duplicate_of(q: Queue, url: str) -> Option<store.Record> {
+    let target = without_fragment(url.trim())
+    if target.is_empty() { return .None }
+    for e in q.entries {
+        if without_fragment(e.record.source_url) == target { return .Some(e.record.clone()) }
     }
     .None
 }
@@ -520,6 +571,9 @@ priv fn show_entry(q: Queue, mut snap: Snapshot, e: Entry, now_ns: u64) {
         size: r.size
         limit_bps: e.bucket.rate
         error: r.error.clone()
+        retry_at_ms: r.retry_at_ms
+        retries: r.retries
+        retry_offline: r.retry_offline
         created_ms: r.created_ms
         finished_ms: r.finished_ms
         film: !r.film.is_empty()
@@ -552,7 +606,7 @@ pub fn Queue.checkpoint(mut q: Queue, mut s: store.Store)
 }
 
 /// Releases the transport receive buffer while the queue is idle so resting in the tray holds minimal RAM.
-pub fn Queue.trim_idle(mut q: Queue) {
+pub fn Queue.trim_idle(mut q: Queue) needs { std.sys.Clock } {
     if q.idle() && !q.batch.data.is_empty() { q.batch.data = std.bytes.Bytes.new() }
 }
 
@@ -575,6 +629,24 @@ pub fn Queue.shutdown(mut q: Queue, mut s: store.Store)
 
 /// Tells whether the PC runs on battery. The next `step` acts on it.
 pub fn Queue.power(mut q: Queue, on_battery: bool) { q.battery = on_battery }
+
+/// Tells whether the PC appears to have network connectivity.
+/// When transitioning from offline to online, downloads waiting for the network become due immediately.
+pub fn Queue.online(mut q: Queue, yes: bool) {
+    let returned = yes && !q.online
+    q.online = yes
+    if !returned { return }
+    q.offline_waits.clear()
+    let woke = false
+    for e in mut q.entries {
+        if e.record.status == .Queued && e.record.retry_offline && e.record.retry_at_ms > 0 {
+            e.record.retry_at_ms = 0
+            e.dirty = true
+            woke = true
+        }
+    }
+    if woke { q.changes += 1 }
+}
 
 priv fn waits_for_power(q: Queue) -> bool { q.saver && q.battery }
 
@@ -617,7 +689,7 @@ pub fn Queue.busy(q: Queue) -> bool { !q.runs.is_empty() || !q.checks.is_empty()
 
 /// Whether nothing happens before somebody orders something, the PC gets its power back or the hours for downloads begin. `step` can
 /// wait until then.
-pub fn Queue.idle(q: Queue) -> bool {
+pub fn Queue.idle(q: Queue) -> bool needs { std.sys.Clock } {
     q.now_ns > 0 && !q.busy() && !behind(q) && next_waiting(q).is_none()
         && q.questions.all({ question => question.film.offer().is_some() })
         && q.probes.all({ p => p.question.film.offer().is_some() })
@@ -705,7 +777,7 @@ priv fn forget(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64) needs { s
 }
 
 /// How long `step` may sleep.
-priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
+priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
     if q.now_ns == 0 || (q.runs.len() < q.max_running && next_waiting(q).is_some()) { return 0 }
     let due = std.u64.MAX
     for r in q.runs {
@@ -719,7 +791,17 @@ priv fn wait_ms(q: Queue, timeout_ms: u64) -> u64 {
     due = std.num.min(due, install_due_ns(q))
     due = std.num.min(due, update_due_ns(q))
     if behind(q) { due = std.num.min(due, q.retry_ns) }
-    std.num.min(due.saturating_sub(q.now_ns).saturating_add(999_999) / 1_000_000, timeout_ms)
+    let limit = std.num.min(due.saturating_sub(q.now_ns).saturating_add(999_999) / 1_000_000, timeout_ms)
+    if !holds_all(q) && q.runs.len() < q.max_running {
+        let now = now_ms()
+        let max_future = now.saturating_add(engine.RETRY_MAX_WALL_MS.to_i64())
+        for e in q.entries {
+            if e.record.status == .Queued && e.record.retry_at_ms > now && e.record.retry_at_ms <= max_future {
+                limit = std.num.min(limit, (e.record.retry_at_ms - now).to_u64())
+            }
+        }
+    }
+    limit
 }
 
 priv fn deliver(mut q: Queue, mut s: store.Store, now_ns: u64, ev: transport.Event, data: [u8])
@@ -861,6 +943,32 @@ priv fn learn(q: Queue, mut s: store.Store, j: u64, i: u64) needs { Services } {
     }
 }
 
+/// Entry `i` waits for its next try, or has had enough of them. Waiting for the network costs no try, and `progressed`
+/// gives all of them back.
+priv fn book_retry(mut q: Queue, i: u64, reason: str, retry_after_ms: Option<u64>, offline: bool, progressed: bool) needs { std.sys.Clock } {
+    let id = q.entries[i].record.id
+    if progressed {
+        q.entries[i].record.retries = 0
+        let _ = q.offline_waits.remove(id)
+    }
+    let waits = offline && !q.online
+    let before: u32 = if waits { q.offline_waits.lookup(id) ?? 0 } else { q.entries[i].record.retries }
+    q.entries[i].record.error = reason.clone()
+    q.entries[i].record.retry_offline = waits
+    if waits { q.offline_waits.insert(id, before + 1) } else {
+        q.entries[i].record.retries = before + 1
+        if before + 1 >= engine.RETRY_MAX_TRIES {
+            q.entries[i].record.status = .Failed
+            q.entries[i].record.retry_at_ms = 0
+            let _ = q.offline_waits.remove(id)
+            return
+        }
+    }
+    let jitter = ((now_ms().to_u64() ^ (id.to_u64() * 37 + before.to_u64() * 17)) & 0xFF).to_u8()
+    q.entries[i].record.status = .Queued
+    q.entries[i].record.retry_at_ms = now_ms() + engine.retry_delay_ms(before, retry_after_ms, jitter).to_i64()
+}
+
 /// Books the end of run `j` and frees its place.
 priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
     needs { Services } {
@@ -870,6 +978,10 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
         if end is .Complete { path } {
             q.entries[i].record.status = .Complete
             q.entries[i].record.error = ""
+            q.entries[i].record.retry_at_ms = 0
+            q.entries[i].record.retries = 0
+            q.entries[i].record.retry_offline = false
+            let _ = q.offline_waits.remove(q.entries[i].record.id)
             // The name can have got a number, and `Remove` must find the right file.
             q.entries[i].record.name = std.path.file_name_in(.Windows, path) ?? ""
             q.entries[i].record.part_path = ""
@@ -891,18 +1003,31 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
                 .DiskFull => {
                     q.entries[i].record.status = .Paused
                     q.entries[i].record.error = "the disk is full"
+                    q.entries[i].record.retry_at_ms = 0
+                    q.entries[i].record.retry_offline = false
                 }
                 .NeedsRefresh => {
                     q.entries[i].record.status = .NeedsRefresh
-                    q.entries[i].record.error = "the server refuses the URL"
+                    let locked = q.runs[j].work.files.any({ d => d.last_error() == "the server answered HTTP 401" })
+                    q.entries[i].record.error = if locked { LOGIN_WANTED.clone() } else { "the server refuses the URL" }
+                    q.entries[i].record.retry_at_ms = 0
+                    q.entries[i].record.retry_offline = false
+                }
+                .Retry { reason, retry_after_ms, offline } => {
+                    let progressed = work_received(q.runs[j].work) > q.runs[j].start_total
+                    book_retry(mut q, i, reason, retry_after_ms, offline, progressed)
                 }
                 .Failed { reason } => {
                     q.entries[i].record.status = .Failed
                     q.entries[i].record.error = reason.clone()
+                    q.entries[i].record.retry_at_ms = 0
+                    q.entries[i].record.retry_offline = false
                 }
                 _ => {
                     q.entries[i].record.status = .Paused
                     q.entries[i].record.error = ""
+                    q.entries[i].record.retry_at_ms = 0
+                    q.entries[i].record.retry_offline = false
                 }
             }
         }
@@ -918,13 +1043,16 @@ priv fn stop_run(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
 }
 
 /// The waiting download that starts next: highest priority, then oldest.
-priv fn next_waiting(q: Queue) -> Option<u64> {
+priv fn next_waiting(q: Queue) -> Option<u64> needs { std.sys.Clock } {
     if holds_all(q) { return .None }
+    let now = now_ms()
+    let max_future = now.saturating_add(engine.RETRY_MAX_WALL_MS.to_i64())
     let found: Option<u64> = .None
     let best = std.i64.MIN
     for i in 0..q.entries.len() {
         let r = q.entries[i].record
-        if r.status == .Queued && (found.is_none() || r.priority > best) {
+        let due = r.retry_at_ms == 0 || now >= r.retry_at_ms || r.retry_at_ms > max_future
+        if r.status == .Queued && due && (found.is_none() || r.priority > best) {
             found = .Some(i)
             best = r.priority
         }
@@ -1021,6 +1149,7 @@ priv fn start_run(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64)
     }
     q.entries[i].record.status = .Active
     q.entries[i].record.error = ""
+    q.entries[i].record.retry_at_ms = 0
     persist(mut q, mut s, now_ns, i)
 
     // Without the database there is only nothing to start from.
@@ -1041,7 +1170,7 @@ priv fn start_film(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64) needs 
     let job = film.Job {
         id: r.id.to_u64()
         url: r.source_url.clone()
-        headers: with_defaults(q, q.entries[i].headers)
+        headers: with_defaults(q, r.source_url, q.entries[i].headers)
         dir: r.dir.clone()
         name: r.name.clone()
         // Text that this version cannot read gives a new start with the best tracks.
@@ -1049,9 +1178,14 @@ priv fn start_film(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64) needs 
     }
     q.entries[i].record.status = .Active
     q.entries[i].record.error = ""
+    q.entries[i].record.retry_at_ms = 0
     persist(mut q, mut s, now_ns, i)
     q.lane += 1
-    push_run(mut q, now_ns, i, work_of_film(film.Film.new(move job, worker_options(q, i), q.lane)), 0, false)
+    let saved_total: u64 = 0
+    if film.Plan.decode(r.film) is .Some(decoded) {
+        for p in decoded.parts { saved_total += p.len }
+    }
+    push_run(mut q, now_ns, i, work_of_film(film.Film.new(move job, worker_options(q, i), q.lane)), saved_total, false)
 }
 
 priv fn push_run(mut q: Queue, now_ns: u64, i: u64, move work: Work, total: u64, known: bool) needs { Services } {
@@ -1064,6 +1198,7 @@ priv fn push_run(mut q: Queue, now_ns: u64, i: u64, move work: Work, total: u64,
         saved_ns: now_ns
         saved_total: total
         seen_total: total
+        start_total: total
         known
     })
     let j = q.runs.len() - 1
@@ -1107,7 +1242,7 @@ priv fn job_of(q: Queue, e: Entry) -> download.Job {
     let job = download.Job {
         id: r.id.to_u64()
         url: r.source_url.clone()
-        headers: with_defaults(q, e.headers)
+        headers: with_defaults(q, r.source_url, e.headers)
         page_url: r.page_url.clone()
         dir: r.dir.clone()
         name: if r.name.is_empty() { .None } else { .Some(r.name.clone()) }
@@ -1124,12 +1259,14 @@ priv fn job_of(q: Queue, e: Entry) -> download.Job {
     job
 }
 
-/// The headers of a download, and the user's own for every download where it has none of that name.
-priv fn with_defaults(q: Queue, headers: Vec<engine.Header>) -> Vec<engine.Header> {
+/// The headers of a download, and the user's own for every download where it has none of that name. The login of the
+/// site comes last, because the browser can have a better one.
+priv fn with_defaults(q: Queue, url: str, headers: Vec<engine.Header>) -> Vec<engine.Header> {
     let out = headers.clone()
     for h in q.headers {
         if !headers.any({ mine => std.text.eq_ignore_ascii_case(mine.name, h.name) }) { out.push(h.clone()) }
     }
+    if !has_authorization(out) && login_header(q, url) is .Some(login) { out.push(login) }
     out
 }
 
@@ -1197,6 +1334,7 @@ priv fn show_run(mut item: Item, r: Run, now_ns: u64) {
 }
 
 priv fn show_film(mut item: Item, f: film.Film) {
+    item.live = f.is_recording()
     item.connections = f.active_workers()
     match f.stage() {
         .Asking | .Loading | .Listing => item.phase = .Preparing
@@ -1212,6 +1350,7 @@ priv fn show_film(mut item: Item, f: film.Film) {
 /// A film that does not run: its size is an estimate, and its bytes are what the part files hold.
 priv fn show_saved_film(mut item: Item, r: store.Record) {
     let .Some(plan) = film.Plan.decode(r.film) else { return }
+    item.live = can_end(plan)
     for p in plan.parts { item.done += p.len }
     if item.size is .Some(n) { item.size = .Some(std.num.max(n, item.done)) }
     if item.done > 0 { item.spans.push(engine.Span { start: 0, end: item.done }) }
@@ -1244,13 +1383,34 @@ priv fn pause(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64)
     let .Some(i) = entry_of(q, id) else { return }
     if q.entries[i].record.status != .Queued { return }
     q.entries[i].record.status = .Paused
+    q.entries[i].record.retry_at_ms = 0
+    q.entries[i].record.retry_offline = false
     persist(mut q, mut s, now_ns, i)
+}
+
+priv fn can_end(plan: film.Plan) -> bool { plan.has_recording() && plan.live is .Some(rec) && !rec.done }
+
+priv fn finish_live(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64) needs { Services } {
+    if run_of(q, id) is .Some(j) {
+        for f in mut q.runs[j].work.films { f.end_live(now_ns) }
+        return
+    }
+    let .Some(i) = entry_of(q, id) else { return }
+    let plan = film.Plan.decode(q.entries[i].record.film) ?? return
+    if !can_end(plan) { return }
+    let rec = plan.live.clone() ?? return
+    rec.done = true
+    plan.live = .Some(rec)
+    q.entries[i].record.film = plan.encode()
+    // The next run only makes one file of the parts.
+    enqueue(mut q, mut s, now_ns, i)
 }
 
 priv fn resume(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64) needs { std.sys.Fs } {
     let .Some(i) = entry_of(q, id) else { return }
     match q.entries[i].record.status {
         .Paused | .Failed | .NeedsRefresh => enqueue(mut q, mut s, now_ns, i)
+        .Queued if q.entries[i].record.retry_at_ms > 0 => enqueue(mut q, mut s, now_ns, i)
         _ => ()
     }
 }
@@ -1263,6 +1423,10 @@ priv fn enqueue(mut q: Queue, mut s: store.Store, now_ns: u64, i: u64) needs { s
     }
     q.entries[i].record.status = .Queued
     q.entries[i].record.error = ""
+    q.entries[i].record.retry_at_ms = 0
+    q.entries[i].record.retries = 0
+    q.entries[i].record.retry_offline = false
+    let _ = q.offline_waits.remove(q.entries[i].record.id)
     persist(mut q, mut s, now_ns, i)
 }
 
@@ -1271,10 +1435,43 @@ priv fn remove(mut q: Queue, mut s: store.Store, now_ns: u64, id: i64, delete_fi
     if run_of(q, id) is .Some(j) { stop_run(mut q, mut s, now_ns, j) }
     end_check(mut q, id)
     let .Some(i) = entry_of(q, id) else { return }
-    for path in files_of(q.entries[i].record, delete_file) { let _ = deleted(path) }
+    // Only a complete file is worth a way back.
+    let keeps = q.entries[i].record.status == .Complete
+    for path in files_of(q.entries[i].record, delete_file) { if !keeps || !disk.Disk.recycle(path) { let _ = deleted(path) } }
     let _ = (try q.entries.remove(i)).ok()
     q.changes += 1
     forget(mut q, mut s, now_ns, id)
+}
+
+/// Adds a completed download once more, as a new one with a file of its own.
+priv fn again(mut q: Queue, mut s: store.Store, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let i = entry_of(q, id) ?? return
+    let old = q.entries[i].record.clone()
+    if old.status != .Complete { return }
+    let r = store.Record {
+        source_url: old.source_url.clone()
+        page_url: old.page_url.clone()
+        dir: old.dir.clone()
+        name: old.name.clone()
+        sha256: old.sha256.clone()
+        created_ms: now_ms()
+        status: .Queued
+    }
+    if !old.film.is_empty() {
+        let plan = film.Plan.decode(old.film) ?? film.Plan {}
+        r.film = film.Plan { source: plan.source, choice: plan.choice, rule: plan.rule }.encode()
+        // The film gives its file the ending itself.
+        r.name = old.name[..old.name.len() - film_ending(old.name)].clone()
+    }
+    r.id = s.insert(r)?
+    q.entries.push(Entry { record: move r, headers: q.entries[i].headers.clone(), done: engine.SpanSet.new() })
+    q.changes += 1
+}
+
+/// How long the ending of a joined film is, with its dot.
+priv fn film_ending(name: str) -> u64 {
+    let ending = engine.file_ending(name)
+    if ending.is_empty() { 0 } else { ending.len() + 1 }
 }
 
 /// What goes with a removed download. Nobody can use the parts of an unfinished one.
@@ -1312,8 +1509,9 @@ priv fn set(mut q: Queue, mut s: store.Store, now_ns: u64, key: str, value: str)
 priv fn use_limit(mut q: Queue, now_ns: u64) { q.bucket = bucket_new(if q.limiter { q.limit } else { 0 }, now_ns) }
 
 priv fn use_tools(mut q: Queue) needs { Services } {
-    transport.Transport.use_proxy(q.tools.proxy)
-    film.Helper.use_tools(q.tools)
+    let tools = tools_with_login(q)
+    transport.Transport.use_proxy(tools.proxy)
+    film.Helper.use_tools(tools)
     find_tools(mut q)
 }
 

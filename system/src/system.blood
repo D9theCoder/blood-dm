@@ -75,3 +75,11 @@ pub shareable service Cipher {
     /// multiple of 16, or the padding is wrong; `data` is then undefined.
     fn decrypt_cbc(key: [u8; 16], iv: [u8; 16], mut data: std.bytes.Bytes) -> bool;
 }
+
+/// Requests OS sleep or shutdown after the queue finishes.
+pub service PowerAction {
+    /// Suspends the PC. Returns `false` if the OS refused.
+    fn sleep() -> bool;
+    /// Powers off the PC. Returns `false` if the OS refused.
+    fn shutdown() -> bool;
+}

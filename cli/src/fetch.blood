@@ -177,7 +177,7 @@ priv fn finish(mut s: store.Store, mut r: store.Record, size: Option<u64>, end: 
             r.status = .NeedsRefresh
             r.error = "the server refuses the URL"
         }
-        .Failed { reason } => {
+        .Retry { reason, .. } | .Failed { reason } => {
             r.status = .Failed
             r.error = reason.clone()
         }

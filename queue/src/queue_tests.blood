@@ -687,6 +687,7 @@ priv layer Tight: disk.Disk {
     fn close(_file: u64) -> () {}
     fn commit(_path: str, _dir: str, _name: str) -> str fails { disk.Error } { fail disk.Error.Full }
     fn remove(_path: str) -> () fails { disk.Error } {}
+    fn recycle(_path: str) -> bool { false }
     fn free_space(_dir: str) -> Option<u64> { .None }
 }
 
@@ -1137,5 +1138,76 @@ test "a whole file moves into its folder, or is listed where it is, and a list t
         // A file that the list does not have must not be here.
         assert (try q.add_file(mut s, what, "web/c.zip")).is_err()
         assert std.sys.Fs.read_text("web/c.zip")? == "c.zip" && std.sys.Fs.list(DIR)?.len() == 1 && q.snapshot(0).items.len() == 2
+    }
+}
+
+/// A disk whose Recycle Bin is a folder. `full`: the bin takes nothing.
+priv layer Binned(full: bool): disk.Disk needs { std.sys.Fs } {
+    fn open(_path: str) -> u64 fails { disk.Error } { 1 }
+    fn reserve(_file: u64, _size: u64) -> () fails { disk.Error } {}
+    fn write(_file: u64, _at: u64, _data: [u8]) -> () fails { disk.Error } {}
+    fn read(_file: u64, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { disk.Error } { 0 }
+    fn flush(_file: u64) -> () fails { disk.Error } {}
+    fn close(_file: u64) -> () {}
+    fn commit(_path: str, _dir: str, _name: str) -> str fails { disk.Error } { fail disk.Error.Full }
+    fn remove(path: str) -> () fails { disk.Error } { let _ = try std.sys.Fs.remove(path) }
+    fn recycle(path: str) -> bool { !full && (try std.sys.Fs.rename(path, "/bin/${std.path.file_name(path) ?? ""}")).is_ok() }
+    fn free_space(_dir: str) -> Option<u64> { .None }
+}
+
+test "a complete file goes to the Recycle Bin, and what the bin does not take is deleted" {
+    let hosts = test_no_hosts()
+    for full in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, Binned(full), transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+            for dir in [DIR, "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+            for name in ["whole", "kept", "half"] { std.sys.write_text("/dl/$name", name)? }
+            let s = store.Store.open(DB)?
+            defer store.Store.close(move s)
+            for (name, status) in [("whole", store.Status.Complete), ("kept", .Complete), ("half", .Paused)] {
+                let _ = s.insert(store.Record { source_url: test_url(name), dir: DIR, name: name.clone(), status })?
+            }
+            let q = Queue.load(mut s)?
+            q.order(mut s, 0, .Remove { id: 1, delete_file: true })?
+            q.order(mut s, 0, .Remove { id: 2, delete_file: false })?
+            q.order(mut s, 0, .Remove { id: 3, delete_file: true })?
+            assert std.sys.Fs.exists("/bin/whole")? == !full && !std.sys.Fs.exists("/dl/whole")?
+            assert std.sys.Fs.exists("/dl/kept")? && !std.sys.Fs.exists("/bin/half")?
+        }
+    }
+}
+
+test "a complete download can be loaded again as a new one beside the old file" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        transport.scripted.Script.page(test_page("a.bin", 1, MIB))
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a.bin"))?
+        q.order(mut s, q.now_ns, .Again { id: a })?
+        assert q.snapshot(q.now_ns).items.len() == 1
+        test_drain(mut q, mut s)?
+        q.order(mut s, q.now_ns, .Again { id: a })?
+        q.order(mut s, q.now_ns, .Again { id: 99 })?
+        test_drain(mut q, mut s)?
+        let items = q.snapshot(q.now_ns).items
+        assert items.len() == 2 && items.all({ it => it.status == .Complete }) && items[0].name == "a.bin" && items[1].name != "a.bin"
+        assert test_file_count()? == 2 && items[1].url == items[0].url
+    }
+}
+
+test "a film that is loaded again keeps its choice, and not the old parts or the ending" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let plan = film.Plan { segments: [4], part_counts: [2] }
+        let _ = s.insert(store.Record { source_url: test_url("v"), dir: DIR, name: "Part 1.5 of it.mp4", status: .Complete, film: plan.encode() })?
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Again { id: 1 })?
+        let new = s.get(2)?
+        assert new is .Some(r) && r.name == "Part 1.5 of it" && film.Plan.decode(r.film) is .Some(kept) && kept.segments.is_empty() && kept.part_counts.is_empty()
     }
 }

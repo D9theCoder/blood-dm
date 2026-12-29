@@ -23,11 +23,48 @@ pub fn parse_info(json: str) -> Found fails { Error } {
             if entries.at_view(i) is .Some(e) && e.is_object() { films.push(i) }
         }
         if films.is_empty() { fail .NotFound }
-        if films.len() > 1 { fail ext_failed("the page has more than one film") }
+        if films.len() > 1 { fail .Playlist }
         let .Some(one) = entries.at_view(films[0]) else { fail .NotFound }
         return ext_film(one)?
     }
     ext_film(root)?
+}
+
+/// Reads what `yt-dlp -J --flat-playlist` writes for the list at `page`.
+pub fn parse_list(json: str, page: str) -> Found fails { Error } {
+    if json.len() > EXT_MAX_JSON { fail ext_failed("the answer of yt-dlp is too long") }
+    let root = std.json.Value.parse(json) catch { _ => fail ext_failed("the answer of yt-dlp is not JSON") }
+    if !root.is_object() { fail .NotFound }
+    let found = Found { title: ext_cut(ext_text(root, "title"), EXT_MAX_TEXT), headers: [], manifest: media.Manifest {} }
+    ext_entries(root, page, 0, mut found.videos)
+    if found.videos.is_empty() { fail .NotFound }
+    found.more = found.videos.len() > MAX_ENTRIES
+    found.videos.truncate(MAX_ENTRIES)
+    found
+}
+
+/// A channel has lists in its list, such as its videos and its short ones.
+priv fn ext_entries(list: std.json.Value, page: str, depth: u32, mut out: Vec<Entry>) {
+    let .Some(entries) = list.get_view("entries") else { return }
+    if !entries.is_array() || depth > 3 { return }
+    for i in 0..entries.len() {
+        if out.len() > MAX_ENTRIES { return }
+        let .Some(one) = entries.at_view(i) else { continue }
+        if one.get_view("entries").is_some() {
+            ext_entries(one, page, depth + 1, mut out)
+            continue
+        }
+        let title = ext_cut(ext_text(one, "title").trim(), EXT_MAX_TEXT)
+        // These have an address and nothing behind it.
+        if title == "[Private video]" || title == "[Deleted video]" { continue }
+        let address = ext_text(one, "webpage_url")
+        if address.is_empty() { address = ext_text(one, "url") }
+        // Some sites give only a number, which would look like a place on the page of the list.
+        if !address.starts_with("http://") && !address.starts_with("https://") { continue }
+        let .Some(url) = ext_url(page, address) else { continue }
+        if out.any({ o => o.url == url }) { continue }
+        out.push(Entry { url, title, duration_ms: ext_ms(one, "duration") })
+    }
 }
 
 /// Why formats were left out.
@@ -39,9 +76,8 @@ priv struct ExtLeft {
 
 priv fn ext_film(info: std.json.Value) -> Found fails { Error } {
     if !info.is_object() { fail ext_failed("the answer of yt-dlp has another form than expected") }
-    if info.get_view("entries").is_some() { fail ext_failed("the page has more than one film") }
+    if info.get_view("entries").is_some() { fail .Playlist }
     let live = ext_text(info, "live_status")
-    if live == "is_live" || ext_true(info, "is_live") { fail ext_failed("this is a live stream that still runs") }
     if live == "is_upcoming" { fail ext_failed("this live stream has not started yet") }
 
     let found = Found { title: ext_cut(ext_text(info, "title"), EXT_MAX_TEXT), headers: [], manifest: media.Manifest {} }
@@ -63,6 +99,16 @@ priv fn ext_film(info: std.json.Value) -> Found fails { Error } {
         if left.drm { fail .Drm }
         if left.other { fail ext_failed("the page has only formats that cannot be loaded") }
         fail .NotFound
+    }
+    if live == "is_live" || ext_true(info, "is_live") {
+        // Only a playlist brings the new parts of a stream that still runs.
+        let kept: Vec<f64> = []
+        for i in 0..found.manifest.tracks.len() { if found.manifest.tracks[i].playlist.is_some() { kept.push(wanted[i]) } }
+        found.manifest.tracks.retain({ t => t.playlist.is_some() })
+        if found.manifest.tracks.is_empty() { fail ext_failed("this live stream has no form that can be recorded before it ends") }
+        found.manifest.duration_ms = 0
+        ext_groups(mut found.manifest, kept)
+        return found
     }
     ext_groups(mut found.manifest, wanted)
     ext_subtitles(info, mut found.manifest)

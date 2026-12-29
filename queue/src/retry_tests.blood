@@ -1,0 +1,281 @@
+namespace queue
+
+priv fn rt_page(name: str, size: u64) -> transport.scripted.Page {
+    transport.scripted.Page { url: test_url(name), size, seed: 1, bps: MIB, first_byte_ms: 10 }
+}
+
+priv fn rt_err(name: str, status: u16, uses: u64, retry_after: str) -> transport.scripted.Page {
+    let headers: Vec<engine.Header> = []
+    if !retry_after.is_empty() { headers.push(engine.Header { name: "Retry-After", value: retry_after.clone() }) }
+    transport.scripted.Page { url: test_url(name), status, uses, headers, first_byte_ms: 10 }
+}
+
+/// The booking of `finish` for a run that got no byte.
+priv fn rt_finish_retry(mut q: Queue, mut s: store.Store, id: i64, end: download.End) needs { std.sys.Fs, std.sys.Clock } {
+    let i = entry_of(q, id) ?? 0
+    if end is .Retry { reason, retry_after_ms, offline } { book_retry(mut q, i, reason, retry_after_ms, offline, false) }
+    persist(mut q, mut s, q.now_ns, i)
+}
+
+test "temporary failure waits, frees its slot so another runs, and respects idle/busy/wait_ms" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        q.order(mut s, 0, .Setting { key: "max_concurrent", value: "1" })?
+        transport.scripted.Script.page(rt_err("slow", 500, 100, "120"))
+        transport.scripted.Script.page(rt_page("fast", MIB))
+        let a = q.add(mut s, 0, test_add("slow"))?
+        let b = q.add(mut s, 0, test_add("fast"))?
+        test_step(mut q, mut s, 0)?
+        // `a` fails with 503 and enters waiting retry (not Failed).
+        let until = q.now_ns + 60 * SECOND
+        while q.busy() && test_status(q, a) == .Some(.Active) && q.now_ns < until { test_step(mut q, mut s, 50)? }
+        let ai = test_item(q, a)?
+        assert ai.status == .Queued && ai.retry_at_ms > now_ms() && ai.retries == 1 && !ai.retry_offline
+        // `a` freed its slot so `b` can complete while `a` waits!
+        while test_status(q, b) != .Some(.Complete) && q.now_ns < until { test_step(mut q, mut s, 50)? }
+        assert test_status(q, b) == .Some(.Complete)
+        // While only `a` waits for a future retry: not busy, is idle, and wait_ms is bounded!
+        assert !q.busy() && q.idle()
+        assert wait_ms(q, 500_000) <= 125_000 && wait_ms(q, 500_000) > 0
+        // Before due time, `a` does not start.
+        assert next_waiting(q) is .None
+        // At due time, `a` becomes due.
+        let delta = (ai.retry_at_ms - now_ms()).to_u64() * 1_000_000
+        std.sys.Clock.Test.advance(std.time.nanos(delta))
+        assert next_waiting(q).is_some() && !q.idle()
+    }
+}
+
+test "permanent errors do not retry, and RetryFailed skips NeedsRefresh" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        transport.scripted.Script.page(rt_err("missing", 404, 10, ""))
+        transport.scripted.Script.page(rt_err("expired", 403, 10, ""))
+        let a = q.add(mut s, 0, test_add("missing"))?
+        let b = q.add(mut s, 0, test_add("expired"))?
+        test_drain(mut q, mut s)?
+        assert test_status(q, a) == .Some(.Failed) && test_item(q, a)?.retry_at_ms == 0
+        assert test_status(q, b) == .Some(.NeedsRefresh)
+        q.order(mut s, q.now_ns, .RetryFailed)?
+        assert test_status(q, a) == .Some(.Queued) && test_item(q, a)?.retries == 0
+        assert test_status(q, b) == .Some(.NeedsRefresh)
+    }
+}
+
+test "offline waits grow without consuming tries and wake immediately when back online" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        q.online(false)
+        let prev_delay: i64 = 0
+        for _ in 0..15 {
+            let before = now_ms()
+            rt_finish_retry(mut q, mut s, a, .Retry { reason: "Resolve", retry_after_ms: .None, offline: true })
+            let item = test_item(q, a)?
+            assert item.status == .Queued && item.retry_offline && item.retries == 0
+            let delay = item.retry_at_ms - before
+            if prev_delay > 0 { assert delay >= prev_delay || delay >= 240_000 }
+            prev_delay = delay
+        }
+        // Coming back online wakes waiting offline downloads immediately.
+        q.online(true)
+        assert test_item(q, a)?.retry_at_ms == 0 && next_waiting(q).is_some()
+        // While online, Resolve/Connect counts toward RETRY_MAX_TRIES and books Failed!
+        for _ in 0..engine.RETRY_MAX_TRIES {
+            rt_finish_retry(mut q, mut s, a, .Retry { reason: "Resolve", retry_after_ms: .None, offline: true })
+        }
+        let failed = test_item(q, a)?
+        assert failed.status == .Failed && !failed.retry_offline && failed.retries == engine.RETRY_MAX_TRIES
+        // Resume gives a full fresh set of tries.
+        q.order(mut s, q.now_ns, .Resume { id: a })?
+        let resumed = test_item(q, a)?
+        assert resumed.status == .Queued && resumed.retries == 0 && resumed.retry_at_ms == 0
+    }
+}
+
+test "wall clock jumping backward makes a far-future retry due immediately" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("a"))?
+        q.entries[entry_of(q, a) ?? 0].record.retry_at_ms = now_ms() + (engine.RETRY_MAX_WALL_MS + 60_000).to_i64()
+        assert next_waiting(q).is_some()
+    }
+}
+
+test "pause, resume, pause all, remove, holds, and reload work while waiting for retry" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let a: i64 = 0
+        let b: i64 = 0
+        let saved_due: i64 = 0
+        {
+            let s = store.Store.open(DB)?
+            defer store.Store.close(move s)
+            let q = Queue.load(mut s)?
+            a = q.add(mut s, 0, test_add("a"))?
+            b = q.add(mut s, 0, test_add("b"))?
+            rt_finish_retry(mut q, mut s, a, .Retry { reason: "the server answered HTTP 500", retry_after_ms: .None, offline: false })
+            rt_finish_retry(mut q, mut s, b, .Retry { reason: "the server answered HTTP 500", retry_after_ms: .None, offline: false })
+            saved_due = test_item(q, a)?.retry_at_ms
+            assert saved_due > now_ms()
+            // Battery and schedule holds block even after due time.
+            q.power(true)
+            q.order(mut s, q.now_ns, .Setting { key: "battery", value: "pause" })?
+            assert next_waiting(q) is .None
+            q.power(false)
+            q.rest_now(true)
+            assert next_waiting(q) is .None
+            q.rest_now(false)
+            // Resume (try now) clears retry_at_ms.
+            q.order(mut s, q.now_ns, .Resume { id: b })?
+            assert test_item(q, b)?.retry_at_ms == 0 && test_item(q, b)?.retries == 0
+            // PauseAll pauses waiting item `a` too.
+            q.order(mut s, q.now_ns, .Pause { id: b })?
+            q.order(mut s, q.now_ns, .PauseAll)?
+            assert test_status(q, a) == .Some(.Paused) && test_item(q, a)?.retry_at_ms == 0
+            // Put `a` back into retry wait and verify reload keeps it.
+            rt_finish_retry(mut q, mut s, a, .Retry { reason: "the server answered HTTP 500", retry_after_ms: .None, offline: false })
+            saved_due = test_item(q, a)?.retry_at_ms
+            q.order(mut s, q.now_ns, .Remove { id: b, delete_file: false })?
+            q.shutdown(mut s)?
+        }
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let loaded = test_item(q, a)?
+        assert loaded.status == .Queued && loaded.retry_at_ms == saved_due && loaded.retries == 2
+    }
+}
+
+test "resume_with updates url and in-memory headers for failed, paused, and retry-waiting items" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let a = q.add(mut s, 0, test_add("old"))?
+        q.entries[entry_of(q, a) ?? 0].record.status = .Failed
+        let fresh_headers: Vec<engine.Header> = [engine.Header { name: "Cookie", value: "fresh=1" }]
+        assert q.resume_with(mut s, 0, a, test_url("new"), fresh_headers)?
+        let i = entry_of(q, a) ?? 0
+        assert q.entries[i].record.status == .Queued
+        assert q.entries[i].record.source_url == test_url("new")
+        assert q.entries[i].headers.len() == 1 && q.entries[i].headers[0].value == "fresh=1"
+    }
+}
+
+/// Steps until download `id` waits for its try number `tries`, or 10 minutes have gone.
+priv fn rt_until_waits(mut q: Queue, mut s: store.Store, id: i64, tries: u32) -> bool needs { Services } fails { bsqlite.Error, std.NotFound } {
+    let until = q.now_ns + 600 * SECOND
+    while q.now_ns < until {
+        let item = test_item(q, id)?
+        if item.status == .Queued && item.retry_at_ms > 0 && item.retries == tries { return true }
+        test_step(mut q, mut s, 200)?
+    }
+    false
+}
+
+test "new bytes give a download all of its tries back" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let part = rt_page("a", 64 * MIB)
+        part.cut_after = MIB
+        part.uses = 4
+        transport.scripted.Script.page(part)
+        transport.scripted.Script.page(rt_err("a", 503, 0, ""))
+        let a = q.add(mut s, 0, test_add("a"))?
+        q.entries[entry_of(q, a) ?? 0].record.retries = 7
+        assert rt_until_waits(mut q, mut s, a, 1)?
+        assert test_item(q, a)?.done > 0 && test_item(q, a)?.error == "the server answered HTTP 503"
+        // Without new bytes the next end costs one more.
+        std.sys.Clock.Test.advance(std.time.nanos((test_item(q, a)?.retry_at_ms - now_ms()).to_u64() * 1_000_000))
+        assert rt_until_waits(mut q, mut s, a, 2)?
+    }
+}
+
+test "a server that goes silent is a failure that waits, with a reason that says so" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let silent = rt_page("a", MIB)
+        silent.first_byte_ms = 3_600_000
+        transport.scripted.Script.page(silent)
+        let a = q.add(mut s, 0, test_add("a"))?
+        assert rt_until_waits(mut q, mut s, a, 1)?
+        assert test_item(q, a)?.error == "the server stopped answering" && !test_item(q, a)?.retry_offline
+    }
+}
+
+test "a film waits for its next try and comes to its end after that" {
+    let hosts = test_no_hosts()
+    let m = std.sync.Mutex.new(film.Memory.new(true))
+    defer test_drop_helper(move m)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts),
+        system.Cipher.Memory, NoMark, film.Helper.Memory(m)
+    } {
+        std.sys.Fs.make_dir_all(DIR)?
+        // The list of the film is there again after some answers.
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://site.example/v/show.m3u8", status: 503, uses: 1 })
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let what = Addition { url: "https://site.example/v/show.m3u8", dir: DIR, film: .Some(film.Plan {}) }
+        transport.scripted.Script.page(transport.scripted.Page { url: "https://site.example/v/show.m3u8", status: 503, uses: 8 })
+        test_serve_show(0)
+        let a = q.add(mut s, 0, what)?
+        assert rt_until_waits(mut q, mut s, a, 1)?
+        for _ in 0..12 {
+            let item = test_item(q, a)?
+            if item.status == .Complete { break }
+            if item.retry_at_ms > now_ms() { std.sys.Clock.Test.advance(std.time.nanos((item.retry_at_ms - now_ms()).to_u64() * 1_000_000)) }
+            test_drain(mut q, mut s)?
+        }
+        assert test_status(q, a) == .Some(.Complete) && test_item(q, a)?.retries == 0
+    }
+}
+
+test "after the last try a download fails, and a retry of all failed ones completes it" {
+    let hosts = test_no_hosts()
+    provide { std.sys.MemFs, std.sys.Clock.Test, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+        std.sys.Fs.make_dir_all(DIR)?
+        let s = store.Store.open(DB)?
+        defer store.Store.close(move s)
+        let q = Queue.load(mut s)?
+        let broken = rt_err("a", 503, 1, "")
+        for _ in 0..60 { transport.scripted.Script.page(broken) }
+        let a = q.add(mut s, 0, test_add("a"))?
+        q.entries[entry_of(q, a) ?? 0].record.retries = engine.RETRY_MAX_TRIES - 2
+        assert rt_until_waits(mut q, mut s, a, engine.RETRY_MAX_TRIES - 1)?
+        std.sys.Clock.Test.advance(std.time.nanos((test_item(q, a)?.retry_at_ms - now_ms()).to_u64() * 1_000_000))
+        test_drain(mut q, mut s)?
+        assert test_status(q, a) == .Some(.Failed) && test_item(q, a)?.retries == engine.RETRY_MAX_TRIES
+        q.order(mut s, q.now_ns, .RetryFailed)?
+        assert test_item(q, a)?.retries == 0
+    }
+}

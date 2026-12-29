@@ -43,4 +43,10 @@ pub struct Record {
     /// The expected SHA-256 as 64 lower-case hex digits, from the user or the server. Empty: unknown.
     pub sha256: str = ""
     pub checked: Checked = .No
+    /// Wall-clock unix ms when the next automatic retry may start. 0 when not waiting for a retry.
+    pub retry_at_ms: i64 = 0
+    /// Server-error retry attempts used in the current sequence.
+    pub retries: u32 = 0
+    /// True when the last temporary failure was a missing network (DNS/connect), which does not consume `retries`.
+    pub retry_offline: bool = false
 }

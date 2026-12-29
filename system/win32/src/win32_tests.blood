@@ -608,3 +608,118 @@ test "the launcher starts only .exe files with a full path" {
         }
     }
 }
+
+test "files that are gone leave the clipboard as it is" {
+    provide { std.sys.Host, Native, Shell } {
+        assert system.Shell.copy_files(["C:\\blood-dm-test\\not there.bin"]) == .Some(0) && system.Shell.copy_files([]) == .Some(0)
+    }
+}
+
+test "the progress of a window that is not there does nothing" {
+    provide { Native, Tray } {
+        for now in [system.Progress.Unknown, .Part { permille: 500 }, .None] { system.Tray.progress("blood-dm-test-no-window", now) }
+        // ERROR_INVALID_WINDOW_HANDLE, so no other window got it.
+        assert Native.progress("blood-dm-test-no-window", 1, 0) == 1400
+    }
+}
+
+test "Windows keeps logins by place, and gives back only those of one owner" {
+    provide { std.sys.Host, Native } {
+        let id = std.enc.hex_str(std.sys.Random.bytes(8)?.view_of())
+        let owner = "blood-dm-test-$id"
+        provide { Logins(owner.clone()) } {
+            assert system.Logins.all() == .Some([])
+            let first = system.Login { place: "https://h.example:8443", user: "ü ser", secret: "p:w \"日本\" ${"x".repeat(200)}" }
+            let empty = system.Login { place: "proxy:http://p.example:80", user: "me", secret: "" }
+            defer { for place in [first.place.clone(), empty.place.clone()] { let _ = system.Logins.forget(place) } }
+            assert system.Logins.save(first) && system.Logins.save(empty)
+            let all = system.Logins.all() ?? []
+            assert all.len() == 2 && all.contains(first) && all.contains(empty)
+            first.secret = "new"
+            assert system.Logins.save(first)
+            assert (system.Logins.all() ?? []).contains(first) && (system.Logins.all() ?? []).len() == 2
+            assert !system.Logins.save(system.Login { place: "x", user: "me", secret: "x".repeat(3000) })
+            assert system.Logins.forget(first.place) && system.Logins.forget(first.place)
+            assert system.Logins.all() == .Some([empty.clone()])
+            provide { Logins("$owner-other") } { assert system.Logins.all() == .Some([]) }
+            assert system.Logins.forget(empty.place) && system.Logins.all() == .Some([])
+            system.Logins.stop()
+            assert system.Logins.all() == .None && !system.Logins.save(empty)
+        }
+    }
+}
+
+/// One file or folder of a tar archive, in the form from 1988. `kind`: `0` a file, `1` a second name, `2` a link, `5` a folder.
+priv fn test_tar(mut out: std.bytes.Bytes, name: str, kind: str, target: str, text: str) {
+    let head = std.bytes.Bytes.zeroed(512)
+    let fields: [(u64, str); 8] = [(0, name.clone()), (100, "0000755"), (108, "0000000"), (116, "0000000"), (136, "00000000000"), (148, "        "), (156, kind.clone()), (157, target.clone())]
+    for (at, field) in fields { for i in 0..field.len() { head.set(at + i, field.byte(i)) } }
+    let size = std.bytes.Bytes.new()
+    for place in 0u64..11 { size.push_byte('0' + ((text.len() >> ((10 - place) * 3)) & 7).to_u8()) }
+    for i in 0u64..11 { head.set(124 + i, size.byte(i)) }
+    let magic = "ustar"
+    for i in 0..magic.len() { head.set(257 + i, magic.byte(i)) }
+    head.set(263, '0')
+    head.set(264, '0')
+    let sum: u64 = 0
+    for i in 0u64..512 { sum += head.byte(i).to_u64() }
+    for place in 0u64..6 { head.set(148 + place, '0' + ((sum >> ((5 - place) * 3)) & 7).to_u8()) }
+    head.set(154, 0)
+    out.push_bytes(head)
+    out.push_str(text)
+    while out.len() % 512 != 0 { out.push_byte(0) }
+}
+
+/// Everything in an archive: names, kinds and texts.
+priv fn test_unpack(path: str) -> Vec<(str, system.PackedKind, str)> needs { system.Archives } fails { system.ArchiveError } {
+    let archive = system.Archives.open(path)?
+    defer system.Archives.close(archive)
+    let out: Vec<(str, system.PackedKind, str)> = []
+    while system.Archives.next(archive)? is .Some(entry) {
+        let data = std.bytes.Bytes.new()
+        while system.Archives.read(archive, mut data)? {}
+        out.push((entry.name.clone(), entry.kind.clone(), std.bytes.Bytes.into_str_lossy(move data)))
+    }
+    out
+}
+
+test "Windows reads archives with foreign names, links and other packings" {
+    provide { std.sys.Host, Native, Archives, Program } {
+        let dir = std.r#test.TempDir.with_prefix("blood dm-archive ü")?
+        defer dir.close_quiet()
+        let tar = std.bytes.Bytes.new()
+        test_tar(mut tar, "sub/", "5", "", "")
+        test_tar(mut tar, "sub/日本 ü.txt", "0", "", "one")
+        test_tar(mut tar, "again.txt", "1", "sub/日本 ü.txt", "")
+        test_tar(mut tar, "link", "2", "sub", "")
+        test_tar(mut tar, "../evil.txt", "0", "", "x")
+        for _ in 0..1024 { tar.push_byte(0) }
+        let plain = dir.join("日本.tar")?
+        std.sys.Fs.write(plain, std.bytes.Bytes.into_vec(move tar))?
+        assert test_unpack(plain)? == [
+            ("sub/", .Folder, ""), ("sub/日本 ü.txt", .File, "one"), ("again.txt", .Same { of: "sub/日本 ü.txt" }, ""), ("link", .Other, "")
+            ("../evil.txt", .File, "x")
+        ]
+        // tar.exe makes the other kinds, and names in plain letters are enough for that.
+        let source = dir.join("in")?
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.write_text(std.path.join(source, "a b.txt"), "x".repeat(300_000))?
+        let stop = std.sync.Atomic.new(false)
+        let tool = "${std.sys.Env.var("SystemRoot") ?? ""}\\System32\\tar.exe"
+        for name in ["a.7z", "a.tar.gz", "a.zip", "a.tar.xz"] {
+            let path = dir.join(name)?
+            assert system.run_text(tool, ["-a", "-cf", path.clone(), "-C", source.clone(), "a b.txt"], stop, 1000)?.ran.code == 0
+            assert test_unpack(path)? == [("a b.txt", .File, "x".repeat(300_000))]
+            // Half of an archive is an error and no short file.
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.write(path, bytes.slice(0, bytes.len() / 2))?
+            assert (try test_unpack(path)).is_err()
+        }
+        for text in ["", "just some text"] {
+            std.sys.write_text(plain, text)?
+            let read = try test_unpack(plain)
+            assert read is .Err(_) || read == .Ok([])
+        }
+        assert (try test_unpack("$source\\none.7z")) == .Err(system.ArchiveError.Unknown)
+    }
+}

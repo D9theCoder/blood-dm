@@ -258,6 +258,32 @@ test "each status shows its own buttons" {
     }
 }
 
+test "a live stream has a button that ends its recording, and its row fits" {
+    let snap = samples()
+    for item in mut snap.items {
+        if item.status == .Active || item.status == .Paused {
+            item.live = true
+            item.film = true
+            item.size = .None
+            item.phase = .Fetching
+        }
+    }
+    let live = [i for i in 0..snap.items.len() if snap.items[i].live]
+    assert live.len() > 1
+    for w in [820.0f32, 1100.0] {
+        let b = open_bench(w, 900.0, snap.clone())
+        for i in live {
+            let (stop, bin) = (rect(b, deed(i, "finish")), rect(b, trash(i)))
+            let first = rect(b, deed(i, if snap.items[i].status == .Active { "pause" } else { "resume" }))
+            assert first.right() <= stop.x && stop.right() <= bin.x && bin.right() <= w && stop.h < 40.0
+            assert first.x >= rect(b, list_id()).x
+        }
+        let before = b.rig.orders.len()
+        click(mut b, deed(live[0], "finish"))
+        assert b.rig.orders[before..] == [queue.Order.Finish { id: snap.items[live[0]].id }]
+    }
+}
+
 test "everything fits at the smallest and a 4K size, for every status" {
     for (w, h) in [(820.0f32, 480.0f32), (1100.0, 680.0), (3840.0, 2160.0)] {
         for row in 0..8 {

@@ -196,10 +196,43 @@ pub fn redirect_headers(headers: Vec<Header>, from: str, to: str) -> Vec<Header>
     kept
 }
 
+pub fn is_temporary_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+pub fn is_temporary_failure(cause: Failure) -> bool {
+    match cause {
+        .Reset | .Busy { .. } => true
+        .Rejected { status } => is_temporary_status(status)
+        .Expired | .Changed => false
+    }
+}
+
+pub const RETRY_BASE_MS: u64 = 15_000
+pub const RETRY_MAX_MS: u64 = 300_000
+pub const RETRY_MAX_TRIES: u32 = 12
+/// Any retry scheduled further ahead than this is treated as due (protects against wall-clock jumps backward).
+pub const RETRY_MAX_WALL_MS: u64 = 3_600_000
+
+/// Growing delay before retrying a temporary failure: 15 s doubling up to 5 min, jittered by ±20%.
+/// Respects a longer server `Retry-After` up to 1 hour.
+pub fn retry_delay_ms(attempt: u32, retry_after_ms: Option<u64>, jitter_byte: u8) -> u64 {
+    let shift = std.num.min(attempt, 5).to_u64()
+    let exp = std.num.min(RETRY_BASE_MS << shift, RETRY_MAX_MS)
+    // Scale to 80%..120% using `jitter_byte` (0..255).
+    let scaled = exp * (80 + jitter_byte.to_u64() * 40 / 255) / 100
+    let delay = std.num.clamp(scaled, 1_000, RETRY_MAX_MS)
+    if retry_after_ms is .Some(ra) {
+        let capped = std.num.min(ra, META_MAX_RETRY_S * 1000)
+        return std.num.max(delay, capped)
+    }
+    delay
+}
+
 pub fn failure_for_status(status: u16, retry_after_ms: Option<u64>) -> Option<Failure> {
     match status {
         200 | 206 => .None,
-        429 | 503 => .Some(Failure.Busy { retry_after_ms }),
+        408 | 429 | 503 => .Some(Failure.Busy { retry_after_ms }),
         401 | 403 | 410 => .Some(Failure.Expired),
         412 | 416 => .Some(Failure.Changed),
         _ => .Some(Failure.Rejected { status }),

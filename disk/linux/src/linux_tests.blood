@@ -406,3 +406,27 @@ test "one random sequence gives the same results and bytes as the portable layer
         }
     }
 }
+
+@target(os: "linux")
+test "a file on another file system goes to the trash there, with a note of where it was" {
+    provide { std.sys.Host, Native, Live } {
+        let shared = "/dev/shm"
+        if !std.sys.Fs.exists(shared)? { return }
+        let dir = std.r#test.TempDir.new_in(shared, "blood-dm-linux")?
+        defer dir.close_quiet()
+        assert !disk.Disk.recycle(dir.join("nothing.bin")?)
+        let name = "blood-dm-test-${std.sys.Process.pid()} ü.bin"
+        let path = dir.join(name)?
+        lnx_put(path, "in the trash")?
+        assert disk.Disk.recycle(path) && !std.sys.Fs.exists(path)?
+        let command = std.sys.command("id")
+        command.args = ["-u"]
+        let trash = "$shared/.Trash-${std.sys.Process.run(command)?.stdout.trim()}"
+        let (file, note) = ("$trash/files/$name", "$trash/info/$name.trashinfo")
+        assert std.sys.Fs.read_text(file)? == "in the trash"
+        let text = std.sys.Fs.read_text(note)?
+        assert text.starts_with("[Trash Info]\nPath=") && text.contains("%20%C3%BC.bin\nDeletionDate=")
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.remove(note)?
+    }
+}

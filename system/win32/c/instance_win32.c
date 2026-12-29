@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
+#include <objbase.h>
 #include <sddl.h>
+#include <shobjidl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -412,6 +415,27 @@ uint32_t bdm_system_show_icon(const uint8_t *title, size_t len) {
         shown++;
     }
     return shown == 2;
+}
+
+/* The taskbar belongs to the thread of the window, and so does this object. */
+uint32_t bdm_system_progress(const uint8_t *title, size_t len, uint32_t state, uint32_t permille) {
+    static __thread ITaskbarList3 *bar;
+    static __thread int tried;
+    HWND window = bdm_find_window(title, len);
+    if (window == NULL) return ERROR_INVALID_WINDOW_HANDLE;
+    if (!tried) {
+        tried = 1;
+        (void)CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (FAILED(CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3, (void **)&bar))) bar = NULL;
+        if (bar != NULL && FAILED(ITaskbarList3_HrInit(bar))) {
+            ITaskbarList3_Release(bar);
+            bar = NULL;
+        }
+    }
+    if (bar == NULL) return ERROR_NOT_SUPPORTED;
+    HRESULT hr = ITaskbarList3_SetProgressState(bar, window, state == 0 ? TBPF_NOPROGRESS : state == 1 ? TBPF_INDETERMINATE : TBPF_NORMAL);
+    if (SUCCEEDED(hr) && state == 2) hr = ITaskbarList3_SetProgressValue(bar, window, permille, 1000);
+    return SUCCEEDED(hr) ? 0 : ERROR_GEN_FAILURE;
 }
 
 /* The functions below are for tests. */

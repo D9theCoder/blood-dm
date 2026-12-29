@@ -54,6 +54,8 @@ priv layer TestInbox: ipc.Inbox {
     fn content(_id: u64, _at: u64, _data: Vec<u8>) -> bool { false }
     fn handoff(_id: u64) -> Option<ipc.HandoffState> { .None }
     fn drop_handoff(_id: u64) -> bool { false }
+    fn downloads() -> Vec<ipc.Entry> { [] }
+    fn control(_c: ipc.Control) -> bool { false }
 }
 
 priv fn test_install(data: str, port: u16) needs { ipc.Vault } fails { ipc.VaultError } {
@@ -210,7 +212,7 @@ test "a damaged port or token file means that the app does not run" {
     for (port, token) in [("", TEST_TOKEN), ("0", TEST_TOKEN), ("65536", TEST_TOKEN), ("-1", TEST_TOKEN), ("80 ", "x"), ("80", ""), ("80", "${TEST_TOKEN[..63]}\n"), ("80", "${TEST_TOKEN[..63]}G")] {
         let files = std.sync.Mutex.new<Vec<(str, str)>>([("d/port", port.clone()), ("d/token", token.clone())])
         defer test_drop(move files)
-        provide { TestVault(files) } { assert probe_port("d") is .None || probe_token("d") is .None }
+        provide { TestVault(files) } { assert ipc.saved_port("d") is .None || ipc.saved_token("d") is .None }
     }
 }
 
@@ -232,7 +234,7 @@ test "a running app is found, also right after its start" {
             let server = fork { ipc.serve(listener, port, options, stop)? }
             let (first, second) = provide { TestStarter(started, port) } { (host_answer("d", app, Request { start: true }), host_answer("d", app, Request { start: false })) }
             // The token of another installation.
-            let foreign = probe_ping(port, "f".repeat(64)) ?? true
+            let foreign = ipc.answers_as_app(port, "f".repeat(64)) ?? true
             stop.store(true, .Release)
             server.join()?
             assert first == "{\"port\":$port,\"token\":\"$TEST_TOKEN\"}" && second == first
@@ -254,7 +256,7 @@ test "a port without the app never fools the host, and never holds it longer tha
         for port in [silent_port, gone_port] {
             test_install("d", port)?
             let from = std.sys.Clock.now()
-            assert probe_app("d") is .None
+            assert ipc.find_app("d") is .None
             let spent = std.sys.Clock.now() - from
             assert spent < 1500 * TEST_MS
         }
@@ -263,12 +265,12 @@ test "a port without the app never fools the host, and never holds it longer tha
 
 test "only the exact answer of the app counts" {
     let good = "HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n{\"app\":\"blood-dm\"}"
-    assert probe_is_app(good)
+    assert ipc.is_app_answer(good)
     let others = [
         "", "HTTP/1.1 200 OK\r\n\r\n", "{\"app\":\"blood-dm\"}", "${good}\n", good.replace("200", "401"), good.replace("200", "2000"),
         good.replace("blood-dm", "other"), good.replace("HTTP/1.1", "HTTP/1.0"), good.replace("\r\n\r\n", "\r\n\r\n "),
     ]
-    for text in others { assert !probe_is_app(text) }
+    for text in others { assert !ipc.is_app_answer(text) }
 }
 
 /// Answers one connection after the other with `answers`, and gives what arrived.

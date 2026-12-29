@@ -17,6 +17,8 @@ priv const RACE_FLOOR: u64 = 4_194_304
 /// A request can count as late only after this many pieces have shown how long one takes, and never sooner than this.
 priv const RACE_SAMPLES: u64 = 4
 priv const RACE_AFTER_NS: u64 = 500_000_000
+/// So many segments of a live stream in a row may fail before the whole stream counts as gone.
+priv const MOST_MISSES: u64 = 5
 /// How far ahead the search for startable work looks.
 priv const LOOK_AHEAD: u64 = 512
 
@@ -29,6 +31,8 @@ priv struct Piece {
     key: Option<u64> = .None
     iv: [u8; 16] = [0; 16]
     part: u64
+    /// The header of its part file.
+    init: bool = false
     /// Its place in the part file.
     order: u64
     duration_ms: u64 = 0
@@ -67,6 +71,10 @@ priv struct PartFile {
     total: Option<u64> = .None
     /// The bytes of whole pieces that were written before the file reached them.
     ahead: engine.SpanSet
+    /// Segments with bytes. Only for a live stream, as `broken`.
+    segments: u64 = 0
+    /// Its header did not come, so nobody can play it.
+    broken: bool = false
 }
 
 @derive(Copy)
@@ -136,14 +144,127 @@ pub struct Stream {
     priv held_ns: Option<u64> = .None
     priv skipped_ns: u64 = 0
     priv last_error: str = ""
+    priv last_offline: bool = false
+    priv last_retry_after_ms: Option<u64> = .None
+    /// It is, or was, a live stream.
+    priv recorded: bool = false
+    /// For each track of a live stream: the part file that grows now, and the header of its segments.
+    priv grows: Vec<Option<(u64, Option<u32>)>> = []
+    /// Segments of a live stream that failed since the last one that came.
+    priv misses: u64 = 0
     priv end: Option<End> = .None
 }
 
 /// `lane` makes the request numbers differ from those of other downloads on the same transport.
 pub fn Stream.new(move job: Job, options: engine.ConcurrencyOptions, lane: u32) -> Stream {
     let s = Stream { job: move job, lane: lane.to_u64(), concurrency: engine.Concurrency.new(options), times: engine.LatencyWindow.new(), budget: engine.HedgeBudget.new(RACE_PERCENT, RACE_FLOOR) }
+    s.recorded = s.job.live
+    if s.recorded { keep_parts(mut s) }
     plan(mut s)
     s
+}
+
+/// Lists the part files of earlier runs of a live stream. New segments go into new files behind them.
+priv fn keep_parts(mut s: Stream) {
+    for t in 0..s.job.tracks.len() {
+        s.grows.push(.None)
+        for n in 0..(if t < s.job.kept.len() { s.job.kept[t] } else { 0 }) {
+            let part = PartFile { track: t.to_u32(), path: part_path(s.job.id, s.job.dir, s.job.name, t, n), ahead: engine.SpanSet.new() }
+            if s.job.resume.find_index({ saved => saved.path == part.path }) is .Some(at) {
+                part.pieces = s.job.resume[at].pieces
+                part.done = part.pieces
+                part.len = s.job.resume[at].len
+                part.segments = 1
+            }
+            s.parts.push(part)
+        }
+    }
+}
+
+/// New segments of track `t` of a live stream, in order. `fresh.inits` has the headers that they name.
+pub fn Stream.append(mut s: Stream, now_ns: u64, t: u64, fresh: media.Track) needs { transport.Transport } {
+    if s.end.is_some() || !s.job.live { return }
+    for segment in fresh.segments {
+        let init: Option<u32> = .None
+        if segment.init is .Some(n) && n.to_u64() < fresh.inits.len() {
+            let wanted = fresh.inits[n].clone()
+            let known = s.job.tracks[t].inits.find_index({ i => i == wanted })
+            if known.is_none() { s.job.tracks[t].inits.push(wanted) }
+            init = .Some((known ?? s.job.tracks[t].inits.len() - 1).to_u32())
+        }
+        let part: u64 = 0
+        if s.grows[t] is .Some((open, header)) && !segment.discontinuity && header == init { part = open } else {
+            open_part(mut s, t)
+            part = s.parts.len() - 1
+            s.grows[t] = .Some((part, init))
+            if init is .Some(n) {
+                let header = s.job.tracks[t].inits[n].clone()
+                let piece = plan_piece(mut s, part, header.data, header.key, 0)
+                piece.init = true
+                s.pieces.push(piece)
+            }
+        }
+        s.pieces.push(plan_piece(mut s, part, segment.data, segment.key, segment.duration_ms))
+        s.sizes[t].total_ms += segment.duration_ms
+    }
+    fill(mut s, now_ns)
+}
+
+/// No more segments come. `at_once`: also without those that no request has asked for yet.
+pub fn Stream.close(mut s: Stream, now_ns: u64, at_once: bool) needs { transport.Transport, disk.Disk } {
+    if s.end.is_some() || !s.job.live { return }
+    s.job.live = false
+    if at_once {
+        for i in s.first..s.pieces.len() { if s.pieces[i].phase == .Open { leave_out(mut s, i) } }
+        if !write_all(mut s) { return }
+    }
+    if !finish(mut s) { fill(mut s, now_ns) }
+}
+
+/// How many segments of track `t` are done, counted from the first one of this run without a hole.
+pub fn Stream.done_segments(s: Stream, t: u64) -> u64 {
+    let n: u64 = 0
+    for p in s.pieces {
+        if p.init || s.parts[p.part].track.to_u64() != t { continue }
+        if p.phase != .Written { break }
+        n += 1
+    }
+    n
+}
+
+/// The rest of its file goes on without piece `i`.
+priv fn leave_out(mut s: Stream, i: u64) {
+    s.pieces[i].phase = .Here
+    if s.pieces[i].init { s.parts[s.pieces[i].part].broken = true }
+    s.waiting.push(Waiting { piece: i, len: 0, body: .None })
+}
+
+/// `false` when the disk refused, which ends the download.
+priv fn write_all(mut s: Stream) -> bool needs { transport.Transport, disk.Disk } {
+    for part in 0..s.parts.len() {
+        if (try write_waiting(mut s, part)) is .Err(e) {
+            stop(mut s, disk_end(e))
+            return false
+        }
+    }
+    true
+}
+
+/// A live stream goes on without a segment that does not come. `false`: too many are gone, or it is no live stream.
+priv fn go_without(mut s: Stream, work: Work, now_ns: u64) -> bool needs { transport.Transport, disk.Disk } {
+    if !s.recorded { return false }
+    // A stream that has ended only has to be finished, whatever is missing.
+    if s.job.live && s.misses >= MOST_MISSES { return false }
+    s.misses += 1
+    match work {
+        .Piece(p) => {
+            if s.job.live && s.pieces[p].init { return false }
+            leave_out(mut s, p)
+        }
+        .Key(k) => for i in s.first..s.pieces.len() { if s.pieces[i].phase == .Open && s.pieces[i].key == .Some(k) { leave_out(mut s, i) } }
+    }
+    if write_all(mut s) { let _ = finish(mut s) }
+    true
 }
 
 pub fn Stream.owns(s: Stream, id: u64) -> bool { id >> REQUEST_BITS == s.lane }
@@ -227,6 +348,8 @@ pub fn Stream.on_time(mut s: Stream, now_ns: u64) needs { transport.Transport, d
             continue
         }
         s.last_error = "the server sent nothing for ${STALL_NS / 1_000_000_000} s"
+        s.last_offline = false
+        s.last_retry_after_ms = .None
         lose(mut s, i, now_ns, .Reset)
         if s.end.is_some() { return }
     }
@@ -270,6 +393,8 @@ pub fn Stream.on_event(mut s: Stream, now_ns: u64, ev: transport.Event, data: [u
         .Done { .. } => on_done(mut s, i, now_ns)
         .Failed { error, .. } => {
             s.last_error = if error.detail.is_empty() { "${error.kind}" } else { error.detail.clone() }
+            s.last_offline = error.kind == .Resolve || error.kind == .Connect
+            s.last_retry_after_ms = .None
             match error.kind {
                 .BadUrl | .Tls => stop(mut s, .Failed { reason: s.last_error.clone() })
                 _ => lose(mut s, i, now_ns, .Reset)
@@ -368,10 +493,10 @@ priv fn plan_track(mut s: Stream, t: u64) -> Vec<Piece> {
             last = segment.init
             if last is .Some(n) && n.to_u64() < s.job.tracks[t].inits.len() {
                 let init = s.job.tracks[t].inits[n].clone()
-                out.push(plan_piece(mut s, init.data, init.key, 0))
+                out.push(plan_piece(mut s, s.parts.len() - 1, init.data, init.key, 0))
             }
         }
-        let piece = plan_piece(mut s, segment.data, segment.key, segment.duration_ms)
+        let piece = plan_piece(mut s, s.parts.len() - 1, segment.data, segment.key, segment.duration_ms)
         piece.whole = count == 1 && segment.key.is_none() && segment.data.range.is_none() && segment.init.is_none()
         let part = s.parts.len() - 1
         if piece.whole && s.parts[part].if_range.is_some() {
@@ -407,12 +532,13 @@ priv fn open_part(mut s: Stream, t: u64) {
         part.if_range = s.job.resume[at].if_range.clone()
         for span in s.job.resume[at].ahead { let _ = part.ahead.add(engine.Span { start: span.start, end: span.end }) }
     }
+    // Any segment of a live stream can be missing at the end, so none has a fixed place.
+    if s.recorded { part.next_at = .None }
     s.parts.push(part)
 }
 
-/// A piece at the end of the newest part.
-priv fn plan_piece(mut s: Stream, data: media.Resource, key: Option<media.Key>, duration_ms: u64) -> Piece {
-    let part = s.parts.len() - 1
+/// A piece at the end of `part`.
+priv fn plan_piece(mut s: Stream, part: u64, data: media.Resource, key: Option<media.Key>, duration_ms: u64) -> Piece {
     let piece = Piece { data: data.clone(), part, order: s.parts[part].pieces, duration_ms }
     s.parts[part].pieces += 1
     if key is .Some(k) {
@@ -619,6 +745,7 @@ priv fn lose(mut s: Stream, i: u64, now_ns: u64, cause: engine.Failure) needs { 
         if cause is .Busy { retry_after_ms } { s.concurrency.on_busy(now, active, retry_after_ms) }
         return
     }
+    if (cause is .Expired || cause is .Changed || (cause is .Rejected { status } && status < 500)) && go_without(mut s, work, now_ns) { return }
     match cause {
         .Expired => {
             stop(mut s, .NeedsRefresh)
@@ -646,7 +773,8 @@ priv fn lose(mut s: Stream, i: u64, now_ns: u64, cause: engine.Failure) needs { 
         }
     }
     if tries >= MAX_TRIES {
-        stop(mut s, .Failed { reason: s.last_error.clone() })
+        if go_without(mut s, work, now_ns) { return }
+        stop(mut s, .Retry { reason: s.last_error.clone(), retry_after_ms: s.last_retry_after_ms, offline: s.last_offline })
         return
     }
     let again = now + (100_000_000u64 << tries.to_u64())
@@ -682,6 +810,8 @@ priv fn on_head(mut s: Stream, i: u64, now_ns: u64, head: transport.Head) needs 
     }
     if engine.failure_for_status(head.status, retry_ms) is .Some(cause) {
         s.last_error = "the server answered HTTP ${head.status}"
+        s.last_offline = false
+        s.last_retry_after_ms = retry_ms
         lose(mut s, i, now_ns, cause)
         return
     }
@@ -779,6 +909,8 @@ priv fn on_body(mut s: Stream, i: u64, now_ns: u64, data: [u8]) needs { transpor
     s.budget.earn(data.len())
     if s.slots[i].want is .Some(want) && s.slots[i].got > want {
         s.last_error = "the server sent more than it announced"
+        s.last_offline = false
+        s.last_retry_after_ms = .None
         lose(mut s, i, now_ns, .Reset)
         return
     }
@@ -828,6 +960,7 @@ priv fn on_done(mut s: Stream, i: u64, now_ns: u64) needs { transport.Transport,
         .Piece(p) => {
             let .Some(slot) = take_slot(mut s, i) else { return }
             if s.slots.find_index({ other => other.work == slot.work }) is .Some(loser) { drop_slot(mut s, loser) }
+            s.misses = 0
             s.times.push(stream_ns(s, now_ns).saturating_sub(slot.started_ns))
             let part = s.pieces[p].part
             let len = slot.skip + slot.got
@@ -869,6 +1002,7 @@ priv fn book(mut s: Stream, p: u64, len: u64) {
     let part = s.pieces[p].part
     s.parts[part].len += len
     s.parts[part].done += 1
+    if !s.pieces[p].init && len > 0 { s.parts[part].segments += 1 }
     s.sizes[s.parts[part].track].bytes += len
     note_written(mut s, p)
 }
@@ -914,7 +1048,7 @@ priv fn flush(mut s: Stream) needs { disk.Disk } fails { disk.Error } {
         for span in p.ahead.spans() {
             if span.end > p.len { ahead.push(SavedSpan { start: std.num.max(span.start, p.len), end: span.end }) }
         }
-        if p.done == 0 && ahead.is_empty() { continue }
+        if (p.done == 0 && ahead.is_empty()) || is_useless(s, p) { continue }
         saved.push(SavedPart {
             path: p.path.clone()
             pieces: p.done
@@ -927,12 +1061,16 @@ priv fn flush(mut s: Stream) needs { disk.Disk } fails { disk.Error } {
     s.job.resume = saved
 }
 
+/// A part file of a live stream that has no picture and no sound.
+priv fn is_useless(s: Stream, p: PartFile) -> bool { s.recorded && (p.segments == 0 || p.broken) }
+
 /// Ends the download when nothing is missing.
 priv fn finish(mut s: Stream) -> bool needs { transport.Transport, disk.Disk } {
-    if s.written < s.pieces.len() { return false }
+    if s.written < s.pieces.len() || s.job.live { return false }
     // Bytes of an interrupted run can stay behind the end.
     let cut = try {
         for part in 0..s.parts.len() {
+            if is_useless(s, s.parts[part]) { continue }
             let file = open_file(mut s, part)?
             disk.Disk.reserve(file, s.parts[part].len)?
         }
@@ -942,7 +1080,7 @@ priv fn finish(mut s: Stream) -> bool needs { transport.Transport, disk.Disk } {
         return true
     }
     let parts: Vec<Part> = []
-    for p in s.parts { parts.push(Part { track: p.track, path: p.path.clone() }) }
+    for p in s.parts { if !is_useless(s, p) { parts.push(Part { track: p.track, path: p.path.clone() }) } }
     stop(mut s, .Complete { parts })
     true
 }

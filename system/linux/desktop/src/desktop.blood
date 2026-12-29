@@ -24,6 +24,15 @@ pub shareable extern service Native {
     fn is_minimized(title: [u8]) -> u32 = "bdm_linux_desktop_is_minimized";
     fn withdraw(title: [u8]) -> () = "bdm_linux_desktop_withdraw";
 
+    fn logins_open() -> u64 = "bdm_linux_desktop_logins_open";
+    /// Answers 0 for no keyring, 1 when `data` has the logins for `system.read_logins`, and 2 when they need `len` bytes.
+    fn logins_all(logins: u64, owner: [u8], mut data: [u8], mut len: u64) -> u32 = "bdm_linux_desktop_logins_all";
+    /// These two answer 1 when it is done.
+    fn logins_save(logins: u64, owner: [u8], place: [u8], user: [u8], secret: [u8]) -> u32 = "bdm_linux_desktop_logins_save";
+    fn logins_forget(logins: u64, owner: [u8], place: [u8]) -> u32 = "bdm_linux_desktop_logins_forget";
+    fn logins_stop(logins: u64) -> () = "bdm_linux_desktop_logins_stop";
+    fn logins_close(logins: u64) -> () = "bdm_linux_desktop_logins_close";
+
     fn tray_open() -> u64 = "bdm_linux_desktop_tray_open";
     /// `offers` is 1 for "Pause all" plus 2 for "Resume all".
     fn tray_show(tray: u64, tip: [u8], offers: u32) -> () = "bdm_linux_desktop_tray_show";
@@ -31,6 +40,8 @@ pub shareable extern service Native {
     fn tray_ask(tray: u64, title: [u8], text: [u8], yes: [u8]) -> () = "bdm_linux_desktop_tray_ask";
     fn tray_unask(tray: u64) -> () = "bdm_linux_desktop_tray_unask";
     fn tray_there(tray: u64) -> u32 = "bdm_linux_desktop_tray_there";
+    /// `state` is 0 for none, 1 for an unknown part and 2 for `permille`.
+    fn tray_progress(tray: u64, state: u32, permille: u32) -> () = "bdm_linux_desktop_tray_progress";
     /// Takes the oldest event: 1 open, 2 pause all, 3 resume all, 4 quit, 7 yes, 8 look, 0 none.
     fn tray_event(tray: u64) -> u32 = "bdm_linux_desktop_tray_event";
     fn tray_close(tray: u64) -> () = "bdm_linux_desktop_tray_close";
@@ -64,6 +75,7 @@ pub layer Shell: system.Shell needs { Native } {
     fn show_in_folder(path: str) -> bool { Native.shell_file(shell, 1, path) != 0 }
     fn open_page(url: str) -> bool { system.is_page(url) && Native.shell_file(shell, 2, url) != 0 }
     fn choose_folder(title: str, start: str) -> bool { Native.shell_choose(shell, title, start) != 0 }
+    fn copy_files(_paths: Vec<str>) -> Option<u64> { .None }
     fn event() -> Option<system.ShellEvent> { dsk_shell_event(shell) }
 }
 
@@ -80,6 +92,17 @@ pub layer Look: system.Look needs { Native } {
     fn has_layers() -> bool { Native.look_layers() != 0 }
 }
 
+/// `Logins` over the keyring of the desktop. `owner` keeps the logins of tests, and of other data folders, apart.
+pub layer Logins(move owner: str): system.Logins needs { Native } {
+    let logins: u64 = dsk_logins()
+    defer dsk_logins_close(logins)
+
+    fn all() -> Option<Vec<system.Login>> { dsk_logins_all(logins, owner) }
+    fn save(login: system.Login) -> bool { Native.logins_save(logins, owner, login.place, login.user, login.secret) != 0 }
+    fn forget(place: str) -> bool { Native.logins_forget(logins, owner, place) != 0 }
+    fn stop() -> () { Native.logins_stop(logins) }
+}
+
 /// `Tray` as a status notifier item, and the notifications of freedesktop.org. Some desktops, such as GNOME without
 /// an extension, show no such icons. Notifications come there too.
 pub layer Tray: system.Tray needs { Native } {
@@ -92,6 +115,14 @@ pub layer Tray: system.Tray needs { Native } {
     fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
     fn ask(title: str, text: str, yes: str) -> () { Native.tray_ask(tray, title, text, yes) }
     fn unask() -> () { Native.tray_unask(tray) }
+    fn progress(_title: str, now: system.Progress) -> () {
+        let (state, permille): (u32, u32) = match now {
+            .None => (0, 0)
+            .Unknown => (1, 0)
+            .Part { permille } => (2, permille)
+        }
+        Native.tray_progress(tray, state, permille)
+    }
     fn is_there() -> bool { Native.tray_there(tray) != 0 }
     fn event() -> Option<system.TrayEvent> { dsk_tray_event(tray) }
 }
@@ -103,6 +134,24 @@ priv fn dsk_shell_close(shell: u64) needs { Native } { Native.shell_close(shell)
 priv fn dsk_look() -> u64 needs { Native } { Native.look_open() }
 
 priv fn dsk_look_close(look: u64) needs { Native } { Native.look_close(look) }
+
+priv fn dsk_logins() -> u64 needs { Native } { Native.logins_open() }
+
+priv fn dsk_logins_close(logins: u64) needs { Native } { Native.logins_close(logins) }
+
+priv fn dsk_logins_all(logins: u64, owner: str) -> Option<Vec<system.Login>> needs { Native } {
+    let room = DSK_MAX_TEXT
+    // Another program can add one between two calls, so this is a loop with an end.
+    for _ in 0..4 {
+        let data = std.bytes.Bytes.zeroed(room)
+        let len: u64 = 0
+        let answer = Native.logins_all(logins, owner, mut data.slice_mut(0, room), mut len)
+        if answer == 1 { return .Some(system.read_logins(data.view_of()[0..len])) }
+        if answer == 0 { return .None }
+        room = len
+    }
+    .None
+}
 
 priv fn dsk_tray() -> u64 needs { Native } { Native.tray_open() }
 
