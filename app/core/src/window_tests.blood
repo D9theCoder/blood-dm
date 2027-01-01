@@ -5,6 +5,7 @@ priv struct Bench {
     scene: ui.Scene<Msg>
     shell: ui.FakeShell = ui.FakeShell {}
     rig: Rig = Rig {}
+    now_ns: u64 = 0
 }
 
 priv struct Rig {
@@ -40,11 +41,18 @@ priv fn open_popup(move m: Model, room: f32) -> Bench {
 priv fn fit_popup(mut b: Bench) { input(mut b, .Resize { width: DIALOG_W, height: std.f32.ceil(rect(b, prompt_id()).h) }) }
 
 priv fn input(mut b: Bench, ev: ui.Input) {
+    if ev is .Tick { now_ns } { b.now_ns = std.num.max(b.now_ns, now_ns) }
     b.scene.input_with(mut b.rig, ev, paint, { mut r, move msg, move cmds =>
         on(mut r.model, move msg, mut r.orders)
         cmds
     })
     redraw(mut b)
+}
+
+/// Advances the scene clock monotonically by `dt_ns`.
+priv fn advance(mut b: Bench, dt_ns: u64) {
+    b.now_ns += dt_ns
+    input(mut b, .Tick { now_ns: b.now_ns })
 }
 
 priv fn press(mut b: Bench, x: f32, y: f32) {
@@ -64,9 +72,9 @@ priv fn click(mut b: Bench, id: ui.Id) {
     press(mut b, r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-/// Lets the dialog's fade end: a control that is still transparent takes no click.
+/// Lets the dialog's fade and layout transitions end: a control that is still transparent takes no click.
 priv fn settle(mut b: Bench) {
-    for i in 1..=20 { input(mut b, .Tick { now_ns: i * 50_000_000 }) }
+    for _ in 1..=20 { advance(mut b, 50_000_000) }
 }
 
 priv fn main_id() -> ui.Id { ui.key("root").child("main") }
@@ -368,7 +376,7 @@ test "a switch has a wide knob that fills its track, but for its edge, on both s
     let first = false
     for step in 0..2 {
         if step == 1 { click(mut b, main_id().child("settings").child("power").child("press")) }
-        for i in 1..=20 { input(mut b, .Tick { now_ns: step * 1_000_000_000 + i * 50_000_000 }) }
+        settle(mut b)
         let lit = switch_on(b.rig.model, BATTERY_ROW)
         assert step == 0 || lit != first
         first = lit

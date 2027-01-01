@@ -295,44 +295,4 @@ priv fn curl_head(status: u32, text: str) -> transport.Head {
     }
     head
 }
-/// Gets one URL (default `https://curl.se/`), discards the body and prints what happened.
-/// A second argument is the address to connect to.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    let args = std.os.args()
-    let url = if args.is_empty() { "https://curl.se/" } else { args[0].clone() }
-    let s = CurlState {}
-    let batch = transport.Batch {}
-    let status: u16 = 0
-    let bytes: u64 = 0
-    let peer = ""
-    let problem = ""
-    let open = true
-    let begun = std.sys.Clock.now()
-    provide { Native } {
-        curl_start(mut s, 1, transport.Request {
-            url,
-            edge_ip: if args.len() > 1 { .Some(args[1].clone()) } else { .None },
-        })
-        while open {
-            curl_poll(mut s, 1000, mut batch)
-            for ev in batch.events {
-                match ev {
-                    .Head { head, .. } => {
-                        status = head.status
-                        peer = head.peer_ip.clone()
-                    },
-                    .Body { len, .. } => { bytes += len },
-                    .Done(_) => { open = false },
-                    .Failed { error, .. } => {
-                        problem = "${error.kind}: ${error.detail}"
-                        open = false
-                    },
-                }
-            }
-        }
-        curl_close(mut s)
-    }
-    let ms = std.num.max((batch.now_ns - begun) / 1_000_000, 1)
-    std.sys.Stdio.eprintln("status=$status http=${s.http_version} peer=$peer bytes=$bytes ms=$ms mib_per_s=${bytes * 1000 / ms / 1_048_576} $problem")
-    if status == 200 && problem.is_empty() { 0 } else { 1 }
-}
+

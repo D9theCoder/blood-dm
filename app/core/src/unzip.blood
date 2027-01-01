@@ -81,7 +81,7 @@ pub fn extract_zip_here(what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> 
     // The whole archive comes into memory.
     if stat.len > most { return .Err(TOO_LARGE.clone()) }
     let data = (try std.sys.Fs.read(what.path)).ok() ?? return .Err("Could not read archive.")
-    let options = zip.Options { max_archive_bytes: most, max_entry_bytes: most, max_inflated_bytes: most, max_inflate_bytes: most }
+    let options = zip.Options { max_archive_bytes: most, max_entry_bytes: most, max_inflated_bytes: most, max_inflate_bytes: most, validate_paths: false }
     let archive = match try zip.Archive.from_bytes_with(data, options) {
         .Ok(a) => a
         .Err(.ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } | .InflatedTooLarge { .. }) => return .Err(TOO_LARGE.clone())

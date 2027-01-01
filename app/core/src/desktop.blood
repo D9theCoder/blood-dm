@@ -467,7 +467,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
     r.set_idle_wait_ms(1)
     while r.next(mut desktop, { d, mut sh =>
         sh.window_with(.Main, TITLE, ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(1100.0, 680.0), min: .Some(ui.app.Size.new(820.0, 480.0)), visible: !d.hidden && d.blinks == 0 }
+            kind: .Standard { initial_size: ui.Size.new(1100.0, 680.0), min: .Some(ui.Size.new(820.0, 480.0)), visible: !d.hidden && d.blinks == 0 }
             motion: if d.model.still { .Instant } else { .Full }
         })
         sh.on_close(.CloseWindow)
@@ -605,13 +605,13 @@ priv fn dress(mut r: ui.app.Runner<Pane, Msg>, pane: Pane, fonts: str) needs { u
 
 /// On a desktop with layers the window goes there, above all others, as only a panel can.
 priv fn popup_kind(d: Desktop) -> ui.app.WindowKind {
-    let min = ui.app.Size.new(DIALOG_W, std.num.max(d.popup.h, 120.0))
+    let min = ui.Size.new(DIALOG_W, std.num.max(d.popup.h, 120.0))
     let visible = d.popup.shown && d.popup.blinks == 0
     let high = std.num.max(d.popup.h, POPUP_H)
     if d.model.prompt_bare {
-        .FloatingPanel { size: ui.app.Size.new(DIALOG_W, if d.popup.h > 0.0 { d.popup.h } else { high }), min: .Some(min), focus: .Activating, close: .Ask, visible }
+        .FloatingPanel { size: ui.Size.new(DIALOG_W, if d.popup.h > 0.0 { d.popup.h } else { high }), min: .Some(min), focus: .Activating, close: .Ask, visible }
     } else {
-        .Standard { initial_size: ui.app.Size.new(DIALOG_W, high), min: .Some(min), visible }
+        .Standard { initial_size: ui.Size.new(DIALOG_W, high), min: .Some(min), visible }
     }
 }
 

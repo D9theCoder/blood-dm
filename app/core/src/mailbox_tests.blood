@@ -107,17 +107,21 @@ test "a store problem goes before a listener problem, and settings come once" {
 }
 
 test "a sender that gets no answer gives up, and the late ring does not count for the next call" {
-    let mail = std.sync.Mutex.new(Mailbox.new())
-    let bells = Bells.new()
-    defer close_bells(move bells)
-    assert ask(mail, bells, .Add { what: addition(handoff("https://h/a")), format: "", video: "", sound: "", merge: true }, 1_000_000) == .Refused
-    assert await_ring(bells, .Worker, 0) && !await_ring(bells, .Worker, 0)
-    assert mail.with({ mut m => m.take_work() }).calls.is_empty()
-    ring(bells, .Listener)
-    let started = std.perf.now_ns()
-    assert ask(mail, bells, .State { id: 1 }, 20_000_000) == .Refused
-    assert std.perf.now_ns() - started > 10_000_000
-    let _ = std.sync.Mutex.into_inner(move mail)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let mail = std.sync.Mutex.new(Mailbox.new())
+            let bells = Bells.new()
+            defer close_bells(move bells)
+            assert ask(mail, bells, .Add { what: addition(handoff("https://h/a")), format: "", video: "", sound: "", merge: true }, 1_000_000) == .Refused
+            assert await_ring(bells, .Worker, 0) && !await_ring(bells, .Worker, 0)
+            assert mail.with({ mut m => m.take_work() }).calls.is_empty()
+            ring(bells, .Listener)
+            let started = std.sys.Clock.now()
+            assert ask(mail, bells, .State { id: 1 }, 20_000_000) == .Refused
+            assert std.sys.Clock.now() - started > 10_000_000
+            let _ = std.sync.Mutex.into_inner(move mail)
+        }
+    }
 }
 
 test "many rings before a sleep end only that sleep" {

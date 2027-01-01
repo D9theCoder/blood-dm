@@ -57,9 +57,6 @@ test "a folder that is chosen for the batch stays in the batch" {
     assert send(mut m, .Happened(.FolderChosen { path: "E:\\c" })).is_empty() && m.batch.dir == "E:\\c" && m.saved[0] == "" && m.add_dir == ""
 }
 
-/// Later than `settle`, whose times are over.
-priv fn fade_in(mut b: Bench) { for i in 1..=20 { input(mut b, .Tick { now_ns: 2_000_000_000 + i * 50_000_000 }) } }
-
 test "the dialog works with mouse and keys and fits into the smallest window, in both themes" {
     for active in ["off", "on"] {
         for w in [820.0f32, 1100.0] {
@@ -68,7 +65,7 @@ test "the dialog works with mouse and keys and fits into the smallest window, in
             settle(mut b)
             click(mut b, if w < SIDE_ROOM { head("batch").child("press") } else { head("batch") })
             assert b.rig.model.dialog == .Batch
-            fade_in(mut b)
+            settle(mut b)
             assert focus_id(b.rig.model) == dialog_id().child("line").child("url") && b.scene.rect_of(focus_id(b.rig.model)).is_some()
             click(mut b, dialog_id().child("buttons").child("confirm"))
             assert b.rig.orders.is_empty() && b.rig.model.dialog == .Batch

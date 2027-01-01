@@ -410,20 +410,27 @@ test "a stop ends a hash that runs" {
     }
 }
 
+priv fn read_mark(path: str) -> str needs { Native } fails { std.Malformed } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let len: u64 = 0
+    assert Native.test_read_mark(path, mut buf.slice_mut(0, 4096), mut len) == 0
+    buf.truncate(len)
+    buf.to_str()?
+}
+
 test "the mark is a stream and leaves the content alone" {
     provide { std.sys.Host, Native, WebMark } {
         let dir = std.r#test.TempDir.with_prefix("blood-dm-system")?
         defer dir.close_quiet()
         let path = dir.join("Añó.zip")?
-        let stream = "$path:Zone.Identifier"
         std.sys.write_text(path, "content")?
         assert system.WebMark.mark(path, "https://a/a-much-longer-address", "https://a/page")
-        assert std.sys.Fs.read_text(stream)? ==
+        assert read_mark(path)? ==
             "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://a/page\r\nHostUrl=https://a/a-much-longer-address\r\n"
         assert system.WebMark.mark(path, "https://a/f", "")
-        assert std.sys.Fs.read_text(stream)? == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://a/f\r\n"
+        assert read_mark(path)? == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://a/f\r\n"
         assert system.WebMark.mark(path, "https://a/\r\nZoneId=0", "https://a/\nZoneId=0")
-        assert std.sys.Fs.read_text(stream)? == "[ZoneTransfer]\r\nZoneId=3\r\n"
+        assert read_mark(path)? == "[ZoneTransfer]\r\nZoneId=3\r\n"
         assert std.sys.Fs.read_text(path)? == "content"
         assert std.sys.Fs.list(dir.path())?.len() == 1
     }
@@ -446,7 +453,7 @@ test "the mark has no name and password from the URLs" {
         let path = dir.join("a.zip")?
         std.sys.write_text(path, "content")?
         assert system.WebMark.mark(path, "https://user:pass@a.example:8443/f?mail=x@y#z", "http://user@b.example")
-        assert std.sys.Fs.read_text("$path:Zone.Identifier")? ==
+        assert read_mark(path)? ==
             "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=http://b.example\r\nHostUrl=https://a.example:8443/f?mail=x@y#z\r\n"
     }
 }

@@ -104,6 +104,7 @@ pub shareable extern service Native {
     fn test_tray(tray: u64, what: u32) -> () = "bdm_system_test_tray";
     fn test_handles() -> u32 = "bdm_system_test_handles";
     fn test_window_close(window: u64) -> () = "bdm_system_test_window_close";
+    fn test_read_mark(path: [u8], mut out: [u8], mut len: u64) -> u32 = "bdm_system_test_read_mark";
 }
 
 priv const W32_RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"

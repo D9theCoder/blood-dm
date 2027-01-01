@@ -122,7 +122,7 @@ test "strange texts stay whole, line for line" {
         b.rig.model.panel = true
         settle(mut b)
         if text.is_empty() { continue }
-        input(mut b, .Tick { now_ns: 2_000_000_000 })
+        advance(mut b, 2_000_000_000)
         click(mut b, fact_id("error").child("copy"))
         assert taken(mut b) == [text.clone()]
     }

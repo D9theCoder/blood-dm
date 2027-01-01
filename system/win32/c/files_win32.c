@@ -215,3 +215,35 @@ uint32_t bdm_system_mark(const uint8_t *path, size_t path_len, const uint8_t *te
     free(wide);
     return code;
 }
+
+/* For tests: reads the `Zone.Identifier` stream of an existing file via Win32 (`std.sys.Fs` rejects ADS paths). */
+uint32_t bdm_system_test_read_mark(const uint8_t *path, size_t path_len, uint8_t *out, size_t len, uint64_t *used) {
+    *used = 0;
+    if (len > INT32_MAX) return ERROR_INVALID_PARAMETER;
+    wchar_t *wide = NULL;
+    uint32_t code = bdm_path(path, path_len, &wide);
+    if (code != 0) return code;
+    memcpy(wide + wcslen(wide), bdm_zone, sizeof(bdm_zone));
+    HANDLE stream = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    if (stream == INVALID_HANDLE_VALUE) return GetLastError();
+    size_t total = 0;
+    while (total < len) {
+        DWORD got = 0;
+        if (!ReadFile(stream, out + total, (DWORD)(len - total), &got, NULL)) {
+            code = GetLastError();
+            break;
+        }
+        if (got == 0) break;
+        total += (size_t)got;
+    }
+    if (code == 0 && total == len) {
+        uint8_t extra = 0;
+        DWORD got = 0;
+        if (ReadFile(stream, &extra, 1, &got, NULL) && got > 0) code = ERROR_INSUFFICIENT_BUFFER;
+    }
+    CloseHandle(stream);
+    if (code == 0) *used = (uint64_t)total;
+    return code;
+}

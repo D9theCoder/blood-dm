@@ -64,7 +64,7 @@ test "the sidebar is open where there is room, and the user can change that" {
         assert b.scene.rect_of(side_id("all")).is_some() == open
         assert rect(b, list_id()).x == (if open { SIDE_W } else { 0.0 }) && rect(b, list_id()).right() == w
         click(mut b, main_id().child("tabs").child("side").child("press"))
-        for i in 0..40 { input(mut b, .Tick { now_ns: 3_000_000_000 + i * 50_000_000 }) }
+        for _ in 0..40 { advance(mut b, 50_000_000) }
         assert b.scene.rect_of(side_id("all")).is_some() != open && rect(b, list_id()).right() == w
     }
     // Nothing to filter, so the first page stays as calm as it was.
@@ -135,7 +135,7 @@ test "the toolbar and the rows fit beside the sidebar in every window and both t
                 b.rig.model.saved[LIMIT_ROW] = "1023"
                 b.rig.model.saved[LIMITER_ROW] = "on"
                 settle(mut b)
-                for i in 0..20 { input(mut b, .Tick { now_ns: 3_000_000_000 + i * 50_000_000 }) }
+                settle(mut b)
                 assert_no_overlap(b, w)
             }
         }

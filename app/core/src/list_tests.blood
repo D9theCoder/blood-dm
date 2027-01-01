@@ -179,7 +179,7 @@ test "the mouse and the keys work with rows and menus in the window" {
         input(mut b, .Key { key: .Char { ch: KEY_A }, mods: ui.Mods { cmd: true } })
         assert chosen_ids(b.rig.model) == [1, 2, 3, 4]
         // The buttons slide to their new places.
-        for i in 1..=20 { input(mut b, .Tick { now_ns: 2_000_000_000 + i * 50_000_000 }) }
+        settle(mut b)
         assert crowded(b, bar, ["text", "pause", "resume", "links", "remove", "close"], 0.0, w) == ""
         input(mut b, .Key { key: .Escape })
         assert !is_many(b.rig.model)

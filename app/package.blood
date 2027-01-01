@@ -4,6 +4,7 @@ Package {
     entry: "app.main"
     deps: [
         Dep { name: "app.core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "disk" }
         Dep { name: "disk.linux", allow_ffi: true }
         Dep { name: "disk.win32", allow_ffi: true }
         Dep { name: "engine" }
@@ -15,6 +16,7 @@ Package {
         Dep { name: "system.linux", allow_ffi: true }
         Dep { name: "system.linux.desktop", allow_ffi: true }
         Dep { name: "system.win32", allow_ffi: true }
+        Dep { name: "transport" }
         Dep { name: "transport.curl", allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]

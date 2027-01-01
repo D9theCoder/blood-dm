@@ -132,29 +132,19 @@ pub struct Mailbox {
     priv browser_new: bool = false
     priv store_trouble: str = ""
     priv listener_trouble: str = ""
-    /// The window holds one ticket. The worker finishes it when a snapshot is ready.
-    priv tickets: ui.inbox.TicketTable
-    priv window: Option<ui.inbox.Endpoint>
-    priv ticket: Option<ui.inbox.Ticket> = .None
+    /// Set by the worker when a snapshot is ready; cleared when the window takes it.
+    priv snapshot_ready: bool = false
     /// The worker has taken its last work.
     priv closed: bool = false
 }
 
 pub fn Mailbox.new() -> Mailbox {
-    let tickets = ui.inbox.TicketTable.new(1, 1)
-    let window = tickets.open_endpoint()
-    let m = Mailbox { tickets: move tickets, window }
-    reserve(mut m)
-    m
+    Mailbox {}
 }
 
 /// `from`: the first number of a handoff. Each start of the app needs another one, because the browser may still ask about a
 /// number of the last start, and an answer about somebody else's file would make it forget its own.
 pub fn Mailbox.count_from(mut m: Mailbox, from: u64) { m.next_handoff = std.num.max(from, m.next_handoff) }
-
-priv fn reserve(mut m: Mailbox) {
-    if m.window is .Some(window) { m.ticket = m.tickets.reserve(window).ok() }
-}
 
 /// From the window.
 pub fn Mailbox.order(mut m: Mailbox, move o: queue.Order) {
@@ -334,13 +324,10 @@ pub fn Mailbox.publish_running(mut m: Mailbox, move part: queue.Snapshot) {
 }
 
 priv fn call_window(mut m: Mailbox) {
-    if m.ticket is .Some(t) {
-        let _ = m.tickets.finish(t, .Ready { tag: 0, payload_id: 0 })
-        m.ticket = .None
-    }
+    m.snapshot_ready = true
 }
 
-/// The window's turn: takes what is new and reserves the ticket for the next snapshot.
+/// The window's turn: takes what is new and clears the pending snapshot flag.
 pub fn Mailbox.take_news(mut m: Mailbox) -> News {
     let news = News {
         settings: std.mem.replace(mut m.settings, .None)
@@ -355,11 +342,10 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
     for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }
     m.browser_new = false
-    let finished: Vec<ui.inbox.Completed> = []
-    if m.tickets.drain(mut finished, 1) > 0 {
+    if m.snapshot_ready {
+        m.snapshot_ready = false
         news.snapshot = std.mem.replace(mut m.newest, .None)
         news.running = std.mem.replace(mut m.running, .None)
-        reserve(mut m)
     }
     news
 }

@@ -321,7 +321,8 @@ priv fn fname_fit(s: str) -> str {
     let split = fname_extension_at(s)
     let tail: str = s[split..]
     let stem = fname_cut(s[..split], FNAME_MAX_UNITS - fname_units(tail))
-    fname_trim("$stem$tail")
+    let joined = "$stem$tail"
+    fname_trim(joined).clone()
 }
 
 /// Whether `name` is a Windows reserved device name (such as `CON`, `NUL`, `COM1`, `nul.zip`, `con .txt`).

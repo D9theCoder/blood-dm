@@ -276,7 +276,7 @@ priv fn watch_frames(mut b: Bench, seconds: f32, usual: u64) -> (u64, u64, u64) 
     for i in 0..(seconds * 30.0).to_u64() {
         b.rig.model.eclipse.wind(1_000_000_000 + i * 33_000_000)
         if b.rig.model.moon_beats() { on(mut b.rig.model, .EclipseBeat, mut b.rig.orders) }
-        input(mut b, .Tick { now_ns: 2_000_000_000 + i * 33_000_000 })
+        advance(mut b, 33_000_000)
         let (tris, quads, strokes) = load_of(b)
         most = (std.num.max(most.0, tris), std.num.max(most.1, quads), std.num.max(most.2, strokes))
         if i % 10 == 0 { assert ui.lint_layout(b.scene, ui.LayoutLintConfig {}).len() <= usual }
@@ -505,8 +505,8 @@ test "the tabs keep their place while the marker goes from one to the next" {
     let (a, d) = (rect(b, all), rect(b, done))
     click(mut b, done)
     assert b.rig.model.filter == .Completed
-    for i in 0..12 {
-        input(mut b, .Tick { now_ns: 2_000_000_000 + i * 16_000_000 })
+    for _ in 0..12 {
+        advance(mut b, 16_000_000)
         assert rect(b, all) == a && rect(b, done) == d
     }
 }
@@ -519,7 +519,7 @@ test "a row that shows another download now has no bar of the last one" {
         let bar = list_id().child("rows").index(0).child("mid").child("bar")
         assert b.scene.rect_of(bar).is_some()
         click(mut b, main_id().child("tabs").child("completed"))
-        input(mut b, .Tick { now_ns: 2_000_000_000 })
+        advance(mut b, 2_000_000_000)
         assert b.scene.rect_of(list_id().child("rows").index(0)).is_some() && b.scene.rect_of(bar).is_none()
     }
 }

@@ -57,7 +57,7 @@ Portable builds, SmartScreen info, Linux details, updates and uninstalling: [ins
 
 ### Windows
 
-**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.24`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
+**Prerequisites:** 64-bit Windows 10/11 (AVX2), Blood `0.0.30`, LLVM/Clang 16+ with `lld-link` and `llvm-dlltool`, Visual Studio C++ x64 Build Tools, Node.js 20+.
 
 ```powershell
 pwsh -File tools/setup-winsdk.ps1   # once (pinned Windows SDK 10.0.26100.9457)
@@ -79,7 +79,7 @@ pwsh -File tools/test-installer.ps1 -Setup dist/v1.1.0/blood-dm-setup-x64.exe
 
 ### Linux (Debian / Ubuntu x64)
 
-`tools/linux/setup.sh` installs Clang 19, system libraries, and SHA-256-pinned `wgpu-native`. Install Blood `0.0.24` via `anomalyco/blood`'s `install.sh`.
+`tools/linux/setup.sh` installs Clang 19, system libraries, and SHA-256-pinned `wgpu-native`. Install Blood `0.0.30` via `anomalyco/blood`'s `install.sh`.
 
 ```bash
 tools/linux/setup.sh                        # once

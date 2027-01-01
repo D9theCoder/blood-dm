@@ -3,7 +3,6 @@
 /// of the system, 7.85 or newer, whose headers are in libcurl4-openssl-dev (Debian, Ubuntu), libcurl-devel (Fedora) or curl (Arch).
 Package {
     name: "transport.curl"
-    entry: "transport.curl.main"
     deps: [Dep { name: "engine" }, Dep { name: "transport" }]
     test_deps: [Dep { name: "loopback", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     ffi: Ffi {
