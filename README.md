@@ -74,8 +74,8 @@ blood test                          # add --skip-tag slow to skip the slow build
 node --test "extension/test/*.test.mjs"
 
 pwsh -File tools/install.ps1 -Build
-pwsh -File tools/package-release.ps1 -Version v1.1.1
-pwsh -File tools/test-installer.ps1 -Setup dist/v1.1.1/blood-dm-setup-x64.exe
+pwsh -File tools/package-release.ps1 -Version v1.1.2
+pwsh -File tools/test-installer.ps1 -Setup dist/v1.1.2/blood-dm-setup-x64.exe
 ```
 
 ### Linux (Debian / Ubuntu x64)
@@ -89,8 +89,8 @@ blood pkg fetch
 . scripts/cloud-config.sh
 build                                       # guardrails, extension tests, check, lint, Linux Blood tests
 end_to_end                                  # real CLI, browser host and window render check
-tools/linux/package.sh v1.1.1               # builds dist/v1.1.1/blood-dm-v1.1.1-linux-x64.tar.gz
-python3 tools/linux/test-install.py dist/v1.1.1/blood-dm-v1.1.1-linux-x64.tar.gz
+tools/linux/package.sh v1.1.2               # builds dist/v1.1.2/blood-dm-v1.1.2-linux-x64.tar.gz
+python3 tools/linux/test-install.py dist/v1.1.2/blood-dm-v1.1.2-linux-x64.tar.gz
 ```
 
 </details>
