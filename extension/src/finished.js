@@ -1,5 +1,5 @@
 import { pauses } from "./poll.js";
-import { isMade, parse, plainName, realName } from "./rules.js";
+import { isMade, madeOrigin, plainName, realName } from "./rules.js";
 import { letsAppHave, readSettings } from "./settings.js";
 
 export const FINISHED_ALARM = "finished";
@@ -135,7 +135,7 @@ export class Finished {
         ? item.totalBytes
         : undefined;
     if (size === undefined || !item.filename || item.exists === false || item.byExtensionId) return null;
-    const site = isMade(url) ? (parse(url)?.origin ?? "") : url;
+    const site = isMade(url) ? madeOrigin(url) : url;
     if (!letsAppHave(await readSettings(this.#browser), size, [page, site, address])) return null;
     const name = plainName(item.filename);
     const mime = item.mime ?? "";

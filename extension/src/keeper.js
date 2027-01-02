@@ -33,7 +33,7 @@
 
   // A frame has a `Blob` of its own, and a page can also give an address to a stream of a video.
   const isFile = (thing) => /^\[object (Blob|File)\]$/.test(apply(toString, thing, []));
-  const sizeOf = (file) => (typeof file.size === "number" && file.size > 0 ? file.size : 0);
+  const sizeOf = (file) => (Number.isFinite(file.size) && file.size > 0 ? file.size : 0);
 
   const dropMade = (address) => {
     const old = made.get(address);
@@ -55,6 +55,8 @@
       if (isFile(given[0])) {
         const size = sizeOf(given[0]);
         dropMade(address);
+        // One that is too large alone stays out. The browser saves it, and the app takes it from the disk.
+        if (size > MOST_BYTES) return address;
         while (made.size > 0 && (made.size >= MOST_MADE || madeBytes + size > MOST_BYTES)) {
           dropMade(made.keys().next().value);
         }

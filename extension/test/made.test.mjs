@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { openMade } from "../src/made.js";
+import { madeOrigin } from "../src/rules.js";
 import { connected, determine, fakeApp, fakeBrowser, fakeFrame, settle, until, wake } from "./fake.mjs";
 
 const SITE = "https://a.test";
@@ -202,4 +204,88 @@ test("Firefox reports such a file when it is complete, and removes it after the 
   await all.worker.takeover.created({ ...item, state: "in_progress", totalBytes: -1 });
   assert.deepEqual(all.browser.log, ["cancel 1", "remove 1", "erase 1"]);
   assert.deepEqual([all.app.offered.get(1).file_name, bytesIn(all).toString()], ["made.ini", "made"]);
+});
+
+test("a file that is too large alone is not kept, and pushes out no other", async (t) => {
+  const all = await setup(t);
+  const { page } = all.frame;
+  const address = (name) => page.URL.createObjectURL(name);
+  // Only `size` counts here, so the test needs no memory for it.
+  const sized = (size) => Object.defineProperty(new Blob(["x"]), "size", { value: size });
+  const small = all.frame.make("small");
+  const [huge, full] = [address(sized(128 * MB + 1)), address(sized(128 * MB - 5))];
+  for (const one of [small, huge, full]) all.frame.takeAway(one);
+  const kept = [];
+  all.frame.document.addEventListener("blood-dm-file", ({ detail }) => kept.push(detail));
+  const has = (one) => {
+    kept.length = 0;
+    all.frame.document.dispatchEvent(new CustomEvent("blood-dm-file-wanted", { detail: one }));
+    return kept.length === 1;
+  };
+  assert.deepEqual([small, huge, full].map(has), [true, false, true]);
+  await download(all, small);
+  assert.equal(bytesIn(all).toString(), "small");
+});
+
+test("a size that is no number does not break the limit of the kept files", async (t) => {
+  const all = await setup(t);
+  const { page } = all.frame;
+  for (const size of [Infinity, NaN, -1, "9"]) {
+    const odd = page.URL.createObjectURL(Object.defineProperty(new Blob(["x"]), "size", { value: size }));
+    all.frame.takeAway(odd);
+  }
+  const sized = () => page.URL.createObjectURL(Object.defineProperty(new Blob(["x"]), "size", { value: 100 * MB }));
+  const [first, second] = [sized(), sized()];
+  // The second one pushed the first one out, and came in itself.
+  all.frame.takeAway(first);
+  all.frame.takeAway(second);
+  let kept = 0;
+  all.frame.document.addEventListener("blood-dm-file", () => kept++);
+  for (const detail of [first, second]) all.frame.document.dispatchEvent(new CustomEvent("blood-dm-file-wanted", { detail }));
+  assert.equal(kept, 1);
+});
+
+const waiting = (frame) => frame.run(() => globalThis.__bloodDmFiles?.size ?? 0, []);
+
+test("only the tab that gives the file holds it, when several tabs of the site have it", async (t) => {
+  const all = await setup(t);
+  const twins = [all.frame, fakeFrame(SITE), fakeFrame(SITE)];
+  all.browser.openTabs.set(1, { url: `${SITE}/editor`, frames: twins.slice(0, 2) });
+  all.browser.openTabs.set(2, { url: `${SITE}/other`, frames: [twins[2]] });
+  // All of them have a file at the same address, as with `filesystem:`.
+  const [url] = twins.map((frame) => frame.make("same"));
+  const file = await openMade(all.browser, url, false);
+  await settle();
+  const held = await Promise.all(twins.map(waiting));
+  assert.ok(held.join() === "1,1,0" || held.join() === "0,0,1", held.join());
+  assert.equal(Buffer.from(await file.read(0)).toString(), "same");
+  await file.close();
+  assert.deepEqual(await Promise.all(twins.map(waiting)), [0, 0, 0]);
+});
+
+test("the site of a file that a page made is known, also for filesystem: addresses", async (t) => {
+  for (const [address, site] of [
+    ["filesystem:https://a.test/temporary/a.zip", "https://a.test"],
+    ["FileSystem:https://a.test:8443/persistent/a.zip", "https://a.test:8443"],
+    ["blob:https://a.test/5f", "https://a.test"],
+    ["https://a.test/x", "https://a.test"],
+    ["filesystem:", ""],
+    ["", ""],
+  ]) assert.equal(madeOrigin(address), site, address);
+
+  // Nothing but the address names the site here.
+  const url = `filesystem:${SITE}/temporary/notes.ini`;
+  for (const [settings, log] of [
+    [{}, TAKEN],
+    [{ notFrom: "b.test" }, TAKEN],
+    [{ notFrom: "a.test" }, ["suggest 1"]],
+    [{ siteRules: { "a.test": { takeOver: false } } }, ["suggest 1"]],
+  ]) {
+    const all = await setup(t);
+    all.browser.openTabs.set(1, { url: "", frames: [all.frame] });
+    all.frame.put(url, "x");
+    await all.browser.storage.local.set(settings);
+    await download(all, url, { referrer: "" });
+    assert.deepEqual([all.browser.log, all.app.offered.size], [log, log === TAKEN ? 1 : 0], JSON.stringify(settings));
+  }
 });

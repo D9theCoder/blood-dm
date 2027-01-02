@@ -311,3 +311,21 @@ test("no message of a page can offer a file", async (t) => {
   }
   assert.deepEqual([all.app.files.size, await kept(all)], [0, {}]);
 });
+
+test("a finished filesystem: file of a site that the user keeps out stays in the browser", async (t) => {
+  const url = "filesystem:https://a.test/temporary/report.zip";
+  for (const [settings, files] of [
+    [{}, 1],
+    [{ notFrom: "b.test" }, 1],
+    [{ notFrom: "a.test" }, 0],
+    [{ siteRules: { "a.test": { takeOver: false } } }, 0],
+  ]) {
+    const all = await setup(t);
+    all.browser.openTabs.clear();
+    // No page has the file any more, so it goes to the app only when it is complete.
+    await begin(all, { url, method: "" });
+    await all.browser.storage.local.set(settings);
+    await complete(all);
+    assert.equal(all.app.files.size, files, JSON.stringify(settings));
+  }
+});

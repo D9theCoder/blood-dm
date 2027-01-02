@@ -52,6 +52,8 @@ export function fakeFrame(origin, { hasKeeper = true } = {}) {
     page,
     document,
     make: (...parts) => page.URL.createObjectURL(new Blob(parts)),
+    /** A file at an address that the browser gave it, such as a `filesystem:` one. */
+    put: (address, ...parts) => void files.set(address, new Blob(parts)),
     takeAway: (address) => page.URL.revokeObjectURL(address),
     late: () => timers.splice(0).forEach(([run]) => run()),
     // Only what JSON has comes through.

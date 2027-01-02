@@ -110,6 +110,35 @@ test("a wrong candidate is not sent, and the next one counts", async (t) => {
   assert.deepEqual(all.app.refreshed.map(({ url }) => url), [`${all.origin}/v/film.mp4?sig=good`]);
 });
 
+test("the headers of a check that failed are forgotten, and those of the one that worked go to the app", async (t) => {
+  const all = await setup(t, {
+    answer: (url) => (url.startsWith("/watch") ? [200, "<video src='/v/film.mp4?sig=good'></video>"] : url.includes("good") ? [206, "x"] : [403, ""]),
+  });
+  const { sniffer } = all.worker;
+  const expected = new Set();
+  const { expectOwn, forgetOwn, ownHeaders } = sniffer;
+  sniffer.expectOwn = (url) => (expected.add(url), expectOwn.call(sniffer, url));
+  sniffer.forgetOwn = (url) => (expected.delete(url), forgetOwn.call(sniffer, url));
+  sniffer.ownHeaders = (url) => (expected.delete(url), ownHeaders.call(sniffer, url));
+  await all.seen(all.old);
+  const bad = `${all.origin}/v/film.mp4?sig=bad`;
+  await all.seen(bad);
+  await all.worker.refresh.run();
+  assert.deepEqual([all.app.refreshed.length, all.app.refreshed[0].headers, [...expected]], [1, [{ name: "Cookie", value: "fresh=1" }], []]);
+  assert.equal(await ownHeaders.call(sniffer, bad), undefined);
+});
+
+test("a private tab is not asked with the cookies of the other windows, and an ordinary one beside it is", async (t) => {
+  const answer = (url) => (url.startsWith("/watch") ? [200, `<a href="/v/film.mp4?sig=new">x</a>`] : [206, "x"]);
+  const all = await setup(t, { answer, tab: false });
+  all.browser.openTabs.set(1, { url: all.page, incognito: true });
+  await all.worker.refresh.run();
+  assert.deepEqual([all.asked, all.app.refreshed], [[], []]);
+  all.browser.openTabs.set(2, { url: all.page, incognito: false });
+  await all.worker.refresh.run();
+  assert.equal(all.app.refreshed.length, 1);
+});
+
 test("without its tab nothing happens", async (t) => {
   const all = await setup(t, { answer: () => [200, ""], tab: false });
   all.browser.openTabs.set(5, { url: `${all.origin}/watch?v=2` });

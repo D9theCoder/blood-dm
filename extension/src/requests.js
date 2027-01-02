@@ -260,7 +260,7 @@ export class Requests {
     if (known) return known;
     try {
       const answer = await this.#qualities.find(this.#key(entry, tab), () => this.#question(entry, tabId, tab), { start, tabId });
-      return this.#answer(entry, tabId, tab, answer);
+      return await this.#answer(entry, tabId, tab, answer);
     } catch (error) {
       return { ...this.#refused(error.reason), name: nameWords(entry, tab.title) };
     }
@@ -277,10 +277,10 @@ export class Requests {
     return answer && this.#answer(entry, tabId, tab, answer);
   }
 
-  #answer(entry, tabId, tab, { title, error, words, files, ...found }) {
+  async #answer(entry, tabId, tab, { title, error, words, files, ...found }) {
     const name = nameWords(entry, tab.title);
     if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, name };
-    if (files.length > 0) this.#sniffer.offer(tabId, files);
+    if (files.length > 0) await this.#sniffer.offer(tabId, files);
     return {
       name: entry.kind === "page" && title ? title : name,
       ...found,

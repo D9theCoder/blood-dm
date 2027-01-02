@@ -80,7 +80,10 @@ export class Refresh {
         if (checked.size >= MOST_CANDIDATES) return;
         if (checked.has(url)) continue;
         checked.add(url);
-        if (!(await this.#works(url))) continue;
+        if (!(await this.#works(url))) {
+          this.#sniffer.forgetOwn(url);
+          continue;
+        }
         const headers = (await this.#sniffer.ownHeaders(url)) ?? seen;
         if (!headers) continue;
         const { id, page_url, stream } = expired;
@@ -90,11 +93,12 @@ export class Refresh {
     }
   }
 
+  /** Not one of a private window: the requests of this worker carry the cookies of the other windows. */
   async #tabWith(page) {
     if (!isWeb(page)) return null;
     const wanted = withoutFragment(page);
     const tabs = await this.#browser.tabs.query({});
-    return tabs.find((tab) => tab.url && withoutFragment(tab.url) === wanted) ?? null;
+    return tabs.find((tab) => !tab.incognito && tab.url && withoutFragment(tab.url) === wanted) ?? null;
   }
 
   async #mayTry(id) {

@@ -23,6 +23,7 @@ const MOST_ENTRIES = 50;
 const MOST_FILES = 100;
 const MOST_FINISHED = 200;
 const MOST_REQUESTS = 400;
+const MOST_OWN = 20;
 const SAVE_AFTER = 500;
 // Players ask for the next video before the page changes its address.
 const BEFORE_MOVE = 3000;
@@ -205,7 +206,8 @@ export class Sniffer {
   }
 
   /** The files that the app found in the page. The popup can stay open longer than this worker lives, so they are kept too. */
-  offer(tabId, files) {
+  async offer(tabId, files) {
+    await this.ready;
     this.#tab(tabId).offered = files;
     this.#save(TAB_KEY + tabId);
   }
@@ -257,7 +259,15 @@ export class Sniffer {
 
   /** Call this before a request of the extension itself, when its headers are wanted afterwards. */
   expectOwn(address) {
-    this.#own.set(withoutFragment(address), null);
+    const url = withoutFragment(address);
+    this.#own.delete(url);
+    while (this.#own.size >= MOST_OWN) this.#own.delete(this.#own.keys().next().value);
+    this.#own.set(url, null);
+  }
+
+  /** Nobody asks for the headers of this request any more. They can hold a login. */
+  forgetOwn(address) {
+    this.#own.delete(withoutFragment(address));
   }
 
   /** The headers of a request that this extension made itself. The browser reports them a moment later. */

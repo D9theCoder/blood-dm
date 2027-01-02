@@ -92,7 +92,7 @@ async function showSettings() {
   // The window can close at any time, so each change is kept at once.
   const keep = (id, change) => find(id).addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
   keep("take-over", ({ checked }) => ({ takeOver: checked }));
-  keep("smaller-than", ({ value }) => ({ smallerThan: Math.max(0, Number(value)) }));
+  keep("smaller-than", ({ value }) => ({ smallerThan: Math.max(0, Number(value) || 0) }));
   keep("not-from", ({ value }) => ({ notFrom: value }));
   keep("floating-button", ({ checked }) => ({ floatingButton: checked }));
   keep("hidden-on", ({ value }) => ({ hiddenOn: value }));

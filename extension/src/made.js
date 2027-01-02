@@ -1,4 +1,4 @@
-import { parse } from "./rules.js";
+import { madeOrigin } from "./rules.js";
 
 /** The most that the app takes at once. */
 const PART = 1024 * 1024;
@@ -48,14 +48,12 @@ function dropInPage(key) {
   globalThis.__bloodDmFiles?.delete(key);
 }
 
-const originOf = (address) => parse(address.replace(/^filesystem:/i, ""))?.origin;
-
 async function openInTab(browser, { id, url }, address, key) {
   const run = (target, func, args) => browser.scripting.executeScript({ target: { tabId: id, ...target }, func, args, injectImmediately: true });
   const answers = await browser.within(run({ allFrames: true }, openInPage, [address, key]), TAB_ANSWERS_WITHIN);
-  const found = answers.find(({ result }) => Number.isInteger(result));
-  if (!found) throw new Error("not in this tab");
-  const { frameId, result: size } = found;
+  const found = answers.filter(({ result }) => Number.isInteger(result));
+  if (found.length === 0) throw new Error("not in this tab");
+  const [{ frameId, result: size }] = found;
   return {
     size,
     page: url ?? "",
@@ -65,7 +63,7 @@ async function openInTab(browser, { id, url }, address, key) {
       return bytesOf(await browser.fetch(`data:;base64,${result}`));
     },
     async close() {
-      await run({ frameIds: [frameId] }, dropInPage, [key]).catch(() => {});
+      await run({ frameIds: found.map((one) => one.frameId) }, dropInPage, [key]).catch(() => {});
     },
   };
 }
@@ -83,11 +81,15 @@ export async function openMade(browser, address, isPrivate) {
   }
   const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const tabs = (await browser.tabs.query({})).filter((tab) => !tab.discarded && Boolean(tab.incognito) === Boolean(isPrivate));
-  const isOwn = ({ url = "" }) => originOf(url) === originOf(address);
+  const isOwn = ({ url = "" }) => madeOrigin(url) === madeOrigin(address);
   // Mostly a tab of the same site has it. Another page can also have that site in a frame.
   for (const some of [tabs.filter(isOwn), tabs.filter((tab) => !isOwn(tab))]) {
-    const found = await Promise.any(some.map((tab) => openInTab(browser, tab, address, key))).catch(() => null);
-    if (found) return found;
+    const opening = some.map((tab) => openInTab(browser, tab, address, key));
+    const found = await Promise.any(opening).catch(() => null);
+    if (!found) continue;
+    // Several tabs can have a `filesystem:` file, and one is enough.
+    for (const one of opening) void one.then((other) => other !== found && other.close(), () => {});
+    return found;
   }
   return null;
 }

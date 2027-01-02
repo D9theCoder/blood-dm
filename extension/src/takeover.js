@@ -2,7 +2,7 @@ import { madeAddress } from "./finished.js";
 import { headersFor } from "./headers.js";
 import { openMade } from "./made.js";
 import { pauses } from "./poll.js";
-import { describeAnswer, isFileAnswer, isFirefox, isForApp, isMade, isPageType, isWeb, parse, plainName, realName, withoutFragment } from "./rules.js";
+import { describeAnswer, isFileAnswer, isFirefox, isForApp, isMade, isPageType, isWeb, madeOrigin, plainName, realName, withoutFragment } from "./rules.js";
 import { letsAppHave, readSettings } from "./settings.js";
 
 // Chromium goes on without this extension after 15 seconds.
@@ -228,7 +228,7 @@ export class Takeover {
   /** The same for a file that a page made itself. The app gets its bytes afterwards. */
   async #offerMade(item, job) {
     const file = await openMade(this.#browser, item.url, item.incognito);
-    const site = parse(item.url)?.origin ?? "";
+    const site = madeOrigin(item.url);
     const page = [file?.page, item.referrer, site].find((one) => one && isWeb(one)) ?? "";
     if (!letsAppHave(await this.#settings, file?.size ?? sizeOf(item), [page, site])) return null;
     job.rest = { url: madeAddress(item.url), address: "", page, isNamed: true };

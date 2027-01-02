@@ -351,6 +351,10 @@
     });
   }
 
+  /** Ends all listeners outside of the button when this copy of the script stops. */
+  const ended = new AbortController();
+  const { signal } = ended;
+
   /** The button on the video, with its menu. */
   class Pill {
     /** What the list is about: the sources of the video under the button, and its post. */
@@ -400,7 +404,7 @@
       for (const type of ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup", "keydown", "keyup", "keypress"]) {
         this.#box.addEventListener(type, (event) => event.stopPropagation());
       }
-      document.addEventListener("pointerdown", ({ target }) => target !== this.#host && this.close(), true);
+      document.addEventListener("pointerdown", ({ target }) => target !== this.#host && this.close(), { capture: true, signal });
     }
 
     show({ left, top, right }) {
@@ -1042,8 +1046,14 @@
     resized.disconnect();
     target = null;
     players = [];
-    document.removeEventListener(LIST_FOUND, listFound);
+    cancelAnimationFrame(frame);
+    ended.abort();
     pill?.remove();
+    try {
+      api.storage.onChanged.removeListener(settingsChanged);
+    } catch {
+      // The browser has already taken the extension away from this copy.
+    }
   }
 
   /** The browser can show a page again as it was. The worker forgot it when somebody left. */
@@ -1064,15 +1074,15 @@
   // Shadow roots and moves of the layout tell nobody. Frames without a player do not need this.
   const looking = setInterval(() => (target || window === window.top) && scanSoon(), LOOK_EVERY);
 
-  for (const type of ["play", "pause", "loadedmetadata", "emptied"]) document.addEventListener(type, scanSoon, true);
-  document.addEventListener("visibilitychange", scanSoon);
-  document.addEventListener("pointermove", pointerMoved, { capture: true, passive: true });
-  document.addEventListener(LIST_FOUND, listFound);
-  document.addEventListener("fullscreenchange", placeSoon);
-  window.addEventListener("scroll", placeSoon, { capture: true, passive: true });
-  window.addEventListener("resize", placeSoon, { passive: true });
-  window.addEventListener("focus", readStateAgain);
-  window.addEventListener("pageshow", shownAgain);
+  for (const type of ["play", "pause", "loadedmetadata", "emptied"]) document.addEventListener(type, scanSoon, { capture: true, signal });
+  document.addEventListener("visibilitychange", scanSoon, { signal });
+  document.addEventListener("pointermove", pointerMoved, { capture: true, passive: true, signal });
+  document.addEventListener(LIST_FOUND, listFound, { signal });
+  document.addEventListener("fullscreenchange", placeSoon, { signal });
+  window.addEventListener("scroll", placeSoon, { capture: true, passive: true, signal });
+  window.addEventListener("resize", placeSoon, { passive: true, signal });
+  window.addEventListener("focus", readStateAgain, { signal });
+  window.addEventListener("pageshow", shownAgain, { signal });
   api.storage.onChanged.addListener(settingsChanged);
 
   globalThis[NAME] = { isAlive: () => Boolean(api.runtime?.id), stop };

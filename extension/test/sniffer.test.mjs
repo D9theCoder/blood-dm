@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classify, headersToPass, opensPage, samePage, samePath } from "../src/rules.js";
-import { fakeBrowser, load, OWN_ID, settle, wake } from "./fake.mjs";
+import { fakeBrowser, load, OWN_ID, settle, until, wake } from "./fake.mjs";
 
 const HLS = { "Content-Type": "application/vnd.apple.mpegurl" };
 const MP4 = { "Content-Type": "video/mp4", "Content-Length": 24 * 1024 * 1024 };
@@ -223,4 +223,38 @@ test("when the session storage is full the lists survive", async () => {
   await load(wake(browser).sniffer, "https://a.test/a.mp4", { headers: MP4 });
   await settle();
   assert.equal((await wake(browser).sniffer.entries(1)).length, 1);
+});
+
+test("files that the app found do not push out what a worker that slept knew of the tab", async () => {
+  const browser = fakeBrowser();
+  const before = wake(browser).sniffer;
+  await load(before, "https://a.test/master.m3u8", { headers: HLS });
+  await until(async () => (await browser.storage.session.get("tab-1"))["tab-1"]?.entries.length > 0);
+  const entries = await before.entries(1);
+
+  const { sniffer } = wake(browser);
+  const files = [{ url: "https://a.test/a.zip", kind: "file" }];
+  // The first thing that the new worker does, before it has read anything.
+  await sniffer.offer(1, files);
+  assert.deepEqual([await sniffer.entries(1), await sniffer.offered(1)], [entries, files]);
+  await until(async () => (await browser.storage.session.get("tab-1"))["tab-1"].offered);
+  assert.deepEqual((await browser.storage.session.get("tab-1"))["tab-1"].entries, entries);
+});
+
+test("the headers of own requests are forgotten on demand, and only some are kept", async () => {
+  const browser = fakeBrowser();
+  const { sniffer } = wake(browser);
+  const own = (i) => `https://a.test/${i}.mp4`;
+  const sent = (url) => sniffer.sent({ url, method: "GET", requestId: "own", tabId: -1, initiator: `chrome-extension://${OWN_ID}`, requestHeaders: [{ name: "Cookie", value: "a=1" }] });
+  sniffer.expectOwn(`${own(0)}#x`);
+  await sent(own(0));
+  sniffer.forgetOwn(own(0));
+  // The browser can also report it only after that.
+  await sent(own(0));
+  assert.equal(await sniffer.ownHeaders(own(0)), undefined);
+
+  for (let i = 1; i <= 21; i++) sniffer.expectOwn(own(i));
+  for (let i = 1; i <= 21; i++) await sent(own(i));
+  assert.equal(await sniffer.ownHeaders(own(1)), undefined);
+  for (const i of [2, 21]) assert.deepEqual(await sniffer.ownHeaders(own(i)), [{ name: "Cookie", value: "a=1" }]);
 });

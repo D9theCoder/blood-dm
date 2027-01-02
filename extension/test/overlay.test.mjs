@@ -64,8 +64,9 @@ class Node {
     this.closedRoot = new Node("root");
     return this.closedRoot;
   }
-  addEventListener(type, listener) {
+  addEventListener(type, listener, { signal } = {}) {
     (this.listeners[type] ??= []).push(listener);
+    signal?.addEventListener("abort", () => this.removeEventListener(type, listener));
   }
   fire(type, more = {}) {
     const event = {
@@ -158,6 +159,8 @@ async function run(media, { answers = {}, hidden = false, isTop = true, href = P
     clearTimeout: (one) => void (timers.includes(one) && timers.splice(timers.indexOf(one), 1)),
     clearInterval: (one) => void timers.splice(timers.indexOf(one), 1),
     requestAnimationFrame: (listener) => timer(listener, 16),
+    cancelAnimationFrame: (one) => void (timers.includes(one) && timers.splice(timers.indexOf(one), 1)),
+    AbortController,
     MutationObserver: class {
       constructor(listener) {
         page.mutate = listener;
@@ -189,7 +192,7 @@ async function run(media, { answers = {}, hidden = false, isTop = true, href = P
           return answer;
         },
       },
-      storage: { onChanged: { addListener: (listener) => page.storageListeners.push(listener) } },
+      storage: { onChanged: { addListener: (listener) => page.storageListeners.push(listener), removeListener: (listener) => page.storageListeners.splice(page.storageListeners.indexOf(listener), 1) } },
     },
   };
   Object.assign(page, { window, sandbox });
@@ -251,6 +254,35 @@ test("a second copy of the script changes nothing, and one after an update takes
   await page.pass(3000);
   assert.equal(buttons().length, 1);
   assert.notEqual(buttons()[0], first);
+});
+
+test("a copy that stops listens to nothing any more, and the next one hears all", async () => {
+  const page = await run([player()]);
+  const heard = () => [page.document, page.window].flatMap(({ listeners }) => Object.entries(listeners).flatMap(([type, all]) => all.map(() => type))).sort();
+  const before = heard();
+  assert.ok(before.includes("pointerdown") && before.includes("scroll") && page.storageListeners.length === 1);
+  // A frame that was asked for does not come any more either.
+  page.window.fire("scroll");
+  page.sandbox.__bloodDmOverlay.stop();
+  assert.deepEqual([heard(), page.storageListeners, page.timers], [[], [], []]);
+
+  const { runtime } = page.sandbox.chrome;
+  page.sandbox.chrome = { ...page.sandbox.chrome, runtime: { ...runtime } };
+  runtime.id = undefined;
+  vm.runInNewContext(CODE, page.sandbox);
+  await page.pass(3000);
+  assert.deepEqual([heard(), page.storageListeners.length, page.shown()], [before, 1, true]);
+});
+
+test("a copy that the browser has cut off from its storage stops too", async () => {
+  const page = await run([player()]);
+  const { chrome } = page.sandbox;
+  page.sandbox.chrome = { ...chrome, runtime: { ...chrome.runtime } };
+  chrome.runtime.id = undefined;
+  delete chrome.storage;
+  vm.runInNewContext(CODE, page.sandbox);
+  await page.pass(3000);
+  assert.equal(page.html.children.filter((node) => node.mode).length, 1);
 });
 
 test("small, empty, hidden, protected and live camera players get no button", async () => {

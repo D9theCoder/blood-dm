@@ -42,6 +42,12 @@ test("the window at a page of a subdomain changes the rule of the parent domain 
   assert.deepEqual([find("site-host").textContent, find("site-reset").hidden, find("show-again").hidden], ["www.shop.a.test", false, false]);
   assert.deepEqual([find("site-take-over").checked, find("site-floating").checked], [false, false]);
 
+  for (const [value, kept] of [["abc", 0], ["-3", 0], ["", 0], ["2.5", 2.5]]) {
+    find("smaller-than").value = value;
+    await find("smaller-than").fire("input");
+    assert.equal((await browser.storage.local.get("smallerThan")).smallerThan, kept);
+  }
+
   await find("show-again").fire("click");
   assert.deepEqual(await rules(), { "a.test": { takeOver: false }, "b.test": other });
   assert.deepEqual([find("show-again").hidden, find("site-floating").checked], [true, true]);

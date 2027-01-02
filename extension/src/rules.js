@@ -132,6 +132,11 @@ export function parse(address, page) {
   }
 }
 
+/** The site whose page made a file. `URL` itself knows none for `filesystem:` addresses. */
+export function madeOrigin(address) {
+  return parse(address.replace(/^filesystem:/i, ""))?.origin ?? "";
+}
+
 export function isWeb(address) {
   const url = parse(address);
   return url !== null && (url.protocol === "http:" || url.protocol === "https:");
