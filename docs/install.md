@@ -38,6 +38,13 @@ You need Firefox 121 or later.
 
 Firefox removes the extension when it closes, so do these steps again after each start.
 
+### Browser shortcuts and controls
+
+- **Right-click menu:** Right-click any link, video/audio element, selected text containing links, or page to send it straight to blood-dm (or open the multi-file grabber).
+- **Modifier clicks:** Hold `Alt` while clicking a download link to bypass interception once and let the browser handle it; hold `Ctrl+Alt` while clicking a link to force-send it to blood-dm.
+- **Keyboard shortcuts:** `Alt+Shift+B` toggles browser download takeover; `Alt+Shift+L` opens the page bulk grabber (customizable in your browser's extension shortcuts settings).
+- **Skip file types & per-site rules:** Exclude extensions such as `pdf, ics, csv`, set per-site minimum sizes or overrides, pick the video button corner, and toggle live speed limits directly from the popup.
+
 ### Downloads that only the browser can load
 
 blood-dm cannot load some downloads again, such as the answer to a form that you sent or a link that works once. Your browser loads those by itself, so they are no faster and cannot be resumed by blood-dm. When such a file is complete, blood-dm moves it into its own folder and lists it, and the entry in the browser goes away. With "Ask before downloading files from the browser" turned on, a window asks first, and **Leave in Browser** keeps the file where it is. If blood-dm cannot be started or cannot move the file, it also stays in the browser. If your browser asks whether to keep a file that could harm your PC, answer there first.
