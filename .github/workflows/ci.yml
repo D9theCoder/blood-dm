@@ -76,6 +76,7 @@ jobs:
           packages
           blood check
           blood lint
+          blood lint --dead
           blood test --all-reaching $(test_targets)
 
       - name: Build the CLI, the browser host & the app, and use them
@@ -138,7 +139,8 @@ jobs:
         run: |
           $tmp = Join-Path $env:RUNNER_TEMP "blood-install"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -o "$tmp\install.ps1"
+          # The commit of v0.0.30. The script checks the SHA-256 of what it installs.
+          curl.exe -fsSL https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.ps1 -o "$tmp\install.ps1"
           if ($LASTEXITCODE -ne 0) { throw "Failed to download Blood installer." }
           pwsh -File "$tmp\install.ps1" -Version $env:BLOOD_VERSION
           if ($LASTEXITCODE -ne 0) { throw "Blood installer failed (exit $LASTEXITCODE)." }
@@ -204,6 +206,8 @@ jobs:
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint --dead
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Blood test (full workspace)

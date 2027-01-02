@@ -3,15 +3,15 @@
 .SYNOPSIS
     Installs blood-dm for the current user (no admin rights) and connects it to the browsers.
 .DESCRIPTION
-    Copies the app, its native messaging host, libcurl and the browser extension into one folder, registers the host
-    for Chrome, Edge, Brave and Firefox, and adds a shortcut to the Start menu. Firefox relatives such as Zen,
-    LibreWolf and Floorp look in the place of Firefox. It never touches the downloads or the data folder of the app,
-    %LOCALAPPDATA%\blood-dm.
+    Copies the app, its command line program, its native messaging host, libcurl and the browser extension into one
+    folder, registers the host for Chrome, Edge, Brave and Firefox, and adds a shortcut to the Start menu. Firefox
+    relatives such as Zen, LibreWolf and Floorp look in the place of Firefox. It never touches the downloads or the data
+    folder of the app, %LOCALAPPDATA%\blood-dm.
 .PARAMETER Source
-    The folder with app.exe and blood-dm-host.exe. An app.exe from a Blood before 0.0.23 opens a black window together
-    with the app, so build it again.
+    The folder with app.exe, blood-dm-cli.exe and blood-dm-host.exe. An app.exe from a Blood before 0.0.23 opens a
+    black window together with the app, so build it again.
 .PARAMETER Build
-    Builds both programs into Source first. Needs PowerShell 7, see tools/env.ps1.
+    Builds all three programs into Source first. Needs PowerShell 7, see tools/env.ps1.
 .PARAMETER Uninstall
     Removes what this script installed, and nothing else.
 .PARAMETER Target
@@ -51,6 +51,7 @@ $Target = Get-FullPath $Target
 $StartMenu = Get-FullPath $StartMenu
 
 $app = Join-Path $Target "blood-dm.exe"
+$cli = Join-Path $Target "blood-dm-cli.exe"
 $hostExe = Join-Path $Target "blood-dm-host.exe"
 $curl = Join-Path $Target "libcurl-x64.dll"
 $fonts = Join-Path $Target "fonts"
@@ -112,7 +113,7 @@ if ($Uninstall) {
     }
     if ((Test-Path -LiteralPath $shortcut) -and (Get-ShortcutTarget) -eq $app) { Remove-Item -LiteralPath $shortcut }
     Remove-Extension
-    $removeFiles = @($app, $hostExe, $curl, $chromiumManifest, $firefoxManifest) + ($fontNames | ForEach-Object { Join-Path $fonts $_ }) + $oldFont
+    $removeFiles = @($app, $cli, $hostExe, $curl, $chromiumManifest, $firefoxManifest) + ($fontNames | ForEach-Object { Join-Path $fonts $_ }) + $oldFont
     foreach ($file in $removeFiles) {
         if (Test-Path -LiteralPath $file) { Remove-Item -Force -LiteralPath $file }
     }
@@ -144,6 +145,8 @@ if ($Build) {
             . .\tools\env.ps1
             blood build app.main -o (Join-Path $env:BDM_BUILD_OUT "app.exe")
             if ($LASTEXITCODE -ne 0) { exit 1 }
+            blood build cli.main -o (Join-Path $env:BDM_BUILD_OUT "blood-dm-cli.exe")
+            if ($LASTEXITCODE -ne 0) { exit 1 }
             blood build host.main -o (Join-Path $env:BDM_BUILD_OUT "blood-dm-host.exe")
             if ($LASTEXITCODE -ne 0) { exit 1 }
         }
@@ -155,6 +158,7 @@ if ($Build) {
 
 $files = [ordered]@{
     (Join-Path $Source "app.exe")                                        = $app
+    (Join-Path $Source "blood-dm-cli.exe")                               = $cli
     (Join-Path $Source "blood-dm-host.exe")                              = $hostExe
     (Join-Path $repoRoot "third_party\build\curl\dll\libcurl-x64.dll") = $curl
 }

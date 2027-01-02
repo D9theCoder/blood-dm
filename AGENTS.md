@@ -49,6 +49,7 @@ These guidelines apply to every coding agent working in this repository.
   ```powershell
   blood check
   blood lint
+  blood lint --dead
   blood test
   ```
   Plus `blood build` for binary targets (relying on GitHub CI when avoiding duplicate local heavy builds if agreed with the user).

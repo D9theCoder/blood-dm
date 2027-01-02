@@ -69,6 +69,7 @@ blood pkg fetch                     # once per fresh clone
 python tools/check-guardrails.py
 blood check
 blood lint
+blood lint --dead
 blood test                          # add --skip-tag slow to skip the slow build test
 node --test "extension/test/*.test.mjs"
 

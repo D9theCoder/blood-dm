@@ -28,7 +28,8 @@ tools() {
   if ! "$HOME/.blood/bin/blood" --version 2> /dev/null | grep -qE "^blood $BLOOD_VERSION($| )"; then
     local dir
     dir="$(mktemp -d)"
-    curl -fsSL --retry 5 -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
+    # The commit of v0.0.30. The script checks the SHA-256 of what it installs.
+    curl -fsSL --retry 5 -o "$dir/install.sh" https://raw.githubusercontent.com/anomalyco/blood/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/tools/install/install.sh &&
       sh "$dir/install.sh" --version "$BLOOD_VERSION" || return 1
     rm -rf "$dir"
   fi
@@ -49,6 +50,7 @@ build() {
     node --test "extension/test/*.test.mjs" &&
     blood check &&
     blood lint &&
+    blood lint --dead &&
     blood test --all-reaching $(test_targets)
 }
 

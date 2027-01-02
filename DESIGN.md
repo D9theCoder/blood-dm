@@ -2,7 +2,7 @@
 
 This document captures the visual and motion analysis of the official Blood programming language website (`https://blood-lang.org/`) and specifies the hidden **Blood Moon** Easter egg, transformation choreography, themed UI system, and menacing Settings unlock for `blood-dm`.
 
-All visual references live under [`docs/design/`](docs/design/) so every design decision is grounded in captured imagery and verified Blood `0.0.21` `pkg/ui` (D3D12) primitives.
+All visual references live under [`docs/design/`](docs/design/) so every design decision is grounded in captured imagery and verified Blood `0.0.30` `pkg/ui` (D3D12) primitives.
 
 ---
 
@@ -223,6 +223,7 @@ Before completing the implementation, verify every gate in `AGENTS.md`:
 python tools/check-guardrails.py
 blood check
 blood lint
+blood lint --dead
 blood test
 blood build app --release
 ```
