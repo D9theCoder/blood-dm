@@ -178,7 +178,7 @@ priv fn worker_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mail
     let trouble = if failure is .Some(text) { "The download list is not saved: $text" } else { "" }
     mail.with({ mut m => m.set_store_trouble(trouble) })
     let still = w.q.idle()
-    let due = w.published.is_none() || w.now - (w.published ?? 0) >= PUBLISH_NS
+    let due = w.published.is_none() || w.now.saturating_sub(w.published ?? 0) >= PUBLISH_NS
     if due || changed || w.rested {
         let battery = power.Power.on_battery()
         let off_hours = w.hours.are_over()

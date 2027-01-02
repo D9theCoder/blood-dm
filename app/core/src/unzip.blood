@@ -96,8 +96,16 @@ pub fn extract_zip_here(what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> 
         files.push((i, rel))
     }
     let stem = zip_stem(what.path)
+    let existed = (try std.sys.Fs.exists(stem)).ok() ?? false
     let made = try std.sys.Fs.make_dir_all(stem)
     if made is .Err(e) { return .Err("Could not create folder: ${e.kind.message()}") }
+    let done = extract_zip_entries(archive, options, files, stem, what, most, stop)
+    if done.is_err() && !existed { let _ = (try std.sys.Fs.remove_tree(stem)).is_ok() }
+    done
+}
+
+priv fn extract_zip_entries(archive: zip.Archive, options: zip.Options, files: Vec<(u64, str)>, stem: str, what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> Result<(u64, str), str>
+    needs { std.sys.Fs, system.WebMark } {
     let total: u64 = 0
     for (i, rel) in files {
         if stop.load(.Acquire) { return .Err("Stopped before all files were extracted.") }
@@ -105,7 +113,7 @@ pub fn extract_zip_here(what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> 
             .Ok(b) => b
             .Err(e) => return .Err("Could not extract $rel: $e")
         }
-        total += bytes.len()
+        total = total.saturating_add(bytes.len())
         if total > most { return .Err(TOO_LARGE.clone()) }
         let out_path = std.path.join(stem, rel)
         if (try std.path.parent_in(std.path.host_flavor(), out_path)).ok() is .Some(parent) {
@@ -115,7 +123,7 @@ pub fn extract_zip_here(what: Unzip, most: u64, stop: std.sync.Atomic<bool>) -> 
         // Volumes such as FAT32 have no place for it, and the archive has the same mark or none.
         if what.mark { let _ = system.WebMark.mark(out_path, what.url, what.page_url) }
     }
-    .Ok((files.len(), stem))
+    .Ok((files.len(), stem.clone()))
 }
 
 priv fn zip_stem(path: str) -> str {
@@ -187,8 +195,13 @@ priv fn unpack_into(archive: u64, dir: str, what: Unzip, most: u64, stop: std.sy
                 .Other => out.others += 1
                 .Same { of } => {
                     let .Some(first) = safe_entry(of, std.os.target() is .Windows) else { return .Err("Refused unsafe path in archive: $of") }
+                    let src_path = std.path.join(dir, first)
+                    let src_stat = std.sys.Fs.lstat(src_path)?
+                    if total.saturating_add(src_stat.len) > most { return .Err("Refused: this archive is made to fill the disk.") }
                     make_parent(path)?
-                    let _ = std.sys.Fs.copy_file(std.path.join(dir, first), path)?
+                    let copied = std.sys.Fs.copy_file(src_path, path)?
+                    total = total.saturating_add(copied)
+                    if total > most { return .Err("Refused: this archive is made to fill the disk.") }
                     out.files += 1
                 }
                 .File => {

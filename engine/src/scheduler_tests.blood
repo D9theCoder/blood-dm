@@ -20,6 +20,15 @@ test "the first request is open-ended from byte 0, with no probe before it" {
     assert out[0] == .Start { worker: 0, span: Span { start: 0, end: UNKNOWN_END }, open_ended: true }
 }
 
+test "a time before the last one counts as no time, and the download still ends" {
+    let s = Scheduler.new(four_workers())
+    let _ = send(mut s, 1000, .Begin)
+    let _ = send(mut s, 900, .Tick)
+    let _ = send(mut s, 800, opened(0, 1000))
+    let _ = send(mut s, 700, .Received { worker: 0, len: 1000 })
+    assert send(mut s, 600, .Finished { worker: 0 }).any({ c => c is .Complete })
+}
+
 test "a large file adds leases backward from its end while worker 0 keeps streaming" {
     let s = Scheduler.new(four_workers())
     let _ = send(mut s, 0, .Begin)

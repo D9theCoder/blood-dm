@@ -54,8 +54,10 @@ priv fn handoffs_turn(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Ma
     let added = false
     for i in 0..w.handed.len() {
         if !w.handed[i].looking { continue }
-        if w.handed[i].content.is_some() {
-            if w.now.saturating_sub(w.handed[i].begun_ns) >= CONTENT_NS { refuse_content(mut w, mail, i) }
+        if w.handed[i].content is .Some(c) {
+            if w.now.saturating_sub(c.last_ns) >= CONTENT_NS || w.now.saturating_sub(w.handed[i].begun_ns) >= CONTENT_MAX_NS {
+                refuse_content(mut w, mail, i)
+            }
             continue
         }
         let offer = verify(mut w, i)

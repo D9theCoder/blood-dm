@@ -267,9 +267,10 @@ priv fn go_without(mut s: Stream, work: Work, now_ns: u64) -> bool needs { trans
     true
 }
 
-pub fn Stream.owns(s: Stream, id: u64) -> bool { id >> REQUEST_BITS == s.lane }
-
 pub fn Stream.ended(s: Stream) -> Option<End> { s.end.clone() }
+
+/// Why the last request failed. After `NeedsRefresh` it says what the server answered.
+pub fn Stream.last_error(s: Stream) -> str { s.last_error.clone() }
 
 /// Bytes that are complete segments, or on the way.
 pub fn Stream.received(s: Stream) -> u64 {
@@ -362,7 +363,7 @@ pub fn Stream.on_time(mut s: Stream, now_ns: u64) needs { transport.Transport, d
 /// `true` stops the arrival of new bytes until `false`, for a bandwidth cap. Connections stay open.
 pub fn Stream.hold(mut s: Stream, now_ns: u64, on: bool) needs { transport.Transport } {
     if on == s.held_ns.is_some() { return }
-    if s.held_ns is .Some(since) { s.skipped_ns += now_ns - since }
+    if s.held_ns is .Some(since) { s.skipped_ns += now_ns.saturating_sub(since) }
     s.held_ns = if on { .Some(now_ns) } else { .None }
     for slot in s.slots { transport.Transport.hold(slot.request, on) }
 }

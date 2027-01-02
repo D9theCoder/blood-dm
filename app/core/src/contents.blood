@@ -6,8 +6,9 @@ namespace app.core
 priv const CONTENTS: str = "incoming"
 /// The name of a file that has not all of its bytes ends like this.
 priv const UNFINISHED: str = ".bloodpart"
-/// The browser gives up long before this.
+/// Idle timeout between chunks of a page-made upload, and hard overall wall-clock cap.
 priv const CONTENT_NS: u64 = 60_000_000_000
+priv const CONTENT_MAX_NS: u64 = 600_000_000_000
 
 /// The bytes of a handoff.
 priv struct Content {
@@ -16,6 +17,8 @@ priv struct Content {
     /// How many come, and how many are there.
     size: u64
     got: u64 = 0
+    /// Monotonic timestamp of opening or last received chunk.
+    last_ns: u64 = 0
     /// The open file, while bytes are missing.
     file: Option<u64> = .None
 }
@@ -30,7 +33,7 @@ priv fn open_content(w: Worker, no: u64, size: u64) -> Option<Content> needs { q
     let path = std.path.join(dir, "$no$UNFINISHED")
     let _ = (try disk.Disk.remove(path)).is_ok()
     let file = (try disk.Disk.open(path)).ok()?
-    .Some(Content { path, size, file: .Some(file) })
+    .Some(Content { path, size, last_ns: w.now, file: .Some(file) })
 }
 
 /// Takes the next bytes of a handoff, and goes on with it after the last ones. `false`: these are not the next ones, or the
@@ -44,6 +47,7 @@ priv fn take_content(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mai
         return false
     }
     c.got += data.len()
+    c.last_ns = w.now
     let whole = c.got == c.size
     w.handed[i].content = .Some(c)
     if whole { finish_content(mut w, mut s, mail, i)? } else { true }

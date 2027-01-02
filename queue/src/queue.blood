@@ -897,7 +897,7 @@ priv fn save_most_due(mut q: Queue, mut s: store.Store, now_ns: u64)
     let oldest = std.u64.MAX
     for j in 0..q.runs.len() {
         let r = q.runs[j]
-        let due = r.seen_total != r.saved_total && now_ns - r.saved_ns >= save_after_ns(r.seen_total.saturating_sub(r.saved_total))
+        let due = r.seen_total != r.saved_total && now_ns.saturating_sub(r.saved_ns) >= save_after_ns(r.seen_total.saturating_sub(r.saved_total))
         // After a restart the old name is there at once, but the new size and validator only come
         // with the first bytes.
         let new = !r.known && work_name(r.work).is_some() && (!r.restarted || r.seen_total > 0)
@@ -983,7 +983,7 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
             q.entries[i].record.retry_offline = false
             let _ = q.offline_waits.remove(q.entries[i].record.id)
             // The name can have got a number, and `Remove` must find the right file.
-            q.entries[i].record.name = std.path.file_name_in(.Windows, path) ?? ""
+            q.entries[i].record.name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
             q.entries[i].record.part_path = ""
             q.entries[i].record.size = if q.runs[j].work.films.is_empty() { work_size(q.runs[j].work) } else { size_on_disk(path) }
             q.entries[i].record.finished_ms = now_ms()
@@ -1008,7 +1008,7 @@ priv fn finish(mut q: Queue, mut s: store.Store, now_ns: u64, j: u64)
                 }
                 .NeedsRefresh => {
                     q.entries[i].record.status = .NeedsRefresh
-                    let locked = q.runs[j].work.files.any({ d => d.last_error() == "the server answered HTTP 401" })
+                    let locked = q.runs[j].work.files.any({ d => d.last_error() == download.UNAUTHORIZED }) || q.runs[j].work.films.any({ f => f.wants_login() })
                     q.entries[i].record.error = if locked { LOGIN_WANTED.clone() } else { "the server refuses the URL" }
                     q.entries[i].record.retry_at_ms = 0
                     q.entries[i].record.retry_offline = false

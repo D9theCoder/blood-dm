@@ -55,7 +55,7 @@ pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> downlo
             transport.Resolver.lookup(host)
             if transport.Resolver.addresses(host) is .Some(list) { d.set_addresses(list) }
         }
-        let due = now - saved_ns >= CHECKPOINT_NS && seen_total != saved_total
+        let due = now.saturating_sub(saved_ns) >= CHECKPOINT_NS && seen_total != saved_total
         // After a restart the old name is there at once, but the new size and validator only come
         // with the first bytes.
         if due || (!known && d.name().is_some() && (!restarted || seen_total > 0)) {
@@ -64,7 +64,7 @@ pub fn fetch(o: Options, mut s: store.Store, report: (Progress) -> ()) -> downlo
             saved_total = seen_total
             saved_ns = now
         }
-        if now - reported_ns >= REPORT_NS {
+        if now.saturating_sub(reported_ns) >= REPORT_NS {
             reported_ns = now
             report(progress(d, now))
         }

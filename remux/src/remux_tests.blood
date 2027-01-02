@@ -261,6 +261,7 @@ test "formats by their first bytes" {
 
 test "times, languages and titles for ffmpeg" {
     assert arg_seconds(0) == "0.000000" && arg_seconds(1_234_567) == "1.234567" && arg_seconds(-76_599) == "-0.076599"
+    assert arg_seconds(std.i64.MIN) == "-9223372036854.775808" && arg_seconds(std.i64.MAX) == "9223372036854.775807"
     let tags = [("de", "deu"), ("en-US", "eng"), ("pt_BR", "por"), ("GER", "ger"), ("zh-Hans", "zho"), ("", ""), ("x", ""), ("qq", ""), ("e:", ""), ("d1", ""), ("english", "")]
     for (tag, code) in tags { assert arg_language(tag) == code }
     assert arg_one_line(" a\r\nb\0c\u{7f}ü ") == "a  b c ü"

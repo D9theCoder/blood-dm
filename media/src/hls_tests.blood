@@ -44,6 +44,13 @@ test "a master playlist gives every variant and the separate tracks" {
     }
 }
 
+test "a frame rate that no video can have counts as unknown" {
+    for (text, rate) in [("25.000", 25.0f64), ("59.94", 59.94), ("1000", 1000.0), ("1000.1", 0.0), ("1e30", 0.0), ("1e999", 0.0), ("inf", 0.0), ("Infinity", 0.0), ("-inf", 0.0), ("NaN", 0.0), ("nan", 0.0), ("-25", 0.0), ("0", 0.0), ("x", 0.0), ("", 0.0)] {
+        let m = parse_hls(hls_text(["#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,FRAME-RATE=$text", "a.m3u8"]), HLS_URL)?
+        std.test.assert_eq(text, m.tracks[0].frame_rate, rate)
+    }
+}
+
 test "a plain media playlist gives its segments in order" {
     let text = "\u{feff}#EXTM3U\r\n#EXT-X-TARGETDURATION:10\r\n#EXTINF:9.5,\r\na.ts\r\n#EXTINF:4\r\nb.ts?x=1#frag\r\n#EXT-X-DISCONTINUITY\r\n#EXTINF:0.25,ad, with comma\r\nc.ts\r\n#EXT-X-ENDLIST"
     let m = parse_hls(text, HLS_URL)?

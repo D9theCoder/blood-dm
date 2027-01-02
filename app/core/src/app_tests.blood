@@ -447,6 +447,9 @@ test "flags" {
     assert parse_flags(["--data", "D:\\x", "--auto-close", "7"]) == Flags { data: "D:\\x", auto_close: 7 }
     assert parse_flags([]) == Flags {} && parse_flags(["--auto-close"]) == Flags {} && parse_flags(["--data"]) == Flags {}
     assert parse_flags(["x", "https://h/a", "http://h/b"]).link == "https://h/a"
+    // The value of an option is nothing else.
+    assert parse_flags(["--data", "--tray", "--version"]) == Flags { data: "--tray", version: true }
+    assert parse_flags(["--data", "https://h/a", "--auto-close", "--version", "https://h/b", "--tray"]) == Flags { data: "https://h/a", link: "https://h/b", tray: true }
 }
 
 test "links from other starts open their own window one after the other" {

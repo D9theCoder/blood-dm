@@ -54,6 +54,8 @@ pub struct Film {
     /// Refused addresses in a row, and how much had arrived when the last ones came.
     priv refusals: u32 = 0
     priv refused_at: u64 = 0
+    /// The last refusal was HTTP 401.
+    priv locked: bool = false
     priv first: Fetch
     priv manifest: media.Manifest = media.Manifest {}
     priv headers: Vec<engine.Header>
@@ -110,6 +112,9 @@ pub fn Film.owns(f: Film, id: u64) -> bool { id >> LANE_BITS == f.lane.to_u64() 
 
 pub fn Film.ended(f: Film) -> Option<download.End> { f.end.clone() }
 
+/// The server refused the last list or part because it wants a login.
+pub fn Film.wants_login(f: Film) -> bool { f.locked }
+
 pub fn Film.offer(f: Film) -> Option<Offer> { f.offer.clone() }
 
 /// The headers for the address of the offer. They hold nothing that its server may not see.
@@ -125,9 +130,6 @@ pub fn Film.name(f: Film) -> str { f.job.name.clone() }
 
 /// An estimate that gets better with every segment. A live stream has none.
 pub fn Film.size(f: Film) -> Option<u64> { if f.s.is_empty() || f.live { .None } else { f.s[0].size_guess() } }
-
-/// What a restart needs, without a flush first. `checkpoint` is newer.
-pub fn Film.plan(f: Film) -> Plan { f.job.plan.clone() }
 
 pub fn Film.received(f: Film) -> u64 { if f.s.is_empty() { 0 } else { f.s[0].received() } }
 
@@ -433,7 +435,10 @@ priv fn after_first(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
     let end = std.mem.replace(mut f.first.end, .None)
     let .Some(got) = move end else { return }
     match move got {
-        .Refused => give_up(mut f, now_ns, .NeedsRefresh)
+        .Refused { locked } => {
+            f.locked = locked
+            give_up(mut f, now_ns, .NeedsRefresh)
+        }
         .Retry { reason, retry_after_ms, offline } => give_up(mut f, now_ns, .Retry { reason, retry_after_ms, offline })
         .Failed { reason } => give_up(mut f, now_ns, .Failed { reason })
         .Page { url, html } => on_page(mut f, now_ns, url, html)
@@ -512,7 +517,8 @@ priv fn after_lists(mut f: Film, now_ns: u64) needs { transport.Transport, disk.
         let track = f.lists[i].track
         let _ = (try f.lists.swap_remove(i)).ok()
         match move got {
-            .Refused => {
+            .Refused { locked } => {
+                f.locked = locked
                 if !f.look && new_addresses(mut f, now_ns) { return }
                 give_up(mut f, now_ns, .NeedsRefresh)
                 return
@@ -619,10 +625,13 @@ priv fn after_stream(mut f: Film, now_ns: u64) needs { transport.Transport, disk
         }
         .Paused => stop(mut f, .Paused)
         .DiskFull => stop(mut f, .DiskFull)
-        .NeedsRefresh => if !new_addresses(mut f, now_ns) {
-            for s in mut f.s { f.job.plan.parts = s.checkpoint() }
-            note_recording(mut f)
-            give_up(mut f, now_ns, .NeedsRefresh)
+        .NeedsRefresh => {
+            f.locked = f.s[0].last_error() == download.UNAUTHORIZED
+            if !new_addresses(mut f, now_ns) {
+                for s in mut f.s { f.job.plan.parts = s.checkpoint() }
+                note_recording(mut f)
+                give_up(mut f, now_ns, .NeedsRefresh)
+            }
         }
         .Retry { reason, retry_after_ms, offline } => stop(mut f, .Retry { reason: reason.clone(), retry_after_ms, offline })
         .Failed { reason } => stop(mut f, .Failed { reason: reason.clone() })

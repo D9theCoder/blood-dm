@@ -30,6 +30,7 @@ priv struct Move {
 priv struct Copying {
     path: str
     file: u64
+    closed: bool = false
     got: u64 = 0
     source: std.sys.Stat
 }
@@ -182,14 +183,16 @@ priv fn copy_step(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbo
     let go = w.handed[i].go.clone() ?? return
     let size = copy.source.len
     let got = copy.got
-    let written = same_file(copy.source, stat) && (got == size || copy_piece(w.handed[i].what.path, copy, mut got))
-    if written && got < size {
+    // The list did not take the whole file the last time.
+    let written = copy.closed || (same_file(copy.source, stat) && (got == size || copy_piece(w.handed[i].what.path, copy, mut got)))
+    if written && !copy.closed && got < size {
         w.handed[i].go = .Some(Move { copy: .Some(Copying { got, ..copy.clone() }), ..go })
         return
     }
-    if written && (try disk.Disk.flush(copy.file)).is_ok() {
-        disk.Disk.close(copy.file)
-        // Closed twice is no harm.
+    if written && (copy.closed || (try disk.Disk.flush(copy.file)).is_ok()) {
+        if !copy.closed { disk.Disk.close(copy.file) }
+        // Another file can get the same number now.
+        w.handed[i].go = .Some(Move { copy: .Some(Copying { closed: true, ..copy.clone() }), ..go.clone() })
         if w.q.add_file(mut s, go.what, copy.path)? is .Some(id) {
             w.handed[i].go = .Some(Move { copy: .None, listed: .Some(id), since_ns: w.now, ..go })
             s.set_setting(HALF_MOVED, "")?
@@ -248,7 +251,7 @@ priv fn undo_move(mut w: Worker, mut s: store.Store, i: u64) needs { queue.Servi
 priv fn drop_copy(mut w: Worker, mut s: store.Store, i: u64) needs { queue.Services } {
     let go = w.handed[i].go.clone() ?? return
     let copy = go.copy.clone() ?? return
-    disk.Disk.close(copy.file)
+    if !copy.closed { disk.Disk.close(copy.file) }
     let gone = (try disk.Disk.remove(copy.path)).is_ok()
     // The next start tries it again.
     if gone { let _ = (try s.set_setting(HALF_MOVED, "")).is_ok() }

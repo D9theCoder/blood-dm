@@ -18,8 +18,8 @@ priv enum Fetched {
     Page { url: str, html: str }
     /// Something else than a manifest. Its bytes were not loaded.
     Other { url: str, head: transport.Head }
-    /// The server wants another login or a fresh address.
-    Refused
+    /// The server wants a fresh address, or a login when it is `locked`.
+    Refused { locked: bool }
     Retry { reason: str, retry_after_ms: Option<u64>, offline: bool }
     Failed { reason: str }
 }
@@ -161,7 +161,7 @@ priv fn fetch_head(mut f: Fetch, now_ns: u64, head: transport.Head, next: u64) -
                     fetch_send(mut f, now_ns, next)
                     return true
                 }
-                f.end = .Some(.Refused)
+                f.end = .Some(.Refused { locked: head.status == 401 })
             }
             .Rejected { status } if status < 500 => {
                 fetch_stop(mut f)

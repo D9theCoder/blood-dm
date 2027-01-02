@@ -70,6 +70,9 @@ pub struct Download<P> {
     priv end: Option<End> = .None
 }
 
+/// `last_error` when the server wants a login.
+pub const UNAUTHORIZED: str = "the server answered HTTP 401"
+
 /// `lane` makes this download's request numbers differ from those of others on the same transport.
 /// The policy must know the same saved bytes as `job.resume`.
 pub fn Download.new<P: engine.Policy>(move job: Job, move policy: P, lane: u32) -> Download<P> {
@@ -162,7 +165,7 @@ pub fn Download.on_time<P: engine.Policy>(mut d: Download<P>, now_ns: u64)
 pub fn Download.hold<P: engine.Policy>(mut d: Download<P>, now_ns: u64, on: bool)
     needs { transport.Transport } {
     if on == d.held_ns.is_some() { return }
-    if d.held_ns is .Some(since) { d.skipped_ns += now_ns - since }
+    if d.held_ns is .Some(since) { d.skipped_ns += now_ns.saturating_sub(since) }
     d.held_ns = if on { .Some(now_ns) } else { .None }
     for i in 0..d.slots.len() {
         if d.slots[i].request != 0 { transport.Transport.hold(d.slots[i].request, on) }

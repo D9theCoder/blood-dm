@@ -238,7 +238,7 @@ test "a one-file track that changed or has no parts comes as one stream from its
 }
 
 test "refusals: busy waits, expired asks for a fresh manifest, gone fails" {
-    for status in [429u16, 503, 403, 404] {
+    for status in [429u16, 503, 401, 403, 404] {
         provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory } {
             std.sys.Fs.make_dir_all(DIR)?
             let p = page("0-3.ts", 0, 1)
@@ -248,7 +248,7 @@ test "refusals: busy waits, expired asks for a fresh manifest, gone fails" {
             let s = stream(job([serve_track(0, 8)]))
             drive(mut s, std.u64.MAX)
             match status {
-                403 => assert s.ended() == .Some(.NeedsRefresh)
+                401 | 403 => assert s.ended() == .Some(.NeedsRefresh) && s.last_error() == "the server answered HTTP $status"
                 404 => assert s.ended() == .Some(.Failed { reason: "the server answered HTTP 404" })
                 _ => assert s.ended() is .Some(.Complete { .. }) && holds("/dl/film (7).0.0.bloodpart", 0, upto(8).view_of())
             }

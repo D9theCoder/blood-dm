@@ -332,6 +332,26 @@ test "what cannot be downloaded says why" {
     }
 }
 
+test "a list or a part that wants a login says so, and another refusal does not" {
+    for bad in ["v.m3u8", "low.m3u8", "low-2.ts"] {
+        for status in [401u16, 403, 410] {
+            let m = std.sync.Mutex.new(Memory {})
+            defer test_drop(move m)
+            provide { std.sys.MemFs, disk.Disk.Portable, transport.scripted.Net, system.Cipher.Memory, Helper.Memory(m) } {
+                std.sys.Fs.make_dir_all(DIR)?
+                // The first page for an address is the one that answers.
+                transport.scripted.Script.page(transport.scripted.Page { url: "$SITE$bad", status })
+                serve("v.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000\nlow.m3u8\n")
+                serve("low.m3u8", "application/vnd.apple.mpegurl", serve_segments("low", 5))
+                let f = film(job("v.m3u8", Plan {}))
+                drive(mut f, std.u64.MAX)
+                assert f.ended() == .Some(.NeedsRefresh)
+                std.test.assert_eq("$bad $status", f.wants_login(), status == 401)
+            }
+        }
+    }
+}
+
 test "names come from the address unless it says nothing" {
     assert name_from("https://a.example/x/My%20Show.m3u8?token=1") == "My Show"
     assert name_from("https://a.example/x/master.m3u8") == "video from a.example"

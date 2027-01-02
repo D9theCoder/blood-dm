@@ -7,8 +7,6 @@ priv const EVERY_KEY: [(SettingsTab, str); 10] = [
 
 priv fn rail_id(t: SettingsTab) -> ui.Id { ui.key("root").child("rail").child(t.label()) }
 
-priv fn pill_id(t: SettingsTab) -> ui.Id { main_id().child("settings").child("pills").child("tabs").child(t.label()) }
-
 test "each setting is on one tab, with its rail or its pills, in every window and both themes" {
     for (w, h) in [(820.0f32, 480.0f32), (859.0, 700.0), (1100.0, 1200.0), (1920.0, 1080.0)] {
         for moon in [false, true] {

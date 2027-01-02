@@ -225,7 +225,7 @@ priv fn after_news(mut f: Film, now_ns: u64) needs { transport.Transport, disk.D
                     plan_news(mut f.news[i], now_ns, fresh)
                 }
             }
-            .Refused => if new_addresses(mut f, now_ns) {
+            .Refused { .. } => if new_addresses(mut f, now_ns) {
                 for n in mut f.news { end_news(mut n) }
                 f.news.clear()
                 return

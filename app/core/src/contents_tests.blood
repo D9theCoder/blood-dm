@@ -106,6 +106,41 @@ test "wrong, missing and unwanted bytes give the file back to the browser" {
     }
 }
 
+test "slow bytes may take longer than one pause, but not forever" {
+    let hosts: Vec<str> = []
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {
+        for dir in ["/dl", "/data"] { std.sys.Fs.make_dir_all(dir)? }
+        let mail = std.sync.Mutex.new(Mailbox.new())
+        let bells = Bells.new()
+        defer close_bells(move bells)
+        defer close_mail(move mail)
+        let s = store.Store.open("/data/blood-dm.db")?
+        defer store.Store.close(move s)
+        let w = worker_open(mail, mut s, test_places())?
+        let pause = CONTENT_NS / 2
+        let slow = hand_over(mail, made("a.ini", "", 5))
+        turns(mut w, mut s, mail, bells, 1)
+        for at in 0u64..5 {
+            w.now += pause
+            let _ = handoffs_turn(mut w, mut s, mail)?
+            assert give(mut w, mut s, mail, slow, at, "x")
+        }
+        assert news(mail).arrivals.len() == 1 && way_of(mail, slow) == .Some(.Taken)
+        let endless = hand_over(mail, made("b.ini", "", 1000))
+        turns(mut w, mut s, mail, bells, 1)
+        // The turn took the time of the network, which did not move.
+        w.now = w.handed[w.handed.len() - 1].begun_ns
+        let came: u64 = 0
+        while came < 100 && give(mut w, mut s, mail, endless, came, "x") {
+            came += 1
+            w.now += pause
+            let _ = handoffs_turn(mut w, mut s, mail)?
+        }
+        assert came * pause >= CONTENT_MAX_NS - pause && came * pause <= CONTENT_MAX_NS + pause && way_of(mail, endless) == .Some(.Refused)
+        worker_end(mut w, mut s, mail, bells)?
+    }
+}
+
 test "a file whose bytes are here survives the end and the crash of the app" {
     let hosts: Vec<str> = []
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {

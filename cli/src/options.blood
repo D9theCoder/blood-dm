@@ -27,6 +27,18 @@ pub struct UsageError {
     pub reason: str
 }
 
+/// Whether the user asks for the version. After an option with a value the same word is only that value.
+pub fn wants_version(args: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--version" { return true }
+        i += if takes_value(args[i]) || args[i] == "--data" { 2 } else { 1 }
+    }
+    false
+}
+
+priv fn takes_value(option: str) -> bool { option == "--dir" || option == "--name" || option == "--header" || option == "--db" }
+
 pub fn Options.parse(args: Vec<str>) -> Options fails { UsageError } {
     let o = Options { url: "" }
     let i: u64 = 0
@@ -38,10 +50,7 @@ pub fn Options.parse(args: Vec<str>) -> Options fails { UsageError } {
             o.url = arg
             continue
         }
-        match arg {
-            "--dir" | "--name" | "--header" | "--db" => ()
-            _ => fail UsageError { reason: "unknown option $arg" }
-        }
+        if !takes_value(arg) { fail UsageError { reason: "unknown option $arg" } }
         if i == args.len() { fail UsageError { reason: "$arg needs a value" } }
         let value = args[i].clone()
         i += 1

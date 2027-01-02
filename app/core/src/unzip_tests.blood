@@ -184,10 +184,52 @@ test "other archives go into a new folder, and leave nothing behind when it does
         let before = std.sys.Fs.list("/dl")?.len()
         for bad in ["../x", "/abs", "a/../../x", "c:x"] { assert unpacked([packed("ok.txt", "x"), packed(bad, "x")], .None, false).starts_with("Refused unsafe path in archive: ") }
         assert unpacked([(system.Packed { name: "x", kind: .Same { of: "../../etc/passwd" } }, "")], .None, false).starts_with("Refused unsafe path")
+        assert !std.sys.Fs.exists("/dl/a (2)")?
         assert unpacked([packed("ok.txt", "x")], .Some(.Locked), false).contains("password")
         assert unpacked([packed("ok.txt", "x")], .Some(.Broken { detail: "bad CRC" }), false) == "This archive is broken: bad CRC"
         assert unpacked([packed("ok.txt", "x")], .None, true) == "Stopped before all files were extracted."
         assert std.sys.Fs.list("/dl")?.len() == before
         assert !std.sys.Fs.exists("/x")? && !std.sys.Fs.exists("/dl/x")?
+    }
+}
+
+/// A second name of the file `a`.
+priv fn again(name: str) -> (system.Packed, str) { (system.Packed { name: name.clone(), kind: .Same { of: "a" } }, "") }
+
+test "second names count against the limit too, so they cannot fill the disk" {
+    let marks = std.sync.Shared.new_mutex<Vec<system.Mark>>([])
+    defer std.sync.Shared.release_mutex(move marks)
+    provide { std.sys.MemFs, system.WebMark.Memory(marks.share()) } {
+        std.sys.Fs.make_dir_all("/out")?
+        for (most, files) in [(300u64, 3u64), (299, 0), (200, 0), (99, 0)] {
+            let dir = "/out/$most"
+            std.sys.Fs.make_dir_all(dir)?
+            let packs = std.sync.Shared.new_mutex<Vec<system.PackedFile>>([system.PackedFile { path: "/dl/a.7z", entries: [packed("a", "x".repeat(100)), again("b"), again("c")] }])
+            defer std.sync.Shared.release_mutex(move packs)
+            provide { system.Archives.Memory(packs.share()) } {
+                let archive = system.Archives.open("/dl/a.7z")?
+                let done = unpack_into(archive, dir, from("/dl/a.7z"), most, std.sync.Atomic.new(false))
+                if files > 0 { assert done == .Ok(Extracted { dir: dir.clone(), files }) } else {
+                    assert done == .Err("Refused: this archive is made to fill the disk.")
+                    let there: u64 = 0
+                    for e in std.sys.Fs.list(dir)? { there += std.sys.Fs.stat(std.path.join(dir, e.name))?.len }
+                    assert there <= most
+                }
+            }
+        }
+    }
+}
+
+test "a ZIP that fails in the middle leaves no folder of its own, and keeps one that was there" {
+    let marks = std.sync.Shared.new_mutex<Vec<system.Mark>>([])
+    defer std.sync.Shared.release_mutex(move marks)
+    provide { std.sys.MemFs, system.WebMark.Memory(marks.share()) } {
+        std.sys.Fs.make_dir_all("/dl")?
+        // A file cannot be a folder too, so the second one fails.
+        std.sys.Fs.write("/dl/a.zip", archive_of([("one", "x"), ("one/two", "y")])?)?
+        assert unzip(from("/dl/a.zip"), MIB) is .Err(_) && !std.sys.Fs.exists("/dl/a")?
+        std.sys.Fs.make_dir_all("/dl/a")?
+        std.sys.write_text(std.path.join("/dl/a", "mine.txt"), "mine")?
+        assert unzip(from("/dl/a.zip"), MIB) is .Err(_) && std.sys.Fs.read_text(std.path.join("/dl/a", "mine.txt"))? == "mine"
     }
 }

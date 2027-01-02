@@ -93,7 +93,7 @@ priv fn arg_list(parts: Vec<str>, kind: FmtKind, lengths_us: Vec<i64>) -> str {
 }
 
 priv fn arg_seconds(us: i64) -> str {
-    let n = (if us < 0 { 0 - us } else { us }).to_u64()
+    let n = if us == std.i64.MIN { 9_223_372_036_854_775_808u64 } else if us < 0 { (0 - us).to_u64() } else { us.to_u64() }
     "${if us < 0 { "-" } else { "" }}${n / 1_000_000}.${fmt_padded(n % 1_000_000, 6)}"
 }
 

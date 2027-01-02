@@ -357,6 +357,11 @@ priv fn hls_has_group(m: Manifest, kind: Kind, group: str) -> bool {
     false
 }
 
+priv fn hls_frame_rate(text: str) -> f64 {
+    let rate = (try std.num.parse_f64(text)).ok() ?? 0.0
+    if rate > 0.0 && rate <= 1000.0 { rate } else { 0.0 }
+}
+
 priv fn hls_variant(attrs: Vec<HlsAttr>, id: str, line: u64) -> Track fails { Error } {
     let t = Track {
         kind: .Video
@@ -366,7 +371,7 @@ priv fn hls_variant(attrs: Vec<HlsAttr>, id: str, line: u64) -> Track fails { Er
         audio_group: hls_get(attrs, "AUDIO")
         subtitle_group: hls_get(attrs, "SUBTITLES")
         bandwidth: hls_number(hls_get(attrs, "BANDWIDTH"), line)?
-        frame_rate: (try std.num.parse_f64(hls_get(attrs, "FRAME-RATE"))).ok() ?? 0.0
+        frame_rate: hls_frame_rate(hls_get(attrs, "FRAME-RATE"))
     }
     let size = hls_get(attrs, "RESOLUTION")
     if (try size.split_once("x")).ok() is .Some(pair) {

@@ -244,6 +244,15 @@ test "a command line sets every option" {
     }
 }
 
+test "only an option of its own asks for the version" {
+    provide { std.sys.Host } {
+        assert std.sys.Env.var("PATH").is_some()
+        for line in ["--version", "http://a/b --version", "--name x --version"] { assert wants_version([w.clone() for w in line.split(" ")]) }
+        for line in ["--name --version", "http://a/b --header --version", "add http://a/b --name --version", "list --data --version", "http://a/b"] { assert !wants_version([w.clone() for w in line.split(" ")]) }
+        assert Options.parse(["http://a/b", "--name", "--version"])?.name == .Some("--version")
+    }
+}
+
 test "a wrong command line is refused with a reason" {
     provide { std.sys.Host } {
         assert std.sys.Env.var("PATH").is_some()
@@ -318,8 +327,11 @@ test "the list has one line for each download, and no name can move the cursor" 
         assert std.sys.Env.var("PATH").is_some()
         let one = ipc.Entry { id: 3, name: "a\u{1b}[2J.zip", url: "u", state: "active", done: 512, size: .Some(1024), speed: 2048 }
         let two = ipc.Entry { id: 4, name: "", url: "https://a/b", state: "complete", done: 9 }
+        let more = one.clone()
         assert list_text([one, two]) == "3\tactive\t50%\t2 KiB/s\ta [2J.zip\n4\tcomplete\t100%\t-\thttps://a/b"
         assert list_text([]) == ""
+        // A server can send more than it said.
+        assert list_text([ipc.Entry { done: 300, size: .Some(100), ..more }]).contains("\t100%\t")
         assert request_of(.Pause { id: .None }) == ("POST /v1/queue", "{\"action\":\"pause\",\"delete_file\":false}")
         assert request_of(.Remove { id: 4, delete_file: true }) == ("POST /v1/queue", "{\"action\":\"remove\",\"id\":4,\"delete_file\":true}")
     }

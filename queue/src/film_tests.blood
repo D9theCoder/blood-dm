@@ -122,6 +122,33 @@ test "a film goes on after a restart, and its removal leaves nothing behind" {
     }
 }
 
+test "a film behind a login asks for it, and goes on when the user has saved one" {
+    let hosts = test_no_hosts()
+    for (name, status, error) in [("one.m3u8", 401u16, LOGIN_WANTED.clone()), ("high-3.ts", 401, LOGIN_WANTED.clone()), ("high-3.ts", 410, "the server refuses the URL")] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {
+            std.sys.Fs.make_dir_all(DIR)?
+            let url = "https://site.example/v/one.m3u8"
+            transport.scripted.Script.page(transport.scripted.Page { url: "https://site.example/v/$name", status, uses: 1 })
+            test_serve_show(0)
+            let list = "#EXTM3U\n"
+            for i in 0..20 { list.push("#EXTINF:1,\nhigh-$i.ts\n") }
+            test_serve("one.m3u8", "$list#EXT-X-ENDLIST\n", 0)
+            let s = store.Store.open(DB)?
+            defer store.Store.close(move s)
+            let q = Queue.load(mut s)?
+            let id = q.add(mut s, 0, Addition { url: url.clone(), dir: DIR, film: .Some(film.Plan {}) })?
+            for _ in 0..400 { if test_status(q, id) == .Some(.NeedsRefresh) { break }; test_step(mut q, mut s, 10)? }
+            std.test.assert_eq("$name $status", test_item(q, id)?.error, error)
+            q.use_logins(mut s, 0, [login("https://site.example", "me", "pw")])
+            for _ in 0..800 { if test_status(q, id) == .Some(.Complete) { break }; test_step(mut q, mut s, 10)? }
+            assert test_status(q, id) == .Some(.Complete)
+            let seen = shown_to(url)
+            assert seen[seen.len() - 1] == basic(login("", "me", "pw"))
+            q.shutdown(mut s)?
+        }
+    }
+}
+
 test "a limit holds for a film, and a new question replaces the old one" {
     let hosts = test_no_hosts()
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), Rest } {

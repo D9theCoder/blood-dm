@@ -283,6 +283,77 @@ test "a copy that ends early leaves nothing here and everything in the browser" 
     }
 }
 
+/// What a `WatchedDisk` saw.
+priv struct DiskLog {
+    opened: Vec<u64> = []
+    closed: Vec<u64> = []
+    /// So many renames fail from now on.
+    refuses: u64 = 0
+}
+
+/// The disk of the test around it, with a list of what was opened and closed.
+priv layer WatchedDisk(log: view std.sync.Mutex<DiskLog>): disk.Disk needs { disk.Disk } {
+    fn open(path: str) -> u64 fails { disk.Error } {
+        let file = disk.Disk.open(path)?
+        log.with({ mut l => l.opened.push(file) })
+        file
+    }
+    fn reserve(file: u64, size: u64) -> () fails { disk.Error } { disk.Disk.reserve(file, size)? }
+    fn write(file: u64, at: u64, data: [u8]) -> () fails { disk.Error } { disk.Disk.write(file, at, data)? }
+    fn read(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { disk.Error } { disk.Disk.read(file, at, len, mut into)? }
+    fn flush(file: u64) -> () fails { disk.Error } { disk.Disk.flush(file)? }
+    fn close(file: u64) -> () {
+        log.with({ mut l => l.closed.push(file) })
+        disk.Disk.close(file)
+    }
+    fn commit(path: str, dir: str, name: str) -> str fails { disk.Error } {
+        let refused = log.with() { mut l =>
+            let no = l.refuses > 0
+            l.refuses = l.refuses.saturating_sub(1)
+            no
+        }
+        if refused { fail .Denied { path: dir.clone() } }
+        disk.Disk.commit(path, dir, name)?
+    }
+    fn remove(path: str) -> () fails { disk.Error } { disk.Disk.remove(path)? }
+    fn recycle(path: str) -> bool { disk.Disk.recycle(path) }
+    fn free_space(dir: str) -> Option<u64> { disk.Disk.free_space(dir) }
+}
+
+test "a copy is closed exactly once, whether the list takes it or not" {
+    let hosts: Vec<str> = []
+    for how in ["taken", "refused", "dropped"] {
+        let log = std.sync.Mutex.new(DiskLog {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest, disk.Disk.Portable } {
+            provide { WatchedDisk(log) } {
+                for dir in ["/dl", "/data", "/web"] { std.sys.Fs.make_dir_all(dir)? }
+                let size = 2 * MOVE_CHUNK
+                std.sys.write_text("/web/a.zip", "0123456789abcdef".repeat(size / 16))?
+                let mail = std.sync.Mutex.new(Mailbox.new())
+                let bells = Bells.new()
+                defer close_bells(move bells)
+                defer close_mail(move mail)
+                let s = store.Store.open("/data/blood-dm.db")?
+                defer store.Store.close(move s)
+                let w = worker_open(mail, mut s, test_places())?
+                w.apart = true
+                no_question(mail)
+                let a = hand_over(mail, finished("/web/a.zip", size))
+                turns(mut w, mut s, mail, bells, 2)
+                assert copying(w) && log.with({ mut l => l.opened.len() == 1 && l.closed.is_empty() })
+                if how == "refused" { log.with({ mut l => l.refuses = 1 }) }
+                if how == "dropped" { assert grant(mut w, mut s, mail, .DropHandoff { no: a })? is .Done { .. } }
+                turns(mut w, mut s, mail, bells, 12)
+                assert !on_the_way(w) && names_in("/dl").len() == (if how == "taken" { 1 } else { 0 })
+                if how == "refused" { assert way_of(mail, a) == .Some(.Refused) && text_of("/web/a.zip").len() == size }
+                worker_end(mut w, mut s, mail, bells)?
+                assert log.with({ mut l => l.closed == l.opened })
+            }
+        }
+    }
+}
+
 test "a file that the browser does not let go of is taken out of the list again, so nobody has two" {
     let hosts: Vec<str> = []
     provide { std.sys.MemFs, std.sys.Clock.Fixed, disk.Disk.Portable, transport.scripted.Net, transport.Resolver.Fixed(hosts), FakePower, Rest } {

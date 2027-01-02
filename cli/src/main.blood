@@ -10,7 +10,7 @@ priv fn print_progress(p: Progress) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process } {
-    if std.os.args().contains("--version") {
+    if wants_version(std.os.args()) {
         return if (try std.sys.Stdio.write_out("blood-dm ${engine.VERSION}\n")).is_ok() { 0 } else { 1 }
     }
     let order = try { Order.parse(std.os.args())? } catch {
