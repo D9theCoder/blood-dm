@@ -9,7 +9,12 @@ priv fn test_drop<T>(move m: std.sync.Mutex<T>) { let _ = std.sync.Mutex.into_in
 test "a typed hash is trimmed and put in lower case" {
     assert parse_sha256(TEST_HEX) == .Some(TEST_HEX)
     assert parse_sha256("  BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD \n") == .Some(TEST_HEX)
-    for bad in ["", "   ", "abc", "${TEST_HEX}0", "g${TEST_HEX[1..]}", "ä${TEST_HEX[2..]}", "${TEST_HEX[..32]} ${TEST_HEX[33..]}"] {
+    assert parse_sha256("sha256:$TEST_HEX") == .Some(TEST_HEX)
+    assert parse_sha256("SHA-256: $TEST_HEX") == .Some(TEST_HEX)
+    assert parse_sha256("sha256=$TEST_HEX") == .Some(TEST_HEX)
+    assert parse_sha256("$TEST_HEX  ubuntu-24.04.iso") == .Some(TEST_HEX)
+    assert parse_sha256("$TEST_HEX *release.tar.gz") == .Some(TEST_HEX)
+    for bad in ["", "   ", "abc", "${TEST_HEX}0", "g${TEST_HEX[1..]}", "ä${TEST_HEX[2..]}", "${TEST_HEX[..32]} ${TEST_HEX[33..]}", "$TEST_HEX\nother"] {
         assert parse_sha256(bad) is .None
     }
 }

@@ -100,6 +100,17 @@ test "the button asks for the archive with its address and the setting for marks
     }
 }
 
+test "auto_extract automatically queues newly completed archives when enabled" {
+    let m = Model {}
+    let _ = send(mut m, .Flip(AUTO_EXTRACT_ROW))
+    // Initial snapshot sets greeted and does not auto-extract old completed archives.
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "old.zip", .Complete), item(2, "fresh.zip", .Active), item(3, "doc.pdf", .Active)] }))
+    assert m.asks.is_empty()
+    // Completing fresh.zip and doc.pdf only queues fresh.zip for extraction.
+    let _ = send(mut m, .Arrived(queue.Snapshot { items: [item(1, "old.zip", .Complete), item(2, "fresh.zip", .Complete), item(3, "doc.pdf", .Complete)] }))
+    assert m.asks.len() == 1 && m.asks[0] is .ExtractZip { what } && what.path == std.path.join(m.snapshot.items[1].dir, "fresh.zip")
+}
+
 test "the same archive is not extracted twice at once" {
     let m = Mailbox.new()
     assert m.unzip(from("/dl/a.zip")) && !m.unzip(from("/dl/a.zip")) && m.unzip(from("/dl/b.zip"))

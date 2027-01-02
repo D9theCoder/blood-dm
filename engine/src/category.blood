@@ -167,3 +167,131 @@ pub fn resolve_category_dir(base_dir: str, filename: str, auto_sort: bool) -> st
     if std.text.eq_ignore_ascii_case(base_dir[from..end], folder) { return base_dir.clone() }
     std.path.join(base_dir, folder)
 }
+
+/// One destination folder rule: `domain = Folder` or `type:video = Folder`.
+@derive(Eq, Show)
+pub struct FolderRule {
+    pub pattern: str
+    pub folder: str
+}
+
+/// Parses `pattern = folder` rules separated by newlines or `;` (ignoring empty items and `#` comments). Invalid rules are skipped.
+pub fn parse_folder_rules(text: str) -> Vec<FolderRule> {
+    let out: Vec<FolderRule> = []
+    for raw_line in text.lines() {
+        let stripped = raw_line.trim()
+        if stripped.is_empty() || stripped.starts_with("#") { continue }
+        for raw in stripped.split(";") {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let .Some(eq) = (try line.find("=")).ok() else { continue }
+            let pattern = std.text.ascii_lower_str(line[..eq].trim())
+            let folder = line[eq + 1..].trim()
+            if valid_rule_pattern(pattern) && valid_rule_folder(folder) {
+                out.push(FolderRule { pattern, folder })
+            }
+        }
+    }
+    out
+}
+
+/// Validates folder rules text; returns empty string when valid or a user-facing error message.
+pub fn folder_rules_problem(text: str) -> str {
+    for raw_line in text.lines() {
+        let stripped = raw_line.trim()
+        if stripped.is_empty() || stripped.starts_with("#") { continue }
+        for raw in stripped.split(";") {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let .Some(eq) = (try line.find("=")).ok() else { return "Use: domain = Folder or type:video = Folder (separate multiple with ;)." }
+            let pattern = std.text.ascii_lower_str(line[..eq].trim())
+            let folder = line[eq + 1..].trim()
+            if !valid_rule_pattern(pattern) { return "Unknown rule pattern: ${line[..eq].trim()}" }
+            if !valid_rule_folder(folder) { return "Unsafe or empty folder in rule: $folder" }
+        }
+    }
+    ""
+}
+
+priv fn valid_rule_pattern(p: str) -> bool {
+    if p.is_empty() || p.len() > 255 { return false }
+    if p.starts_with("type:") {
+        let kind = p[5..].clone()
+        return kind == "video" || kind == "music" || kind == "archive" || kind == "program" || kind == "document" || kind == "other"
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    !p.starts_with(".") && !p.ends_with(".") && !p.contains("..")
+}
+
+priv fn valid_rule_folder(folder: str) -> bool {
+    if folder.is_empty() || folder.len() > 512 { return false }
+    for i in 0..folder.len() {
+        let b = folder.byte(i)
+        if b < 0x20 || b == 0x7F { return false }
+    }
+    if folder.contains("..") { return false }
+    // Allow single/nested safe relative subfolders or absolute drive/root paths.
+    let abs_unix = folder.starts_with("/")
+    let abs_win = folder.len() >= 3 && ((folder.byte(0) >= 'A' && folder.byte(0) <= 'Z') || (folder.byte(0) >= 'a' && folder.byte(0) <= 'z')) && folder[1..].starts_with(":\\")
+    if !abs_unix && !abs_win && folder.contains(":") { return false }
+    let tail = if abs_win { folder[3..].clone() } else if abs_unix { folder[1..].clone() } else { folder.clone() }
+    for part in tail.replace("\\", "/").split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." || is_reserved_filename(part) { return false }
+    }
+    true
+}
+
+priv fn rule_matches_host(pattern: str, url: str) -> bool {
+    let .Some(origin) = parse_origin(url) else { return false }
+    let host = std.text.ascii_lower_str(origin.host)
+    host == pattern || host.ends_with(".$pattern")
+}
+
+priv fn rule_matches_category(kind: str, c: Category) -> bool {
+    match c {
+        .Video => kind == "video"
+        .Music => kind == "music"
+        .Archive => kind == "archive"
+        .Program => kind == "program"
+        .Document => kind == "document"
+        .Other => kind == "other"
+    }
+}
+
+priv fn join_rule_folder(base_dir: str, folder: str) -> str {
+    let abs_unix = folder.starts_with("/")
+    let abs_win = folder.len() >= 3 && ((folder.byte(0) >= 'A' && folder.byte(0) <= 'Z') || (folder.byte(0) >= 'a' && folder.byte(0) <= 'z')) && folder[1..].starts_with(":\\")
+    if abs_unix || abs_win { folder.clone() } else { std.path.join(base_dir, folder) }
+}
+
+/// Inputs for matching a download against custom destination folder rules.
+pub struct FolderTarget {
+    pub base_dir: str
+    pub url: str
+    pub page_url: str = ""
+    pub filename: str = ""
+}
+
+/// Resolves the first matching per-site or `type:<category>` rule to a destination directory.
+/// Site rules take precedence over category rules so a domain rule always wins.
+pub fn resolve_folder_rule(rules: Vec<FolderRule>, target: FolderTarget) -> Option<str> {
+    for r in rules {
+        if r.pattern.starts_with("type:") { continue }
+        if rule_matches_host(r.pattern, target.url) || (!target.page_url.is_empty() && rule_matches_host(r.pattern, target.page_url)) {
+            return .Some(join_rule_folder(target.base_dir, r.folder))
+        }
+    }
+    let cat = Category.of(target.filename)
+    for r in rules {
+        if !r.pattern.starts_with("type:") { continue }
+        if rule_matches_category(r.pattern[5..].clone(), cat) {
+            return .Some(join_rule_folder(target.base_dir, r.folder))
+        }
+    }
+    .None
+}

@@ -143,7 +143,7 @@ priv fn takes_value(mut m: Model, row: u64, value: str) -> bool {
         SORTS.any({ s => s.key() == text })
     } else {
         // Only these can have more than one line.
-        row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || row == SKIP_EXTS_ROW || row == SITE_RULES_ROW || is_plain_line(text)
+        row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || row == SKIP_EXTS_ROW || row == SITE_RULES_ROW || row == FOLDER_RULES_ROW || is_plain_line(text)
     }
     m.drafts[row] = text
     if right && setting_problem(m, row).is_empty() { return true }
@@ -179,4 +179,58 @@ priv fn import_from(mut m: Model, dir: str, mut orders: Vec<queue.Order>) -> str
     if (try std.sys.Fs.stat(target)).ok() is .Some(stat) && stat.len > LONGEST_BACKUP { return "This file has no settings of blood-dm." }
     let text: Option<str> = try std.sys.Fs.read_text(target)
     import_settings(mut m, text ?? return "Could not read $target", mut orders)
+}
+
+const EXPORT_CSV_FILE: str = "blood-dm-downloads.csv"
+const EXPORT_TXT_FILE: str = "blood-dm-urls.txt"
+
+priv fn csv_cell(text: str) -> str {
+    let clean = text.replace("\r", " ").replace("\n", " ")
+    if clean.contains(",") || clean.contains("\"") {
+        "\"${clean.replace("\"", "\"\"")}\""
+    } else {
+        clean
+    }
+}
+
+priv fn status_word(s: store.Status) -> str {
+    match s {
+        .Queued => "queued"
+        .Active => "active"
+        .Paused => "paused"
+        .Complete => "complete"
+        .Failed => "failed"
+        .NeedsRefresh => "needs_refresh"
+    }
+}
+
+/// Exports the download list as RFC-4180 CSV.
+pub fn export_downloads_csv(items: Vec<queue.Item>) -> str {
+    let lines: Vec<str> = ["id,name,url,status,done_bytes,size_bytes,folder"]
+    for it in items {
+        let size = if it.size is .Some(n) { "$n" } else { "" }
+        lines.push("${it.id},${csv_cell(it.name)},${csv_cell(it.url)},${status_word(it.status)},${it.done},$size,${csv_cell(it.dir)}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Exports download URLs as a plain newline-separated text list (suitable for re-importing via Batch).
+pub fn export_downloads_urls(items: Vec<queue.Item>) -> str {
+    let lines: Vec<str> = []
+    for it in items {
+        if !it.url.trim().is_empty() { lines.push(it.url.clone()) }
+    }
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+/// Writes the download list as CSV or plain URLs into `dir`.
+priv fn export_list_to(m: Model, dir: str, csv: bool) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "Choose a download folder before exporting downloads." }
+    if m.snapshot.items.is_empty() { return "There are no downloads to export." }
+    let target = std.path.join(dir, if csv { EXPORT_CSV_FILE } else { EXPORT_TXT_FILE })
+    let body = if csv { export_downloads_csv(m.snapshot.items) } else { export_downloads_urls(m.snapshot.items) }
+    match try std.sys.write_text(target, body) {
+        .Ok(_) => "Exported ${m.snapshot.items.len()} ${if m.snapshot.items.len() == 1 { "download" } else { "downloads" }} to $target"
+        .Err(e) => "Could not export downloads: ${e.kind.message()}"
+    }
 }

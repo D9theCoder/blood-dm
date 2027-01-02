@@ -57,3 +57,23 @@ test "the browser and the window get a word for each kind" {
     }
     for none in ["a.html", "a", "a.xyz", "https://h.example/get?file=a.zip"] { assert file_kind(none).is_none() }
 }
+
+test "per-site and custom category folder rules resolve safely and reject traversal" {
+    let raw = "# comments ignored\ngithub.com = Code; type:video = Movies\ntype:archive = /mnt/archives\n"
+    assert folder_rules_problem(raw).is_empty()
+    let rules = parse_folder_rules(raw)
+    assert rules.len() == 3
+    // Domain rule wins over category rule (including subdomains and page_url).
+    assert resolve_folder_rule(rules, FolderTarget { base_dir: "/dl", url: "https://objects.github.com/a.mp4", filename: "a.mp4" }) == .Some(std.path.join("/dl", "Code"))
+    assert resolve_folder_rule(rules, FolderTarget { base_dir: "/dl", url: "https://cdn.other.test/a.mp4", page_url: "https://github.com/org/repo", filename: "a.mp4" }) == .Some(std.path.join("/dl", "Code"))
+    // Category override applies when no site rule matches.
+    assert resolve_folder_rule(rules, FolderTarget { base_dir: "/dl", url: "https://video.example/clip.mp4", filename: "clip.mp4" }) == .Some(std.path.join("/dl", "Movies"))
+    // Absolute path target is kept as-is.
+    assert resolve_folder_rule(rules, FolderTarget { base_dir: "/dl", url: "https://files.example/a.zip", filename: "a.zip" }) == .Some("/mnt/archives")
+    assert resolve_folder_rule(rules, FolderTarget { base_dir: "/dl", url: "https://files.example/a.jpg", filename: "a.jpg" }).is_none()
+    // Traversal, reserved device names, and malformed lines are refused.
+    for bad in ["github.com", "github.com = ../etc", "github.com = CON", "type:bogus = Dir", "bad host = Dir"] {
+        assert !folder_rules_problem(bad).is_empty()
+        assert parse_folder_rules(bad).is_empty()
+    }
+}

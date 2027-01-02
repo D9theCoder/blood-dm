@@ -1,19 +1,29 @@
 namespace app.core
 
-/// Remembers what was completed since the last list, for one notification.
+/// Remembers what was completed since the last list for notifications, and triggers auto-extract for archives when enabled.
 priv fn note_completed(mut m: Model, new: queue.Snapshot) {
     if !m.greeted {
         m.greeted = true
         return
     }
-    if !switch_on(m, NOTIFY_ROW) { return }
+    let notify = switch_on(m, NOTIFY_ROW)
+    let auto_extract = switch_on(m, AUTO_EXTRACT_ROW)
+    if !notify && !auto_extract { return }
+    let mark = switch_on(m, MARK_ROW)
     // The queue lists the lowest numbers first, on both sides.
     let at: u64 = 0
     for item in new.items {
         if item.status != .Complete { continue }
         while at < m.snapshot.items.len() && m.snapshot.items[at].id < item.id { at += 1 }
         let known = at < m.snapshot.items.len() && m.snapshot.items[at].id == item.id
-        if !known || m.snapshot.items[at].status != .Complete { m.completed.push(title_text(item)) }
+        if !known || m.snapshot.items[at].status != .Complete {
+            if notify { m.completed.push(title_text(item)) }
+            if auto_extract && !item.dir.is_empty() && is_archive_name(item.name) {
+                m.asks.push(.ExtractZip {
+                    what: Unzip { path: std.path.join(item.dir, item.name), url: item.url.clone(), page_url: item.page_url.clone(), mark }
+                })
+            }
+        }
     }
 }
 

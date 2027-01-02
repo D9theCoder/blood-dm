@@ -88,10 +88,12 @@ priv fn general_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     switch(p, mut v, "auto-update", "Check for updates automatically",
         "Downloads and verifies new releases in the background.", switch_on(m, AUTO_UPDATE_ROW), w, .Flip(AUTO_UPDATE_ROW))
     update_row(m, p, w, mut v)
-    group(p, mut v, "backup", "Backup", "Save or restore your settings as blood-dm-settings.json in your downloads folder.", w)
+    group(p, mut v, "backup", "Backup & export", "Save or restore settings (JSON), or export your download list (CSV/TXT) to your downloads folder.", w)
     v.row("backup-actions", ui.Box { w: .Fixed { pt: w }, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
         button(p, mut v, "export-settings", "Export settings", .Plain, true, .ExportSettings)
         button(p, mut v, "import-settings", "Import settings", .Plain, true, .ImportSettings)
+        button(p, mut v, "export-csv", "Export CSV", .Plain, !m.snapshot.items.is_empty(), .ExportDownloadsCsv)
+        button(p, mut v, "export-txt", "Export URLs", .Plain, !m.snapshot.items.is_empty(), .ExportDownloadsTxt)
     }
 }
 
@@ -131,6 +133,9 @@ priv fn update_row(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
 priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     group(p, mut v, "folder", "Folder", "", w)
     setting(m, p, 0, w, mut v)
+    group(p, mut v, "archives", "Archives", "", w)
+    switch(p, mut v, "auto-extract", "Extract archives automatically when they finish",
+        "Unpacks completed .zip, .7z, .rar, and .tar archives into a sibling folder with traversal protection.", switch_on(m, AUTO_EXTRACT_ROW), w, .Flip(AUTO_EXTRACT_ROW))
     group(p, mut v, "sorting", "Sorting", "", w)
     switch(p, mut v, "auto-sort", "Sort new downloads into folders by file type",
         "Files in a folder that you choose for one download stay there.", switch_on(m, AUTO_SORT_ROW), w, .Flip(AUTO_SORT_ROW))
@@ -148,6 +153,8 @@ priv fn files_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
             }
         }
     }
+    group(p, mut v, "folder-rules", "Custom folder rules", "Separate with ; — e.g. github.com = Code; type:video = Movies. Overrides auto-sort.", w)
+    setting(m, p, FOLDER_RULES_ROW, w, mut v)
 }
 
 priv fn last_folder(dir: str) -> str {

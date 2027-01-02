@@ -129,6 +129,8 @@ pub struct Queue {
     priv max_running: u64 = DEFAULT_CONCURRENT
     /// New downloads go into the subfolder of their kind.
     priv auto_sort: bool = false
+    /// Custom per-site and `type:<category>` destination folder rules.
+    priv folder_rules: Vec<engine.FolderRule> = []
     priv workers: engine.ConcurrencyOptions = engine.ConcurrencyOptions {}
     priv headers: Vec<engine.Header> = []
     /// Of sites and of the proxy. They are never in the store.
@@ -157,7 +159,7 @@ pub struct Queue {
 pub fn Queue.load(mut s: store.Store) -> Queue needs { Services } fails { bsqlite.Error } {
     let _ = s.begin_session()?
     let q = Queue {}
-    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "battery", "proxy", "ffmpeg", "ytdlp", "auto_sort_folders", "max_concurrent", "speed_limiter_on"] {
+    for key in ["workers.min", "workers.start", "workers.max", "headers", "limit", "mark", "battery", "proxy", "ffmpeg", "ytdlp", "auto_sort_folders", "auto_extract", "folder_rules", "max_concurrent", "speed_limiter_on"] {
         if s.get_setting(key)? is .Some(value) { let _ = use_setting(mut q, key, value) }
     }
     // An older version had no switch, and its limit always counted.
@@ -231,8 +233,14 @@ pub fn Queue.adopt_file(mut q: Queue, mut s: store.Store, a: Addition, path: str
     list_file(mut q, mut s, a, q.folder_for(a), path)?
 }
 
-/// Where the file of a new download goes, with the subfolder for its kind.
+/// Where the file of a new download goes, applying custom per-site/category folder rules first, then auto-sort.
 pub fn Queue.folder_for(q: Queue, a: Addition) -> str needs { std.sys.Fs } {
+    if !a.own_folder && !q.folder_rules.is_empty() {
+        let target = engine.FolderTarget { base_dir: a.dir.clone(), url: a.url.clone(), page_url: a.page_url.clone(), filename: telling_name(q, a) }
+        if engine.resolve_folder_rule(q.folder_rules, target) is .Some(dir) {
+            if there(a.dir) && (try std.sys.Fs.make_dir_all(dir)).is_ok() { return dir }
+        }
+    }
     if q.auto_sort && !a.own_folder { sorted_dir(q, a) } else { a.dir.clone() }
 }
 
@@ -1553,11 +1561,15 @@ priv fn use_setting(mut q: Queue, key: str, value: str) -> bool {
             }
             q.headers = headers
         }
-        "speed_limiter_on" | "auto_sort_folders" | "notify_on_complete" | "confirm_browser" => {
+        "speed_limiter_on" | "auto_sort_folders" | "auto_extract" | "notify_on_complete" | "confirm_browser" => {
             let on = value.trim() == "on"
             if !on && value.trim() != "off" { return false }
             if key == "speed_limiter_on" { q.limiter = on }
             if key == "auto_sort_folders" { q.auto_sort = on }
+        }
+        "folder_rules" => {
+            if !engine.folder_rules_problem(value).is_empty() { return false }
+            q.folder_rules = engine.parse_folder_rules(value)
         }
         "max_concurrent" => {
             let n = (try std.num.parse_u64(value.trim())).ok() ?? 0

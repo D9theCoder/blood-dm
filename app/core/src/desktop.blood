@@ -58,10 +58,12 @@ priv struct Desktop {
     wants_update: Option<str> = .None
     /// The program ends for this one.
     update: Option<Update> = .None
-    wants_extract: Option<Unzip> = .None
+    wants_extract: Vec<Unzip> = []
     login_orders: Vec<LoginOrder> = []
     wants_export: bool = false
     wants_import: bool = false
+    wants_export_csv: bool = false
+    wants_export_txt: bool = false
     wants_reveal: bool = false
     /// Last clipboard text seen by the optional Smart Clipboard Monitor.
     clip_seeded: bool = false
@@ -185,7 +187,7 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
             true
         }
         .ExtractZip { what } => {
-            d.wants_extract = .Some(what.clone())
+            d.wants_extract.push(what.clone())
             true
         }
         .Login { order } => {
@@ -198,6 +200,14 @@ priv fn answer(mut d: Desktop, ask: Ask) needs { system.Shell } {
         }
         .ImportSettings => {
             d.wants_import = true
+            true
+        }
+        .ExportDownloadsCsv => {
+            d.wants_export_csv = true
+            true
+        }
+        .ExportDownloadsTxt => {
+            d.wants_export_txt = true
             true
         }
         .RaisePrompt => {
@@ -571,8 +581,9 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
             take_update(mut desktop, path)
             r.invalidate(.Main)
         }
-        if std.mem.replace(mut desktop.wants_extract, .None) is .Some(what) {
-            start_unzip(mut desktop, mail, bells, what)
+        let extracts = std.mem.replace(mut desktop.wants_extract, [])
+        if !extracts.is_empty() {
+            for what in extracts { start_unzip(mut desktop, mail, bells, what) }
             r.invalidate(.Main)
         }
         if std.mem.replace(mut desktop.wants_export, false) {
@@ -582,6 +593,14 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         if std.mem.replace(mut desktop.wants_import, false) {
             let told = import_from(mut desktop.model, backup_dir(desktop.model), mut desktop.orders)
             tell_user(mut desktop.model, told)
+            r.invalidate(.Main)
+        }
+        if std.mem.replace(mut desktop.wants_export_csv, false) {
+            tell_user(mut desktop.model, export_list_to(desktop.model, backup_dir(desktop.model), true))
+            r.invalidate(.Main)
+        }
+        if std.mem.replace(mut desktop.wants_export_txt, false) {
+            tell_user(mut desktop.model, export_list_to(desktop.model, backup_dir(desktop.model), false))
             r.invalidate(.Main)
         }
         send_orders(mut desktop, mail, bells)

@@ -241,6 +241,7 @@ priv fn setting_words(row: u64) -> (str, str) {
         CONCURRENT_ROW => ("Downloads at the same time", "3")
         HIDDEN_ROW => ("No button on", "example.com, example.org")
         SKIP_EXTS_ROW => ("Skip file types", "pdf, ics, csv")
+        FOLDER_RULES_ROW => ("Folder rules", "github.com = Code")
         SCHED_START_ROW => ("Start time (HH:MM)", "01:00")
         SCHED_END_ROW => ("Stop time (HH:MM)", "07:00")
         _ => ("Limit for all downloads, in KB/s", "No limit")

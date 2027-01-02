@@ -79,6 +79,10 @@ pub enum Ask {
     ExportSettings
     /// Reads settings backup JSON from the download folder.
     ImportSettings
+    /// Writes the download list as CSV to the download folder.
+    ExportDownloadsCsv
+    /// Writes the download URLs as a plain text file to the download folder.
+    ExportDownloadsTxt
     /// Brings the prompt in front again.
     RaisePrompt
     /// Brings the main window back from tray or behind other windows.
@@ -141,7 +145,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 32
+pub const SETTINGS: u64 = 34
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -180,8 +184,12 @@ pub const SORT_ROW: u64 = 29
 pub const SKIP_EXTS_ROW: u64 = 30
 /// JSON per-site rules synced with the browser extension (exported/imported with settings).
 pub const SITE_RULES_ROW: u64 = 31
+/// Whether completed archives are extracted automatically into a sibling folder (off by default).
+pub const AUTO_EXTRACT_ROW: u64 = 32
+/// Per-site and custom category destination folder rules (`domain = Folder` or `type:video = Folder`).
+pub const FOLDER_RULES_ROW: u64 = 33
 /// These rows came after the theme, so their texts are behind its two.
-pub const LATE_ROWS: [u64; 12] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW, CLIPBOARD_ROW, SCHEDULE_ROW, SCHED_START_ROW, SCHED_END_ROW, AFTER_DONE_ROW, SCHED_DAYS_ROW, SORT_ROW]
+pub const LATE_ROWS: [u64; 14] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW, CLIPBOARD_ROW, SCHEDULE_ROW, SCHED_START_ROW, SCHED_END_ROW, AFTER_DONE_ROW, SCHED_DAYS_ROW, SORT_ROW, AUTO_EXTRACT_ROW, FOLDER_RULES_ROW]
 /// Links that may wait for the add dialog.
 const MOST_OFFERED: u64 = 64
 
@@ -218,6 +226,8 @@ pub fn setting_key(row: u64) -> str {
         29 => "list.sort"
         30 => "browser.skip_extensions"
         31 => "browser.site_rules"
+        32 => "auto_extract"
+        33 => "folder_rules"
         _ => ""
     }
 }
@@ -228,7 +238,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on", "off", "off", "01:00", "07:00", "none", "mon,tue,wed,thu,fri,sat,sun", "oldest", "", ""]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on", "off", "off", "01:00", "07:00", "none", "mon,tue,wed,thu,fri,sat,sun", "oldest", "", "", "off", ""]
 }
 
 pub struct Model {
@@ -461,6 +471,8 @@ pub enum Msg {
     CancelQuit
     ExportSettings
     ImportSettings
+    ExportDownloadsCsv
+    ExportDownloadsTxt
     CloseDialog
     /// Escape, Cancel or the cross of the prompt.
     ClosePrompt
@@ -615,8 +627,24 @@ pub fn can_add_anyway(m: Model) -> bool {
 
 /// What is wrong with a checksum. Empty when it is one, or when there is none.
 pub fn sum_problem(text: str) -> str {
-    if text.trim().is_empty() || system.parse_sha256(text).is_some() { return "" }
+    let clean = text.trim()
+    if clean.is_empty() || system.parse_sha256(clean).is_some() { return "" }
+    if is_all_hex(clean) {
+        if clean.len() == 32 { return "That looks like an MD5 hash. blood-dm verifies SHA-256 (64 hex characters)." }
+        if clean.len() == 40 { return "That looks like a SHA-1 hash. blood-dm verifies SHA-256 (64 hex characters)." }
+        if clean.len() == 128 { return "That looks like a SHA-512 hash. blood-dm verifies SHA-256 (64 hex characters)." }
+    }
     "This is not a SHA-256 checksum. It has 64 digits and letters."
+}
+
+priv fn is_all_hex(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return false }
+    }
+    true
 }
 
 /// What is wrong with a link that the user typed. Empty while there is nothing to say.
@@ -674,7 +702,7 @@ pub const PROXY_ROW: u64 = 4
 pub const HEADERS_ROW: u64 = 5
 
 priv fn is_switch(row: u64) -> bool {
-    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW || row == AUTO_UPDATE_ROW || row == CLIPBOARD_ROW || row == SCHEDULE_ROW
+    (row >= MARK_ROW && row <= TRAY_ROW) || row == TAKE_OVER_ROW || row == BUTTON_ROW || row == AUTO_SORT_ROW || row == AUTO_EXTRACT_ROW || row == NOTIFY_ROW || row == LIMITER_ROW || row == CONFIRM_ROW || row == AUTO_UPDATE_ROW || row == CLIPBOARD_ROW || row == SCHEDULE_ROW
 }
 
 /// Whether a switch is on, as the queue reads the stored text.
@@ -694,6 +722,7 @@ pub fn setting_problem(m: Model, row: u64) -> str {
         return if parse_limit(text).is_some() { "" } else { "Use a whole number, or leave it empty for no limit." }
     }
     if row == HEADERS_ROW { return headers_problem(text) }
+    if row == FOLDER_RULES_ROW { return engine.folder_rules_problem(text) }
     if row == PROXY_ROW {
         return if text.is_empty() || queue.is_proxy(text) { "" } else { "Use an address such as http://host:8080 or socks5://host:1080, without a name and a password." }
     }
@@ -1345,6 +1374,8 @@ priv fn apply(mut m: Model, move msg: Msg, mut orders: Vec<queue.Order>) {
         }
         .ExportSettings => m.asks.push(.ExportSettings)
         .ImportSettings => m.asks.push(.ImportSettings)
+        .ExportDownloadsCsv => m.asks.push(.ExportDownloadsCsv)
+        .ExportDownloadsTxt => m.asks.push(.ExportDownloadsTxt)
         .CloseDialog => m.dialog = .None
         .ClosePrompt => if m.prompt is .Intercept { .. } { decide(mut m, .Cancel) } else { m.prompt = .None }
         .PromptActive(active) => m.prompt_active = active
