@@ -1074,9 +1074,42 @@
   // Shadow roots and moves of the layout tell nobody. Frames without a player do not need this.
   const looking = setInterval(() => (target || window === window.top) && scanSoon(), LOOK_EVERY);
 
+  function linkUnder(node) {
+    for (let at = node; at; at = at.parentNode) {
+      if (at.localName === "a") {
+        const href = at.getAttribute?.("href");
+        if (href && !href.startsWith("#")) {
+          const url = whole(href);
+          if (isWeb(url)) return url;
+        }
+      }
+    }
+    return "";
+  }
+
+  function modifierDown(event) {
+    if (!event.isTrusted || !event.altKey || event.metaKey || event.shiftKey) return;
+    if (pill?.has(event.target)) return;
+    if (!event.ctrlKey) {
+      void ask({ type: "modifier-click", mode: "bypass", url: linkUnder(event.target) });
+    }
+  }
+
+  function modifierClick(event) {
+    if (!event.isTrusted || !event.ctrlKey || !event.altKey || event.metaKey || event.shiftKey) return;
+    if (pill?.has(event.target)) return;
+    const url = linkUnder(event.target);
+    if (!url) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    void ask({ type: "modifier-click", mode: "force", url });
+  }
+
   for (const type of ["play", "pause", "loadedmetadata", "emptied"]) document.addEventListener(type, scanSoon, { capture: true, signal });
   document.addEventListener("visibilitychange", scanSoon, { signal });
   document.addEventListener("pointermove", pointerMoved, { capture: true, passive: true, signal });
+  document.addEventListener("pointerdown", modifierDown, { capture: true, passive: true, signal });
+  document.addEventListener("click", modifierClick, { capture: true, signal });
   document.addEventListener(LIST_FOUND, listFound, { signal });
   document.addEventListener("fullscreenchange", placeSoon, { signal });
   window.addEventListener("scroll", placeSoon, { capture: true, passive: true, signal });

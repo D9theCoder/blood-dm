@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { App } from "../src/app.js";
 import { Finished } from "../src/finished.js";
+import { Menus } from "../src/menus.js";
+import { Modifiers } from "../src/modifiers.js";
 import { Refresh } from "../src/refresh.js";
 import { Requests } from "../src/requests.js";
 import { Sniffer } from "../src/sniffer.js";
@@ -159,7 +161,22 @@ export function fakeBrowser() {
         browser.placed.push([target, files, world]);
       },
     },
-    action: { setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text) },
+    action: {
+      setBadgeText: async ({ tabId, text }) => void browser.badges.set(tabId, text),
+      openPopup: async () => {
+        browser.popupsOpened++;
+      },
+    },
+    popupsOpened: 0,
+    menuItems: [],
+    contextMenus: {
+      async removeAll() {
+        browser.menuItems = [];
+      },
+      create(item) {
+        browser.menuItems.push(item);
+      },
+    },
     own: `chrome-extension://${OWN_ID}/`,
     manifestVersion: "0.9.0",
     reloads: 0,
@@ -217,9 +234,11 @@ export function wake(browser) {
   const refresh = new Refresh(browser, app, sniffer);
   const sync = new Sync(browser, app);
   const finished = new Finished(browser, app);
-  const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished);
-  const requests = new Requests(browser, app, sniffer, refresh, sync);
-  return { app, sniffer, refresh, sync, finished, takeover, requests };
+  const modifiers = new Modifiers();
+  const menus = new Menus(browser, app, sniffer, refresh);
+  const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished, modifiers);
+  const requests = new Requests(browser, app, sniffer, refresh, sync, modifiers, menus);
+  return { app, sniffer, refresh, sync, finished, modifiers, menus, takeover, requests };
 }
 
 export const settle = () => new Promise((resolve) => setTimeout(resolve, 20));

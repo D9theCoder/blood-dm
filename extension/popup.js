@@ -1,4 +1,5 @@
 import { browser } from "./src/browser.js";
+import { OPEN_MANY_KEY } from "./src/menus.js";
 import { PAGE, showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
 import { effectiveFloatingButton, hostOf, isHidden, letsAppHave, readSettings, removeSiteRule, resetSite, ruleFor, saveSettings, setSiteRule, showAt } from "./src/settings.js";
@@ -32,6 +33,13 @@ async function showFound() {
   showCheck(find("check"), !entries?.length && isWeb(tab?.url ?? ""), () => {
     showEntries(document, parts, [{ kind: PAGE, name: tab.title || tab.url }], actions, true);
   });
+  if (tab) {
+    const stored = await browser.storage.session?.get(OPEN_MANY_KEY).catch(() => ({}));
+    if (stored?.[OPEN_MANY_KEY] === tab.id) {
+      await browser.storage.session?.remove(OPEN_MANY_KEY).catch(() => {});
+      if (!parts.several.hidden) parts.several.click();
+    }
+  }
 }
 
 /** A field that somebody types in keeps its text. */

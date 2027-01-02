@@ -19,6 +19,8 @@ export const browser = {
   cookies: api.cookies,
   webRequest: api.webRequest,
   scripting: api.scripting,
+  contextMenus: api.contextMenus,
+  commands: api.commands,
   userAgent: navigator.userAgent,
   fetch: (...request) => fetch(...request),
   now: () => Date.now(),

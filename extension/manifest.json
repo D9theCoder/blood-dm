@@ -5,7 +5,7 @@
   "description": "Send files, videos and downloads from your browser to blood-dm.",
   "minimum_chrome_version": "120",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvo/jJAwCaCeQ7MAET9DUJM2uGkha+YijDLYknY97N3Hizz51+zMZte/nD0evULo6XxSKcXQ7K96SdkDdto1v7AnCIpNjFrqsr7hV+p1CtUBbcW/dTe/feDhIkLdPLNj/3mqMolo8yR25rKX0rEQGtlDsrm73owKc4rkX3juO6C3V6YwQs7Tx8JPE0/ouKhK0erznX0O54KYDUqAkcWLkx69+S2c+HlUoPJx0KibmU2Y8PmQAsNvseAIld69HV3RRtpFbSaBUgutLHqHA0vPIs5oqf+Nj1p2MbC6XWXJStl4ClOEf/tuByp2L3XxIY9SIoLOnrhV49mZS07zauJjGQQIDAQAB",
-  "permissions": ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"],
+  "permissions": ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting", "contextMenus"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'" },
   "background": { "service_worker": "background.js", "type": "module" },
@@ -13,6 +13,10 @@
     { "matches": ["<all_urls>"], "js": ["src/overlay.js"], "all_frames": true, "run_at": "document_idle" },
     { "matches": ["<all_urls>"], "js": ["src/watcher.js", "src/keeper.js"], "all_frames": true, "run_at": "document_start", "world": "MAIN" }
   ],
+  "commands": {
+    "toggle-takeover": { "description": "Toggle blood-dm browser download interception" },
+    "download-page-links": { "description": "Open blood-dm multi-file picker for this page" }
+  },
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
   "action": {
     "default_title": "blood-dm",

@@ -4,7 +4,7 @@
   "version": "1.1.2",
   "description": "Send files, videos and downloads from your browser to blood-dm.",
   "browser_specific_settings": { "gecko": { "id": "blood-dm@blood-dm.local", "strict_min_version": "121.0" } },
-  "permissions": ["webRequest", "webRequestBlocking", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"],
+  "permissions": ["webRequest", "webRequestBlocking", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting", "contextMenus"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'" },
   "background": { "scripts": ["background.js"], "type": "module" },
@@ -12,6 +12,10 @@
     { "matches": ["<all_urls>"], "js": ["src/overlay.js"], "all_frames": true, "run_at": "document_idle" },
     { "matches": ["<all_urls>"], "js": ["src/watcher.js", "src/keeper.js"], "all_frames": true, "run_at": "document_start", "world": "MAIN" }
   ],
+  "commands": {
+    "toggle-takeover": { "description": "Toggle blood-dm browser download interception" },
+    "download-page-links": { "description": "Open blood-dm multi-file picker for this page" }
+  },
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
   "action": {
     "default_title": "blood-dm",

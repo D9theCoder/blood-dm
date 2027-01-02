@@ -40,6 +40,7 @@ export class Takeover {
   #refresh;
   #sync;
   #finished;
+  #modifiers;
   #settings;
   /** By the id of the browser's download: the number of the handoff, or null before the app gave one. */
   #pending = new Map();
@@ -48,13 +49,14 @@ export class Takeover {
   /** Addresses that the browser keeps, although it will report them once more as a download: until when, and the job. */
   #left = new Map();
 
-  constructor(browser, app, sniffer, refresh, sync, finished) {
+  constructor(browser, app, sniffer, refresh, sync, finished, modifiers = null) {
     this.#browser = browser;
     this.#app = app;
     this.#sniffer = sniffer;
     this.#refresh = refresh;
     this.#sync = sync;
     this.#finished = finished;
+    this.#modifiers = modifiers;
     // The decision must not wait, so the settings are always here.
     this.#settings = readSettings(browser);
     browser.storage.onChanged.addListener((_, area) => {
@@ -194,9 +196,11 @@ export class Takeover {
     const final = withoutFragment(address) === withoutFragment(url) ? "" : address;
     const { referrer } = item;
     const tabId = known?.tabId ?? -1;
+    const mod = this.#modifiers?.modeFor(tabId, [item.url, address], this.#browser.now()) ?? null;
+    if (mod === "bypass") return null;
     const [settings, tab] = await Promise.all([this.#settings, tabId >= 0 ? this.#browser.tabs.get(tabId).catch(() => null) : null]);
     const page = [tab?.url, referrer].find((one) => one && isWeb(one)) ?? "";
-    if (!letsAppHave(settings, sizeOf(item), [page, item.url, address])) return null;
+    if (mod !== "force" && !letsAppHave(settings, sizeOf(item), [page, item.url, address])) return null;
     // Without a type nobody knows whether the page of a tab is only saved, and then nobody looks at the answer again.
     const isMaybePage = !item.mime && !known?.answer?.type && !known?.answer?.isAttachment && (await this.#isShown(item, address));
     if (!isMaybePage) job.rest = { url, address, page, isNamed: Boolean(known?.answer?.name) };
@@ -230,7 +234,9 @@ export class Takeover {
     const file = await openMade(this.#browser, item.url, item.incognito);
     const site = madeOrigin(item.url);
     const page = [file?.page, item.referrer, site].find((one) => one && isWeb(one)) ?? "";
-    if (!letsAppHave(await this.#settings, file?.size ?? sizeOf(item), [page, site])) return null;
+    const mod = this.#modifiers?.modeFor(-1, [page, site], this.#browser.now()) ?? null;
+    if (mod === "bypass") return null;
+    if (mod !== "force" && !letsAppHave(await this.#settings, file?.size ?? sizeOf(item), [page, site])) return null;
     job.rest = { url: madeAddress(item.url), address: "", page, isNamed: true };
     if (!file || file.size > LARGEST_MADE || (sizeOf(item) !== null && sizeOf(item) !== file.size)) return null;
     job.page = page;

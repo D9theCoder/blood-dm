@@ -1,6 +1,8 @@
 import { App } from "./src/app.js";
 import { browser } from "./src/browser.js";
 import { FINISHED_ALARM, Finished } from "./src/finished.js";
+import { Menus } from "./src/menus.js";
+import { Modifiers } from "./src/modifiers.js";
 import { placeInOpenTabs } from "./src/place.js";
 import { ALARM, Refresh } from "./src/refresh.js";
 import { Requests } from "./src/requests.js";
@@ -14,8 +16,10 @@ const sniffer = new Sniffer(browser, app);
 const refresh = new Refresh(browser, app, sniffer);
 const sync = new Sync(browser, app);
 const finished = new Finished(browser, app);
-const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished);
-const requests = new Requests(browser, app, sniffer, refresh, sync);
+const modifiers = new Modifiers();
+const menus = new Menus(browser, app, sniffer, refresh);
+const takeover = new Takeover(browser, app, sniffer, refresh, sync, finished, modifiers);
+const requests = new Requests(browser, app, sniffer, refresh, sync, modifiers, menus);
 
 const watched = {
   urls: ["http://*/*", "https://*/*"],
@@ -60,8 +64,12 @@ browser.runtime.onMessage.addListener((message, sender, answer) => {
   return true;
 });
 
+browser.contextMenus?.onClicked.addListener((info, tab) => void menus.onClick(info, tab));
+browser.commands?.onCommand.addListener((command, tab) => void menus.onCommand(command, tab));
+browser.runtime.onInstalled?.addListener(() => void menus.register());
 // The listener only wakes this worker when the browser starts. Not every browser keeps alarms.
-browser.runtime.onStartup.addListener(() => {});
+browser.runtime.onStartup.addListener(() => void menus.register());
+void menus.register();
 void refresh.schedule();
 void placeInOpenTabs(browser);
 

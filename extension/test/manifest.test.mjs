@@ -26,13 +26,14 @@ test("the app and both manifests have one version", () => {
 });
 
 test("the manifest asks for nothing more than it needs", () => {
-  const { permissions, host_permissions, content_scripts } = read("manifest.json");
-  assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting"]);
+  const { permissions, host_permissions, content_scripts, commands } = read("manifest.json");
+  assert.deepEqual(permissions, ["webRequest", "downloads", "nativeMessaging", "storage", "alarms", "cookies", "scripting", "contextMenus"]);
   assert.deepEqual(host_permissions, ["<all_urls>"]);
   assert.deepEqual(content_scripts, [
     { matches: ["<all_urls>"], js: ["src/overlay.js"], all_frames: true, run_at: "document_idle" },
     { matches: ["<all_urls>"], js: ["src/watcher.js", "src/keeper.js"], all_frames: true, run_at: "document_start", world: "MAIN" },
   ]);
+  assert.deepEqual(Object.keys(commands).sort(), ["download-page-links", "toggle-takeover"]);
   for (const name of ["overlay", "watcher", "keeper"]) {
     assert.doesNotMatch(readFileSync(new URL(`../src/${name}.js`, import.meta.url), "utf8"), /^\s*(import|export)\b|innerHTML/m);
   }

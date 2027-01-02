@@ -70,16 +70,20 @@ export class Requests {
   #refresh;
   #sync;
   #qualities;
+  #modifiers;
+  #menus;
   /** What nobody clicked for yet. Only the newest wish waits, and one question runs. */
   #wish = null;
   #isWishing = false;
 
-  constructor(browser, app, sniffer, refresh, sync) {
+  constructor(browser, app, sniffer, refresh, sync, modifiers = null, menus = null) {
     this.#browser = browser;
     this.#app = app;
     this.#sniffer = sniffer;
     this.#refresh = refresh;
     this.#sync = sync;
+    this.#modifiers = modifiers;
+    this.#menus = menus;
     this.#qualities = new Qualities(browser, app);
     sniffer.onLeft = (tabId) => {
       this.#qualities.forget(tabId);
@@ -107,6 +111,16 @@ export class Requests {
   async #answerPage(message, sender) {
     const { type, url } = message;
     const tabId = sender.tab.id;
+    if (type === "modifier-click") {
+      const mode = message.mode === "bypass" || message.mode === "force" ? message.mode : "";
+      const targetUrl = typeof url === "string" && url.length <= LONGEST_ADDRESS && isWeb(url) ? url : "";
+      if (!mode) return null;
+      this.#modifiers?.record(tabId, mode, targetUrl, this.#browser.now());
+      if (mode === "force" && targetUrl && this.#menus) {
+        return this.#menus.downloadUrl(targetUrl, this.#siteOf(sender), tabId);
+      }
+      return {};
+    }
     if (type === "overlay-state") {
       // A change in the app reaches the page a moment later, through the storage.
       void this.#sync.soon();
