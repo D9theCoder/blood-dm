@@ -344,6 +344,7 @@ priv fn gate_settings(body: [u8]) -> Option<BrowserSettings> {
     let s = (try std.json.decode_bytes<BrowserSettings>(body)).ok()?
     if s.changed > GATE_MAX_TIME || !(s.smaller_than >= 0.0 && s.smaller_than <= LARGEST_SMALLEST) { return .None }
     if s.not_from.len() > GATE_MAX_SITES || s.hidden_on.len() > GATE_MAX_SITES { return .None }
+    if s.skip_extensions.len() > GATE_MAX_SITES || s.site_rules.len() > GATE_MAX_SITES { return .None }
     .Some(s)
 }
 

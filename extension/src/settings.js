@@ -1,9 +1,28 @@
-import { isWeb, parse } from "./rules.js";
+import { fileName, isWeb, nameInAddress, parse, plainName } from "./rules.js";
 
-export const DEFAULTS = { takeOver: true, smallerThan: 0, notFrom: "", floatingButton: true, hiddenOn: "", siteRules: {} };
+export const DEFAULTS = { takeOver: true, smallerThan: 0, notFrom: "", floatingButton: true, hiddenOn: "", skipExtensions: "", siteRules: {} };
 
 /** Cap per-site rules to keep extension storage bounded. */
 const MAX_SITE_RULES = 256;
+
+/** Parses comma/space/newline-separated file extensions into lowercase names without leading dots. */
+export function parseExtensions(text) {
+  const out = new Set();
+  for (const part of String(text ?? "").split(/[\s,;]+/)) {
+    const clean = part.replace(/^\.+/, "").trim().toLowerCase();
+    if (/^[a-z0-9][a-z0-9.-]{0,14}$/.test(clean)) out.add(clean);
+  }
+  return out;
+}
+
+/** Extracts the lowercase extension of a filename or URL (supporting compound `.tar.*`), or `""`. */
+export function extensionOf(fileOrUrl) {
+  if (typeof fileOrUrl !== "string" || !fileOrUrl.trim()) return "";
+  const raw = fileOrUrl.includes("://") ? nameInAddress(fileOrUrl) || fileName(fileOrUrl) : plainName(fileOrUrl);
+  const name = raw.replace(/[?#].*$/, "").trim();
+  const match = /[^.]\.(tar\.(?:gz|xz|bz2|zst)|[a-z0-9]{1,12})$/i.exec(name);
+  return match ? match[1].toLowerCase() : "";
+}
 
 /** When somebody changed a setting last, here or in the app. */
 export const CHANGED = "settingsChanged";
@@ -169,11 +188,18 @@ export function withoutSite(hiddenOn, address) {
 }
 
 /** Whether the settings let the app have a file. `size` is null or negative when nobody knows it. */
-export function letsAppHave(settings, size, addresses) {
-  const { takeOver, smallerThan, notFrom } = settings;
+export function letsAppHave(settings, size, addresses, fileNameText = "") {
+  const { takeOver, smallerThan, notFrom, skipExtensions } = settings;
   // Each has a rule of its own: one about the button at the page says nothing about the files of the server.
   const allowed = ruled(settings, addresses, "takeOver", isSwitch);
   const minMb = ruled(settings, addresses, "smallerThan", isSize) ?? smallerThan;
   if (!(allowed ?? takeOver) || (size >= 0 && size !== null && size < minMb * 1024 * 1024)) return false;
+  const skippedText = ruled(settings, addresses, "skipExtensions", (v) => typeof v === "string") ?? skipExtensions;
+  const skipped = parseExtensions(skippedText);
+  if (skipped.size > 0) {
+    const candidates = [fileNameText, ...(addresses ?? [])];
+    const ext = candidates.map(extensionOf).find(Boolean) ?? "";
+    if (ext && skipped.has(ext)) return false;
+  }
   return allowed ?? !addresses.some((address) => names(notFrom, address));
 }

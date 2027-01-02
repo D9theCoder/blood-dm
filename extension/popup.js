@@ -45,11 +45,12 @@ async function showFound() {
 /** A field that somebody types in keeps its text. */
 async function fillSettings(address = "") {
   const settings = await readSettings(browser);
-  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn, siteRules } = settings;
+  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn, skipExtensions, siteRules } = settings;
   find("take-over").checked = takeOver;
   find("floating-button").checked = floatingButton;
-  for (const [id, value] of [["smaller-than", smallerThan || ""], ["not-from", notFrom], ["hidden-on", hiddenOn]]) {
-    if (document.activeElement !== find(id)) find(id).value = value;
+  for (const [id, value] of [["smaller-than", smallerThan || ""], ["skip-extensions", skipExtensions ?? ""], ["not-from", notFrom], ["hidden-on", hiddenOn]]) {
+    const el = find(id);
+    if (el && document.activeElement !== el) el.value = value;
   }
   const host = isWeb(address) ? hostOf(address) : "";
   const section = find("site-section");
@@ -60,6 +61,10 @@ async function fillSettings(address = "") {
       find("site-host").textContent = host;
       find("site-take-over").checked = letsAppHave(settings, null, [address]);
       find("site-floating").checked = effectiveFloatingButton(settings, address);
+      const siteMin = find("site-smaller-than");
+      if (siteMin && document.activeElement !== siteMin) {
+        siteMin.value = typeof rule?.smallerThan === "number" ? String(rule.smallerThan) : "";
+      }
       find("site-reset").hidden = !rule;
     }
   }
@@ -98,9 +103,10 @@ async function showSettings() {
   const address = (await activeTab())?.url ?? "";
   await fillSettings(address);
   // The window can close at any time, so each change is kept at once.
-  const keep = (id, change) => find(id).addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
+  const keep = (id, change) => find(id)?.addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
   keep("take-over", ({ checked }) => ({ takeOver: checked }));
   keep("smaller-than", ({ value }) => ({ smallerThan: Math.max(0, Number(value) || 0) }));
+  keep("skip-extensions", ({ value }) => ({ skipExtensions: value }));
   keep("not-from", ({ value }) => ({ notFrom: value }));
   keep("floating-button", ({ checked }) => ({ floatingButton: checked }));
   keep("hidden-on", ({ value }) => ({ hiddenOn: value }));
@@ -114,6 +120,12 @@ async function showSettings() {
     find("site-floating").addEventListener("input", async ({ target }) => {
       const cur = await readSettings(browser);
       await saveSettings(browser, { siteRules: setSiteRule(cur.siteRules, address, { floatingButton: target.checked }) });
+    });
+    find("site-smaller-than")?.addEventListener("input", async ({ target }) => {
+      const cur = await readSettings(browser);
+      const raw = target.value.trim();
+      const smallerThan = raw === "" ? null : Math.max(0, Number(raw) || 0);
+      await saveSettings(browser, { siteRules: setSiteRule(cur.siteRules, address, { smallerThan }) });
     });
     find("site-reset").addEventListener("click", async () => {
       const cur = await readSettings(browser);

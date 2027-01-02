@@ -493,7 +493,7 @@ test "the shared settings come out, and newer ones go in" {
         scope {
             let server = fork { serve(listener, port, options, stop)? }
             let good = "Host: 127.0.0.1:$port\r\nOrigin: chrome-extension://$TEST_ID\r\n${test_auth()}"
-            let ours = "{\"changed\":5,\"take_over\":false,\"floating_button\":true,\"smaller_than\":0.5,\"not_from\":\"\",\"hidden_on\":\"a.example\\nb.example\"}"
+            let ours = "{\"changed\":5,\"take_over\":false,\"floating_button\":true,\"smaller_than\":0.5,\"not_from\":\"\",\"hidden_on\":\"a.example\\nb.example\",\"skip_extensions\":\"\",\"site_rules\":\"\"}"
             let now = test_ask(port, test_request("GET /v1/settings", good, ""))
             assert test_status(now) == "200" && now.ends_with("\r\n\r\n$ours")
             assert now.contains("\r\nX-Blood-DM-Version: ${engine.VERSION}\r\n")

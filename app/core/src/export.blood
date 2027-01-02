@@ -143,7 +143,7 @@ priv fn takes_value(mut m: Model, row: u64, value: str) -> bool {
         SORTS.any({ s => s.key() == text })
     } else {
         // Only these can have more than one line.
-        row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || is_plain_line(text)
+        row == HEADERS_ROW || row == NOT_FROM_ROW || row == HIDDEN_ROW || row == SKIP_EXTS_ROW || row == SITE_RULES_ROW || is_plain_line(text)
     }
     m.drafts[row] = text
     if right && setting_problem(m, row).is_empty() { return true }

@@ -141,7 +141,7 @@ pub struct History {
 
 /// The settings page has one text per row, in this order. After the total speed limit come those that the browser
 /// extension has too.
-pub const SETTINGS: u64 = 30
+pub const SETTINGS: u64 = 32
 pub const LIMIT_ROW: u64 = 11
 /// These three rows are switches, and a click saves them.
 pub const MARK_ROW: u64 = 8
@@ -176,6 +176,10 @@ pub const AFTER_DONE_ROW: u64 = 27
 pub const SCHED_DAYS_ROW: u64 = 28
 /// The order of the list, from its own menu.
 pub const SORT_ROW: u64 = 29
+/// Comma-separated file extensions that the browser keeps (synced with extension).
+pub const SKIP_EXTS_ROW: u64 = 30
+/// JSON per-site rules synced with the browser extension (exported/imported with settings).
+pub const SITE_RULES_ROW: u64 = 31
 /// These rows came after the theme, so their texts are behind its two.
 pub const LATE_ROWS: [u64; 12] = [AUTO_SORT_ROW, CONCURRENT_ROW, NOTIFY_ROW, CONFIRM_ROW, AUTO_UPDATE_ROW, CLIPBOARD_ROW, SCHEDULE_ROW, SCHED_START_ROW, SCHED_END_ROW, AFTER_DONE_ROW, SCHED_DAYS_ROW, SORT_ROW]
 /// Links that may wait for the add dialog.
@@ -212,6 +216,8 @@ pub fn setting_key(row: u64) -> str {
         27 => "after_done"
         28 => "schedule.days"
         29 => "list.sort"
+        30 => "browser.skip_extensions"
+        31 => "browser.site_rules"
         _ => ""
     }
 }
@@ -222,7 +228,7 @@ pub const MOON_ACTIVE: str = "bloodmoon.active"
 
 priv fn default_settings() -> Vec<str> {
     let c = engine.ConcurrencyOptions {}
-    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on", "off", "off", "01:00", "07:00", "none", "mon,tue,wed,thu,fri,sat,sun", "oldest"]
+    ["", "${c.min}", "${c.start}", "${c.max}", "", "", "", "", "on", "on", "on", "", "on", "on", "", "", "", "off", "${queue.DEFAULT_CONCURRENT}", "on", "off", "on", "on", "off", "off", "01:00", "07:00", "none", "mon,tue,wed,thu,fri,sat,sun", "oldest", "", ""]
 }
 
 pub struct Model {

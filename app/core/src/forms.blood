@@ -240,6 +240,7 @@ priv fn setting_words(row: u64) -> (str, str) {
         NOT_FROM_ROW => ("Never take files from", "example.com, example.org")
         CONCURRENT_ROW => ("Downloads at the same time", "3")
         HIDDEN_ROW => ("No button on", "example.com, example.org")
+        SKIP_EXTS_ROW => ("Skip file types", "pdf, ics, csv")
         SCHED_START_ROW => ("Start time (HH:MM)", "01:00")
         SCHED_END_ROW => ("Stop time (HH:MM)", "07:00")
         _ => ("Limit for all downloads, in KB/s", "No limit")

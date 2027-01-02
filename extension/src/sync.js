@@ -7,8 +7,30 @@ const AFTER_SILENCE = 60_000;
 const TYPING = 400;
 const LARGEST_SMALLEST = 1_000_000;
 
+function encodeSiteRules(siteRules) {
+  if (!siteRules || typeof siteRules !== "object" || Array.isArray(siteRules)) return "";
+  const entries = Object.entries(siteRules).sort(([a], [b]) => a.localeCompare(b));
+  return entries.length > 0 ? JSON.stringify(Object.fromEntries(entries)) : "";
+}
+
+function decodeSiteRules(text) {
+  if (typeof text !== "string" || !text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const clean = {};
+    for (const [host, rule] of Object.entries(parsed)) {
+      if (host === "__proto__" || host === "constructor" || host === "prototype") continue;
+      if (rule && typeof rule === "object" && !Array.isArray(rule)) clean[host] = rule;
+    }
+    return clean;
+  } catch {
+    return null;
+  }
+}
+
 function toApp(settings, changed) {
-  const { takeOver, floatingButton, smallerThan, notFrom, hiddenOn } = settings;
+  const { takeOver, floatingButton, smallerThan, notFrom, hiddenOn, skipExtensions, siteRules } = settings;
   return {
     changed,
     take_over: takeOver,
@@ -16,19 +38,34 @@ function toApp(settings, changed) {
     smaller_than: Math.min(LARGEST_SMALLEST, Math.max(0, Number(smallerThan) || 0)),
     not_from: notFrom,
     hidden_on: hiddenOn,
+    skip_extensions: typeof skipExtensions === "string" ? skipExtensions : "",
+    site_rules: encodeSiteRules(siteRules),
   };
 }
 
 /** Null when the answer holds no settings. */
 function fromApp(answer) {
-  const { changed, take_over, floating_button, smaller_than, not_from, hidden_on } = answer ?? {};
+  const { changed, take_over, floating_button, smaller_than, not_from, hidden_on, skip_extensions, site_rules } = answer ?? {};
   const isRight =
     Number.isSafeInteger(changed) &&
     [take_over, floating_button].every((one) => typeof one === "boolean") &&
     Number.isFinite(smaller_than) &&
-    [not_from, hidden_on].every((one) => typeof one === "string");
+    [not_from, hidden_on].every((one) => typeof one === "string") &&
+    (skip_extensions === undefined || typeof skip_extensions === "string") &&
+    (site_rules === undefined || typeof site_rules === "string");
   if (!isRight) return null;
-  return { [CHANGED]: changed, takeOver: take_over, floatingButton: floating_button, smallerThan: smaller_than, notFrom: not_from, hiddenOn: hidden_on };
+  const decodedRules = site_rules === undefined ? undefined : decodeSiteRules(site_rules);
+  if (decodedRules === null) return null;
+  return {
+    [CHANGED]: changed,
+    takeOver: take_over,
+    floatingButton: floating_button,
+    smallerThan: smaller_than,
+    notFrom: not_from,
+    hiddenOn: hidden_on,
+    ...(skip_extensions !== undefined && { skipExtensions: skip_extensions }),
+    ...(decodedRules !== undefined && { siteRules: decodedRules }),
+  };
 }
 
 /** Keeps the settings that the app shows too the same on both sides. The newer change wins. */

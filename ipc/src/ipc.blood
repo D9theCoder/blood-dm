@@ -183,6 +183,10 @@ pub struct BrowserSettings {
     /// One site on each line.
     pub not_from: str = ""
     pub hidden_on: str = ""
+    /// Comma/newline-separated file extensions that the browser keeps (e.g. "pdf, ics").
+    pub skip_extensions: str = ""
+    /// JSON object of per-site overrides from the extension.
+    pub site_rules: str = ""
 }
 
 /// A download as the command line shows it.

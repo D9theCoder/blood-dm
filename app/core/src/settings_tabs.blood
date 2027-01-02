@@ -234,6 +234,7 @@ priv fn network_tab(m: Model, p: Palette, w: f32, mut v: ui.View<Msg>) {
     switch(p, mut v, "button", "Show download button on videos",
         "The button lies on the video in your browser.", switch_on(m, BUTTON_ROW), w, .Flip(BUTTON_ROW))
     for i in SMALLEST_ROW..=HIDDEN_ROW { setting(m, p, i, w, mut v) }
+    setting(m, p, SKIP_EXTS_ROW, w, mut v)
     group(p, mut v, "network", "Network", "", w)
     setting(m, p, 4, w, mut v)
     proxy_login(m, p, w, mut v)

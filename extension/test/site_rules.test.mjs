@@ -207,3 +207,19 @@ test("the button of a frame without an address follows the rule of the page", as
   assert.equal(await shows({ ...frame, frameId: 0, url }), false);
   assert.equal((await readSettings(browser)).hiddenOn, "page.test");
 });
+
+test("skipExtensions excludes matching file types globally and per-site while allowing other files", () => {
+  const settings = { ...DEFAULTS, takeOver: true, skipExtensions: ".PDF, ics; tar.gz" };
+  assert.equal(letsAppHave(settings, 10 * MB, ["https://a.test/manual.pdf"], "manual.pdf"), false);
+  assert.equal(letsAppHave(settings, 10 * MB, ["https://a.test/invite.ics"], ""), false);
+  assert.equal(letsAppHave(settings, 10 * MB, ["https://a.test/src.tar.gz"], "src.tar.gz"), false);
+  assert.equal(letsAppHave(settings, 10 * MB, ["https://a.test/app.zip"], "app.zip"), true);
+
+  // Per-site rule can clear skipExtensions to intercept PDFs on a specific host.
+  const siteOverride = {
+    ...settings,
+    siteRules: setSiteRule({}, "books.test", { skipExtensions: "" }),
+  };
+  assert.equal(letsAppHave(siteOverride, 10 * MB, ["https://books.test/book.pdf"], "book.pdf"), true);
+});
+

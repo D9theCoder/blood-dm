@@ -17,17 +17,18 @@ test "a backup brings every setting to another PC, with the total limit" {
         ("browser.not_from", "a.example, b.example"), ("browser.hidden_on", "c.example"), ("auto_sort_folders", "on"), ("max_concurrent", "7")
         ("notify_on_complete", "off"), ("speed_limiter_on", "on"), ("confirm_browser", "off"), ("auto_update", "off"), ("clipboard_watch", "on")
         ("schedule.on", "on"), ("schedule.start", "23:30"), ("schedule.end", "05:15"), ("after_done", "quit"), ("schedule.days", "mon,wed,fri"), ("list.sort", "name")
+        ("browser.skip_extensions", "pdf, ics"), ("browser.site_rules", "{\"a.example\":{\"takeOver\":false}}")
     ]
     assert changed.len() == SETTINGS
     let old = Model {}
     let orders: Vec<queue.Order> = []
     // The new limit turns its switch on, so that one is no change of its own.
-    assert import_settings(mut old, backup(changed), mut orders) == "Imported 29 settings."
+    assert import_settings(mut old, backup(changed), mut orders) == "Imported 31 settings."
     for (key, value) in changed { assert saved_of(old, key) == value && old.drafts[row_for_key(key) ?? 0] == value }
-    assert orders.len() == 29 && orders.any({ o => o == .Limit { id: .None, bps: 750 * 1024 } }) && orders.any({ o => o == .Setting { key: "after_done", value: "quit" } })
+    assert orders.len() == 31 && orders.any({ o => o == .Limit { id: .None, bps: 750 * 1024 } }) && orders.any({ o => o == .Setting { key: "after_done", value: "quit" } })
 
     let new = Model {}
-    assert import_settings(mut new, export_settings_json(old), mut []) == "Imported 29 settings." && new.saved == old.saved && new.drafts == old.drafts
+    assert import_settings(mut new, export_settings_json(old), mut []) == "Imported 31 settings." && new.saved == old.saved && new.drafts == old.drafts
     let again: Vec<queue.Order> = []
     assert import_settings(mut new, export_settings_json(old), mut again) == "These settings are the same as yours." && again.is_empty()
 }

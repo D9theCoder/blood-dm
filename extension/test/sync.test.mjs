@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { CHANGED, readSettings, saveSettings } from "../src/settings.js";
 import { connected, determine, fakeApp, fakeBrowser, load, settle, wake } from "./fake.mjs";
 
-const FRESH = { changed: 0, take_over: true, floating_button: true, smaller_than: 0, not_from: "", hidden_on: "" };
+const FRESH = { changed: 0, take_over: true, floating_button: true, smaller_than: 0, not_from: "", hidden_on: "", skip_extensions: "", site_rules: "" };
 
 async function setup(t, settings = FRESH) {
   const browser = fakeBrowser();
@@ -20,15 +20,24 @@ test("the newer change wins, from whatever side it comes", async (t) => {
   assert.deepEqual(await browser.storage.local.get(null), {});
   assert.deepEqual(app.synced, [FRESH]);
 
-  await saveSettings(browser, { floatingButton: false, notFrom: "a.test\nb.test\n", smallerThan: 0.5 });
+  await saveSettings(browser, { floatingButton: false, notFrom: "a.test\nb.test\n", smallerThan: 0.5, skipExtensions: "pdf, ics", siteRules: { "docs.test": { takeOver: false, smallerThan: 5 } } });
   await sync.run();
-  const mine = { changed: browser.time, take_over: true, floating_button: false, smaller_than: 0.5, not_from: "a.test\nb.test\n", hidden_on: "" };
+  const mine = {
+    changed: browser.time,
+    take_over: true,
+    floating_button: false,
+    smaller_than: 0.5,
+    not_from: "a.test\nb.test\n",
+    hidden_on: "",
+    skip_extensions: "pdf, ics",
+    site_rules: '{"docs.test":{"takeOver":false,"smallerThan":5}}',
+  };
   assert.deepEqual(app.settings, mine);
 
-  app.settings = { ...mine, changed: mine.changed + 5, take_over: false, hidden_on: "c.test" };
+  app.settings = { ...mine, changed: mine.changed + 5, take_over: false, hidden_on: "c.test", skip_extensions: "pdf, csv", site_rules: '{"vid.test":{"floatingButton":false}}' };
   await sync.run();
-  const { takeOver, hiddenOn, notFrom } = await readSettings(browser);
-  assert.deepEqual([takeOver, hiddenOn, notFrom], [false, "c.test", "a.test\nb.test\n"]);
+  const { takeOver, hiddenOn, notFrom, skipExtensions, siteRules } = await readSettings(browser);
+  assert.deepEqual([takeOver, hiddenOn, notFrom, skipExtensions, siteRules], [false, "c.test", "a.test\nb.test\n", "pdf, csv", { "vid.test": { floatingButton: false } }]);
 
   // What came from the app goes back unchanged, and nothing swings between the two.
   const before = await browser.storage.local.get(null);

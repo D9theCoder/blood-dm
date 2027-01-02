@@ -27,13 +27,21 @@ test "a change on the settings page is an order, and a wrong size is none" {
 
 test "each text of the page becomes a setting, with one site on each line" {
     let b = ipc.BrowserSettings {}
-    for (key, value) in [("browser.take_over", "off"), ("browser.button", "off"), ("browser.smallest", "0,5"), ("browser.not_from", " a.example,b.example ;a.example"), ("browser.hidden_on", "c.example\nd.example")] {
+    for (key, value) in [
+        ("browser.take_over", "off"), ("browser.button", "off"), ("browser.smallest", "0,5")
+        ("browser.not_from", " a.example,b.example ;a.example"), ("browser.hidden_on", "c.example\nd.example")
+        ("browser.skip_extensions", " .PDF, ics; pdf "), ("browser.site_rules", "{\"a.example\":{\"takeOver\":false}}")
+    ] {
         assert change_browser(mut b, key, value)
     }
-    assert b == ipc.BrowserSettings { take_over: false, floating_button: false, smaller_than: 0.5, not_from: "a.example\nb.example", hidden_on: "c.example\nd.example" }
+    assert b == ipc.BrowserSettings {
+        take_over: false, floating_button: false, smaller_than: 0.5
+        not_from: "a.example\nb.example", hidden_on: "c.example\nd.example"
+        skip_extensions: "pdf, ics", site_rules: "{\"a.example\":{\"takeOver\":false}}"
+    }
     assert !change_browser(mut b, "browser.smallest", "x") && !change_browser(mut b, "browser.other", "1")
     let back = browser_rows(b)
-    assert back[2].1 == "0.5" && back[3].1 == "a.example, b.example"
+    assert back[2].1 == "0.5" && back[3].1 == "a.example, b.example" && back[5].1 == "pdf, ics"
     assert number_text(5.0) == "5"
 }
 

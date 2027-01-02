@@ -38,6 +38,11 @@
         <input id="site-take-over" type="checkbox" role="switch">
         <label for="site-floating">Show download button on this site</label>
         <input id="site-floating" type="checkbox" role="switch">
+        <div class="option">
+          <label for="site-smaller-than">Leave files smaller than</label>
+          <input id="site-smaller-than" type="number" min="0" step="any" placeholder="default" aria-describedby="site-smaller-than-unit">
+          <span id="site-smaller-than-unit">MB here</span>
+        </div>
       </section>
       <label for="take-over">Use blood-dm as default browser downloader</label>
       <input id="take-over" type="checkbox" role="switch" aria-describedby="take-over-help">
@@ -56,6 +61,9 @@
           <input id="smaller-than" type="number" min="0" step="any" placeholder="0" aria-describedby="smaller-than-unit">
           <span id="smaller-than-unit">MB to the browser</span>
         </div>
+        <label for="skip-extensions">Never intercept these file types</label>
+        <input id="skip-extensions" type="text" spellcheck="false" placeholder="pdf, ics, csv, svg" aria-describedby="skip-extensions-help">
+        <p id="skip-extensions-help">File extensions separated by commas. Hold Alt while clicking to bypass once.</p>
         <label for="not-from">Never take downloads from these sites</label>
         <textarea id="not-from" rows="3" spellcheck="false" placeholder="example.com" aria-describedby="not-from-help"></textarea>
         <p id="not-from-help">Write one site on each line.</p>
