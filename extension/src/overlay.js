@@ -225,7 +225,40 @@
 
   const readLinks = new WeakMap();
 
-  /** The links to files. Each link is read once, until its address changes. */
+  const IMAGE_ENDING = /\.(?:png|jpe?g|webp|gif|avif|bmp|tiff?)$/i;
+
+  function bestSrcset(srcset) {
+    let best = "";
+    let bestScore = -1;
+    for (const raw of (srcset ?? "").split(",")) {
+      const parts = raw.trim().split(/\s+/);
+      const url = parts[0] ?? "";
+      if (!url) continue;
+      const desc = parts[1] ?? "";
+      const score = desc.endsWith("w") ? Number(desc.slice(0, -1)) || 0 : desc.endsWith("x") ? (Number(desc.slice(0, -1)) || 1) * 1000 : 1;
+      if (score >= bestScore) [best, bestScore] = [url, score];
+    }
+    return best;
+  }
+
+  function imageBehind(img) {
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    // Skip tiny UI icons and avatars when dimensions are known.
+    if (w > 0 && h > 0 && w < 150 && h < 150) return null;
+    const pictureSrc = img.parentElement?.localName === "picture" ? bestSrcset(img.parentElement.querySelector("source[srcset]")?.getAttribute("srcset")) : "";
+    const raw = pictureSrc || bestSrcset(img.getAttribute?.("srcset")) || img.currentSrc || img.getAttribute?.("src") || "";
+    const address = whole(raw);
+    if (!isWeb(address)) return null;
+    const url = new URL(address);
+    url.hash = "";
+    const name = fileNameIn(url);
+    if (!name || !IMAGE_ENDING.test(name)) return null;
+    const label = (img.getAttribute?.("alt") ?? "").replace(/\s+/g, " ").trim().slice(0, LONGEST_LABEL);
+    return { url: url.href, name, label };
+  }
+
+  /** The links to files and full-size page images. Each link is read once, until its address changes. */
   function findFiles() {
     const files = new Map();
     let left = MOST_LINKS;
@@ -239,6 +272,11 @@
           readLinks.set(link, known);
         }
         if (known.file && !files.has(known.file.url)) files.set(known.file.url, known.file);
+      }
+      for (const img of root.querySelectorAll("img[src], img[srcset]")) {
+        if (left-- <= 0 || files.size >= MOST_FILES) return [...files.values()];
+        const found = imageBehind(img);
+        if (found && !files.has(found.url)) files.set(found.url, found);
       }
     }
     return [...files.values()];

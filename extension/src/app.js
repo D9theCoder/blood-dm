@@ -159,6 +159,25 @@ export class App {
     return this.#call("PUT", "/v1/settings", { body: settings });
   }
 
+  /** Read-only queue summary for the popup status strip. Never launches a closed app. */
+  async status() {
+    try {
+      return await this.#call("GET", "/v1/status");
+    } catch {
+      return null;
+    }
+  }
+
+  /** Raises and focuses the desktop window (starts the app if closed). */
+  async focus() {
+    await this.#call("POST", "/v1/focus", { body: {}, start: true });
+  }
+
+  /** Toggles the global speed limiter on or off and returns the updated AppStatus. */
+  async setLimiter(on) {
+    return this.#call("POST", "/v1/limiter", { body: { on: Boolean(on) } });
+  }
+
   async #call(method, path, { body, bytes, start = false, quiet = false } = {}) {
     const text = body && JSON.stringify(body);
     if (text && new TextEncoder().encode(text).length >= LARGEST_BODY) throw new AppError("failed");

@@ -24,9 +24,29 @@ function rowOf(document, entry) {
   return { item, box, entry };
 }
 
+/** Matches a case-insensitive glob pattern (* and ?) or plain substring against name/url. */
+export function matchesQuery(entry, rawQuery) {
+  const query = (rawQuery ?? "").trim().toLowerCase();
+  if (!query) return true;
+  const name = (entry.name ?? "").toLowerCase();
+  const url = (entry.url ?? "").toLowerCase();
+  if (!query.includes("*") && !query.includes("?")) {
+    return name.includes(query) || url.includes(query);
+  }
+  const escaped = query.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  const regex = new RegExp(`^${escaped}$`, "i");
+  return regex.test(name) || regex.test(url);
+}
+
+/** Strips path separators and control characters from an optional subfolder name. */
+export function cleanSubfolder(raw) {
+  return (raw ?? "").replace(/[/\\:*?"<>|\u0000-\u001f\u007f]/g, "").replace(/\.\.+/g, "").trim().slice(0, 120);
+}
+
 /**
- * Shows `files` in `list` with a box for each, a filter for their types and one button for all. Only what is in sight
- * counts. `send` gets the chosen entries and answers `{sent, error}`. `back` shows the ordinary list again.
+ * Shows `files` in `list` with a box for each, a filter for their types and text/wildcards, optional subfolder and paused
+ * mode, and one button for all. Only what is in sight counts. `send` gets the chosen entries (and optional `{subfolder, paused}`)
+ * and answers `{sent, error}`. `back` shows the ordinary list again.
  */
 export function showMany(document, list, files, send, back) {
   const rows = files.map((entry) => rowOf(document, entry));
@@ -42,26 +62,46 @@ export function showMany(document, list, files, send, back) {
   filter.value = ALL;
   filter.hidden = types.length < 2;
   const all = Object.assign(element(document, "button", "many-all", ""), { type: "button" });
-  head.append(filter, all);
+  const query = element(document, "input", "many-query");
+  query.type = "text";
+  query.placeholder = "Filter (*, e.g. *.pdf)";
+  query.setAttribute("aria-label", "Filter files by name or wildcard");
+  head.append(filter, all, query);
 
   const foot = element(document, "li", "row many-foot");
+  const opts = element(document, "div", "many-opts");
+  const subfolder = element(document, "input", "many-subfolder");
+  subfolder.type = "text";
+  subfolder.placeholder = "Subfolder (optional)";
+  subfolder.setAttribute("aria-label", "Optional subfolder");
+  const pausedLabel = element(document, "label", "many-paused");
+  const pausedBox = element(document, "input", "");
+  pausedBox.type = "checkbox";
+  pausedLabel.append(pausedBox, element(document, "span", "", "Add paused"));
+  opts.append(subfolder, pausedLabel);
+
   const go = Object.assign(element(document, "button", "download many-go", ""), { type: "button" });
   const leave = Object.assign(element(document, "button", "many-back", "Back"), { type: "button" });
   const reason = element(document, "div", "reason");
   reason.setAttribute("role", "status");
-  foot.append(reason, leave, go);
+  foot.append(opts, reason, leave, go);
 
   let isSending = false;
   const inSight = () => rows.filter(({ item }) => !item.hidden);
   const chosen = () => inSight().filter(({ box }) => box.checked);
   const update = () => {
-    for (const { item, entry } of rows) item.hidden = filter.value !== ALL && typeOf(entry) !== filter.value;
+    for (const { item, entry } of rows) {
+      const typeOk = filter.value === ALL || typeOf(entry) === filter.value;
+      const queryOk = matchesQuery(entry, query.value);
+      item.hidden = !(typeOk && queryOk);
+    }
     const count = chosen().length;
     all.textContent = count === inSight().length ? "Select none" : "Select all";
     go.textContent = isSending ? "Downloading…" : `Download ${countWords(count)}`;
     go.setAttribute("aria-disabled", isSending || count === 0 ? "true" : "false");
   };
   filter.addEventListener("change", update);
+  query.addEventListener("input", update);
   for (const { box } of rows) box.addEventListener("change", update);
   all.addEventListener("click", () => {
     const wanted = chosen().length !== inSight().length;
@@ -75,7 +115,12 @@ export function showMany(document, list, files, send, back) {
     isSending = true;
     reason.textContent = "";
     update();
-    const { sent = 0, error = "failed" } = (await send(wanted.map(({ entry }) => entry)).catch(() => null)) ?? {};
+    const folder = cleanSubfolder(subfolder.value);
+    const paused = pausedBox.checked === true;
+    const entries = wanted.map(({ entry }) => entry);
+    const hasOpts = folder !== "" || paused;
+    const call = hasOpts ? send(entries, { ...(folder && { subfolder: folder }), ...(paused && { paused: true }) }) : send(entries);
+    const { sent = 0, error = "failed" } = (await call.catch(() => null)) ?? {};
     isSending = false;
     // They come in this order, so the first ones are there. Another click sends only the rest.
     for (const { box } of wanted.slice(0, sent)) box.checked = false;

@@ -10,7 +10,7 @@ const PROBE_ANSWER_NS: u64 = 500_000_000
 /// Hands what the browser sends to the worker.
 priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<Bells>): ipc.Inbox {
     fn add(h: ipc.Handoff) -> u64 {
-        let wish: Wish = .Add { what: addition(h), format: h.format_id.clone(), video: h.video_id.clone(), sound: h.sound_id.clone(), subtitle: h.subtitle_id.clone(), merge: h.merge }
+        let wish: Wish = .Add { what: addition(h), format: h.format_id.clone(), video: h.video_id.clone(), sound: h.sound_id.clone(), subtitle: h.subtitle_id.clone(), merge: h.merge, subfolder: h.subfolder.clone() }
         if ask(mail, bells, wish, ANSWER_NS) is .Done { id } { id.to_u64() } else { 0 }
     }
     fn probe(h: ipc.Handoff) -> Option<ipc.Probe> {
@@ -51,6 +51,9 @@ priv layer Desk(mail: view std.sync.Mutex<Mailbox>, bells: view std.sync.Mutex<B
     fn settings() -> Option<ipc.BrowserSettings> { mail.with({ mut m => m.browser() }) }
     fn downloads() -> Vec<ipc.Entry> { if ask(mail, bells, .Downloads, ANSWER_NS) is .Downloads { list } { list } else { [] } }
     fn control(c: ipc.Control) -> bool { ask(mail, bells, .Control { order: c }, ANSWER_NS) is .Done { .. } }
+    fn status() -> Option<ipc.AppStatus> { if ask(mail, bells, .Status, ANSWER_NS) is .Status { status } { .Some(status) } else { .None } }
+    fn focus() -> bool { mail.with({ mut m => m.request_focus() }) }
+    fn set_limiter(on: bool) -> Option<ipc.AppStatus> { if ask(mail, bells, .Limiter { on }, ANSWER_NS) is .Status { status } { .Some(status) } else { .None } }
     fn sync_settings(theirs: ipc.BrowserSettings) -> Option<ipc.BrowserSettings> {
         if !(ask(mail, bells, .Browser { theirs: theirs.clone() }, ANSWER_NS) is .Done { .. }) { return .None }
         mail.with({ mut m => m.browser() })
@@ -72,6 +75,7 @@ priv fn addition(h: ipc.Handoff) -> queue.Addition {
         headers: h.headers.clone()
         page_url: h.page_url.clone()
         film: if h.stream { .Some(film.Plan {}) } else { .None }
+        paused: h.paused
     }
 }
 

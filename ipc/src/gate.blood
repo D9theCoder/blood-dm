@@ -16,7 +16,7 @@ priv const GATE_MAX_TIME: u64 = 9_007_199_254_740_991
 priv const GATE_MOZ: str = "moz-extension://"
 
 @derive(Copy, Eq, Show)
-priv enum Route { Ping, Origin, Add, Page, Probe, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, TakeOver, Handoff { id: u64 }, DropHandoff { id: u64 }, Content { id: u64, at: u64 }, Settings, NewSettings, TakeFile, Downloads, Control }
+priv enum Route { Ping, Origin, Add, Page, Probe, State { id: u64 }, GiveBack { id: u64 }, List, Refreshed { id: u64 }, TakeOver, Handoff { id: u64 }, DropHandoff { id: u64 }, Content { id: u64, at: u64 }, Settings, NewSettings, TakeFile, Downloads, Control, Status, Focus, Limiter }
 
 @derive(Eq, Show)
 priv enum Verdict {
@@ -115,12 +115,12 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     let download = gate_id(target, "/v1/downloads/")
     let handoff = gate_id(target, "/v1/handoffs/")
     let content = gate_content(target)
-    let allow = if target == "/v1/ping" || target == "/v1/refreshes" { "GET" }
+    let allow = if target == "/v1/ping" || target == "/v1/refreshes" || target == "/v1/status" { "GET" }
         else if download.is_some() || handoff.is_some() { "GET, DELETE" }
         else if target == "/v1/settings" { "GET, PUT" }
         else if target == "/v1/queue" { "GET, POST" }
         else if content.is_some() { "PUT" }
-        else if target == "/v1/downloads" || target == "/v1/handoffs" || target == "/v1/pages" || target == "/v1/probe" || target == "/v1/files" || target == "/v1/origins" || refresh.is_some() { "POST" }
+        else if target == "/v1/downloads" || target == "/v1/handoffs" || target == "/v1/pages" || target == "/v1/probe" || target == "/v1/files" || target == "/v1/origins" || target == "/v1/focus" || target == "/v1/limiter" || refresh.is_some() { "POST" }
         else { return gate_refuse(404) }
     let has_body = head.method is .Post || head.method is .Put
     let may = match head.method {
@@ -140,7 +140,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
             if head.method is .Get { .State { id } } else { .GiveBack { id } }
         } else if handoff is .Some(id) {
             if head.method is .Get { .Handoff { id } } else { .DropHandoff { id } }
-        } else if target == "/v1/ping" { .Ping } else if target == "/v1/settings" { .Settings } else if target == "/v1/queue" { .Downloads } else { .List }
+        } else if target == "/v1/ping" { .Ping } else if target == "/v1/status" { .Status } else if target == "/v1/settings" { .Settings } else if target == "/v1/queue" { .Downloads } else { .List }
         return Verdict.Accept { route, body_at: end, body_len: 0 }
     }
     // Only the native host may name an origin, never a page or an extension.
@@ -153,7 +153,7 @@ priv fn gate_request(f: GateFields, head: http.RequestHead, target: str, end: u6
     if f.content_length > 1 { return gate_refuse(400) }
     if head.content_length > GATE_MAX_BODY { return gate_refuse(413) }
     let route: Route = if refresh is .Some(id) { .Refreshed { id } } else if content is .Some((id, at)) { .Content { id, at } } else if target == "/v1/origins" { .Origin }
-        else if target == "/v1/handoffs" { .TakeOver } else if target == "/v1/pages" { .Page } else if target == "/v1/probe" { .Probe } else if target == "/v1/settings" { .NewSettings } else if target == "/v1/files" { .TakeFile } else if target == "/v1/queue" { .Control } else { .Add }
+        else if target == "/v1/handoffs" { .TakeOver } else if target == "/v1/pages" { .Page } else if target == "/v1/probe" { .Probe } else if target == "/v1/settings" { .NewSettings } else if target == "/v1/files" { .TakeFile } else if target == "/v1/queue" { .Control } else if target == "/v1/focus" { .Focus } else if target == "/v1/limiter" { .Limiter } else { .Add }
     Verdict.Accept { route, body_at: end, body_len: head.content_length }
 }
 
@@ -218,6 +218,8 @@ priv struct WireHandoff {
     sound_id: str = ""
     subtitle_id: str = ""
     merge: bool = true
+    subfolder: str = ""
+    paused: bool = false
 }
 
 @derive(std.Json)
@@ -322,6 +324,22 @@ priv fn gate_is_path(path: str, windows: bool) -> bool {
     true
 }
 
+/// Validates an optional single-segment subfolder name, rejecting traversal, separators, control chars, and reserved device names.
+priv fn gate_subfolder(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some("") }
+    if trimmed.len() > 120 { return .None }
+    if trimmed == "." || trimmed == ".." { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 0x20 || b == 0x7F || b == '/' || b == '\\' || b == ':' { return .None }
+    }
+    if trimmed.contains("..") || trimmed.ends_with(".") || trimmed.ends_with(" ") || engine.is_reserved_filename(trimmed) { return .None }
+    let clean = engine.sanitize_filename(trimmed)
+    if clean.is_empty() || clean == "." || clean == ".." { return .None }
+    .Some(clean)
+}
+
 /// The handoff, and whether the user decides about it in the add dialog. `.None` when the body is not one that the app
 /// may act on.
 priv fn gate_handoff(body: [u8]) -> Option<(Handoff, bool)> {
@@ -330,12 +348,14 @@ priv fn gate_handoff(body: [u8]) -> Option<(Handoff, bool)> {
     if wire.format_id.len() > GATE_MAX_NAME || wire.video_id.len() > GATE_MAX_NAME || wire.sound_id.len() > GATE_MAX_NAME || wire.subtitle_id.len() > GATE_MAX_NAME { return .None }
     if engine.parse_origin(wire.url).is_none() { return .None }
     let headers = gate_headers(wire.headers)?
+    let subfolder = gate_subfolder(wire.subfolder)?
     let file_name = gate_name(wire.file_name)
     let page_url = gate_page(wire.page_url)
     let title = wire.title[..std.text.floor_char_boundary(wire.title, std.num.min(wire.title.len(), GATE_MAX_NAME))].trim()
     let handoff = Handoff {
         url: wire.url.clone(), page_url, file_name, headers, stream: wire.stream, format_id: wire.format_id.clone(), title, background: wire.background
         video_id: wire.video_id.clone(), sound_id: wire.sound_id.clone(), subtitle_id: wire.subtitle_id.clone(), merge: wire.merge
+        subfolder, paused: wire.paused
     }
     .Some((handoff, wire.show_dialog || !wire.start_now))
 }
@@ -395,4 +415,14 @@ priv fn gate_control(body: [u8]) -> Option<Control> {
         "remove" => .Some(.Remove { id: wire.id?, delete_file: wire.delete_file })
         _ => .None
     }
+}
+
+@derive(std.Json, Copy)
+priv struct WireLimiter {
+    on: bool
+}
+
+priv fn gate_limiter(body: [u8]) -> Option<bool> {
+    let wire = (try std.json.decode_bytes<WireLimiter>(body)).ok()?
+    .Some(wire.on)
 }

@@ -4,7 +4,7 @@ namespace app.core
 pub enum Wish {
     /// `format`: one of the qualities in the answer to a `Probe`. Empty: whatever is best, or a pick of `video` and `sound`.
     /// `video`, `sound`, and `subtitle`: the picks of the format picker, empty when none. `merge`: picture and sound into one file.
-    Add { what: queue.Addition, format: str, video: str, sound: str, subtitle: str = "", merge: bool }
+    Add { what: queue.Addition, format: str, video: str, sound: str, subtitle: str = "", merge: bool, subfolder: str = "" }
     /// What can be downloaded from this address? The window does not hear about it.
     Probe { what: queue.Addition, title: str, background: bool }
     /// A download that the browser has begun. Nobody waits for the answer, see `Mailbox.handoff`.
@@ -21,6 +21,10 @@ pub enum Wish {
     /// From the command line.
     Control { order: ipc.Control }
     Downloads
+    /// Compact read-only queue summary for the browser popup.
+    Status
+    /// Toggles the global speed limiter on or off.
+    Limiter { on: bool }
     /// The settings that the extension has.
     Browser { theirs: ipc.BrowserSettings }
 }
@@ -37,6 +41,7 @@ pub enum Reply {
     State { state: ipc.State }
     Probe { found: ipc.Probe }
     Downloads { list: Vec<ipc.Entry> }
+    Status { status: ipc.AppStatus }
 }
 
 /// What the worker has to do next.
@@ -90,6 +95,8 @@ pub struct News {
     /// How the extraction of archives ended.
     pub told: Vec<str> = []
     pub logins: Option<LoginNews> = .None
+    /// The browser asked to bring the main window to the front.
+    pub focus: bool = false
 }
 
 /// Pages that may wait for the window.
@@ -134,6 +141,8 @@ pub struct Mailbox {
     priv listener_trouble: str = ""
     /// Set by the worker when a snapshot is ready; cleared when the window takes it.
     priv snapshot_ready: bool = false
+    /// Set when the extension asks to bring the desktop window forward.
+    priv wants_focus: bool = false
     /// The worker has taken its last work.
     priv closed: bool = false
 }
@@ -168,6 +177,13 @@ pub fn Mailbox.open_page(mut m: Mailbox, move page: Offered) -> bool {
     m.pages.retain({ p => p.url != page.url })
     if m.pages.len() >= MOST_PAGES { return false }
     m.pages.push(move page)
+    true
+}
+
+/// From the listener: asks the desktop loop to raise and focus the main window.
+pub fn Mailbox.request_focus(mut m: Mailbox) -> bool {
+    if m.closed { return false }
+    m.wants_focus = true
     true
 }
 
@@ -338,6 +354,7 @@ pub fn Mailbox.take_news(mut m: Mailbox) -> News {
         kept: std.mem.replace(mut m.kept, [])
         told: std.mem.replace(mut m.told, [])
         logins: std.mem.replace(mut m.login_news, .None)
+        focus: std.mem.replace(mut m.wants_focus, false)
     }
     for a in news.arrivals { set_way(mut m, a.no, .Open) }
     if m.browser_new { news.browser = m.browser.clone() }

@@ -9,11 +9,19 @@
   <body>
     <header>
       <img src="icons/48.png" alt="" width="24" height="24">
-      <div>
+      <div class="head-text">
         <h1>blood-dm</h1>
         <p id="state" role="status"></p>
       </div>
+      <div id="app-actions">
+        <button id="speed-limit" type="button" hidden title="Toggle global speed limit">Limit off</button>
+        <button id="open-app" type="button" title="Open blood-dm">Open</button>
+      </div>
     </header>
+    <section id="status-strip" aria-label="Active downloads" hidden>
+      <div id="status-summary"></div>
+      <ul id="status-items"></ul>
+    </section>
     <main>
       <div id="permission" hidden>
         <p>Allow blood-dm to see the pages you visit</p>

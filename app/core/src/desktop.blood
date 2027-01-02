@@ -393,7 +393,11 @@ priv fn tick(mut d: Desktop, mail: std.sync.Mutex<Mailbox>) -> bool
             changed = true
         }
     }
-    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone, kept, told, logins } = mail.with({ mut m => m.take_news() })
+    let News { snapshot, running, settings, browser, trouble, pages, arrivals, gone, kept, told, logins, focus } = mail.with({ mut m => m.take_news() })
+    if focus {
+        reveal(mut d)
+        changed = true
+    }
     for page in pages {
         on(mut d.model, .OfferPage(page.clone()), mut d.orders)
         changed = true

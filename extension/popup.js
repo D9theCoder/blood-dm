@@ -3,15 +3,88 @@ import { OPEN_MANY_KEY } from "./src/menus.js";
 import { PAGE, showCheck, showEntries, showPages } from "./src/popup-view.js";
 import { isWeb } from "./src/rules.js";
 import { effectiveFloatingButton, hostOf, isHidden, letsAppHave, readSettings, removeSiteRule, resetSite, ruleFor, saveSettings, setSiteRule, showAt } from "./src/settings.js";
-import { APP_WORDS } from "./src/words.js";
+import { APP_WORDS, sizeWords } from "./src/words.js";
 
 const find = (id) => document.getElementById(id);
 const ask = (message) => browser.runtime.sendMessage(message);
+
+function speedWords(bps) {
+  if (!Number.isFinite(bps) || bps <= 0) return "";
+  return `${sizeWords(bps)}/s`;
+}
+
+let lastStatus = null;
+
+function renderStatus(status) {
+  lastStatus = status;
+  const strip = find("status-strip");
+  const summary = find("status-summary");
+  const itemsEl = find("status-items");
+  const limitBtn = find("speed-limit");
+  if (limitBtn) {
+    limitBtn.hidden = !status;
+    if (status) {
+      limitBtn.dataset.on = status.limiter ? "true" : "false";
+      const rate = status.limit_bps > 0 ? speedWords(status.limit_bps) : "";
+      limitBtn.textContent = status.limiter ? (rate ? `Limit: ${rate}` : "Limit on") : "Limit off";
+    }
+  }
+  if (!strip || !summary || !itemsEl) return;
+  if (!status || (status.active === 0 && status.queued === 0)) {
+    strip.hidden = true;
+    itemsEl.textContent = "";
+    return;
+  }
+  strip.hidden = false;
+  const parts = [];
+  if (status.active > 0) parts.push(`${status.active} active`);
+  if (status.queued > 0) parts.push(`${status.queued} queued`);
+  if (status.bps > 0) parts.push(speedWords(status.bps));
+  summary.textContent = parts.join(" · ");
+  itemsEl.textContent = "";
+  for (const it of (status.items ?? []).slice(0, 5)) {
+    const li = document.createElement("li");
+    li.className = "status-item";
+    const row = document.createElement("div");
+    row.className = "status-row";
+    const name = document.createElement("span");
+    name.className = "status-name";
+    name.textContent = it.name;
+    name.title = it.name;
+    const meta = document.createElement("span");
+    meta.className = "status-meta";
+    const pct = it.size > 0 ? Math.min(100, Math.round((it.done / it.size) * 100)) : null;
+    meta.textContent = it.state === "queued" ? "Queued" : [pct !== null ? `${pct}%` : sizeWords(it.done), speedWords(it.bps)].filter(Boolean).join(" · ");
+    row.append(name, meta);
+    li.append(row);
+    if (pct !== null) {
+      const bar = document.createElement("div");
+      bar.className = "status-bar";
+      const fill = document.createElement("div");
+      fill.className = "status-fill";
+      fill.style.width = `${pct}%`;
+      bar.append(fill);
+      li.append(bar);
+    }
+    itemsEl.append(li);
+  }
+}
+
+async function pollStatus() {
+  const st = await ask({ type: "app-status" }).catch(() => null);
+  renderStatus(st);
+}
 
 async function showState() {
   const state = await ask({ type: "state" });
   find("state").textContent = APP_WORDS[state] ?? "";
   find("state").dataset.state = state;
+  if (state === "ready") {
+    void pollStatus();
+    const timer = setInterval(() => void pollStatus(), 1500);
+    timer?.unref?.();
+    globalThis.addEventListener?.("pagehide", () => clearInterval(timer), { once: true });
+  }
   return state;
 }
 
@@ -24,7 +97,7 @@ async function showFound() {
   const about = ({ kind, url }, message) => ask({ ...message, tabId: tab.id, url: kind === PAGE ? undefined : url });
   const actions = {
     download: (entry, pick) => about(entry, { type: "download", ...pick }),
-    downloadMany: (chosen) => ask({ type: "download-many", tabId: tab.id, urls: chosen.map(({ url }) => url) }),
+    downloadMany: (chosen, options = {}) => ask({ type: "download-many", tabId: tab.id, urls: chosen.map(({ url }) => url), ...options }),
     choose: (entry) => about(entry, { type: "choose" }),
     openPlaylist: (url) => ask({ type: "open-playlist", tabId: tab.id, url }),
     // Only a click may start a closed app.
@@ -165,6 +238,15 @@ async function showSettings() {
     if (area === "local") void fillSettings(address).then(showAgain);
   });
 }
+
+find("open-app")?.addEventListener("click", () => {
+  void ask({ type: "app-focus" }).catch(() => {});
+});
+find("speed-limit")?.addEventListener("click", async () => {
+  const next = !(lastStatus?.limiter === true);
+  const updated = await ask({ type: "app-limiter", on: next }).catch(() => null);
+  if (updated) renderStatus(updated);
+});
 
 find("version").textContent = `blood-dm v${browser.runtime.getManifest().version}`;
 const ready = showState();

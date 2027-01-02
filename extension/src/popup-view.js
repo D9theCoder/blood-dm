@@ -53,6 +53,22 @@ function fileRow(document, entry, { download }) {
   };
   once(button, () => download(entry), { tell, fail: (text) => say(text, true), during: "Downloading…", after: "Started" });
   item.append(texts, button);
+  if (entry.url && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    const copy = element(document, "button", "copy-url", "Copy");
+    copy.type = "button";
+    copy.title = "Copy link";
+    copy.setAttribute("aria-label", `Copy link for ${entry.name}`);
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(entry.url);
+        copy.textContent = "Copied";
+        setTimeout(() => (copy.textContent = "Copy"), 1500);
+      } catch {
+        // Clipboard permission denied.
+      }
+    });
+    item.append(copy);
+  }
   return item;
 }
 

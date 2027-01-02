@@ -112,11 +112,14 @@ export class Requests {
     const { type, tabId, url, start } = message ?? {};
     if (this.#isFromPage(sender)) return this.#answerPage(message ?? {}, sender);
     if (type === "state") return this.#state();
+    if (type === "app-status") return this.#app.status();
+    if (type === "app-focus") return this.#app.focus().then(() => ({}), (error) => ({ error: error.reason ?? "failed" }));
+    if (type === "app-limiter") return this.#app.setLimiter(message.on === true).catch(() => null);
     if (type === "list") return this.#list(tabId);
     if (type === "tab-drm") return this.#sniffer.hasDrm(tabId);
     if (type === "qualities") return this.#find(tabId, url, start === true);
     if (type === "download") return this.#download(tabId, url, message);
-    if (type === "download-many") return this.#downloadMany(tabId, message.urls);
+    if (type === "download-many") return this.#downloadMany(tabId, message.urls, message);
     if (type === "choose") return this.#choose(tabId, url);
     if (type === "open-playlist") return this.#openPlaylist(tabId, url);
     return Promise.resolve(null);
@@ -364,13 +367,16 @@ export class Requests {
       const pref = prefFromPicker(cached?.picker, pick);
       if (pref) await saveSettings(this.#browser, { qualityPref: pref }).catch(() => {});
     }
+    const subfolder = typeof message?.subfolder === "string" ? message.subfolder.trim().slice(0, 120) : "";
+    const paused = message?.paused === true;
+    const extra = { ...(subfolder && { subfolder }), ...(paused && { paused: true }) };
     return this.#hand(async () => {
       const video = await this.#handoff(entry, tabId, tab);
-      if (!pick) return this.#app.add(video);
+      if (!pick) return this.#app.add({ ...video, ...extra });
       const fields = pick.format
         ? { format_id: pick.format }
         : { video_id: pick.video, sound_id: pick.sound, ...(pick.subtitle && { subtitle_id: pick.subtitle }), merge: pick.merge };
-      const chosen = { ...video, ...fields, start_now: true, show_dialog: false };
+      const chosen = { ...video, ...fields, ...extra, start_now: true, show_dialog: false };
       try {
         return await this.#app.add(chosen);
       } catch (error) {
@@ -400,11 +406,13 @@ export class Requests {
   }
 
   /** One after the other, so the app keeps their order. After an error the rest waits for another click. */
-  async #downloadMany(tabId, urls) {
+  async #downloadMany(tabId, urls, options = {}) {
+    const subfolder = typeof options?.subfolder === "string" ? options.subfolder.trim().slice(0, 120) : "";
+    const paused = options?.paused === true;
     let sent = 0;
     for (const url of Array.isArray(urls) ? urls.slice(0, MOST_FILES) : []) {
       if (typeof url !== "string") return { sent, error: "gone" };
-      const { error } = await this.#download(tabId, url, {});
+      const { error } = await this.#download(tabId, url, { ...(subfolder && { subfolder }), ...(paused && { paused: true }) });
       if (error) return { sent, error };
       sent += 1;
     }

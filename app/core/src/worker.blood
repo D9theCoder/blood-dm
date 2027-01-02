@@ -296,9 +296,10 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             let offer = w.q.probe(w.now, what.url, what.headers, what.page_url, background)
             .Probe { found: probe_answer(offer, w.q.tools(), title) }
         }
-        .Add { what, format, video, sound, subtitle, merge } if !format.is_empty() || !video.is_empty() || !sound.is_empty() || !subtitle.is_empty() => {
+        .Add { what, format, video, sound, subtitle, merge, subfolder } if !format.is_empty() || !video.is_empty() || !sound.is_empty() || !subtitle.is_empty() => {
             let answer = w.q.probed(what.url) ?? return .Refused
-            let chosen = quality_addition(what, answer, QualityPick { format: format.clone(), video: video.clone(), sound: sound.clone(), subtitle: subtitle.clone(), merge })
+            let placed = with_subfolder(what.clone(), w.folder, subfolder)
+            let chosen = quality_addition(placed, answer, QualityPick { format: format.clone(), video: video.clone(), sound: sound.clone(), subtitle: subtitle.clone(), merge })
             let first: i64 = 0
             let added = false
             while (try chosen.swap_remove(0)).ok() is .Some(one) {
@@ -307,9 +308,9 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             }
             if added { .Done { id: first } } else { .Refused }
         }
-        .Add { what, .. } => {
+        .Add { what, subfolder, .. } => {
             if w.q.expired_for(what) is .Some(id) && continued(mut w, mut s, id, what)? { return .Done { id } }
-            .Done { id: add_placed(mut w, mut s, what.clone())? }
+            .Done { id: add_placed(mut w, mut s, with_subfolder(what.clone(), w.folder, subfolder))? }
         }
         .Refresh { id, what } => if w.q.refresh(mut s, w.now, id, what.url, what.headers)? { .Done { id } } else { .Refused }
         .State { id } => if w.q.state(id) is .Some(state) { .State { state: shown_state(state, had_before(w, id) ?? 0) } } else { .Refused }
@@ -321,9 +322,53 @@ priv fn grant(mut w: Worker, mut s: store.Store, mail: std.sync.Mutex<Mailbox>, 
             .Done { id: 0 }
         }
         .Downloads => .Downloads { list: entries_of(w.q.snapshot(w.now)) }
+        .Status => .Status { status: app_status_of(w.q.snapshot(w.now)) }
+        .Limiter { on } => {
+            let snap = w.q.snapshot(w.now)
+            if on && snap.limit_bps == 0 {
+                w.q.order(mut s, w.now, .Limit { id: .None, bps: 1_048_576 })?
+            } else {
+                w.q.order(mut s, w.now, .Setting { key: "speed_limiter_on", value: if on { "on" } else { "off" } })?
+            }
+            .Status { status: app_status_of(w.q.snapshot(w.now)) }
+        }
         .Control { order } => if control(mut w, mut s, order)? { .Done { id: 0 } } else { .Refused }
         .GiveBack { id } => if give_back(mut w, mut s, id)? { .Done { id } } else { .Refused }
     }
+}
+
+priv fn with_subfolder(move what: queue.Addition, folder: str, subfolder: str) -> queue.Addition {
+    if !subfolder.is_empty() && what.dir.trim().is_empty() {
+        what.dir = std.path.join(folder, subfolder)
+    }
+    what
+}
+
+priv fn app_status_of(now: queue.Snapshot) -> ipc.AppStatus {
+    let active: u64 = 0
+    let queued: u64 = 0
+    let bps: u64 = 0
+    let items: Vec<ipc.StatusItem> = []
+    for it in now.items {
+        if it.status == .Active {
+            active += 1
+            let speed = it.bps.to_u64()
+            bps += speed
+            if items.len() < 5 {
+                items.push(ipc.StatusItem { name: it.name.clone(), state: "active", done: it.done, size: it.size, bps: speed })
+            }
+        } else if it.status == .Queued {
+            queued += 1
+        }
+    }
+    if items.len() < 5 {
+        for it in now.items {
+            if it.status == .Queued && items.len() < 5 {
+                items.push(ipc.StatusItem { name: it.name.clone(), state: "queued", done: it.done, size: it.size, bps: 0 })
+            }
+        }
+    }
+    ipc.AppStatus { active, queued, bps, limiter: now.limiter, limit_bps: now.limit_bps, items }
 }
 
 priv fn entries_of(now: queue.Snapshot) -> Vec<ipc.Entry> {

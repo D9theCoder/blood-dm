@@ -308,6 +308,22 @@ priv fn srv_act(mut c: SrvConn, mut origins: Vec<str>, now: u64) needs { Inbox, 
         srv_answer(mut c, if Inbox.control(wanted) { 204 } else { 404 }, "", "", now)
         return
     }
+    if c.route is .Status {
+        if Inbox.status() is .Some(st) { srv_answer(mut c, 200, srv_version(), std.json.encode(st), now) } else { srv_answer(mut c, 503, "", "", now) }
+        return
+    }
+    if c.route is .Focus {
+        srv_answer(mut c, if Inbox.focus() { 204 } else { 503 }, "", "", now)
+        return
+    }
+    if c.route is .Limiter {
+        let .Some(on) = gate_limiter(c.rx.view_range(c.body_at, c.body_at + c.body_len)) else {
+            srv_answer(mut c, 400, "", "", now)
+            return
+        }
+        if Inbox.set_limiter(on) is .Some(st) { srv_answer(mut c, 200, "", std.json.encode(st), now) } else { srv_answer(mut c, 503, "", "", now) }
+        return
+    }
     if c.route is .Settings {
         srv_settings(mut c, Inbox.settings(), now)
         return

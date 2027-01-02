@@ -31,6 +31,10 @@ pub struct Handoff {
     pub subtitle_id: str = ""
     /// The format picker: picture and sound into one file. `false`: two files.
     pub merge: bool = true
+    /// Optional single-segment subfolder under the default download folder.
+    pub subfolder: str = ""
+    /// When true, add the download paused ("Download later") instead of starting immediately.
+    pub paused: bool = false
 }
 
 /// A download that the browser has begun, and that the app takes over when its link gives the file here too.
@@ -231,6 +235,28 @@ pub enum Control {
     Remove { id: u64, delete_file: bool }
 }
 
+/// A single active or queued download shown in the browser extension status strip (no URLs, paths, or secrets).
+@derive(Eq, Show, std.Json)
+pub struct StatusItem {
+    pub name: str
+    /// `active` or `queued`.
+    pub state: str
+    pub done: u64 = 0
+    pub size: Option<u64> = .None
+    pub bps: u64 = 0
+}
+
+/// Live summary of the desktop queue for the browser extension popup.
+@derive(Eq, Show, std.Json)
+pub struct AppStatus {
+    pub active: u64 = 0
+    pub queued: u64 = 0
+    pub bps: u64 = 0
+    pub limiter: bool = false
+    pub limit_bps: u64 = 0
+    pub items: Vec<StatusItem> = []
+}
+
 /// What the listener does with accepted requests. The app implements it.
 /// Calls run on the listener's thread, so an answer that takes long holds up other requests.
 pub service Inbox {
@@ -265,6 +291,12 @@ pub service Inbox {
     fn downloads() -> Vec<Entry>;
     /// `false`: unknown id, or the download cannot do that now.
     fn control(c: Control) -> bool;
+    /// Compact read-only queue summary for the extension popup.
+    fn status() -> Option<AppStatus>;
+    /// Raises and focuses the desktop window.
+    fn focus() -> bool;
+    /// Toggles the global speed limiter on or off and returns the updated status.
+    fn set_limiter(on: bool) -> Option<AppStatus>;
 }
 
 pub struct Options {

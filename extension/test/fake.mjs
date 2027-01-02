@@ -279,7 +279,31 @@ export function determine({ browser, worker }, item) {
 
 /** The app behind a real local server. `states(id)` says what it does with an offered download. */
 export async function fakeApp(test, { token = "secret", states = () => "taken", status = 201 } = {}) {
-  const app = { token, states, status, forgets: 0, added: new Map(), offered: new Map(), files: new Map(), fileStatus: 201, contents: new Map(), dropped: [], pages: [], pageStatus: 204, probes: [], probed: [],  removed: [], refreshes: [], refreshed: [], calls: [], refused401: 0, settings: null, synced: [] };
+  const app = {
+    token,
+    states,
+    status,
+    forgets: 0,
+    added: new Map(),
+    offered: new Map(),
+    files: new Map(),
+    fileStatus: 201,
+    contents: new Map(),
+    dropped: [],
+    pages: [],
+    pageStatus: 204,
+    probes: [],
+    probed: [],
+    removed: [],
+    refreshes: [],
+    refreshed: [],
+    calls: [],
+    refused401: 0,
+    settings: null,
+    synced: [],
+    appStatus: { active: 0, queued: 0, bps: 0, limiter: false, limit_bps: 1_048_576, items: [] },
+    focused: 0,
+  };
   let nextId = 0;
   const server = http.createServer(async (request, response) => {
     const parts = [];
@@ -305,6 +329,16 @@ export async function fakeApp(test, { token = "secret", states = () => "taken", 
     if (request.headers.authorization !== `Bearer ${app.token}`) {
       app.refused401++;
       return answer(401);
+    }
+    if (request.method === "GET" && request.url === "/v1/status") return answer(200, app.appStatus, app.version);
+    if (request.method === "POST" && request.url === "/v1/focus") {
+      app.focused += 1;
+      return answer(204);
+    }
+    if (request.method === "POST" && request.url === "/v1/limiter") {
+      const parsed = JSON.parse(body);
+      app.appStatus = { ...app.appStatus, limiter: Boolean(parsed.on) };
+      return answer(200, app.appStatus);
     }
     const id = Number(request.url.split("/")[3]);
     if (request.url === "/v1/ping") return answer(200, { app: "blood-dm" }, app.version);

@@ -56,6 +56,9 @@ priv layer TestInbox: ipc.Inbox {
     fn drop_handoff(_id: u64) -> bool { false }
     fn downloads() -> Vec<ipc.Entry> { [] }
     fn control(_c: ipc.Control) -> bool { false }
+    fn status() -> Option<ipc.AppStatus> { .None }
+    fn focus() -> bool { false }
+    fn set_limiter(_on: bool) -> Option<ipc.AppStatus> { .None }
 }
 
 priv fn test_install(data: str, port: u16) needs { ipc.Vault } fails { ipc.VaultError } {

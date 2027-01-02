@@ -213,13 +213,35 @@ button:hover { background: var(--line); }
 
 .many-label { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; cursor: pointer; }
 .many-box { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--red); cursor: pointer; }
-.many-head { justify-content: space-between; }
+.many-head { flex-wrap: wrap; justify-content: space-between; row-gap: 6px; }
 .many-filter { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); font: inherit; font-size: 13px; }
+.many-query { flex-basis: 100%; margin: 0; }
+.many-opts { display: flex; flex-basis: 100%; align-items: center; gap: 8px; margin-bottom: 4px; }
+.many-subfolder { flex: 1; min-width: 0; margin: 0; }
+.many-paused { display: flex; flex: none; align-items: center; gap: 5px; font-size: 12px; color: var(--quiet); cursor: pointer; white-space: nowrap; }
 .many-all, .many-back { padding: 5px 12px; }
 .many-all { margin-left: auto; font-size: 13px; }
 /* The button stays in sight under a long list. */
 .many-foot { position: sticky; bottom: 0; flex-wrap: wrap; justify-content: flex-end; background: var(--ground); }
 .many-foot .reason { flex-basis: 100%; }
+
+.head-text { flex: 1; min-width: 0; }
+#app-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+#open-app, #speed-limit { padding: 3px 8px; font-size: 12px; line-height: 16px; }
+#speed-limit[data-on="true"] { border-color: var(--amber); color: var(--amber); }
+
+#status-strip { padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12px; }
+#status-summary { color: var(--quiet); font-weight: 600; margin-bottom: 6px; }
+#status-items { display: grid; gap: 6px; }
+.status-item { display: grid; gap: 3px; }
+.status-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.status-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.status-meta { flex: none; color: var(--quiet); font-size: 11px; }
+.status-bar { height: 3px; border-radius: 2px; background: var(--raised); overflow: hidden; }
+.status-fill { height: 100%; background: var(--red); }
+
+.copy-url { flex: none; padding: 5px 8px; font-size: 12px; color: var(--quiet); }
+.copy-url:hover { color: var(--text); }
 
 :focus-visible { outline: 2px solid var(--bright); outline-offset: 2px; }
 .row :focus-visible { outline-offset: 1px; }

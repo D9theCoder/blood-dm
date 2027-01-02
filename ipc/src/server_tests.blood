@@ -123,6 +123,21 @@ priv layer TestInbox: Inbox needs { TestProbe } {
         TestProbe.look()
         if theirs.not_from == "busy" { .None } else if theirs.changed > 5 { .Some(theirs.clone()) } else { .Some(TEST_SETTINGS) }
     }
+    fn status() -> Option<AppStatus> {
+        TestProbe.look()
+        .Some(AppStatus {
+            active: 1, queued: 2, bps: 4096, limiter: false, limit_bps: 1_048_576
+            items: [StatusItem { name: "file.zip", state: "active", done: 100, size: .Some(1000), bps: 4096 }]
+        })
+    }
+    fn focus() -> bool {
+        TestProbe.look()
+        true
+    }
+    fn set_limiter(on: bool) -> Option<AppStatus> {
+        TestProbe.look()
+        .Some(AppStatus { active: 0, queued: 0, bps: 0, limiter: on, limit_bps: 1_048_576, items: [] })
+    }
 }
 
 priv fn test_options() -> Options { Options { token: TEST_TOKEN, extension_ids: [TEST_ID] } }
@@ -842,4 +857,30 @@ test "the command line reads the list and gives orders, and nobody else does" {
     let extension = "Origin: chrome-extension://$TEST_ID\r\n"
     assert queue_verdict("GET /v1/queue", "$auth$extension") == gate_refuse(403) && queue_verdict("POST /v1/queue", "$auth$extension$json") == gate_refuse(403)
     assert queue_verdict("GET /v1/queue", "") == gate_refuse(401) && queue_verdict("GET /v1/queue", "${auth}Origin: https://a.example\r\n") == gate_refuse(403)
+}
+
+test "extension can read status, focus the app, toggle limiter, and pass safe subfolder and paused" {
+    let json = "Content-Type: application/json\r\nContent-Length: 2\r\n"
+    let auth = test_auth()
+    let extension = "Origin: chrome-extension://$TEST_ID\r\n"
+    assert queue_verdict("GET /v1/status", "$auth$extension") is .Accept { route: .Status, .. }
+    assert queue_verdict("POST /v1/focus", "$auth$extension$json") is .Accept { route: .Focus, .. }
+    assert queue_verdict("POST /v1/limiter", "$auth$extension$json") is .Accept { route: .Limiter, .. }
+    assert queue_verdict("GET /v1/status", "${auth}Origin: https://evil.example\r\n") == gate_refuse(403)
+    assert queue_verdict("POST /v1/focus", "${auth}Origin: https://evil.example\r\n$json") == gate_refuse(403)
+    assert queue_verdict("POST /v1/limiter", "${auth}Origin: https://evil.example\r\n$json") == gate_refuse(403)
+
+    assert gate_limiter(std.bytes.of_str("{\"on\":true}")) == .Some(true)
+    assert gate_limiter(std.bytes.of_str("{\"on\":false}")) == .Some(false)
+    assert gate_limiter(std.bytes.of_str("{}")) == .None
+
+    // Safe single-segment subfolder passes; traversal, separators, and reserved names are rejected.
+    assert gate_subfolder("") == .Some("")
+    assert gate_subfolder("  Gallery 2026  ") == .Some("Gallery 2026")
+    for bad in ["..", ".", "../etc", "a/b", "a\\b", "C:drive", "CON", "aux.txt", "trail.", "bad\nname"] {
+        assert gate_subfolder(bad) == .None
+    }
+    let good = gate_handoff(std.bytes.of_str("{\"url\":\"https://a.example/x.zip\",\"page_url\":\"https://a.example/\",\"file_name\":null,\"subfolder\":\"Papers\",\"paused\":true}"))
+    assert good is .Some((h, _)) && h.subfolder == "Papers" && h.paused
+    assert gate_handoff(std.bytes.of_str("{\"url\":\"https://a.example/x.zip\",\"page_url\":\"https://a.example/\",\"file_name\":null,\"subfolder\":\"../evil\"}")).is_none()
 }
