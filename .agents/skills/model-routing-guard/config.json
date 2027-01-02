@@ -1,0 +1,25 @@
+{
+  "defaultNeonModel": "gemini-4-neon-high",
+  "defaultNeonDisplay": "Gemini Neon (High)",
+  "allowedNeonModels": [
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "Gemini Neon (High)",
+    "Gemini Neon (XHigh)",
+    "Gemini Neon (Medium)",
+    "Gemini Neon (Low)"
+  ],
+  "orchestrator": {
+    "mode": "neon-hydrogen",
+    "plannerModel": "gemini-4-neon-high",
+    "executorModel": "gemini-4-hydrogen-high",
+    "neonNeonExecutorModel": "gemini-4-neon-high",
+    "allowedDisplay": "Orchestrator (Neon)"
+  },
+  "allowLightTiersForBrowserAndFlash": true,
+  "lightTiers": ["flash", "flash_lite"],
+  "rewriteSubagentAndSwarm": true,
+  "blockUnverifiedInherit": true
+}
