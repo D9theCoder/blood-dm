@@ -26,6 +26,7 @@ async function showFound() {
     download: (entry, pick) => about(entry, { type: "download", ...pick }),
     downloadMany: (chosen) => ask({ type: "download-many", tabId: tab.id, urls: chosen.map(({ url }) => url) }),
     choose: (entry) => about(entry, { type: "choose" }),
+    openPlaylist: (url) => ask({ type: "open-playlist", tabId: tab.id, url }),
     // Only a click may start a closed app.
     qualities: async (entry, isClick) => (isClick || (await ready) === "ready" ? about(entry, { type: "qualities", start: isClick }) : null),
   };
@@ -33,6 +34,11 @@ async function showFound() {
   showCheck(find("check"), !entries?.length && isWeb(tab?.url ?? ""), () => {
     showEntries(document, parts, [{ kind: PAGE, name: tab.title || tab.url }], actions, true);
   });
+  const drmNote = find("drm-note");
+  if (drmNote && tab) {
+    const isDrm = await ask({ type: "tab-drm", tabId: tab.id }).catch(() => false);
+    drmNote.hidden = !(isDrm === true && !(entries?.length > 0));
+  }
   if (tab) {
     const stored = await browser.storage.session?.get(OPEN_MANY_KEY).catch(() => ({}));
     if (stored?.[OPEN_MANY_KEY] === tab.id) {
@@ -45,9 +51,13 @@ async function showFound() {
 /** A field that somebody types in keeps its text. */
 async function fillSettings(address = "") {
   const settings = await readSettings(browser);
-  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn, skipExtensions, siteRules } = settings;
+  const { takeOver, smallerThan, notFrom, floatingButton, hiddenOn, skipExtensions, buttonCorner, hideInFullscreen, siteRules } = settings;
   find("take-over").checked = takeOver;
   find("floating-button").checked = floatingButton;
+  const cornerEl = find("button-corner");
+  if (cornerEl) cornerEl.value = buttonCorner ?? "top-right";
+  const fullEl = find("hide-in-fullscreen");
+  if (fullEl) fullEl.checked = hideInFullscreen === true;
   for (const [id, value] of [["smaller-than", smallerThan || ""], ["skip-extensions", skipExtensions ?? ""], ["not-from", notFrom], ["hidden-on", hiddenOn]]) {
     const el = find(id);
     if (el && document.activeElement !== el) el.value = value;
@@ -106,6 +116,8 @@ async function showSettings() {
   const keep = (id, change) => find(id)?.addEventListener("input", ({ target }) => saveSettings(browser, change(target)));
   keep("take-over", ({ checked }) => ({ takeOver: checked }));
   keep("smaller-than", ({ value }) => ({ smallerThan: Math.max(0, Number(value) || 0) }));
+  keep("button-corner", ({ value }) => ({ buttonCorner: value }));
+  keep("hide-in-fullscreen", ({ checked }) => ({ hideInFullscreen: checked }));
   keep("skip-extensions", ({ value }) => ({ skipExtensions: value }));
   keep("not-from", ({ value }) => ({ notFrom: value }));
   keep("floating-button", ({ checked }) => ({ floatingButton: checked }));

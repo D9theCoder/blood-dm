@@ -1,8 +1,8 @@
 import { AppError } from "./app.js";
 import { headersFor } from "./headers.js";
-import { Qualities } from "./qualities.js";
+import { matchQualityPref, Qualities } from "./qualities.js";
 import { OFTEN } from "./refresh.js";
-import { isWeb, plainName, postOnX, wholeAddress, withoutFragment } from "./rules.js";
+import { isWeb, plainName, playlistUrl, socialPost, wholeAddress, withoutFragment } from "./rules.js";
 import { hideAt, readSettings, saveSettings, showsButtonIn } from "./settings.js";
 import { badgeWords, endingOf, kindWords, nameForApp, nameWords, reasonWords, sizeWords } from "./words.js";
 
@@ -46,14 +46,31 @@ function pickOf(message) {
   if (format) return { format };
   const video = text(message?.video);
   const sound = text(message?.sound);
+  const subtitle = text(message?.subtitle);
   if (!video && !sound) return null;
-  return { video, sound, merge: message?.merge === true };
+  return { video, sound, ...(subtitle && { subtitle }), merge: message?.merge === true };
+}
+
+/** Extracts a reusable quality preference from the cached picker entries matching a pick. */
+function prefFromPicker(picker, pick) {
+  if (!picker || !pick || pick.format) return null;
+  const video = (picker.videos ?? []).find((one) => one.id === pick.video);
+  const sound = (picker.sounds ?? []).find((one) => one.id === pick.sound);
+  if (!video && sound) {
+    const ext = /\b(MP4|WEBM|M4A|OPUS|MP3|FLAC)\b/i.exec(sound.label)?.[1]?.toUpperCase() ?? "";
+    return { audioOnly: true, height: 0, videoExt: "", soundExt: ext };
+  }
+  if (!video) return null;
+  const height = Number(/^(\d+)p/.exec(video.group)?.[1] ?? 0);
+  const videoExt = /\b(MP4|WEBM|MKV|MOV)\b/i.exec(video.text ?? video.label)?.[1]?.toUpperCase() ?? "";
+  const soundExt = sound ? /\b(MP4|WEBM|M4A|OPUS|MP3)\b/i.exec(sound.label)?.[1]?.toUpperCase() ?? "" : "";
+  return height > 0 ? { audioOnly: false, height, videoExt, soundExt } : null;
 }
 
 /** The entries with those of the video under the button first, and only behind the page that is about that video. */
 function focusOn(entries, { focus, post }, { frameId, tab }) {
   const urls = new Set(sourcesIn(focus).map(({ url }) => wholeAddress(url)));
-  const wanted = typeof post === "string" ? postOnX(post, tab.url)?.url : undefined;
+  const wanted = typeof post === "string" ? socialPost(post, tab.url)?.url : undefined;
   const isShown = ({ url, extra }) => !extra && (urls.has(url) || url === wanted);
   // The address of a player that a script feeds says nothing, but its frame does.
   const isNear = entries.some(isShown) ? isShown : ({ frame, extra }) => frameId !== 0 && frame === frameId && !extra;
@@ -96,10 +113,12 @@ export class Requests {
     if (this.#isFromPage(sender)) return this.#answerPage(message ?? {}, sender);
     if (type === "state") return this.#state();
     if (type === "list") return this.#list(tabId);
+    if (type === "tab-drm") return this.#sniffer.hasDrm(tabId);
     if (type === "qualities") return this.#find(tabId, url, start === true);
     if (type === "download") return this.#download(tabId, url, message);
     if (type === "download-many") return this.#downloadMany(tabId, message.urls);
     if (type === "choose") return this.#choose(tabId, url);
+    if (type === "open-playlist") return this.#openPlaylist(tabId, url);
     return Promise.resolve(null);
   }
 
@@ -124,10 +143,17 @@ export class Requests {
     if (type === "overlay-state") {
       // A change in the app reaches the page a moment later, through the storage.
       void this.#sync.soon();
-      return { show: await this.#showsButton(sender) };
+      const settings = await readSettings(this.#browser);
+      const corner = settings.buttonCorner ?? "top-right";
+      const hideInFullscreen = settings.hideInFullscreen === true;
+      return {
+        show: showsButtonIn(settings, this.#siteOf(sender), sender.url),
+        ...(corner !== "top-right" && { corner }),
+        ...(hideInFullscreen && { hideInFullscreen }),
+      };
     }
     if (type === "overlay-seen") {
-      await this.#sniffer.reported(sender, sourcesIn(message.sources), typeof message.post === "string" ? message.post : "");
+      await this.#sniffer.reported(sender, sourcesIn(message.sources), typeof message.post === "string" ? message.post : "", message.hasDrm === true);
       void this.#wishFor({ focus: message.sources, post: message.post }, sender, SEEN_FOR);
       return {};
     }
@@ -141,6 +167,10 @@ export class Requests {
     }
     if (type === "overlay-open") return this.#open(message, sender);
     if (type === "overlay-qualities") return this.#find(tabId, url, true);
+    if (type === "overlay-playlist") {
+      const { error } = await this.#openPlaylist(tabId, url);
+      return error ? { error: reasonWords(error) } : {};
+    }
     if (type === "overlay-download" || type === "overlay-choose") {
       const { error } = await (type === "overlay-choose" ? this.#choose(tabId, url) : this.#download(tabId, url, message));
       return error ? { error: reasonWords(error) } : {};
@@ -291,13 +321,22 @@ export class Requests {
     return answer && this.#answer(entry, tabId, tab, answer);
   }
 
-  async #answer(entry, tabId, tab, { title, error, words, files, ...found }) {
+  async #answer(entry, tabId, tab, { title, error, words, files, picker = null, ...found }) {
     const name = nameWords(entry, tab.title);
-    if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, name };
+    const playlist = playlistUrl(tab.url ?? "");
+    if (error) return { ...this.#refused(error), ...(words && { error: words }), ...found, picker, ...(playlist && { playlistUrl: playlist }), name };
     if (files.length > 0) await this.#sniffer.offer(tabId, files);
+    let enrichedPicker = picker;
+    if (picker) {
+      const { qualityPref } = await readSettings(this.#browser);
+      const preferred = matchQualityPref(picker, qualityPref);
+      if (preferred) enrichedPicker = { ...picker, preferred };
+    }
     return {
       name: entry.kind === "page" && title ? title : name,
       ...found,
+      picker: enrichedPicker,
+      ...(playlist && { playlistUrl: playlist }),
       ...(files.length > 0 && { files: this.#rows(files, "").map((row, i) => ({ ...row, words: kindWords(files[i]) })) }),
     };
   }
@@ -311,7 +350,7 @@ export class Requests {
   }
 
   /**
-   * A pick is either `format`, one row of the older list, or `video`, `sound` and `merge` from the two dropdowns.
+   * A pick is either `format`, one row of the older list, or `video`, `sound`, optional `subtitle` and `merge` from the dropdowns.
    * Without a pick, the app takes a file or a playlist as it is and shows a page to the user.
    */
   async #download(tabId, url, message) {
@@ -320,10 +359,17 @@ export class Requests {
     if (!entry) return { error: "gone" };
     const pick = pickOf(message);
     if (entry.kind === "page" && !pick) return this.#openPage(entry, tabId, tab);
+    if (pick && !pick.format) {
+      const cached = await this.#qualities.cached(this.#key(entry, tab)).catch(() => null);
+      const pref = prefFromPicker(cached?.picker, pick);
+      if (pref) await saveSettings(this.#browser, { qualityPref: pref }).catch(() => {});
+    }
     return this.#hand(async () => {
       const video = await this.#handoff(entry, tabId, tab);
       if (!pick) return this.#app.add(video);
-      const fields = pick.format ? { format_id: pick.format } : { video_id: pick.video, sound_id: pick.sound, merge: pick.merge };
+      const fields = pick.format
+        ? { format_id: pick.format }
+        : { video_id: pick.video, sound_id: pick.sound, ...(pick.subtitle && { subtitle_id: pick.subtitle }), merge: pick.merge };
       const chosen = { ...video, ...fields, start_now: true, show_dialog: false };
       try {
         return await this.#app.add(chosen);
@@ -339,6 +385,18 @@ export class Requests {
         });
       }
     }, tab.url ?? "");
+  }
+
+  /** Opens a detected playlist URL in blood-dm's playlist chooser dialog. */
+  async #openPlaylist(tabId, address) {
+    const tab = await this.#tab(tabId);
+    const target = playlistUrl(typeof address === "string" && isWeb(address) ? address : (tab.url ?? ""));
+    if (!target) return { error: "bad_address" };
+    return this.#hand(async () => {
+      const headers = await headersFor(this.#browser, target, tabId, tab.url ?? target);
+      if (!headers) throw new AppError("failed");
+      return this.#app.openPage({ url: target, page_url: tab.url ?? target, file_name: null, headers, stream: false });
+    }, tab.url ?? target);
   }
 
   /** One after the other, so the app keeps their order. After an error the rest waits for another click. */

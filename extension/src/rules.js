@@ -482,6 +482,8 @@ const VIDEO_SITES = [
   { hosts: ["facebook.com"], sure: false, find: facebookPage },
   { hosts: ["instagram.com"], sure: false, find: byPath(/^\/(?:[\w.]+\/)?(?:reels?|p)\/(?!audio\/)([\w-]+)(?=\/|$)/) },
   { hosts: ["reddit.com"], sure: false, find: byPath(/^\/(?:(?:r|user)\/[\w-]+\/)?comments\/(\w+)(?=\/|$)/) },
+  { hosts: ["bsky.app"], sure: false, find: byPath(/^\/profile\/[\w.:-]+\/post\/([\w-]+)(?=\/|$)/) },
+  { hosts: ["threads.net", "threads.com"], sure: false, find: byPath(/^\/@[\w.-]+\/post\/([\w-]+)(?=\/|$)/) },
 ];
 
 /** The clean address of a page that is about one video: `{id, url, sure}`, or null. */
@@ -491,6 +493,17 @@ export function videoPage(address) {
   const site = VIDEO_SITES.find(({ hosts }) => isOnSite(url.hostname, hosts));
   const page = site?.find(url);
   return page ? { id: `${site.hosts[0]} ${page.id}`, url: page.url, sure: site.sure } : null;
+}
+
+/** Returns a clean YouTube playlist URL when `address` carries a non-mix `&list=` parameter, else `""`. */
+export function playlistUrl(address) {
+  const url = parse(address);
+  if (!url || !isWeb(address) || !isOnSite(url.hostname, YOUTUBE)) return "";
+  const list = url.searchParams.get("list") ?? "";
+  if (!/^[A-Za-z0-9_-]{10,128}$/.test(list)) return "";
+  // Radio/auto-mix playlists (`RD...`) on watch pages are infinite mixes, not explicit playlists.
+  if (url.pathname !== "/playlist" && /^RD/i.test(list)) return "";
+  return `https://www.youtube.com/playlist?list=${list}`;
 }
 
 // Files of googlevideo with picture and sound together. All others have only one of them.
@@ -504,12 +517,28 @@ export function partFormat(address) {
   return COMPLETE_FORMATS.has(format) ? null : format;
 }
 
+const SOCIAL_FEED_HOSTS = [...X, "reddit.com", "instagram.com", "facebook.com", "tiktok.com", "bsky.app", "threads.net", "threads.com"];
+
+/** The post of a social feed (X, Reddit, Instagram, Facebook, TikTok, Bluesky, Threads) that a video belongs to, or null. */
+export function socialPost(address, tabUrl) {
+  const [post, tab] = [parse(address), parse(tabUrl)];
+  if (!post || !tab || post.origin !== tab.origin || !isOnSite(tab.hostname, SOCIAL_FEED_HOSTS)) return null;
+  const page = videoPage(address);
+  if (!page) return null;
+  const parts = post.pathname.split("/").filter(Boolean);
+  let author = "";
+  if (isOnSite(tab.hostname, X)) author = parts[0] ?? "";
+  else if (isOnSite(tab.hostname, ["reddit.com"])) author = parts[0] === "r" || parts[0] === "user" ? `${parts[0]}/${parts[1] ?? ""}` : "";
+  else if (isOnSite(tab.hostname, ["bsky.app"])) author = parts[1] ?? "";
+  else if (isOnSite(tab.hostname, ["tiktok.com", "threads.net", "threads.com"])) author = (parts[0] ?? "").replace(/^@/, "");
+  return { url: page.url, author };
+}
+
 /** The post of a timeline on X that a page says a video belongs to: `{url, author}`, or null. */
 export function postOnX(address, tabUrl) {
   const [post, tab] = [parse(address), parse(tabUrl)];
   if (!post || post.origin !== tab?.origin || !isOnSite(tab.hostname, X)) return null;
-  const page = videoPage(address);
-  return page && { url: page.url, author: post.pathname.split("/")[1] };
+  return socialPost(address, tabUrl);
 }
 
 /** Whether a file is only a part of what the page of its video gives: picture or sound of YouTube, a playlist of X. */

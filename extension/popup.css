@@ -169,6 +169,8 @@ html { scrollbar-color: var(--line) transparent; }
 .merge input:disabled { cursor: default; }
 .merge input:disabled + .merge-text { color: var(--quiet); }
 .notice { color: var(--amber); font-size: 12px; line-height: 18px; }
+.picker-size { color: var(--quiet); font-size: 12px; line-height: 16px; }
+#drm-note { padding: 6px 16px; color: var(--amber); font-size: 12px; line-height: 16px; }
 .qualities.picker .picker-install,
 .qualities.picker .picker-download { justify-self: stretch; width: 100%; min-width: 0; padding: 8px 14px; font-size: 14px; line-height: 20px; }
 .qualities.picker .picker-install { border-color: var(--line); background: var(--raised); color: var(--text); }

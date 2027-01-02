@@ -20,6 +20,26 @@ export async function headersFor(browser, url, tabId, referrer, item = {}) {
     const store = stores.find(({ tabIds }) => tabIds.includes(tabId)) ?? stores.find(({ id }) => id === storeOf(browser, item));
     if (!store) return null;
     cookies = await browser.cookies.getAll({ url, storeId: store.id });
+    if (referrer && isWeb(referrer)) {
+      try {
+        const topLevelSite = new URL(referrer).origin;
+        if (topLevelSite !== new URL(url).origin) {
+          const partitioned = await browser.cookies.getAll({ url, storeId: store.id, partitionKey: { topLevelSite } });
+          if (Array.isArray(partitioned) && partitioned.length > 0) {
+            const seen = new Set(cookies.map((c) => `${c.name}\0${c.path}\0${c.domain}`));
+            for (const c of partitioned) {
+              const key = `${c.name}\0${c.path}\0${c.domain}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                cookies.push(c);
+              }
+            }
+          }
+        }
+      } catch {
+        // Browsers without CHIPS partitionKey support ignore this gracefully.
+      }
+    }
   } catch {
     return null;
   }

@@ -27,6 +27,8 @@ pub struct Handoff {
     pub video_id: str = ""
     /// The sound stream of the format picker. Empty: none.
     pub sound_id: str = ""
+    /// The subtitle track of the format picker. Empty: none.
+    pub subtitle_id: str = ""
     /// The format picker: picture and sound into one file. `false`: two files.
     pub merge: bool = true
 }
@@ -111,6 +113,17 @@ pub struct Format {
     pub language: str = ""
 }
 
+/// One subtitle track offered to the browser format picker.
+@derive(Eq, Show, std.Json)
+pub struct Subtitle {
+    /// What a Handoff sends back in `subtitle_id`.
+    pub id: str
+    /// Display name such as "English" or "Track 1".
+    pub label: str
+    /// ISO language code if known.
+    pub language: str = ""
+}
+
 /// A file that a page links to.
 @derive(Eq, Show, std.Json)
 pub struct File {
@@ -142,6 +155,8 @@ pub struct Probe {
     pub videos: Vec<Format> = []
     /// Every sound stream of a film, best first.
     pub sounds: Vec<Format> = []
+    /// Available subtitle tracks for a film.
+    pub subtitles: Vec<Subtitle> = []
     /// Whether the app can join picture and sound (ffmpeg is there). Always sent by a new app.
     pub can_merge: bool = true
 }

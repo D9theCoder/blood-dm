@@ -8,10 +8,10 @@ import {
   opensPage,
   parse,
   partFormat,
-  postOnX,
   samePage,
   samePath,
   showsMedia,
+  socialPost,
   videoPage,
   kindOfName,
   nameInAddress,
@@ -141,20 +141,27 @@ export class Sniffer {
   }
 
   /** What the player in a page says of itself. The page can say anything, only `sender` is from the browser. */
-  async reported({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, sources, post) {
+  async reported({ tab: { id: tabId, url: tabUrl }, frameId, url: frameUrl }, sources, post, hasDrm = false) {
     await this.ready;
     if (isWeb(tabUrl)) this.#follow(tabId, tabUrl);
     const tab = this.#tab(tabId);
     if (frameId !== 0) tab.framePages[frameId] = withoutFragment(frameUrl);
+    if (hasDrm === true) tab.hasDrm = true;
     this.#addPage(tab, frameId, true);
     for (const { url, isAudio, isPlaylist } of sources) {
       const found = this.#isToApp(url) ? null : classifySource(url, isAudio, isPlaylist);
       const request = this.#requests.get(withoutFragment(url));
       if (found) this.#add(tab, frameId, found, request?.plain ? request.headers : null);
     }
-    const found = postOnX(post, tabUrl);
+    const found = socialPost(post, tabUrl);
     if (found) this.#addPost(tab, found);
     this.#changed(tabId);
+  }
+
+  /** Whether a DRM-protected `<video>` was observed on this tab. */
+  async hasDrm(tabId) {
+    await this.ready;
+    return this.#tabs.get(tabId)?.hasDrm === true;
   }
 
   /** The links to files in one frame of a page. They replace those that the frame had before. */

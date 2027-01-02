@@ -60,14 +60,15 @@ function grouped(items, keyOf) {
   return keys.flatMap((key) => buckets.get(key));
 }
 
-/** The picker of a film: every picture and sound that the app sent, with labels. Null when the answer has none. */
-function pickerIn(videos, sounds, canMerge) {
+/** The picker of a film: every picture, sound, and subtitle track that the app sent. Null when the answer has none. */
+function pickerIn(videos, sounds, canMerge, subtitles = []) {
   const listed = (list) =>
     (Array.isArray(list) ? list : [])
       .filter((one) => typeof one?.id === "string" && one.id !== "" && one.id.length <= LONGEST_FORMAT)
       .map((one) => ({ id: one.id, raw: one }));
   const allVideos = listed(videos);
   const allSounds = listed(sounds);
+  const allSubs = listed(subtitles);
   if (allVideos.length === 0 && allSounds.length === 0) return null;
   const languageOf = (raw) => (typeof raw.language === "string" ? raw.language.trim() : "");
   const heightOf = (raw) => (Number.isFinite(raw.height) && raw.height > 0 ? Math.round(raw.height) : 0);
@@ -86,10 +87,44 @@ function pickerIn(videos, sounds, canMerge) {
     const language = languageOf(raw);
     return { id, label: formatSoundWords(raw, { language: byLanguage }), group: language };
   });
-  return { videos: videoList, sounds: soundList, canMerge: canMerge !== false };
+  const subList = allSubs.map(({ id, raw }) => {
+    const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : languageOf(raw) || "Subtitles";
+    return { id, label, group: "" };
+  });
+  return {
+    videos: videoList,
+    sounds: soundList,
+    ...(subList.length > 0 && { subtitles: subList }),
+    canMerge: canMerge !== false,
+  };
 }
 
-function read({ status, title, qualities, files, needs_tool: tool, error, videos, sounds, can_merge: canMerge }) {
+/** Picks the closest matching video/sound option IDs for a remembered quality preference, or null if none. */
+export function matchQualityPref(picker, pref) {
+  if (!picker || !pref || typeof pref !== "object") return null;
+  const { videos = [], sounds = [] } = picker;
+  if (pref.audioOnly && sounds.length > 0) {
+    const sound = (pref.soundExt && sounds.find((s) => s.label.toUpperCase().includes(pref.soundExt.toUpperCase()))) ?? sounds[0];
+    return { video: "", sound: sound.id };
+  }
+  if (typeof pref.height === "number" && pref.height > 0 && videos.length > 0) {
+    const heightOf = (v) => Number(/^(\d+)p/.exec(v.group)?.[1] ?? 0);
+    const ext = typeof pref.videoExt === "string" ? pref.videoExt.toUpperCase() : "";
+    const exact =
+      videos.find((v) => heightOf(v) === pref.height && (!ext || v.text.toUpperCase().includes(ext))) ??
+      videos.find((v) => heightOf(v) === pref.height) ??
+      videos.find((v) => heightOf(v) > 0 && heightOf(v) <= pref.height) ??
+      videos[0];
+    const sound =
+      exact.sound === true || sounds.length === 0
+        ? ""
+        : ((pref.soundExt && sounds.find((s) => s.label.toUpperCase().includes(pref.soundExt.toUpperCase()))) ?? sounds[0]).id;
+    return { video: exact.id, sound };
+  }
+  return null;
+}
+
+function read({ status, title, qualities, files, needs_tool: tool, error, videos, sounds, subtitles, can_merge: canMerge }) {
   const needsTool = typeof tool === "string" && TOOL.test(tool) ? tool : "";
   if (status === "error") return { error: "none", words: typeof error === "string" ? error : "", qualities: [], files: [], needsTool, picker: null };
   if (!Array.isArray(qualities)) throw new AppError("failed");
@@ -98,7 +133,7 @@ function read({ status, title, qualities, files, needs_tool: tool, error, videos
     qualities: qualities.map(shown),
     files: filesIn(files),
     needsTool,
-    picker: pickerIn(videos, sounds, canMerge),
+    picker: pickerIn(videos, sounds, canMerge, subtitles),
   };
 }
 

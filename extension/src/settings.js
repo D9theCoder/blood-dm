@@ -1,6 +1,17 @@
 import { fileName, isWeb, nameInAddress, parse, plainName } from "./rules.js";
 
-export const DEFAULTS = { takeOver: true, smallerThan: 0, notFrom: "", floatingButton: true, hiddenOn: "", skipExtensions: "", siteRules: {} };
+export const DEFAULTS = {
+  takeOver: true,
+  smallerThan: 0,
+  notFrom: "",
+  floatingButton: true,
+  hiddenOn: "",
+  skipExtensions: "",
+  buttonCorner: "top-right",
+  hideInFullscreen: false,
+  qualityPref: null,
+  siteRules: {},
+};
 
 /** Cap per-site rules to keep extension storage bounded. */
 const MAX_SITE_RULES = 256;

@@ -114,18 +114,18 @@ test "a chosen quality becomes a download with only those tracks" {
     let answer = queue.Probed { offer: offer.clone(), headers: own.clone(), page_url: "https://site.example/list" }
     let what = queue.Addition { url: "https://short.example/x", dir: "", name: .Some("Watch"), headers: [engine.Header { name: "Cookie", value: "a=b" }] }
     let menu = probe_answer(.Some(offer.clone()), queue.Tools {}, "").qualities
-    let small = quality_addition(what, answer, menu[1].format_id, "", "", true)
+    let small = quality_addition(what, answer, QualityPick { format: menu[1].format_id.clone() })
     assert small.len() == 1
     // The cookies of the short address are not for the site.
     assert small[0].url == "https://site.example/watch" && small[0].name == .Some("The film") && small[0].page_url == "https://site.example/list" && small[0].headers == own
     let want = film.Choice { video: .Some(film.Pick { id: "v360", height: 360, bandwidth: 10 }) }
     assert small[0].film == .Some(film.Plan { source: .Page, choice: .Some(want) })
-    let sound = quality_addition(what, answer, menu[3].format_id, "", "", true)
+    let sound = quality_addition(what, answer, QualityPick { format: menu[3].format_id.clone() })
     assert sound.len() == 1 && sound[0].film is .Some(plan) && plan.choice is .Some(c) && c.video.is_none() && c.audio.len() == 1 && c.audio[0].language == "de" && c.merge
-    assert quality_addition(what, answer, "v-1-1--v1", "", "", true).is_empty()
-    assert quality_addition(what, answer, "", "", "", true).is_empty()
+    assert quality_addition(what, answer, QualityPick { format: "v-1-1--v1" }).is_empty()
+    assert quality_addition(what, answer, QualityPick {}).is_empty()
     what.url = "https://site.example/watch"
-    let again = quality_addition(what, answer, menu[0].format_id, "", "", true)
+    let again = quality_addition(what, answer, QualityPick { format: menu[0].format_id.clone() })
     assert again.len() == 1 && again[0].headers == what.headers
 }
 
@@ -194,13 +194,13 @@ test "a picker choice makes one file, or two when merge is off" {
     let want_sound = sounds[0].pick.clone()
 
     // One file: the picture and the sound are joined by ffmpeg.
-    let merged = quality_addition(what, answer, "", picture_id, sound_id, true)
+    let merged = quality_addition(what, answer, QualityPick { video: picture_id.clone(), sound: sound_id.clone() })
     assert merged.len() == 1 && merged[0].url == "https://site.example/watch" && merged[0].dir == "D:\\dl" && merged[0].name == .Some("The film")
     assert merged[0].page_url == "https://site.example/list" && merged[0].headers == own
     assert merged[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), audio: [want_sound.clone()], merge: true }) })
 
     // Two files: neither needs ffmpeg, and each gets the name of its part.
-    let split = quality_addition(what, answer, "", picture_id, sound_id, false)
+    let split = quality_addition(what, answer, QualityPick { video: picture_id.clone(), sound: sound_id.clone(), merge: false })
     assert split.len() == 2
     assert split[0].name == .Some("The film.video") && split[0].url == "https://site.example/watch"
     assert split[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
@@ -211,28 +211,42 @@ test "a picker choice makes one file, or two when merge is off" {
     let bare: film.Offer = .Film { url: "https://site.example/watch", name: "", source: .Manifest, videos: videos.clone(), sounds: sounds.clone(), subtitles: [] }
     let bare_answer = queue.Probed { offer: bare, headers: own.clone(), page_url: "" }
     let same = queue.Addition { url: "https://site.example/watch", dir: "", name: .Some("My copy"), headers: [] }
-    let named = quality_addition(same, bare_answer, "", picture_id, sound_id, false)
+    let named = quality_addition(same, bare_answer, QualityPick { video: picture_id.clone(), sound: sound_id.clone(), merge: false })
     assert named.len() == 2 && named[0].name == .Some("My copy.video") && named[1].name == .Some("My copy.audio")
     let plain = queue.Addition { url: "https://site.example/watch", dir: "", name: .None, headers: [] }
-    let auto = quality_addition(plain, bare_answer, "", picture_id, sound_id, false)
+    let auto = quality_addition(plain, bare_answer, QualityPick { video: picture_id.clone(), sound: sound_id.clone(), merge: false })
     assert auto.len() == 2 && auto[0].name.is_none() && auto[1].name.is_none()
 
     // A picture with its own sound ignores the sound choice and stays one file.
-    let muxed = quality_addition(what, answer, "", muxed_id, sound_id, true)
+    let muxed = quality_addition(what, answer, QualityPick { video: muxed_id, sound: sound_id.clone() })
     assert muxed.len() == 1 && muxed[0].name == .Some("The film")
     assert muxed[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(videos[1].pick.clone()), merge: false }) })
 
     // Only one of the two: no automatic sound, and no suffix.
-    let alone = quality_addition(what, answer, "", picture_id, "", true)
+    let alone = quality_addition(what, answer, QualityPick { video: picture_id.clone() })
     assert alone.len() == 1 && alone[0].name == .Some("The film")
     assert alone[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { video: .Some(want_video.clone()), merge: false }) })
-    let only_sound = quality_addition(what, answer, "", "", sound_id, true)
+    let only_sound = quality_addition(what, answer, QualityPick { sound: sound_id.clone() })
     assert only_sound.len() == 1 && only_sound[0].name == .Some("The film")
     assert only_sound[0].film == .Some(film.Plan { source: .Page, choice: .Some(film.Choice { audio: [want_sound.clone()], merge: false }) })
 
     // Unknown streams and an empty pick become nothing.
-    assert quality_addition(what, answer, "", "v-1-1--v1", sound_id, true).is_empty()
-    assert quality_addition(what, answer, "", picture_id, "a-1-1--a1", true).is_empty()
-    assert quality_addition(what, answer, "", "", "", true).is_empty()
-    assert quality_addition(what, answer, "file", "", "", true).is_empty()
+    assert quality_addition(what, answer, QualityPick { video: "v-1-1--v1", sound: sound_id.clone() }).is_empty()
+    assert quality_addition(what, answer, QualityPick { video: picture_id.clone(), sound: "a-1-1--a1" }).is_empty()
+    assert quality_addition(what, answer, QualityPick {}).is_empty()
+    assert quality_addition(what, answer, QualityPick { format: "file" }).is_empty()
+}
+
+test "subtitles are returned in Probe and attached when chosen in the picker" {
+    let videos: Vec<film.Version> = [joined(1080, 30.0, 50)]
+    let sounds: Vec<film.Version> = [voice("", "en", true)]
+    let subtitles: Vec<film.Version> = [voice("", "en", false), voice("Japanese", "ja", false)]
+    let offer: film.Offer = .Film { url: "https://site.example/watch", name: "Subbed", source: .Page, videos: videos.clone(), sounds: sounds.clone(), subtitles: subtitles.clone() }
+    let p = probe_answer(.Some(offer.clone()), queue.Tools {}, "")
+    assert p.subtitles.len() == 2 && p.subtitles[0].label == "English" && p.subtitles[1].label == "Japanese"
+    let answer = queue.Probed { offer, headers: [], page_url: "" }
+    let what = queue.Addition { url: "https://site.example/watch", dir: "" }
+    let chosen = quality_addition(what, answer, QualityPick { video: p.videos[0].id.clone(), sound: p.sounds[0].id.clone(), subtitle: p.subtitles[1].id.clone() })
+    assert chosen.len() == 1 && chosen[0].film is .Some(plan) && plan.choice is .Some(c) && c.subtitles == [subtitles[1].pick.clone()] && c.merge
+    assert quality_addition(what, answer, QualityPick { video: p.videos[0].id.clone(), sound: p.sounds[0].id.clone(), subtitle: "t-0-0-zz-bad" }).is_empty()
 }

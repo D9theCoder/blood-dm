@@ -280,13 +280,26 @@
     return [...new Set(files)].map((url) => ({ url, isAudio: false }));
   }
 
-  /** On a timeline of X the address of the page says nothing about the video, but the post around it has a link. */
+  const SOCIAL_POST_SELECTORS = [
+    [/^(?:[^.]+\.)?(?:x|twitter)\.com$/i, 'a[href*="/status/"]', "article"],
+    [/^(?:[^.]+\.)?reddit\.com$/i, 'a[href*="/comments/"]', "shreddit-post,article"],
+    [/^(?:[^.]+\.)?instagram\.com$/i, 'a[href*="/p/"],a[href*="/reel/"],a[href*="/reels/"]', "article"],
+    [/^(?:[^.]+\.)?facebook\.com$/i, 'a[href*="/reel/"],a[href*="/videos/"],a[href*="/watch/"]', "article"],
+    [/^(?:[^.]+\.)?tiktok\.com$/i, 'a[href*="/video/"]', "article"],
+    [/^(?:[^.]+\.)?bsky\.app$/i, 'a[href*="/post/"]', "article"],
+    [/^(?:[^.]+\.)?threads\.(?:net|com)$/i, 'a[href*="/post/"]', "article"],
+  ];
+
+  /** On social feeds the page URL does not name the video, but the surrounding post card has its permalink. */
   function postOf(video) {
-    if (!/(^|\.)(x|twitter)\.com$/.test(location.hostname)) return "";
+    const host = location.hostname;
+    const rule = SOCIAL_POST_SELECTORS.find(([re]) => re.test(host));
+    if (!rule) return "";
+    const [, selector, stopTag] = rule;
     for (let around = video?.parentElement; around; around = around.parentElement) {
-      const link = around.querySelector('a[href*="/status/"]');
-      if (link) return link.href;
-      if (around.localName === "article") break;
+      const link = around.querySelector(selector);
+      if (link?.href) return link.href;
+      if (around.matches?.(stopTag)) break;
     }
     return "";
   }
@@ -407,19 +420,25 @@
       document.addEventListener("pointerdown", ({ target }) => target !== this.#host && this.close(), { capture: true, signal });
     }
 
-    show({ left, top, right }) {
+    show({ left, top, right, bottom }, corner = "top-right") {
       this.#attach();
       this.#style({ display: "block" });
-      const { width } = this.#host.getBoundingClientRect();
-      const x = Math.max(0, Math.min(right, window.innerWidth) - width - GAP);
-      const y = Math.max(top, 0) + GAP;
+      const { width, height } = this.#host.getBoundingClientRect();
+      const isLeft = corner.endsWith("-left");
+      const isBottom = corner.startsWith("bottom-");
+      const x = isLeft
+        ? Math.max(0, Math.min(Math.max(left, 0) + GAP, window.innerWidth - width))
+        : Math.max(0, Math.min(right, window.innerWidth) - width - GAP);
+      const y = isBottom
+        ? Math.max(0, Math.min(bottom, window.innerHeight) - (height || 30) - GAP)
+        : Math.max(top, 0) + GAP;
       this.#move(x, y);
       // A parent with a transform has its own zero point.
       const placed = this.#host.getBoundingClientRect();
       if (Math.abs(placed.left - x) > 1 || Math.abs(placed.top - y) > 1) this.#move(2 * x - placed.left, 2 * y - placed.top);
       const below = window.innerHeight - y;
-      const isUp = below < MENU.height && y > below;
-      this.#menu.className = ["menu", isUp && "up", x + width < MENU.width && "left"].filter(Boolean).join(" ");
+      const isUp = isBottom || (below < MENU.height && y > below);
+      this.#menu.className = ["menu", isUp && "up", (isLeft || x + width < MENU.width) && "left"].filter(Boolean).join(" ");
       this.#menu.style.setProperty("max-height", `${Math.max(120, Math.min(MENU.most, (isUp ? y : below - 36) - GAP))}px`);
     }
 
@@ -511,7 +530,7 @@
       const found = known ?? (await ask({ type: "overlay-qualities", url: entry?.url }));
       if (opening !== this.#opening) return;
       this.#openPick?.close();
-      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error, picker = null } = found ?? { error: "This did not work. Try again." };
+      const { name = entry?.name ?? "", qualities = [], files = [], needsTool = "", error, picker = null, playlistUrl = "" } = found ?? { error: "This did not work. Try again." };
       const title = element("div", "name title", name);
       title.title = name;
       const status = element("div", "status");
@@ -529,17 +548,19 @@
       const choose = (className, text) => this.#send(element("button", className, text), { type: "overlay-choose", url: entry?.url }, say);
       const picked = Boolean(picker && options > 0);
       if (needsTool && !picked) parts.push(choose("install", qualities.length > 0 ? `Install ${needsTool} for more qualities` : files.length > 0 ? `Install ${needsTool} for videos on this page` : `Install ${needsTool} in blood-dm`));
+      if (playlistUrl) parts.push(this.#send(element("button", "choose", "Open playlist in blood-dm…"), { type: "overlay-playlist", url: playlistUrl }, say));
       if (options > 0 || (found && !needsTool && files.length === 0)) parts.push(choose("choose", options > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
       const others = entries.filter((one) => one !== entry);
       if (others.length > 0) parts.push(this.#more(others, entries));
       this.#menu.replaceChildren(...parts, this.#foot());
     }
 
-    /** The picker of one film: Video and Sound dropdowns, the merge switch, the ffmpeg banner and Download. */
+    /** The picker of one film: Video, Sound, optional Subtitles dropdowns, the merge switch, the ffmpeg banner and Download. */
     #picker(entry, picker, say) {
-      const { videos, sounds, canMerge } = picker;
+      const { videos, sounds, subtitles = [], canMerge, preferred = null } = picker;
       const hasVideos = videos.length > 0;
       const hasSounds = sounds.length > 0;
+      const hasSubs = subtitles.length > 0;
       const included = "Included in video";
       let pickCount = 0;
 
@@ -713,8 +734,9 @@
         return api;
       };
 
-      let videoId = hasVideos ? videos[0].id : "";
-      let remembered = hasSounds ? sounds[0].id : "";
+      let videoId = preferred && hasVideos ? preferred.video : hasVideos ? videos[0].id : "";
+      let remembered = preferred && hasSounds ? preferred.sound : hasSounds ? sounds[0].id : "";
+      let subId = "";
       const mergeLabel = element("label", "merge");
       const mergeBox = element("input", "");
       mergeBox.type = "checkbox";
@@ -735,7 +757,7 @@
         const picture = hasVideos ? videoId : "";
         const voice = !hasSounds || isMuxed() ? "" : remembered;
         if (!picture && !voice) return null;
-        return { video: picture, sound: voice, merge: shownMerge() && mergeBox.checked === true };
+        return { video: picture, sound: voice, ...(subId && { subtitle: subId }), merge: shownMerge() && mergeBox.checked === true };
       };
 
       let phase = "idle";
@@ -752,6 +774,7 @@
           soundPick.setDisabled(muxed, included);
           if (!muxed) soundPick.setValue(remembered);
         }
+        if (subPick) subPick.setValue(subId);
         const visible = shownMerge();
         if (visible !== mergeShown) {
           mergeShown = visible;
@@ -777,6 +800,12 @@
         remembered = id;
         changed();
       });
+      const subPick = hasSubs
+        ? makePick("Subtitles", subtitles, (id) => {
+            subId = id;
+            changed();
+          })
+        : null;
       on(mergeBox, "change", changed);
       on(button, "click", async () => {
         const pick = phase === "idle" ? pickNow() : null;
@@ -803,7 +832,7 @@
       notice.hidden = !showNotice;
       install.hidden = !showNotice;
       update();
-      return [videoPick.field, soundPick.field, mergeLabel, notice, install, button];
+      return [videoPick.field, soundPick.field, ...(subPick ? [subPick.field] : []), mergeLabel, notice, install, button];
     }
 
     #foot() {
@@ -888,6 +917,8 @@
   let lists = [];
   let hasOthers = false;
   let allowed = false;
+  let buttonCorner = "top-right";
+  let hideInFullscreen = false;
   let dismissedOn = null;
   let lastReport = "";
   /** The open shadow roots of the last look at the page. */
@@ -924,7 +955,7 @@
     if (document.hidden) return;
     const box = target?.isConnected ? target.getBoundingClientRect() : null;
     const seen = box && seenPart(box);
-    if (!allowed || !box || dismissedOn === page() || !isLargeEnough(box) || seen.width < SMALLEST.width / 2 || seen.height < SMALLEST.height / 2) {
+    if (!allowed || (hideInFullscreen && document.fullscreenElement) || !box || dismissedOn === page() || !isLargeEnough(box) || seen.width < SMALLEST.width / 2 || seen.height < SMALLEST.height / 2) {
       pill?.hide();
       return;
     }
@@ -933,22 +964,22 @@
       pill.hide();
     });
     pill.subject = () => ({ focus: sourcesOf([target].filter(Boolean)), post: postOf(target) });
-    pill.show(box);
+    pill.show(box, buttonCorner);
   }
 
   function placeSoon() {
     if (target && !frame) frame = requestAnimationFrame(place);
   }
 
-  async function report(media, others, post) {
-    if (media.length === 0 && others.length === 0) return;
+  async function report(media, others, post, hasDrm = false) {
+    if (media.length === 0 && others.length === 0 && !hasDrm) return;
     const known = sourcesOf(media);
     const sources = [...known, ...others.filter(({ url }) => !known.some((one) => one.url === url))].slice(0, MOST_SOURCES);
-    const key = JSON.stringify([page(), sources, post]);
+    const key = JSON.stringify([page(), sources, post, hasDrm]);
     if (key === lastReport) return;
     lastReport = key;
     // Null means that nobody heard it, so the next look says it again.
-    if ((await ask({ type: "overlay-seen", sources, post })) === null && lastReport === key) lastReport = "";
+    if ((await ask({ type: "overlay-seen", sources, post, ...(hasDrm && { hasDrm: true }) })) === null && lastReport === key) lastReport = "";
   }
 
   async function reportFiles() {
@@ -974,6 +1005,7 @@
     }
     lastScan = performance.now();
     const media = findMedia();
+    const hasDrm = media.some((el) => el.localName === "video" && Boolean(el.mediaKeys));
     const videos = media.filter(isPlayer);
     // A page that changes its address without a new document mostly leaves the old words in its head.
     const others = [...listsHere(), ...(page() === firstPage ? sourcesInHead() : [])];
@@ -982,7 +1014,7 @@
     // An open list stays with its video.
     const next = pill?.isOpen && videos.includes(target) ? target : choose(videos, hasOthers);
     void reportFiles();
-    void report([...videos, ...media.filter(isSoundPlayer)], others, postOf(next));
+    void report([...videos, ...media.filter(isSoundPlayer)], others, postOf(next), hasDrm);
     aim(next);
   }
 
@@ -1030,12 +1062,15 @@
 
   async function readState() {
     askedAt = performance.now();
-    allowed = (await ask({ type: "overlay-state" }))?.show === true;
+    const state = await ask({ type: "overlay-state" });
+    allowed = state?.show === true;
+    buttonCorner = typeof state?.corner === "string" ? state.corner : "top-right";
+    hideInFullscreen = state?.hideInFullscreen === true;
     place();
   }
 
   function settingsChanged(changes, area) {
-    if (area === "local" && ("floatingButton" in changes || "hiddenOn" in changes || "siteRules" in changes)) void readState();
+    if (area === "local" && ("floatingButton" in changes || "hiddenOn" in changes || "siteRules" in changes || "buttonCorner" in changes || "hideInFullscreen" in changes)) void readState();
   }
 
   /** After an update of the extension this script is cut off, and the worker places a new one. */

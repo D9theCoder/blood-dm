@@ -698,7 +698,7 @@ test "the browser asks about qualities and downloads one, with or without the wi
             let title = "A \\\"film\\\""
             let quality = "{\"id\":\"0\",\"label\":\"1080p\",\"height\":1080,\"ext\":\"mp4\",\"size_bytes\":5,\"format_id\":\"v-1\",\"url\":\"https://a.example/m.mpd\",\"is_audio\":false,\"title\":\"$title\"}"
             assert test_status(found) == "200"
-            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"kind\":\"\",\"qualities\":[$quality],\"files\":[],\"needs_tool\":\"\",\"error\":\"\",\"videos\":[],\"sounds\":[],\"can_merge\":true}")
+            assert found.ends_with("\r\n\r\n{\"status\":\"ready\",\"title\":\"$title\",\"kind\":\"\",\"qualities\":[$quality],\"files\":[],\"needs_tool\":\"\",\"error\":\"\",\"videos\":[],\"sounds\":[],\"subtitles\":[],\"can_merge\":true}")
             assert test_status(not_now) == "503" && test_status(started) == "201" && test_status(gone) == "409"
             assert test_status(shown) == "204" && test_status(waits) == "204" && test_status(long) == "400"
             assert test_status(picked) == "201" && test_status(long_pick) == "400" && test_status(long_sound) == "400"

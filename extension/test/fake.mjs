@@ -197,8 +197,8 @@ export function fakeBrowser() {
     cookiesAsked: [],
     cookies: {
       getAllCookieStores: async () => structuredClone(browser.stores),
-      async getAll({ url, storeId }) {
-        browser.cookiesAsked.push({ url, storeId });
+      async getAll({ url, storeId, partitionKey }) {
+        browser.cookiesAsked.push({ url, storeId, ...(partitionKey && { partitionKey }) });
         const { protocol, hostname, pathname } = new URL(url);
         return browser.jar.filter(
           ({ domain = "a.test", path, secure, store = "0" }) =>

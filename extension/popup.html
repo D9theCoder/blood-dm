@@ -25,6 +25,7 @@
         <ul id="list" aria-labelledby="found" hidden></ul>
         <button id="more" type="button" hidden></button>
         <p id="empty" hidden>No downloadable files or media found yet.</p>
+        <p id="drm-note" class="notice" hidden>Protected (DRM) video detected on this page. blood-dm only downloads non-DRM media.</p>
         <button id="check" type="button" hidden>Check this page in blood-dm</button>
       </div>
     </main>
@@ -60,6 +61,19 @@
           <label for="smaller-than">Leave files smaller than</label>
           <input id="smaller-than" type="number" min="0" step="any" placeholder="0" aria-describedby="smaller-than-unit">
           <span id="smaller-than-unit">MB to the browser</span>
+        </div>
+        <div class="option">
+          <label for="button-corner">Video button corner</label>
+          <select id="button-corner" class="many-filter">
+            <option value="top-right">Top right</option>
+            <option value="top-left">Top left</option>
+            <option value="bottom-right">Bottom right</option>
+            <option value="bottom-left">Bottom left</option>
+          </select>
+        </div>
+        <div class="option">
+          <label for="hide-in-fullscreen">Hide video button in fullscreen</label>
+          <input id="hide-in-fullscreen" type="checkbox" role="switch">
         </div>
         <label for="skip-extensions">Never intercept these file types</label>
         <input id="skip-extensions" type="text" spellcheck="false" placeholder="pdf, ics, csv, svg" aria-describedby="skip-extensions-help">

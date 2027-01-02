@@ -54,6 +54,15 @@ export function sizeWords(bytes) {
   return `${number} ${units[unit]}`;
 }
 
+const SIZE_UNITS = { KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
+
+/** Parses an approximate formatted size like `~1.2 GB` inside a picker label into bytes, or 0. */
+export function approxBytes(text) {
+  const match = /~(\d+(?:\.\d+)?)\s*(KB|MB|GB|TB)\b/.exec(String(text ?? ""));
+  if (!match) return 0;
+  return Math.round(Number(match[1]) * SIZE_UNITS[match[2]]);
+}
+
 /** The codec families that yt-dlp names. The first codec of a stream decides its family. */
 const CODEC_FAMILIES = [
   ["avc", "H.264"],

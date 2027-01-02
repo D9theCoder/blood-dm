@@ -1,6 +1,6 @@
 import { closeOpenPick, element, makePick } from "./pick.js";
 import { filesOf, showMany } from "./many.js";
-import { kindWords, reasonWords } from "./words.js";
+import { approxBytes, kindWords, reasonWords, sizeWords } from "./words.js";
 
 /** The page itself, when no video is known on it. */
 export const PAGE = "this-page";
@@ -60,15 +60,17 @@ const PICKER_BANNER = "ffmpeg is not installed. Video and sound download as two 
 const INCLUDED_IN_VIDEO = "Included in video";
 
 /**
- * The picker of one film: a Video and a Sound dropdown, a merge switch, the ffmpeg banner when ffmpeg is missing,
- * and Download. Returns the nodes for the list. `open` makes the buttons that open the app.
+ * The picker of one film: Video, Sound, optional Subtitles dropdowns, a merge switch, the ffmpeg banner when ffmpeg is missing,
+ * and Download (with combined estimated size). Returns the nodes for the list. `open` makes the buttons that open the app.
  */
 function pickerRows(document, entry, picker, actions, say, open) {
-  const { videos, sounds, canMerge } = picker;
+  const { videos, sounds, subtitles = [], canMerge, preferred = null } = picker;
   const hasVideos = videos.length > 0;
   const hasSounds = sounds.length > 0;
-  let videoId = hasVideos ? videos[0].id : "";
-  let remembered = hasSounds ? sounds[0].id : "";
+  const hasSubs = subtitles.length > 0;
+  let videoId = preferred && hasVideos ? preferred.video : hasVideos ? videos[0].id : "";
+  let remembered = preferred && hasSounds ? preferred.sound : hasSounds ? sounds[0].id : "";
+  let subId = "";
   let mergeShown = false;
 
   const mergeLabel = element(document, "label", "merge");
@@ -90,10 +92,19 @@ function pickerRows(document, entry, picker, actions, say, open) {
     const picture = hasVideos ? videoId : "";
     const voice = !hasSounds || isMuxed() ? "" : remembered;
     if (!picture && !voice) return null;
-    return { video: picture, sound: voice, merge: shownMerge() && mergeBox.checked === true };
+    return { video: picture, sound: voice, ...(subId && { subtitle: subId }), merge: shownMerge() && mergeBox.checked === true };
+  };
+  const totalBytes = () => {
+    const v = videos.find((one) => one.id === videoId);
+    const s = !isMuxed() ? sounds.find((one) => one.id === remembered) : null;
+    const vb = v ? approxBytes(v.text ?? v.label) : 0;
+    const sb = s ? approxBytes(s.label) : 0;
+    return vb + sb;
   };
 
   let phase = "idle";
+  const sizeNote = element(document, "p", "picker-size");
+  sizeNote.hidden = true;
   const button = element(document, "button", "download picker-download", "Download");
   button.type = "button";
   const tell = (text) => {
@@ -111,6 +122,7 @@ function pickerRows(document, entry, picker, actions, say, open) {
       soundPick.setDisabled(muxed, INCLUDED_IN_VIDEO);
       if (!muxed) soundPick.setValue(remembered);
     }
+    if (subPick) subPick.setValue(subId);
     const visible = shownMerge();
     if (visible !== mergeShown) {
       mergeShown = visible;
@@ -119,6 +131,9 @@ function pickerRows(document, entry, picker, actions, say, open) {
     mergeLabel.hidden = !visible;
     mergeBox.disabled = !canMerge;
     if (!canMerge || !visible) mergeBox.checked = false;
+    const total = visible ? totalBytes() : 0;
+    sizeNote.textContent = total > 0 ? `Total size: ~${sizeWords(total)}` : "";
+    sizeNote.hidden = total <= 0;
     button.setAttribute("aria-disabled", phase !== "idle" || !pickNow() ? "true" : "false");
   };
   const changed = () => {
@@ -136,6 +151,12 @@ function pickerRows(document, entry, picker, actions, say, open) {
     remembered = id;
     changed();
   });
+  const subPick = hasSubs
+    ? makePick(document, "Subtitles", subtitles, (id) => {
+        subId = id;
+        changed();
+      })
+    : null;
   mergeBox.addEventListener("change", changed);
   button.addEventListener("click", async () => {
     const pick = phase === "idle" ? pickNow() : null;
@@ -162,7 +183,7 @@ function pickerRows(document, entry, picker, actions, say, open) {
   notice.hidden = !showNotice;
   install.hidden = !showNotice;
   update();
-  return [videoPick.field, soundPick.field, mergeLabel, notice, install, button];
+  return [videoPick.field, soundPick.field, ...(subPick ? [subPick.field] : []), mergeLabel, sizeNote, notice, install, button];
 }
 
 /** A page or a playlist with its qualities. With `now` they are looked for at once, else after a click. */
@@ -180,8 +201,18 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
     once(made, () => actions.choose(entry), { tell: say, fail: (words) => say(words, true), during: "Opening blood-dm…", after: "Sent to blood-dm" });
     return made;
   };
+  const openList = (url) => {
+    const made = button("choose", "Open playlist in blood-dm…");
+    once(made, () => actions.openPlaylist?.(url) ?? actions.choose({ ...entry, url }), {
+      tell: say,
+      fail: (words) => say(words, true),
+      during: "Opening playlist…",
+      after: "Sent to blood-dm",
+    });
+    return made;
+  };
 
-  const show = ({ name: title, qualities, files = [], needsTool, error, picker = null }) => {
+  const show = ({ name: title, qualities, files = [], needsTool, error, picker = null, playlistUrl = "" }) => {
     const options = picker ? picker.videos.length + picker.sounds.length : qualities.length;
     if (files.length > 0 && options === 0) {
       onFiles(entry, files, needsTool);
@@ -193,7 +224,9 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
     closeOpenPick();
     if (picker && options > 0) {
       list.className = "qualities picker";
-      list.replaceChildren(...pickerRows(document, entry, picker, actions, say, open), open("choose", "Choose folder in blood-dm…"));
+      const tail = [open("choose", "Choose folder in blood-dm…")];
+      if (playlistUrl) tail.unshift(openList(playlistUrl));
+      list.replaceChildren(...pickerRows(document, entry, picker, actions, say, open), ...tail);
     } else {
       list.className = "qualities";
       const rows = qualities.map(({ format, label, words }) => {
@@ -205,6 +238,7 @@ function listedRow(document, entry, actions, now, isClick, onFiles) {
         return made;
       });
       if (needsTool) rows.push(open("install", rows.length > 0 ? `Install ${needsTool} for more qualities` : `Install ${needsTool} in blood-dm`));
+      if (playlistUrl) rows.push(openList(playlistUrl));
       rows.push(open("choose", qualities.length > 0 ? "Choose folder in blood-dm…" : "Open in blood-dm"));
       list.replaceChildren(...rows);
     }
