@@ -36,7 +36,11 @@ static uint32_t bdm_detach(const uint8_t *path, size_t path_len, const uint8_t *
     if (code == 0) code = bdm_text(path, path_len, &folder);
     if (code == 0) code = bdm_is_program(program);
     if (code == 0) code = bdm_line(program, args, args_len, &line);
-    if (code == 0 && (null = open("/dev/null", O_RDWR | O_CLOEXEC)) < 0) code = (uint32_t)errno;
+    if (code == 0) {
+        do null = open("/dev/null", O_RDWR | O_CLOEXEC);
+        while (null < 0 && errno == EINTR);
+        if (null < 0) code = (uint32_t)errno;
+    }
     if (code == 0 && pipe2(failed, O_CLOEXEC) != 0) code = (uint32_t)errno;
     if (code == 0 && wait_ms > 0 && pipe2(ended, O_CLOEXEC) != 0) code = (uint32_t)errno;
     const char *home = code == 0 ? dirname(folder) : NULL;

@@ -41,6 +41,10 @@ static void os_nap(os_timer timer, uint32_t ms) {
     if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, ms * 10);
 }
 
+static void os_zero(void *p, size_t n) {
+    if (p && n > 0) SecureZeroMemory(p, n);
+}
+
 static int os_same_text(const char *a, const char *b, size_t len) { return _strnicmp(a, b, len) == 0; }
 
 typedef int os_text;
@@ -90,6 +94,10 @@ static void os_timer_close(os_timer timer) { (void)timer; }
 static void os_nap(os_timer timer, uint32_t ms) {
     (void)timer;
     os_sleep_ms(ms);
+}
+
+static void os_zero(void *p, size_t n) {
+    if (p && n > 0) explicit_bzero(p, n);
 }
 
 static int os_same_text(const char *a, const char *b, size_t len) { return strncasecmp(a, b, len) == 0; }

@@ -15,7 +15,9 @@ uint32_t bdm_system_launch(const uint8_t *path, size_t path_len, const uint8_t *
     if (code == 0) code = bdm_wide(line, line_len, &command);
     if (code == 0) code = bdm_wide(path, path_len, &folder);
     if (code == 0) {
-        wchar_t *end = wcsrchr(folder, L'\\');
+        wchar_t *back = wcsrchr(folder, L'\\');
+        wchar_t *fwd = wcsrchr(folder, L'/');
+        wchar_t *end = (back != NULL && (fwd == NULL || back > fwd)) ? back : fwd;
         if (end == NULL) {
             code = ERROR_INVALID_NAME;
         } else {

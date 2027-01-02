@@ -124,22 +124,40 @@ static char *bdm_path(const char *address) {
 }
 
 /* Whether opening the file could run it. The mark of the web warns nobody on Linux, so the user sees such a file in
-   its folder instead, and starts it there. The bit for programs says nothing here: on a drive with exFAT or NTFS
-   every file can have it. */
-static int bdm_runs(const char *path) {
+   its folder instead, and starts it there. Non-executable source scripts (.py, .sh, etc.) still open in the user's
+   editor rather than being blanket-blocked. */
+static int bdm_runs(const char *path, mode_t mode) {
     static const char *const endings[] = {".desktop", ".jar", ".exe", ".msi", ".appimage", ".run"};
+    static const char *const sources[] = {".sh", ".bash", ".zsh", ".py", ".rb", ".pl", ".js", ".ts", ".mjs", ".cjs", ".php", ".lua", ".awk"};
     const char *name = strrchr(path, '/');
     const char *dot = strrchr(name != NULL ? name : path, '.');
     for (size_t i = 0; dot != NULL && i < sizeof(endings) / sizeof(endings[0]); i++) {
         if (strcasecmp(dot, endings[i]) == 0) return 1;
     }
+    int is_source = 0;
+    for (size_t i = 0; dot != NULL && i < sizeof(sources) / sizeof(sources[0]); i++) {
+        if (strcasecmp(dot, sources[i]) == 0) {
+            is_source = 1;
+            break;
+        }
+    }
     char start[64] = {0};
-    int file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int file;
+    do file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    while (file < 0 && errno == EINTR);
     if (file < 0) return 0;
-    ssize_t got = read(file, start, sizeof(start) - 1);
+    ssize_t got;
+    do got = read(file, start, sizeof(start) - 1);
+    while (got < 0 && errno == EINTR);
     close(file);
-    return got >= 2 && (memcmp(start, "#!", 2) == 0 || (got >= 4 && memcmp(start, "\177ELF", 4) == 0) ||
-                        strstr(start, "[Desktop Entry]") != NULL);
+    if (got >= 4 && memcmp(start, "\177ELF", 4) == 0) return 1;
+    if (got >= 2 && strstr(start, "[Desktop Entry]") != NULL) return 1;
+    if (got >= 2 && memcmp(start, "#!", 2) == 0) {
+        /* Non-executable source scripts open safely in an editor; executable or extensionless #! files show in folder. */
+        if (is_source && (mode & 0111) == 0) return 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* The arguments of a program that may need another WAYLAND_DISPLAY than we have. `env` sets it then, and `program`
@@ -217,7 +235,7 @@ static int bdm_show(const bdm_shell *shell, DBusConnection *bus, const char *pat
 static int bdm_open(const bdm_shell *shell, DBusConnection *bus, const char *path) {
     struct stat about;
     if (stat(path, &about) != 0) return bdm_missing(errno) ? BDM_MISSING : BDM_FAILED;
-    if (S_ISREG(about.st_mode) && bdm_runs(path)) return bdm_show(shell, bus, path);
+    if (S_ISREG(about.st_mode) && bdm_runs(path, about.st_mode)) return bdm_show(shell, bus, path);
     int done = bdm_xdg_open(shell, path);
     if (done >= 0) return done;
     int file = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);

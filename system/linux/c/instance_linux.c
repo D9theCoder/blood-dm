@@ -181,10 +181,12 @@ static void bdm_listen(bdm_instance *s) {
     if (s->socket < 0) return;
     /* We have the lock, so a socket that is there belongs to a program that crashed. */
     unlink(s->address.sun_path);
+    int bound = 0;
     if (fchmod(s->socket, 0600) != 0 ||
-        bind(s->socket, (const struct sockaddr *)&s->address, sizeof(s->address)) != 0 ||
+        (bound = (bind(s->socket, (const struct sockaddr *)&s->address, sizeof(s->address)) == 0), !bound) ||
         chmod(s->address.sun_path, 0600) != 0 || listen(s->socket, SOMAXCONN) != 0 ||
         bdm_thread(&s->thread, bdm_serve, s) != 0) {
+        if (bound) unlink(s->address.sun_path);
         bdm_shut(&s->socket);
     }
 }
@@ -195,7 +197,11 @@ uint32_t bdm_linux_system_claim(uint64_t instance) {
     if (s == NULL) return 1;
     pthread_mutex_lock(&s->lock);
     if (!s->claimed) {
-        int file = s->lock_name == NULL ? -1 : open(s->lock_name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int file = -1;
+        if (s->lock_name != NULL) {
+            do file = open(s->lock_name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+            while (file < 0 && errno == EINTR);
+        }
         if (file >= 0 && flock(file, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
             close(file);
         } else {

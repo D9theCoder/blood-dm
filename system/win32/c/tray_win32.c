@@ -36,6 +36,7 @@ typedef struct {
     wchar_t title[64];
     wchar_t text[256];
     /* For the thread only. */
+    HICON icon;
     wchar_t shown[128];
 } bdm_tray;
 
@@ -81,6 +82,7 @@ static void bdm_tray_update(bdm_tray *t, HWND window) {
         int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi == 0 ? USER_DEFAULT_SCREEN_DPI : dpi);
         data.hIcon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_SHARED);
         if (data.hIcon == NULL) data.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
+        t->icon = data.hIcon;
         data.uCallbackMessage = BDM_TRAY_CALL;
         data.uFlags |= NIF_ICON | NIF_MESSAGE;
         there = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
@@ -105,7 +107,12 @@ static void bdm_tray_tell(bdm_tray *t, HWND window) {
     ReleaseSRWLockShared(&t->lock);
     if (!there) return;
     data.uFlags = NIF_INFO;
-    data.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    if (t->icon != NULL) {
+        data.hBalloonIcon = t->icon;
+        data.dwInfoFlags = NIIF_USER | NIIF_RESPECT_QUIET_TIME;
+    } else {
+        data.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
+    }
     Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 

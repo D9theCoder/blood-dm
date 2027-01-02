@@ -109,8 +109,8 @@ pub layer Tray: system.Tray needs { Native } {
     let tray: u64 = dsk_tray()
     defer dsk_tray_close(tray)
 
-    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
-        Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
+    fn show(tip: str, offers: system.TrayOffers) -> () {
+        Native.tray_show(tray, tip, if offers.pause { 1u32 } else { 0u32 } + if offers.resume { 2u32 } else { 0u32 })
     }
     fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
     fn ask(title: str, text: str, yes: str) -> () { Native.tray_ask(tray, title, text, yes) }

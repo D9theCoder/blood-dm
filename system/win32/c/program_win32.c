@@ -190,7 +190,9 @@ static uint32_t bdm_launch(bdm_run *r, const wchar_t *path, wchar_t *line, HANDL
         start.lpAttributeList = list;
         /* The program's own folder, because Windows also looks for DLLs in the current one. */
         wchar_t folder[MAX_PATH] = {0};
-        const wchar_t *end = wcsrchr(path, L'\\');
+        const wchar_t *back = wcsrchr(path, L'\\');
+        const wchar_t *fwd = wcsrchr(path, L'/');
+        const wchar_t *end = (back != NULL && (fwd == NULL || back > fwd)) ? back : fwd;
         size_t len = end == NULL ? 0 : (size_t)(end - path) + 1;
         if (len >= MAX_PATH) len = 0;
         memcpy(folder, path, len * sizeof(wchar_t));

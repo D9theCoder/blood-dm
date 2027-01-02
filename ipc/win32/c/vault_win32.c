@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <aclapi.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -157,14 +158,22 @@ uint32_t bdm_vault_write(const uint8_t *path, size_t path_len, const uint8_t *da
     if (code == 0) code = bdm_private(&descriptor);
     if (code == 0) {
         size_t end = wcslen(temp);
-        swprintf(temp + end, BDM_TEMP_ROOM, L".%lx.%llx.tmp", GetCurrentProcessId(),
-                 (unsigned long long)GetTickCount64());
         SECURITY_ATTRIBUTES access = {sizeof(access), descriptor, FALSE};
-        /* CREATE_NEW: a file that somebody put there first would keep its own access rights. */
-        HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, &access, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (file == INVALID_HANDLE_VALUE) {
+        HANDLE file = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            uint64_t mark = 0;
+            if (BCryptGenRandom(NULL, (PUCHAR)&mark, sizeof(mark), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+                mark = ((uint64_t)GetTickCount64() << 16) ^ (uint64_t)attempt;
+            }
+            swprintf(temp + end, BDM_TEMP_ROOM, L".%lx.%016llx.tmp", GetCurrentProcessId(),
+                     (unsigned long long)mark);
+            /* CREATE_NEW: a file that somebody put there first would keep its own access rights. */
+            file = CreateFileW(temp, GENERIC_WRITE, 0, &access, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file != INVALID_HANDLE_VALUE) break;
             code = GetLastError();
-        } else {
+            if (code != ERROR_FILE_EXISTS) break;
+        }
+        if (file != INVALID_HANDLE_VALUE) {
             code = bdm_fill(file, data, len);
             if (!CloseHandle(file) && code == 0) code = GetLastError();
             if (code == 0 && !MoveFileExW(temp, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {

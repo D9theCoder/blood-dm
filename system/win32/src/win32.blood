@@ -207,7 +207,10 @@ pub layer Program: system.Program needs { Native } {
 /// `Launcher` over `CreateProcessW`.
 pub layer Launcher: system.Launcher needs { Native } {
     fn start(path: str, args: Vec<str>) -> bool {
-        w32_is_program(path) && Native.launch(path, std.sys.win_build_command_line(path, args)) == 0
+        if !w32_is_program(path) { return false }
+        for arg in args { if arg.contains("\0") { return false } }
+        let line = std.sys.win_build_command_line(path, args)
+        w32_units(line) <= W32_MAX_COMMAND && Native.launch(path, line) == 0
     }
 }
 
@@ -216,8 +219,8 @@ pub layer Tray: system.Tray needs { Native } {
     let tray: u64 = w32_tray()
     defer w32_tray_close(tray)
 
-    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
-        Native.tray_show(tray, tip, if can_pause { 1u32 } else { 0u32 } + if can_resume { 2u32 } else { 0u32 })
+    fn show(tip: str, offers: system.TrayOffers) -> () {
+        Native.tray_show(tray, tip, if offers.pause { 1u32 } else { 0u32 } + if offers.resume { 2u32 } else { 0u32 })
     }
     fn say(title: str, text: str) -> () { Native.tray_say(tray, title, text) }
     // Windows lets our windows come to the front, so nobody has to ask here.

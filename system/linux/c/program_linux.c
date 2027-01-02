@@ -215,7 +215,11 @@ uint32_t bdm_linux_system_program_start(const uint8_t *path, size_t path_len, co
     uint32_t code = bdm_text(path, path_len, &program);
     if (code == 0) code = bdm_is_program(program);
     if (code == 0) code = bdm_line(program, args, args_len, &line);
-    if (code == 0 && (null = open("/dev/null", O_RDONLY | O_CLOEXEC)) < 0) code = (uint32_t)errno;
+    if (code == 0) {
+        do null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        while (null < 0 && errno == EINTR);
+        if (null < 0) code = (uint32_t)errno;
+    }
     if (code == 0) code = bdm_pipe(&r->out, &out);
     if (code == 0) code = bdm_pipe(&r->err, &err);
     if (code == 0 && pipe2(failed, O_CLOEXEC) != 0) code = (uint32_t)errno;

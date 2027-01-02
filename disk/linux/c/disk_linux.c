@@ -211,7 +211,9 @@ static uint32_t bdm_move_by_link(const char *from, const char *to) {
 static uint32_t bdm_move_by_claim(const char *from, const char *to) {
     struct stat source;
     if (lstat(from, &source) != 0) return (uint32_t)errno;
-    int fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd;
+    do fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    while (fd < 0 && errno == EINTR);
     if (fd < 0) return (uint32_t)errno;
     (void)close(fd);
     if (rename(from, to) == 0) return 0;
@@ -265,11 +267,17 @@ static uint32_t bdm_move_by_copy(const char *from, const char *to, uint32_t way)
     int len = snprintf(work, sizeof(work), "%.*s.%016llx.bloodpart", folder, to, (unsigned long long)mark);
     if (len >= (int)sizeof(work)) return ENAMETOOLONG;
 
-    int source = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int source;
+    do source = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    while (source < 0 && errno == EINTR);
     if (source < 0) return (uint32_t)errno;
     uint32_t code = fstat(source, &old) == 0 ? 0 : (uint32_t)errno;
-    int target = code == 0 ? open(work, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, old.st_mode & 0777) : -1;
-    if (code == 0 && target < 0) code = (uint32_t)errno;
+    int target = -1;
+    if (code == 0) {
+        do target = open(work, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, old.st_mode & 0777);
+        while (target < 0 && errno == EINTR);
+        if (target < 0) code = (uint32_t)errno;
+    }
     if (target >= 0) {
         code = bdm_copy_bytes(source, target);
         if (close(target) != 0 && code == 0 && errno != EINTR) code = (uint32_t)errno;
@@ -321,7 +329,8 @@ static uint32_t bdm_trash_in(const char *top, const char *path, const char *from
             snprintf(target, sizeof(target), "%s/%s%s", files, name, number) >= (int)sizeof(target)) return ENAMETOOLONG;
         struct stat old;
         if (lstat(target, &old) == 0) continue;
-        fd = open(note, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        do fd = open(note, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        while (fd < 0 && errno == EINTR);
         if (fd < 0 && errno != EEXIST) return (uint32_t)errno;
     }
     if (fd < 0) return EEXIST;
@@ -372,6 +381,25 @@ uint32_t bdm_linux_disk_recycle(const uint8_t *text, size_t len) {
             if (failed || kept == 0) break;
         }
         if (stat(top, &folder) == 0 && folder.st_dev == file.st_dev) return bdm_trash_in(top, path, path);
+    }
+    /* Canonicalize the parent folder so symlinked directories (e.g. ~/Downloads -> /mnt/data/Downloads) place
+       .Trash-<uid> at the real mount root instead of inside the symlinked subfolder. Keep the leaf untouched so
+       symlinks themselves are trashed without dereferencing. */
+    char real_path[PATH_MAX];
+    const char *leaf = strrchr(path, '/');
+    if (leaf != NULL) {
+        char parent[PATH_MAX], canon[PATH_MAX];
+        size_t plen = (size_t)(leaf - path);
+        if (plen == 0) strcpy(parent, "/");
+        else {
+            memcpy(parent, path, plen);
+            parent[plen] = 0;
+        }
+        if (realpath(parent, canon) != NULL) {
+            int n = strcmp(canon, "/") == 0 ? snprintf(real_path, sizeof(real_path), "/%s", leaf + 1)
+                                            : snprintf(real_path, sizeof(real_path), "%s/%s", canon, leaf + 1);
+            if (n > 0 && n < (int)sizeof(real_path)) strcpy(path, real_path);
+        }
     }
     strcpy(top, path);
     size_t end = 0;

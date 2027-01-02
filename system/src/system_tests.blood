@@ -187,7 +187,7 @@ test "the tray and the start with Windows in memory do what the test says" {
     let events: std.sync.Mutex<Vec<TrayEvent>> = std.sync.Mutex.new([.Open, .Quit])
     let state = std.sync.Mutex.new(false)
     provide { Tray.Memory(true, face, events), Startup.Memory(state, true) } {
-        Tray.show("a", true, false)
+        Tray.show("a", TrayOffers { pause: true })
         assert Tray.is_there() && Tray.event() == .Some(.Open) && Tray.event() == .Some(.Quit) && Tray.event() == .None
         assert !Startup.is_on() && Startup.turn(true) && Startup.is_on()
     }

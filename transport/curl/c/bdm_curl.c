@@ -564,6 +564,12 @@ uint64_t bdm_curl_open(void) {
     return (uint64_t)(uintptr_t)ctx;
 }
 
+static void free_secret(char *text) {
+    if (!text) return;
+    os_zero(text, strlen(text));
+    free(text);
+}
+
 void bdm_curl_close(uint64_t handle) {
     context *ctx = from_handle(handle);
     if (!ctx) return;
@@ -577,7 +583,7 @@ void bdm_curl_close(uint64_t handle) {
     }
     if (ctx->share) curl_share_cleanup(ctx->share);
     os_timer_close(ctx->timer);
-    free(ctx->proxy);
+    free_secret(ctx->proxy);
     free(ctx);
 }
 
@@ -585,7 +591,9 @@ void bdm_curl_set_workers(uint64_t handle, uint32_t workers) {
     curl_multi_setopt(from_handle(handle)->multi[BDM_CURL_DEDICATED], CURLMOPT_MAXCONNECTS, (long)workers);
 }
 
-uint32_t bdm_curl_running(uint64_t handle, uint32_t pool) { return from_handle(handle)->running[pool]; }
+uint32_t bdm_curl_running(uint64_t handle, uint32_t pool) {
+    return pool < 2 ? from_handle(handle)->running[pool] : 0;
+}
 
 uint64_t bdm_curl_buffered(uint64_t handle) { return from_handle(handle)->buffered; }
 
@@ -599,6 +607,7 @@ uint32_t bdm_curl_start(uint64_t handle, uint64_t id, uint32_t pool,
                         const uint8_t *edge_ip, size_t edge_ip_len,
                         uint32_t allow_compression) {
     context *ctx = from_handle(handle);
+    if (!ctx || pool >= 2 || (has_range && end != UINT64_MAX && end <= start)) return BDM_CURL_PROTOCOL;
     transfer *t = calloc(1, sizeof(*t));
     if (!t) return BDM_CURL_PROTOCOL;
     t->owner = ctx;
@@ -654,7 +663,7 @@ uint32_t bdm_curl_set_proxy(uint64_t handle, const uint8_t *proxy, size_t len) {
         text = copy_text(proxy, len);
         if (!text) return BDM_CURL_PROTOCOL;
     }
-    free(ctx->proxy);
+    free_secret(ctx->proxy);
     ctx->proxy = text;
     return BDM_CURL_OK;
 }

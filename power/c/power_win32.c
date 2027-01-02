@@ -1,4 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <powrprof.h>
@@ -144,10 +146,19 @@ uint32_t bdm_power_on_battery(void) {
     return GetSystemPowerStatus(&status) && status.ACLineStatus == 0;
 }
 
-/* Uses GetBestInterface to check whether Windows has a default route to the internet (1.1.1.1). */
+/* Uses GetBestInterface / GetBestInterfaceEx to check whether Windows has an IPv4 or IPv6 route to the internet. */
 uint32_t bdm_power_online(void) {
     DWORD idx = 0;
-    return GetBestInterface(0x01010101u, &idx) == NO_ERROR ? 1u : 0u;
+    if (GetBestInterface(0x01010101u, &idx) == NO_ERROR) return 1u;
+    SOCKADDR_IN6 v6 = {0};
+    v6.sin6_family = AF_INET6;
+    /* 2606:4700:4700::1111 */
+    static const unsigned char target[16] = {
+        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x11
+    };
+    memcpy(&v6.sin6_addr, target, sizeof(target));
+    return GetBestInterfaceEx((struct sockaddr *)&v6, &idx) == NO_ERROR ? 1u : 0u;
 }
 
 /* The functions below are for tests. */

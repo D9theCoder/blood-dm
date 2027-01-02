@@ -113,13 +113,50 @@ uint64_t bdm_system_archive_error(uint64_t handle, uint8_t *out, size_t room) {
     return len;
 }
 
+/* Full path with \\?\ prefix when >= 240 UTF-16 units so archives deep in the tree open. Caller frees *out. */
+static uint32_t bdm_archive_path(const uint8_t *text, size_t len, wchar_t **out) {
+    wchar_t *wide = NULL;
+    uint32_t code = bdm_wide(text, len, &wide);
+    if (code != 0) return code;
+    const size_t room = 8;
+    DWORD need = GetFullPathNameW(wide, 0, NULL, NULL);
+    wchar_t *buffer = need == 0 ? NULL : malloc((room + need) * sizeof(wchar_t));
+    if (buffer == NULL) {
+        code = need == 0 ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+        free(wide);
+        return code;
+    }
+    wchar_t *full = buffer + room;
+    DWORD got = GetFullPathNameW(wide, need, full, NULL);
+    free(wide);
+    if (got == 0 || got >= need) {
+        free(buffer);
+        return got == 0 ? GetLastError() : ERROR_INVALID_NAME;
+    }
+    const wchar_t *prefix = L"";
+    if (got >= 240 && wcsncmp(full, L"\\\\?\\", 4) != 0 && wcsncmp(full, L"\\\\.\\", 4) != 0) {
+        if (wcsncmp(full, L"\\\\", 2) == 0) {
+            prefix = L"\\\\?\\UNC\\";
+            full += 2;
+            got -= 2;
+        } else {
+            prefix = L"\\\\?\\";
+        }
+    }
+    size_t prefix_len = wcslen(prefix);
+    memmove(buffer + prefix_len, full, ((size_t)got + 1) * sizeof(wchar_t));
+    memcpy(buffer, prefix, prefix_len * sizeof(wchar_t));
+    *out = buffer;
+    return 0;
+}
+
 /* Answers 0 when the system has no library for archives, 1 when it is open, and 2 when it cannot be read. */
 uint32_t bdm_system_archive_open(const uint8_t *path, size_t len, uint64_t *handle) {
     *handle = 0;
     InitOnceExecuteOnce(&bdm_lib_once, bdm_load, NULL, NULL);
     if (!bdm_lib_good) return 0;
     wchar_t *wide = NULL;
-    if (bdm_wide(path, len, &wide) != 0) return 2;
+    if (bdm_archive_path(path, len, &wide) != 0) return 2;
     bdm_reader *reader = calloc(1, sizeof(*reader));
     if (reader != NULL) reader->archive = bdm_lib.open();
     int good = reader != NULL && reader->archive != NULL;

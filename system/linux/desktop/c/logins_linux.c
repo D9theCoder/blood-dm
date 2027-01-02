@@ -395,7 +395,8 @@ static char *bdm_default_collection(bdm_keyring *k) {
 }
 
 static int bdm_create(bdm_keyring *k, const char *collection, const char *owner, const char *place, const char *user,
-                      const uint8_t *secret, size_t len) {
+                      const uint8_t *secret, size_t len, char **created) {
+    if (created != NULL) *created = NULL;
     DBusMessage *call = bdm_call(collection, BDM_COLLECTION, "CreateItem");
     if (call == NULL) return 0;
     char label[512];
@@ -432,14 +433,16 @@ static int bdm_create(bdm_keyring *k, const char *collection, const char *owner,
     const char *item = NULL;
     const char *prompt = NULL;
     int good = dbus_message_get_args(reply, NULL, DBUS_TYPE_OBJECT_PATH, &item, DBUS_TYPE_OBJECT_PATH, &prompt,
-                                     DBUS_TYPE_INVALID) &&
-               bdm_prompt(k, prompt, NULL);
+                                     DBUS_TYPE_INVALID);
+    if (good && created != NULL && item != NULL && strcmp(item, "/") != 0) *created = strdup(item);
+    good = good && bdm_prompt(k, prompt, created);
     dbus_message_unref(reply);
     return good;
 }
 
-static int bdm_delete(bdm_keyring *k, const bdm_paths *items) {
+static int bdm_delete(bdm_keyring *k, const bdm_paths *items, const char *keep) {
     for (size_t i = 0; i < items->count; i++) {
+        if (keep != NULL && strcmp(items->paths[i], keep) == 0) continue;
         DBusMessage *reply = bdm_send(k, bdm_call(items->paths[i], BDM_ITEM, "Delete"));
         const char *prompt = NULL;
         int good = reply != NULL && dbus_message_get_args(reply, NULL, DBUS_TYPE_OBJECT_PATH, &prompt, DBUS_TYPE_INVALID) &&
@@ -461,10 +464,14 @@ uint32_t bdm_linux_desktop_logins_save(uint64_t handle, const uint8_t *owner, si
         bdm_keyring k;
         bdm_paths old = {0};
         char *collection = NULL;
-        /* One place has one login. The keyring replaces only an item with the same name, so another one goes away. */
+        char *created = NULL;
+        /* Create the replacement first so a failed write never destroys the existing saved login. */
         good = bdm_open_keyring((bdm_logins *)(uintptr_t)handle, &k) && bdm_find(&k, texts[0], texts[1], &old) &&
-               (collection = bdm_default_collection(&k)) != NULL && bdm_delete(&k, &old) &&
-               bdm_create(&k, collection, texts[0], texts[1], texts[2], secret, secret_len);
+               (collection = bdm_default_collection(&k)) != NULL &&
+               bdm_create(&k, collection, texts[0], texts[1], texts[2], secret, secret_len, &created);
+        /* Without the name of the new one it could be the old one that the keyring wrote over, so the old ones stay. */
+        if (good && created != NULL) (void)bdm_delete(&k, &old, created);
+        free(created);
         free(collection);
         bdm_free_paths(&old);
         bdm_close_keyring(&k);
@@ -482,7 +489,7 @@ uint32_t bdm_linux_desktop_logins_forget(uint64_t handle, const uint8_t *owner, 
         bdm_keyring k;
         bdm_paths old = {0};
         good = bdm_open_keyring((bdm_logins *)(uintptr_t)handle, &k) && bdm_find(&k, texts[0], texts[1], &old) &&
-               bdm_delete(&k, &old);
+               bdm_delete(&k, &old, NULL);
         bdm_free_paths(&old);
         bdm_close_keyring(&k);
     }

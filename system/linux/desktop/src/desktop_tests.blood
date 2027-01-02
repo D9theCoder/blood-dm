@@ -64,7 +64,7 @@ test "the icon has pictures, a text and a menu that follows the downloads" {
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
             assert !system.Tray.is_there() && system.Tray.event() == .None
-            system.Tray.show("blood-dm – ü", false, false)
+            system.Tray.show("blood-dm – ü", system.TrayOffers {})
             assert test_there(true)
             assert test_ask(mut desk, "log") == "item org.kde.StatusNotifierItem"
             assert test_ask(mut desk, "item") == "blood-dm Active /MenuBar False 16:1024/22:1936/24:2304/32:4096/48:9216/64:16384 blood-dm – ü"
@@ -73,10 +73,10 @@ test "the icon has pictures, a text and a menu that follows the downloads" {
             let red = test_ask(mut desk, "pixel 32 9 18")
             assert red.starts_with("ff") && red[2..4] > "80" && red[4..6] < "50"
             assert test_ask(mut desk, "menu") == "1:_Open blood-dm, 5:---, 4:_Quit"
-            system.Tray.show("one active", true, true)
+            system.Tray.show("one active", system.TrayOffers { pause: true, resume: true })
             assert test_until(mut desk, "menu", "1:_Open blood-dm, 5:---, 2:_Pause all, 3:_Resume all, 6:---, 4:_Quit")
             assert test_ask(mut desk, "item").ends_with(" one active")
-            system.Tray.show("one active", false, true)
+            system.Tray.show("one active", system.TrayOffers { resume: true })
             assert test_until(mut desk, "menu", "1:_Open blood-dm, 5:---, 3:_Resume all, 6:---, 4:_Quit")
         }
     }
@@ -88,7 +88,7 @@ test "the tray of Linux gives each choice once and in order" {
         let desk = test_desk(["watcher"])?
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
-            system.Tray.show("x", true, true)
+            system.Tray.show("x", system.TrayOffers { pause: true, resume: true })
             assert test_there(true)
             for line in ["click", "choose 1", "choose 2", "choose 3", "choose 4", "choose 5", "choose 99"] { assert test_ask(mut desk, line) == "ok" }
             let seen: Vec<system.TrayEvent> = []
@@ -108,7 +108,7 @@ test "the icon comes back with a new panel, and is not there without one" {
         let desk = test_desk(["watcher"])?
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
-            system.Tray.show("x", false, false)
+            system.Tray.show("x", system.TrayOffers {})
             assert test_there(true)
             assert test_ask(mut desk, "host 0") == "ok" && test_there(false)
             assert test_ask(mut desk, "host 1") == "ok" && test_there(true)
@@ -121,13 +121,13 @@ test "the icon comes back with a new panel, and is not there without one" {
         let plain = test_desk([])?
         defer std.sys.IoChild.abort(move plain)
         provide { Tray } {
-            system.Tray.show("x", false, false)
+            system.Tray.show("x", system.TrayOffers {})
             test_rest(200)
             assert !system.Tray.is_there()
         }
         Native.test_bus("")
         provide { Tray } {
-            system.Tray.show("x", false, false)
+            system.Tray.show("x", system.TrayOffers {})
             system.Tray.say("a", "b")
             assert !system.Tray.is_there()
         }
@@ -140,7 +140,7 @@ test "a click on a notification opens the window, also without a tray" {
         let desk = test_desk(["notes"])?
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
-            system.Tray.show("x", false, false)
+            system.Tray.show("x", system.TrayOffers {})
             system.Tray.say("Download complete", "a <b> & c.zip")
             assert test_until(mut desk, "log", "note blood-dm Download complete a &lt;b&gt; &amp; c.zip default/Open complete-download blood-dm 64x64")
             // The answer with the number of the notification is on its way.
@@ -160,7 +160,7 @@ test "a question stays until somebody answers it, and an old answer is none to t
         let desk = test_desk(["notes"])?
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
-            system.Tray.show("x", false, false)
+            system.Tray.show("x", system.TrayOffers {})
             system.Tray.ask("Download file", "a.zip", "Start download")
             assert test_until(mut desk, "log", "note blood-dm Download file a.zip default/Open/yes/Start download/look/Open dialog-question blood-dm 64x64 stays")
             test_rest(100)
@@ -249,11 +249,31 @@ test "files and pages go to xdg-open, and what could run goes to the file manage
                 assert system.Shell.open_file(path)
                 assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/$name")
             }
+            // The same script opens in an editor while nothing can run it, and not any more after that.
+            let count: u64 = 2
+            for (name, text) in [("a.py", "#!/usr/bin/env python3\nprint(1)\n"), ("b.sh", "#!/bin/sh\nexit 0\n"), ("C.PY", "#!/usr/bin/env python3\n")] {
+                let path = dir.join(name)?
+                std.sys.write_text(path, text)?
+                assert system.Shell.open_file(path)
+                count += 1
+                assert test_opened(root, count)[count - 1] == path
+                let chmod = std.sys.command("chmod")
+                chmod.args = ["+x", path.clone()]
+                let _ = std.sys.Process.run(chmod)?
+                assert system.Shell.open_file(path)
+                assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/$name")
+            }
+            assert test_opened(root, count).len() == count
+            // A source name hides no program.
+            let fake = dir.join("d.py")?
+            std.sys.write_text(fake, "\u{7f}ELF")?
+            assert system.Shell.open_file(fake)
+            assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/d.py")
             assert system.Shell.show_in_folder(film)
             assert test_until(mut desk, "log", "show file://${root.replace(" ", "%20")}/ein%20Film%20%E6%97%A5%E6%9C%AC.mp4")
             // Without a file manager on the bus the folder opens.
             assert test_ask(mut desk, "drop files") == "ok" && system.Shell.show_in_folder(film)
-            assert test_opened(root, 3)[2] == root
+            assert test_opened(root, count + 1)[count] == root
             assert system.Shell.event() == .None
         }
     }
@@ -373,7 +393,7 @@ test "the desktop hears how far the downloads are" {
         let desk = test_desk(["watcher", "launcher"])?
         defer std.sys.IoChild.abort(move desk)
         provide { Tray } {
-            system.Tray.show("blood-dm", false, false)
+            system.Tray.show("blood-dm", system.TrayOffers {})
             assert test_there(true)
             let _ = test_ask(mut desk, "log")
             system.Tray.progress("blood-dm", .Part { permille: 500 })
@@ -399,6 +419,14 @@ test "the keyring keeps logins by place, and asks the user when it is locked" {
             assert system.Logins.save(first)
             let all = system.Logins.all() ?? []
             assert all.len() == 2 && all.contains(first) && all.contains(empty)
+            // A keyring that takes nothing new still has the old one, and the same login again is one login.
+            assert test_ask(mut desk, "keyring full") == "ok"
+            let next = system.Login { place: first.place.clone(), user: "third", secret: "new" }
+            assert !system.Logins.save(next) && (system.Logins.all() ?? []).contains(first)
+            assert test_ask(mut desk, "keyring open") == "ok"
+            let again = system.Login { place: first.place.clone(), user: first.user.clone(), secret: "changed" }
+            assert system.Logins.save(again) && (system.Logins.all() ?? []).len() == 2 && (system.Logins.all() ?? []).contains(again)
+            assert system.Logins.save(first) && (system.Logins.all() ?? []).contains(first)
             provide { Logins("somebody else") } { assert system.Logins.all() == .Some([]) }
             assert test_ask(mut desk, "keyring open locked") == "ok"
             assert (system.Logins.all() ?? []).len() == 2

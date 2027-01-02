@@ -103,12 +103,23 @@ pub struct Flags {
 
 pub fn parse_flags(args: Vec<str>) -> Flags {
     let f = Flags {}
-    for i in 0..args.len() {
-        if f.link.is_empty() && is_web_link(args[i]) { f.link = args[i].clone() }
-        if args[i] == "--tray" { f.tray = true }
-        if args[i] == "--version" { f.version = true }
-        if args[i] == "--data" && i + 1 < args.len() { f.data = args[i + 1].clone() }
-        if args[i] == "--auto-close" && i + 1 < args.len() { f.auto_close = std.num.parse_u64(args[i + 1]) ?? 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data" && i + 1 < args.len() {
+            f.data = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--auto-close" && i + 1 < args.len() {
+            f.auto_close = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+            continue
+        }
+        if a == "--tray" { f.tray = true }
+        else if a == "--version" { f.version = true }
+        else if f.link.is_empty() && is_web_link(a) { f.link = a.clone() }
+        i += 1
     }
     f
 }
@@ -254,7 +265,7 @@ pub fn tray_tip(s: queue.Snapshot) -> str {
 priv fn tray_turn(mut d: Desktop, fresh: bool) needs { system.Tray, system.Instance, system.Look } {
     let items = d.model.snapshot.items
     if fresh {
-        system.Tray.show(tray_tip(d.model.snapshot), items.any({ it => actions(it.status).pause }), items.any({ it => it.status == .Paused }))
+        system.Tray.show(tray_tip(d.model.snapshot), system.TrayOffers { pause: items.any({ it => actions(it.status).pause }), resume: items.any({ it => it.status == .Paused }) })
     }
     let progress = taskbar_progress(d.model.snapshot)
     if progress != d.progress || (fresh && progress != .None) {
@@ -584,7 +595,7 @@ pub fn show(mail: std.sync.Mutex<Mailbox>, bells: std.sync.Mutex<Bells>, flags: 
         }
         if asked_to_end() || desktop.quits { break }
         drawn = desktop.refocus
-        r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now - turned, due - now) })
+        r.set_idle_wait_ms(if desktop.refocus || popup_waits(desktop) { 1 } else { turn_wait_ms(desktop.model, now.saturating_sub(turned), due - now) })
         turned = now
     }
     Ended { status: if !opened || r.open_error_count() > 0 { 2 } else { 0 }, update: desktop.update.clone(), shutdown: desktop.shutdown }

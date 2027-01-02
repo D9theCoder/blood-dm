@@ -247,9 +247,15 @@ class SecretCollection(dbus.service.Object):
         super().__init__(keyring.bus, Secrets.PATH + "/collection/login")
 
     @dbus.service.method("org.freedesktop.Secret.Collection", in_signature="a{sv}(oayays)b", out_signature="oo", byte_arrays=True)
-    def CreateItem(self, properties, secret, _replace):
+    def CreateItem(self, properties, secret, replace):
+        if self.keyring.user == "full":
+            raise dbus.exceptions.DBusException("no space", name="org.freedesktop.DBus.Error.Failed")
         attributes = {str(k): str(v) for k, v in properties["org.freedesktop.Secret.Item.Attributes"].items()}
         note("secret", attributes["application"], attributes["place"], attributes["user"], secret[3])
+        for path, item in self.keyring.items.items():
+            if replace and item.attributes == attributes:
+                item.secret = bytes(secret[2])
+                return path, "/"
         self.keyring.made += 1
         path = f"{Secrets.PATH}/collection/login/{self.keyring.made}"
         self.keyring.items[path] = SecretItem(self.keyring, path, attributes, bytes(secret[2]))
@@ -257,7 +263,8 @@ class SecretCollection(dbus.service.Object):
 
 
 class SecretPrompt(dbus.service.Object):
-    """The dialog for the password of the keyring. `keyring` says what the user does: open, refuse or nothing."""
+    """The dialog for the password of the keyring. `keyring` says what the user does: open, refuse or nothing.
+    With full, the keyring takes no new password."""
 
     def __init__(self, keyring):
         self.keyring = keyring

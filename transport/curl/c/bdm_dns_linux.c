@@ -16,6 +16,7 @@
 #define MAX_ADDRESSES 16
 #define KEEP_MS 60000
 #define MAX_HOST 1024
+#define MAX_ENTRIES 256
 /* A lookup can block for seconds. The others wait for a thread. */
 #define MAX_THREADS 16
 
@@ -168,8 +169,9 @@ void bdm_dns_close(uint64_t handle) {
     unref(ctx);
 }
 
-/* Needs the lock. */
-static void drop_expired(context *ctx) {
+/* Needs the lock. Drops expired entries and caps total entries by evicting oldest completed entries. */
+static size_t trim_entries(context *ctx) {
+    size_t count = 0;
     entry **at = &ctx->first;
     while (*at) {
         entry *e = *at;
@@ -177,9 +179,22 @@ static void drop_expired(context *ctx) {
             *at = e->next;
             free(e);
         } else {
+            count++;
             at = &e->next;
         }
     }
+    while (count >= MAX_ENTRIES) {
+        entry **victim = NULL;
+        for (entry **p = &ctx->first; *p; p = &(*p)->next) {
+            if ((*p)->done) victim = p;
+        }
+        if (!victim) break;
+        entry *old = *victim;
+        *victim = old->next;
+        free(old);
+        count--;
+    }
+    return count;
 }
 
 /* Needs the lock. Returns 0 when no thread will take the new entry. */
@@ -206,8 +221,8 @@ void bdm_dns_lookup(uint64_t handle, const uint8_t *host, size_t host_len) {
     context *ctx = from_handle(handle);
     if (!ctx || host_len > MAX_HOST) return;
     pthread_mutex_lock(&ctx->lock);
-    drop_expired(ctx);
-    entry *e = find(ctx, host, host_len) ? NULL : calloc(1, sizeof(*e));
+    size_t count = trim_entries(ctx);
+    entry *e = (find(ctx, host, host_len) || count >= MAX_ENTRIES) ? NULL : calloc(1, sizeof(*e));
     if (e) {
         if (host_len) memcpy(e->host, host, host_len);
         e->host_len = host_len;

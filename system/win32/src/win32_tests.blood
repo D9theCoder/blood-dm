@@ -613,6 +613,11 @@ test "the launcher starts only .exe files with a full path" {
         for path in ["", "where.exe", ".\\where.exe", "C:\\Windows\\none.exe", "C:\\Windows\\win.ini", "C:\\x.bat", "C:\\a\0.exe"] {
             assert !system.Launcher.start(path, [])
         }
+        // Both kinds of slash name the same program.
+        for path in ["C:\\Windows\\System32\\where.exe", "C:/Windows/System32/where.exe", "C:\\Windows/System32/where.exe"] {
+            assert system.Launcher.start(path, ["/?"])
+            assert !system.Launcher.start(path, ["a\0b"]) && !system.Launcher.start(path, ["x".repeat(W32_MAX_COMMAND)])
+        }
     }
 }
 

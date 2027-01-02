@@ -450,7 +450,7 @@ uint32_t bdm_power_linux_online(void) {
             char iface[64];
             unsigned long dest = 1ul, flags = 0ul;
             if (sscanf(line, "%63s %lx %*x %lx", iface, &dest, &flags) == 3) {
-                if (dest == 0ul && (flags & 0x1ul) != 0ul) {
+                if (dest == 0ul && (flags & 0x1ul) != 0ul && strcmp(iface, "lo") != 0) {
                     found = 1u;
                     break;
                 }
@@ -462,11 +462,12 @@ uint32_t bdm_power_linux_online(void) {
     f = fopen("/proc/net/ipv6_route", "r");
     if (f == NULL) return 0u;
     while (fgets(line, sizeof(line), f) != NULL) {
-        char dest[40];
+        char dest[40], iface[64];
         unsigned int prefix = 128u;
         unsigned long flags = 0ul;
-        if (sscanf(line, "%39s %x %*s %*s %*s %*s %*x %*x %*x %lx", dest, &prefix, &flags) == 3) {
-            if (prefix == 0u && (flags & 0x1ul) != 0ul) {
+        /* Ignore loopback and RTF_REJECT (0x0200): kernels keep a default ::/0 reject route on lo even offline. */
+        if (sscanf(line, "%39s %x %*s %*s %*s %*s %*x %*x %*x %lx %63s", dest, &prefix, &flags, iface) == 4) {
+            if (prefix == 0u && (flags & 0x1ul) != 0ul && (flags & 0x0200ul) == 0ul && strcmp(iface, "lo") != 0) {
                 found = 1u;
                 break;
             }

@@ -2,7 +2,12 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <winioctl.h>
+
+#ifndef FOFX_RECYCLEONDELETE
+#define FOFX_RECYCLEONDELETE 0x00080000UL
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -156,6 +161,7 @@ static void bdm_give_event(HANDLE event) {
 static uint32_t bdm_transfer(HANDLE file, uint64_t at, uint8_t *into, const uint8_t *from, size_t len, uint64_t *done) {
     *done = 0;
     if (len == 0) return 0;
+    if ((uint64_t)len > UINT64_MAX - at) return ERROR_INVALID_PARAMETER;
     HANDLE event = bdm_take_event();
     if (event == NULL) return GetLastError();
     uint32_t code = 0;
@@ -232,8 +238,8 @@ uint32_t bdm_disk_remove(const uint8_t *path, size_t path_len) {
     return code;
 }
 
-/* Only a drive inside of the PC has a Recycle Bin. On any other one Windows would delete the file for good and say that all
-   went well. The shell takes no path with a `\\\\?\\` in front, so a very long one stays too. */
+/* Only a drive inside of the PC has a Recycle Bin. Using IFileOperation with FOFX_RECYCLEONDELETE ensures a disabled
+   or full Recycle Bin returns an error instead of silently permanently deleting the file. */
 uint32_t bdm_disk_recycle(const uint8_t *path, size_t path_len) {
     wchar_t *wide = NULL;
     uint32_t code = bdm_path(path, path_len, &wide);
@@ -241,23 +247,27 @@ uint32_t bdm_disk_recycle(const uint8_t *path, size_t path_len) {
     size_t units = wcslen(wide);
     wchar_t root[MAX_PATH] = {0};
     SHQUERYRBINFO bin = {.cbSize = sizeof(bin)};
-    wchar_t *list = NULL;
     if (units >= BDM_LONG_PATH || bdm_starts(wide, L"\\\\") || !GetVolumePathNameW(wide, root, MAX_PATH) ||
         GetDriveTypeW(root) != DRIVE_FIXED || FAILED(SHQueryRecycleBinW(root, &bin))) {
         code = ERROR_NOT_SUPPORTED;
     } else if (GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES) {
         code = GetLastError();
-    } else if ((list = calloc(units + 2, sizeof(wchar_t))) == NULL) {
-        code = ERROR_NOT_ENOUGH_MEMORY;
     } else {
-        memcpy(list, wide, units * sizeof(wchar_t));
         HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = list, .fFlags = FOF_ALLOWUNDO | FOF_NO_UI};
-        int failed = SHFileOperationW(&op);
-        if (failed != 0 || op.fAnyOperationsAborted) code = ERROR_CANCELLED;
+        IFileOperation *op = NULL;
+        IShellItem *item = NULL;
+        HRESULT hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_ALL, &IID_IFileOperation, (void **)&op);
+        if (SUCCEEDED(hr)) hr = op->lpVtbl->SetOperationFlags(op, FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE);
+        if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(wide, NULL, &IID_IShellItem, (void **)&item);
+        if (SUCCEEDED(hr)) hr = op->lpVtbl->DeleteItem(op, item, NULL);
+        if (SUCCEEDED(hr)) hr = op->lpVtbl->PerformOperations(op);
+        BOOL aborted = FALSE;
+        if (SUCCEEDED(hr)) op->lpVtbl->GetAnyOperationsAborted(op, &aborted);
+        if (item != NULL) item->lpVtbl->Release(item);
+        if (op != NULL) op->lpVtbl->Release(op);
         if (SUCCEEDED(com)) CoUninitialize();
+        if (FAILED(hr) || aborted) code = ERROR_NOT_SUPPORTED;
     }
-    free(list);
     free(wide);
     return code;
 }

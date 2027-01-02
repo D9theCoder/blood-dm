@@ -77,7 +77,9 @@ uint32_t bdm_linux_system_digest_open(const uint8_t *path, size_t path_len, uint
     uint32_t code = bdm_text(path, path_len, &name);
     if (code != 0) return code;
     /* O_NONBLOCK: the open of a pipe would wait for a writer. */
-    int file = open(name, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    int file;
+    do file = open(name, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    while (file < 0 && errno == EINTR);
     if (file < 0) code = (uint32_t)errno;
     free(name);
     if (code != 0) return code;

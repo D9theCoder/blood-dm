@@ -10,9 +10,12 @@
 #define MAX_ADDRESSES 16
 #define KEEP_MS 60000
 #define MAX_HOST 1024
+#define MAX_ENTRIES 256
+#define MAX_THREADS 16
 
 typedef struct entry {
     struct entry *next;
+    int started;
     int done;
     ULONGLONG done_at;
     size_t text_len;
@@ -21,19 +24,14 @@ typedef struct entry {
     uint8_t host[MAX_HOST];
 } entry;
 
-/* The owner holds one reference and every lookup holds one. */
+/* The owner holds one reference and every worker callback holds one. */
 typedef struct {
     volatile LONG refs;
     volatile LONG closed;
     SRWLOCK lock;
+    int threads;
     entry *first;
 } context;
-
-typedef struct {
-    context *ctx;
-    /* Stays valid: an entry is only removed when it is done, or with the last reference. */
-    entry *target;
-} job;
 
 static volatile LONG alive;
 
@@ -96,15 +94,25 @@ static size_t resolve(const entry *e, char *text, size_t cap) {
     return used;
 }
 
+/* The oldest name without a worker. Needs the lock. */
+static entry *next_waiting(context *ctx) {
+    entry *found = NULL;
+    for (entry *e = ctx->first; e; e = e->next) {
+        if (!e->started) found = e;
+    }
+    return found;
+}
+
 static void CALLBACK run(PTP_CALLBACK_INSTANCE instance, PVOID arg) {
-    job *j = arg;
-    context *ctx = j->ctx;
-    entry *e = j->target;
-    free(j);
+    context *ctx = arg;
     /* A lookup can block for seconds, so the pool may start more threads. */
     CallbackMayRunLong(instance);
-    /* Lookups that wait for a thread end here after a close. */
-    if (!ctx->closed) {
+    AcquireSRWLockExclusive(&ctx->lock);
+    for (;;) {
+        entry *e = ctx->closed ? NULL : next_waiting(ctx);
+        if (!e) break;
+        e->started = 1;
+        ReleaseSRWLockExclusive(&ctx->lock);
         char text[sizeof(e->text)];
         size_t len = resolve(e, text, sizeof(text));
         AcquireSRWLockExclusive(&ctx->lock);
@@ -112,8 +120,9 @@ static void CALLBACK run(PTP_CALLBACK_INSTANCE instance, PVOID arg) {
         e->text_len = len;
         e->done_at = GetTickCount64();
         e->done = 1;
-        ReleaseSRWLockExclusive(&ctx->lock);
     }
+    ctx->threads--;
+    ReleaseSRWLockExclusive(&ctx->lock);
     unref(ctx);
 }
 
@@ -138,8 +147,9 @@ void bdm_dns_close(uint64_t handle) {
     unref(ctx);
 }
 
-/* Needs the lock. */
-static void drop_expired(context *ctx) {
+/* Needs the lock. Drops expired entries and caps total entries by evicting oldest completed entries. */
+static size_t trim_entries(context *ctx) {
+    size_t count = 0;
     entry **at = &ctx->first;
     while (*at) {
         entry *e = *at;
@@ -147,29 +157,42 @@ static void drop_expired(context *ctx) {
             *at = e->next;
             free(e);
         } else {
+            count++;
             at = &e->next;
         }
     }
+    while (count >= MAX_ENTRIES) {
+        entry **victim = NULL;
+        for (entry **p = &ctx->first; *p; p = &(*p)->next) {
+            if ((*p)->done) victim = p;
+        }
+        if (!victim) break;
+        entry *old = *victim;
+        *victim = old->next;
+        free(old);
+        count--;
+    }
+    return count;
 }
 
-static int submit(context *ctx, entry *e) {
-    job *j = malloc(sizeof(*j));
-    if (!j) return 0;
-    j->ctx = ctx;
-    j->target = e;
+/* Needs the lock. Returns 0 when no worker will take the new entry. */
+static int submit(context *ctx) {
+    if (ctx->threads >= MAX_THREADS) return 1;
     InterlockedIncrement(&ctx->refs);
-    if (TrySubmitThreadpoolCallback(run, j, NULL)) return 1;
+    if (TrySubmitThreadpoolCallback(run, ctx, NULL)) {
+        ctx->threads++;
+        return 1;
+    }
     InterlockedDecrement(&ctx->refs);
-    free(j);
-    return 0;
+    return ctx->threads > 0;
 }
 
 void bdm_dns_lookup(uint64_t handle, const uint8_t *host, size_t host_len) {
     context *ctx = from_handle(handle);
     if (!ctx || host_len > MAX_HOST) return;
     AcquireSRWLockExclusive(&ctx->lock);
-    drop_expired(ctx);
-    entry *e = find(ctx, host, host_len) ? NULL : calloc(1, sizeof(*e));
+    size_t count = trim_entries(ctx);
+    entry *e = (find(ctx, host, host_len) || count >= MAX_ENTRIES) ? NULL : calloc(1, sizeof(*e));
     if (e) {
         if (host_len) memcpy(e->host, host, host_len);
         e->host_len = host_len;
@@ -177,7 +200,8 @@ void bdm_dns_lookup(uint64_t handle, const uint8_t *host, size_t host_len) {
         ctx->first = e;
         /* An empty name would give the addresses of this PC, and a NUL would cut the name short. */
         int valid = host_len > 0 && memchr(host, 0, host_len) == NULL;
-        if (!valid || !submit(ctx, e)) {
+        if (!valid || !submit(ctx)) {
+            e->started = 1;
             e->done_at = GetTickCount64();
             e->done = 1;
         }

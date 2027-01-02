@@ -10,7 +10,12 @@
 /* Writes `text` as UTF-8 with a NUL behind it when there is room. `used` counts the bytes in any case. */
 static void bdm_put_wide(const wchar_t *text, uint8_t *out, size_t room, uint64_t *used) {
     int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
-    if (bytes <= 0) return;
+    if (bytes <= 0) {
+        /* Always emit a NUL terminator so the 3-tuple framing stays aligned. */
+        if (*used < room) out[*used] = 0;
+        (*used)++;
+        return;
+    }
     if (*used + (uint64_t)bytes <= room) WideCharToMultiByte(CP_UTF8, 0, text, -1, (char *)out + *used, bytes, NULL, NULL);
     *used += (uint64_t)bytes;
 }

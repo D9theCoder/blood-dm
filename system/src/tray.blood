@@ -22,11 +22,18 @@ pub enum Progress {
     Part { permille: u32 }
 }
 
+/// Optional queue commands shown in the tray menu alongside "Open" and "Quit".
+@derive(Copy, Eq, Show)
+pub struct TrayOffers {
+    pub pause: bool = false
+    pub resume: bool = false
+}
+
 /// The icon of the app near the clock, with its menu. It works on a thread of its own, so no function blocks.
 pub service Tray {
     /// Shows the icon with the text `tip`, or changes the text. The menu always has "Open" and "Quit", and the other
     /// two only on request. Call it again now and then: it also brings back an icon that the taskbar did not take.
-    fn show(tip: str, can_pause: bool, can_resume: bool) -> ();
+    fn show(tip: str, offers: TrayOffers) -> ();
     /// Shows a notification of the system with its sound. A click on it gives `.Open`. On Windows there is none
     /// without the icon.
     fn say(title: str, text: str) -> ();
@@ -59,8 +66,8 @@ pub struct TrayFace {
 
 /// `Tray` for tests: keeps what it shows in `face` and answers with `events`, oldest first.
 pub layer Tray.Memory(there: bool, face: view std.sync.Mutex<TrayFace>, events: view std.sync.Mutex<Vec<TrayEvent>>): Tray {
-    fn show(tip: str, can_pause: bool, can_resume: bool) -> () {
-        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause, can_resume, said: f.said.clone(), asked: f.asked.clone(), progress: f.progress } }
+    fn show(tip: str, offers: TrayOffers) -> () {
+        face.with { mut f => f = TrayFace { tip: tip.clone(), can_pause: offers.pause, can_resume: offers.resume, said: f.said.clone(), asked: f.asked.clone(), progress: f.progress } }
     }
     fn say(title: str, text: str) -> () { face.with { mut f => f.said = "$title: $text" } }
     fn ask(title: str, text: str, yes: str) -> () { face.with { mut f => f.asked = "$title: $text / $yes" } }

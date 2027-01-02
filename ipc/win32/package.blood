@@ -8,7 +8,7 @@ Package {
         windows: Link {
             c_sources: ["c/vault_win32.c"]
             c_flags: ["-Wall", "-Wextra", "-Werror"]
-            libs: ["kernel32", "advapi32"]
+            libs: ["kernel32", "advapi32", "bcrypt"]
         }
     }
 }
